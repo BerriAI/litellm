@@ -817,7 +817,9 @@ def model_excludes_effort(
 ) -> bool:
     from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
 
-    if deployment_rounds_reasoning_effort(deployment_model_info):
+    if deployment_rounds_reasoning_effort(deployment_model_info) or _provider_rounds_reasoning_effort(
+        model, custom_llm_provider
+    ):
         return False
     row_model: Final = _cost_map_model(model, deployment_model_info)
     levels: Final = deployment_reasoning_efforts(row_model, custom_llm_provider, deployment_model_info) or ()

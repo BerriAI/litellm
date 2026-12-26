@@ -2552,13 +2552,15 @@ def test_a_sibling_deployments_declared_levels_leave_the_oci_request_alone():
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(("model_name", "sent"), [("sibling", "HIGH"), ("declared", "LOW")])
 async def test_a_sibling_deployments_declared_levels_leave_the_oci_messages_request_alone(
-    monkeypatch, model_name, sent
+    monkeypatch, drop_params, model_name, sent
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     deployment: Final = {
         "model": "oci/xai.grok-4.3",
+        "drop_params": drop_params,
         "oci_signer": _AcceptingOCISigner(),
         "oci_compartment_id": TEST_COMPARTMENT_ID,
         "oci_region": "us-chicago-1",
