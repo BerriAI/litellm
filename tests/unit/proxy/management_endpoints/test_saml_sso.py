@@ -1137,7 +1137,10 @@ async def test_saml_callback_resumes_a_same_origin_return_to_only_for_a_login_th
     key_pem, cert_pem = saml_env
     monkeypatch.setenv("SAML_ALLOW_UNSOLICITED", "true")
     monkeypatch.setattr(proxy_server, "saml_sso_cache", _shared_cache())
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    users: Final = SimpleNamespace(find_unique=AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(litellm_usertable=users))
+    )
     monkeypatch.setattr(proxy_server, "master_key", "sk-test-master")
     monkeypatch.setattr(
         proxy_server, "general_settings", {} if control_plane_url is None else {"control_plane_url": control_plane_url}
