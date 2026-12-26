@@ -44,6 +44,7 @@ from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountT
 from litellm.llms.bedrock.count_tokens.transformation import invoke_context_management
 from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment, is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -333,7 +334,7 @@ class BedrockTokenCounter(BaseTokenCounter):
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE
         sent: Final = (
             _tool_params_inference_sends(tools, chat_params, litellm_params, counted_model)
-            if messages_format == "openai"
+            if messages_format == "openai" and not may_name_litellm_mcp_gateway(tools)
             else _InferenceToolParams(tools=tools, chat_params=chat_params)
         )
         if isinstance(sent, ChatCountTranslationError):

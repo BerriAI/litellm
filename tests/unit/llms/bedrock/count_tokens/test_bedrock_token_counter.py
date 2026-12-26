@@ -2394,3 +2394,30 @@ async def test_count_keeps_a_hosted_mcp_tool_for_a_deployment_whose_inference_fo
     assert (result.error, result.total_tokens) == (False, 9)
     inference_tools: Final = _JSON_BODY.validate_json(inference.requests[0].content)["tools"]
     assert _JSON_BODY.validate_json(bedrock.requests[0].content)["tools"] == inference_tools == [_HOSTED_MCP_TOOL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_url",
+    ("litellm_proxy/mcp/deepwiki", "litellm_proxy", "https://litellm.example.com/mcp/deepwiki"),
+    ids=("gateway_server", "whole_gateway", "gateway_server_path"),
+)
+async def test_count_under_drop_params_never_counts_a_gateway_mcp_tool_as_dropped(server_url: str) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    deployment_model: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-6"
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 583}), mantle=(200, {"input_tokens": 583}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="us.anthropic.claude-sonnet-4-6",
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": True}},
+        request_model="us.anthropic.claude-sonnet-4-6",
+        tools=[{**_HOSTED_MCP_TOOL, "server_url": server_url}, _WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert bedrock.posted_hosts() == ()
