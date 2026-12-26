@@ -80,8 +80,25 @@ async def budget_email_recipients(webhook_event: WebhookEvent) -> tuple[str, ...
     return (webhook_event.user_email,) if webhook_event.user_email else ()
 
 
-def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
-    """Returns the (subject, html) of a budget alert email."""
+def budget_email_signature(premium_user: bool) -> str | None:
+    """The EMAIL_SIGNATURE budget alert emails end with, which only a licensed proxy applies."""
+    signature: Final = os.getenv("EMAIL_SIGNATURE")
+    if signature is None or premium_user is True:
+        return signature
+    verbose_logger.warning(
+        "Budget alert email sent with the default sign-off instead of EMAIL_SIGNATURE. "
+        "This is an Enterprise feature. To use a custom email signature, please upgrade to LiteLLM Enterprise. "
+        "Schedule a meeting here: https://enterprise.litellm.ai/demo"
+    )
+    return None
+
+
+def _sign_off(signature: str | None, indent: str) -> str:
+    return f"Best, <br />\n{indent}The LiteLLM team <br />" if signature is None else signature
+
+
+def render_budget_email(webhook_event: WebhookEvent, signature: str | None = None) -> tuple[str, str]:
+    """Returns the (subject, html) of a budget alert email, signed off with `signature` when one is given."""
     configured_logo: Final = os.getenv("SMTP_SENDER_LOGO", os.getenv("EMAIL_LOGO_URL"))
     configured_support: Final = os.getenv("EMAIL_SUPPORT_CONTACT")
     email_logo_url: Final = LITELLM_LOGO_URL if configured_logo is None else configured_logo
@@ -102,8 +119,7 @@ def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
 
     If you have any questions, please send an email to {email_support_contact} <br /> <br />
 
-    Best, <br />
-    The LiteLLM team <br />
+    {_sign_off(signature, "    ")}
     """,
         )
     if webhook_event.event != "budget_crossed":
@@ -121,7 +137,6 @@ def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
 
             If you have any questions, please send an email to {email_support_contact} <br /> <br />
 
-            Best, <br />
-            The LiteLLM team <br />
+            {_sign_off(signature, "            ")}
             """,
     )

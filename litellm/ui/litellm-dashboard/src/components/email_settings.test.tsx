@@ -24,6 +24,7 @@ const alerts = [
       SMTP_PORT: "587",
       SMTP_PASSWORD: "********",
       EMAIL_LOGO_URL: "https://example.com/logo.png",
+      EMAIL_SIGNATURE: null,
     },
   },
   { name: "slack", variables: { SLACK_WEBHOOK_URL: "https://hooks.example.com" } },
@@ -65,6 +66,7 @@ describe("EmailSettings", () => {
     expect(screen.getByText("SMTP_HOST")).toBeInTheDocument();
     expect(screen.getByText(/Enter the SMTP host address/)).toBeInTheDocument();
     expect(screen.getByText(/Enter the SMTP port number/)).toBeInTheDocument();
+    expect(screen.getByText(/HTML signature that replaces the sign-off/)).toBeInTheDocument();
   });
 
   it("submits only the fields the admin actually edited", async () => {
@@ -101,6 +103,7 @@ describe("EmailSettings", () => {
     renderWithProviders(<EmailSettings accessToken="sk-test" premiumUser={false} alerts={alerts} />);
 
     expect(inputNamed("EMAIL_LOGO_URL")).toBeDisabled();
+    expect(inputNamed("EMAIL_SIGNATURE")).toBeDisabled();
     expect(inputNamed("SMTP_HOST")).toBeEnabled();
   });
 
@@ -108,6 +111,7 @@ describe("EmailSettings", () => {
     renderWithProviders(<EmailSettings accessToken="sk-test" premiumUser alerts={alerts} />);
 
     expect(inputNamed("EMAIL_LOGO_URL")).toBeEnabled();
+    expect(inputNamed("EMAIL_SIGNATURE")).toBeEnabled();
   });
 
   it("triggers a live email health check", async () => {
