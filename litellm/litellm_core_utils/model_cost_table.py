@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, count
 from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
@@ -359,13 +359,84 @@ class AnsweredLate(Generic[R]):
                 del self._sent[key]
 
 
+_REFRESH_POOL: Final = _LateAnswerThreads(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING)
+
+
+@dataclass(slots=True)
+class _Build(Generic[R]):
+    number: int
+    built_at: float
+    replacing: bool = False
+    replacement: tuple[R] | None = None
+
+
+class _Builds(Generic[R]):
+    """Answers each key with the result ``kept`` returns until that is ``refreshed_every`` seconds old. From then
+    it keeps answering with what it has while one ``_REFRESH_POOL`` thread runs ``fresh``, whose result answers the
+    key once it returns. A ``fresh`` that raises, or that the pool refuses, leaves the key's answer as it was.
+    ``kept`` is called with a number no other key or earlier state of this key was given, so a key this dropped as
+    the least recently used of ``maxsize`` is answered from the server again, never by a result ``kept`` cached
+    before the key was refreshed."""
+
+    __slots__ = ("_builds", "_lock", "_maxsize", "_numbers", "_refreshed_every")
+
+    def __init__(self, refreshed_every: float | None, maxsize: int) -> None:
+        self._refreshed_every: Final = refreshed_every
+        self._maxsize: Final = maxsize
+        self._builds: Final = OrderedDict[Hashable, _Build[R]]()
+        self._numbers: Final = count(1)
+        self._lock: Final = threading.Lock()
+
+    def answer(self, key: Hashable, kept: Callable[[int], R], fresh: Callable[[], R]) -> R:
+        if not self._refreshed_every:
+            return kept(0)
+        with self._lock:
+            build: Final = self._builds.get(key) or _Build(next(self._numbers), time.monotonic())
+            self._builds[key] = build
+            self._builds.move_to_end(key)
+            if len(self._builds) > self._maxsize:
+                _ = self._builds.popitem(last=False)
+            replacement: Final = build.replacement
+            due: Final = not build.replacing and time.monotonic() - build.built_at >= self._refreshed_every
+            if due:
+                build.replacing = True
+
+        def replace() -> None:
+            try:
+                replaced: Final = fresh()
+                with self._lock:
+                    build.replacement = (replaced,)
+            finally:
+                with self._lock:
+                    build.replacing = False
+                    build.built_at = time.monotonic()
+
+        if due:
+            try:
+                _ = _REFRESH_POOL.submit(replace)
+            except RuntimeError:
+                with self._lock:
+                    build.replacing = False
+        return kept(build.number) if replacement is None else replacement[0]
+
+    def forget(self, key: Hashable) -> None:
+        with self._lock:
+            _ = self._builds.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._builds.clear()
+
+
 class VersionCached(Generic[P, R]):
     """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
     an ``AnsweredLate`` lookup is answered. ``row_key`` names the table row a result was built from, read once when
     the result is built, and a cached result whose row was edited in place since has this cache's results rebuilt.
-    ``refreshed_every`` keeps a result for at most that many seconds, for results that also read a server."""
+    ``refreshed_every`` is for results that also read a server. A result older than that many seconds still answers
+    its callers while one ``_REFRESH_POOL`` thread builds its replacement, so only a key's first call waits on the
+    server."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
@@ -384,7 +455,8 @@ class VersionCached(Generic[P, R]):
                 self.value: Final = value
 
         def at(
-            _generation: tuple[int, int],
+            _generation: int,
+            _build: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
@@ -400,12 +472,13 @@ class VersionCached(Generic[P, R]):
         lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
 
+        builds: Final = _Builds[tuple[R, tuple[str, int] | None]](refreshed_every, maxsize)
+
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            period: Final = int(time.monotonic() // refreshed_every) if refreshed_every else 0
-            generation: Final = (clears.count, period)
             late_answers: Final = _LATE_ANSWERS.count
-            key: Final = (clears.count, version, args, tuple(sorted(kwargs.items())))
+            named: Final = tuple(sorted(kwargs.items()))
+            key: Final = (clears.count, version, args, named)
             recent: Final = failures.get(key)
             if (
                 recent is not None
@@ -413,13 +486,24 @@ class VersionCached(Generic[P, R]):
                 and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
             ):
                 return recent.value
+
+            def answer(
+                at_key: tuple[int, ModelCostVersion, tuple[object, ...], tuple[tuple[str, object], ...]],
+            ) -> tuple[R, tuple[str, int] | None]:
+                return builds.answer(
+                    at_key,
+                    lambda build: lasting(at_key[0], build, version, *args, **kwargs),
+                    lambda: at(at_key[0], 0, version, *args, **kwargs),
+                )
+
             try:
-                result, read = lasting(generation, version, *args, **kwargs)
+                result, read = answer(key)
                 if read is None or row_fingerprint(read[0]) == read[1]:
                     return result
                 clears.record()
-                return lasting((clears.count, period), version, *args, **kwargs)[0]
+                return answer((clears.count, version, args, named))[0]
             except Failed as failed:
+                builds.forget(key)
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
                 if len(failures) > maxsize:
@@ -431,6 +515,7 @@ class VersionCached(Generic[P, R]):
             _CACHE_CLEARS.record()
             lasting.cache_clear()
             failures.clear()
+            builds.clear()
 
         self._call: Final = call
         self.cache_clear: Final = cache_clear

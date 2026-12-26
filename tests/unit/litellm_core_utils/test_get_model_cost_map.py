@@ -1151,6 +1151,12 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return hand_moved
 
 
+def _wait_for_model_info_refreshes() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "litellm-late-model-info":
+            thread.join()
+
+
 def _huggingface_max_tokens() -> set[int | None]:
     return {litellm.get_model_info(model)["max_tokens"] for model in _HUGGINGFACE_MODELS}
 
@@ -1168,6 +1174,9 @@ def test_a_changed_upstream_value_is_read_again_once_the_refresh_interval_passes
 
     upstream.max_position_embeddings = 8192
     clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+    for model in models:
+        litellm.get_model_info(model)
+    _wait_for_model_info_refreshes()
 
     assert {litellm.get_model_info(model)["max_tokens"] for model in models} == {8192}
     litellm.get_model_info.cache_clear()
@@ -1186,9 +1195,95 @@ def test_server_described_models_wider_than_the_default_lru_cache_recover_once_a
 
     upstream.down = False
     clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+    _huggingface_max_tokens()
+    _wait_for_model_info_refreshes()
 
     assert _huggingface_max_tokens() == {4096}
     litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("server_is_down", [False, True], ids=["server answers", "server is down"])
+def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_while_the_server_has_not_answered(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, server_is_down: bool
+) -> None:
+    from litellm.constants import SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
+    upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
+    lister: Final = threading.current_thread()
+    server_answers: Final = threading.Event()
+    answered_refreshes: Final[list[str]] = []
+
+    def get(url: str, **kwargs: object) -> object:
+        if threading.current_thread() is lister:
+            return upstream.get(url, **kwargs)
+        _ = server_answers.wait(timeout=30)
+        answered_refreshes.append(url)
+        return upstream.get(url, **kwargs)
+
+    monkeypatch.setattr(litellm.module_level_client, "get", get)
+    litellm.get_model_info.cache_clear()
+    try:
+        assert _huggingface_max_tokens() == {4096}
+        upstream.max_position_embeddings = 8192
+        upstream.down = server_is_down
+        clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
+        while_the_server_is_silent: Final = (_huggingface_max_tokens(), list(answered_refreshes))
+        server_answers.set()
+        _wait_for_model_info_refreshes()
+
+        assert (while_the_server_is_silent, _huggingface_max_tokens(), len(answered_refreshes) > 0) == (
+            ({4096}, []),
+            {None if server_is_down else 8192},
+            True,
+        )
+    finally:
+        server_answers.set()
+        _wait_for_model_info_refreshes()
+        litellm.get_model_info.cache_clear()
+
+
+def test_refreshing_one_model_in_a_full_cache_sends_no_caller_back_to_the_server_for_another(clock: _Clock) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    lister: Final = threading.current_thread()
+    asked_by_the_lister: Final[list[str]] = []
+    models: Final = [f"model-{number}" for number in range(8)]
+
+    def look_up(model: str) -> str:
+        if threading.current_thread() is lister:
+            asked_by_the_lister.append(model)
+        return model
+
+    cached: Final = VersionCached(look_up, maxsize=len(models), refreshed_every=60)
+    assert cached(models[0]) == models[0]
+    clock.now += 30
+    assert [cached(model) for model in models[1:]] == models[1:]
+    clock.now += 30
+    assert cached(models[0]) == models[0]
+    _wait_for_model_info_refreshes()
+
+    assert ([cached(model) for model in models], asked_by_the_lister) == (models, models)
+
+
+def test_a_refreshed_model_in_a_full_cache_keeps_its_refreshed_answer_when_another_model_is_added(
+    clock: _Clock,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    served: Final = {"size": 4096}
+    cached: Final = VersionCached(lambda model: (model, served["size"]), maxsize=4, refreshed_every=60)
+    models: Final = [f"model-{number}" for number in range(4)]
+    assert [cached(model) for model in models] == [(model, 4096) for model in models]
+    served["size"] = 8192
+    clock.now += 60
+    assert cached(models[0]) == (models[0], 4096)
+    _wait_for_model_info_refreshes()
+    assert cached(models[0]) == (models[0], 8192)
+
+    assert cached("one-more-model") == ("one-more-model", 8192)
+
+    assert cached(models[0]) == (models[0], 8192)
 
 
 def test_a_second_listing_of_more_server_described_models_than_the_default_lru_cache_asks_the_server_nothing(
