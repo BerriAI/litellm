@@ -9,7 +9,7 @@ from typing import Final, Literal, cast
 
 import pytest
 import respx
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.response_function_web_search import (
     ActionFind,
@@ -323,11 +323,16 @@ class TestLiteLLMCompletionResponsesConfig:
         if hasattr(reasoning_item, "id") and reasoning_item.id:
             assert reasoning_item.id.startswith("rs_"), f"Expected ID to start with 'rs_', got: {reasoning_item.id}"
         assert reasoning_item.status == "completed"
-        assert reasoning_item.role == "assistant"
-        assert len(reasoning_item.content) == 1
-        assert reasoning_item.content[0].type == "output_text"
-        assert "step by step" in reasoning_item.content[0].text
-        assert "42" in reasoning_item.content[0].text
+        dumped: Final = reasoning_item.model_dump(exclude_none=True)
+        validated: Final = ResponseReasoningItem.model_validate(dumped)
+        assert "role" not in dumped
+        assert validated.summary == []
+        assert validated.content is not None
+        assert len(validated.content) == 1
+        assert validated.content[0].type == "reasoning_text"
+        assert "annotations" not in dumped["content"][0]
+        assert "step by step" in validated.content[0].text
+        assert "42" in validated.content[0].text
 
         message_items = [item for item in responses_api_response.output if item.type == "message"]
         assert len(message_items) == 1, "Should have exactly one message item"
@@ -6543,6 +6548,107 @@ class TestBridgedOutputItemIdPrefixes:
 
         assert not suffix.lstrip("-").isdigit()
         assert not suffix.startswith("-")
+
+    @pytest.mark.parametrize(
+        ("responses_api_request", "expect_summary"),
+        [
+            pytest.param(None, False, id="default"),
+            pytest.param({"reasoning": {"effort": "high"}}, False, id="effort_only"),
+            pytest.param({"reasoning": {"summary": "auto"}}, True, id="summary_requested"),
+        ],
+    )
+    def test_extracted_reasoning_item_matches_openai_schema(
+        self, responses_api_request: ResponsesAPIOptionalRequestParams | None, expect_summary: bool
+    ) -> None:
+        thinking_block: Final = {"type": "thinking", "thinking": "2 + 2 is 4.", "signature": "sig-4"}
+        message: Final = Message(
+            role="assistant",
+            content="4",
+            reasoning_content="2 + 2 is 4.",
+            thinking_blocks=[thinking_block],
+        )
+        response: Final = ModelResponse(choices=[Choices(index=0, finish_reason="stop", message=message)])
+        items: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
+            chat_completion_response=response,
+            choices=response.choices,
+            responses_api_request=responses_api_request,
+        )
+        assert len(items) == 1
+        dumped: Final = items[0].model_dump(exclude_none=True)
+        validated: Final = ResponseReasoningItem.model_validate(dumped)
+
+        assert "role" not in dumped
+        assert validated.type == "reasoning"
+        assert validated.status == "completed"
+        assert validated.encrypted_content == encode_thinking_blocks([thinking_block])
+        if expect_summary:
+            assert [(part.type, part.text) for part in validated.summary] == [("summary_text", "2 + 2 is 4.")]
+            assert not validated.content
+        else:
+            assert validated.summary == []
+            assert validated.content is not None
+            assert [(part.type, part.text) for part in validated.content] == [("reasoning_text", "2 + 2 is 4.")]
+            assert all("annotations" not in part for part in dumped["content"])
+
+    @pytest.mark.parametrize(
+        "responses_api_request",
+        [
+            pytest.param({}, id="default"),
+            pytest.param({"reasoning": {"summary": "concise"}}, id="summary_requested"),
+        ],
+    )
+    def test_interleaved_thinking_reasoning_items_match_openai_schema(
+        self, responses_api_request: ResponsesAPIOptionalRequestParams
+    ) -> None:
+        plan: Final = "Checking Linz. "
+        first_block: Final = {"type": "thinking", "thinking": "First thought.", "signature": "sig-1"}
+        second_block: Final = {
+            "type": "thinking",
+            "thinking": "Second thought.",
+            "signature": "sig-2",
+            "text_offset": len(plan),
+        }
+        response: Final = ModelResponse(
+            id=BRIDGED_CHAT_COMPLETION_ID,
+            created=1717000000,
+            model="claude-sonnet-4-5",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content=f"{plan}Done.",
+                        reasoning_content="First thought.Second thought.",
+                        thinking_blocks=[first_block, second_block],
+                    ),
+                )
+            ],
+        )
+
+        transformed: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+            request_input="Check warehouse",
+            responses_api_request=responses_api_request,
+            chat_completion_response=response,
+        )
+        reasoning_items: Final = [item for item in transformed.output if item.type == "reasoning"]
+        assert len(reasoning_items) == 2
+
+        expect_summary: Final = bool(responses_api_request.get("reasoning"))
+        for item, expected_text in zip(reasoning_items, ("First thought.", "Second thought.")):
+            dumped = item.model_dump(exclude_none=True)
+            validated = ResponseReasoningItem.model_validate(dumped)
+            assert "role" not in dumped
+            assert validated.encrypted_content is not None
+            if expect_summary:
+                assert [(part.type, part.text) for part in validated.summary] == [("summary_text", expected_text)]
+                assert not validated.content
+            else:
+                assert validated.summary == []
+                assert validated.content is not None
+                assert [(part.type, part.text) for part in validated.content] == [("reasoning_text", expected_text)]
+                assert all("annotations" not in part for part in dumped["content"])
 
 
 class TestStreamingSnapshotItemIds:
