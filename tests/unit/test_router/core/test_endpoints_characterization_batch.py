@@ -347,6 +347,24 @@ async def test_aretrieve_batch_asks_every_deployment_and_returns_the_batch_found
         assert "metadata" not in call.kwargs
 
 
+async def test_aretrieve_batch_held_to_a_group_still_asks_the_deployment_outside_it(
+    make_core: MakeCore, host: EndpointHost
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key")
+    caller.apply_object_model_scopes((("G",),))
+    found: Final = _batch()
+    host.answer("openai/d1", bad_request("d1", "no such batch"))
+    host.answer("openai/d2", found)
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", model_info={"access_groups": ["G"]}), deployment("g", "d2")]
+    )
+
+    assert await core.aretrieve_batch(model="g", batch_id="b1", metadata={"user_api_key_auth": caller}) is found
+    assert sorted(host.deployments_called("aretrieve_batch")) == ["d1", "d2"]
+
+
 async def test_aretrieve_batch_raises_the_first_error_when_no_deployment_has_the_batch(
     make_core: MakeCore, host: EndpointHost
 ):

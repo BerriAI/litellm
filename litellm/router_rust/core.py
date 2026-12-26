@@ -1240,7 +1240,7 @@ def _request_start_fields(request: Mapping[str, object]) -> RequestStartFields:
 
 def _model_call_fields(plan: Plan | None, fields: Mapping[str, object]) -> Mapping[str, object]:
     """A call on a stored resource that invokes no model is not held to the caller's scope lists."""
-    stored: Final = plan is not None and plan.handler in STORED_RESOURCE_CALLS
+    stored: Final = plan is not None and plan.endpoint in STORED_RESOURCE_CALLS
     return {name: value for name, value in fields.items() if not stored or name != "scope_models"}
 
 
@@ -1606,6 +1606,7 @@ class _EndpointPort:
         messages: object = None,
         batch_upload: bool = False,
         batch_api: bool = False,
+        stored_resource: bool = False,
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         return await self._core.select(
             model,
@@ -1615,6 +1616,7 @@ class _EndpointPort:
             messages=messages,
             batch_upload=batch_upload,
             batch_api=batch_api,
+            stored_resource=stored_resource,
         )
 
     async def acompletion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
@@ -2707,6 +2709,7 @@ class RustCore(
         batch_upload: bool = False,
         batch_api: bool = False,
         override_pre_call_check: bool = True,
+        stored_resource: bool = False,
         **_: object,  # kwargs-ok: the RouterCore select options this core ignores
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         """Pick a deployment for ``model`` without calling it (``pick``), list the deployments a
@@ -2728,6 +2731,7 @@ class RustCore(
             batch_upload=batch_upload,
             batch_api=batch_api,
             override_pre_call_check=override_pre_call_check,
+            stored_resource=stored_resource,
         )
         if kind == "pass_through":
             with picks_reserve(_IN_PASS_THROUGH_CALL.get()):
@@ -4556,6 +4560,7 @@ class _Selection:
         batch_upload: bool = False,
         batch_api: bool = False,
         override_pre_call_check: bool = True,
+        stored_resource: bool = False,
     ) -> None:
         self._core: Final = core
         self._override_pre_call_check: Final = override_pre_call_check
@@ -4568,10 +4573,11 @@ class _Selection:
         self._kind: Final = kind
         self._messages: Final = messages
         self._input: Final = input
+        routing: Final = core._routing_fields(request, messages, self._model)  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
         fields: Final = {
-            **core._routing_fields(request, messages, self._model),  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
+            **{name: value for name, value in routing.items() if not stored_resource or name != "scope_models"},
             **_narrowing_fields(request, kind),
-        }  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
+        }
         # The pick's argument alone: a `specific_deployment` key in its request is no argument, and
         # `_common_checks_available_deployment` reads nothing but True.
         fields.pop("specific_deployment", None)

@@ -901,6 +901,41 @@ async def test_a_caller_held_to_a_group_still_reads_a_response_stored_outside_it
     assert host.deployments_called() == ["d2"]
 
 
+_STORED_RESOURCE_CALLS: Final = [
+    pytest.param("avector_store_retrieve", id="vector-store-retrieve"),
+    pytest.param("avector_store_update", id="vector-store-update"),
+    pytest.param("avector_store_delete", id="vector-store-delete"),
+    pytest.param("avector_store_list", id="vector-store-list"),
+    pytest.param("avector_store_file_create", id="vector-store-file-attach"),
+    pytest.param("avector_store_file_list", id="vector-store-file-list"),
+    pytest.param("avector_store_file_retrieve", id="vector-store-file-retrieve"),
+    pytest.param("avector_store_file_content", id="vector-store-file-content"),
+    pytest.param("avector_store_file_update", id="vector-store-file-update"),
+    pytest.param("avector_store_file_delete", id="vector-store-file-delete"),
+    pytest.param("aget_interaction", id="interaction-get"),
+    pytest.param("acancel_interaction", id="interaction-cancel"),
+    pytest.param("adelete_interaction", id="interaction-delete"),
+    pytest.param("aupload_container_file", id="container-file-upload"),
+]
+_INTERACTION_CALLS: Final = frozenset({"aget_interaction", "acancel_interaction", "adelete_interaction"})
+
+
+@pytest.mark.parametrize("endpoint", _STORED_RESOURCE_CALLS)
+async def test_a_caller_held_to_a_group_reaches_a_stored_resource_on_the_deployment_holding_it(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=_GROUPED_AND_UNGROUPED)
+    request: Final = {"interaction_id": "i"} if endpoint in _INTERACTION_CALLS else ROUTED_ASYNC[endpoint][1]
+
+    await _call(
+        core,
+        endpoint,
+        {**request, "model": "d2", "metadata": {"user_api_key_auth": _end_user_or_project_held_to_group_g()}},
+    )
+
+    assert host.deployments_called() == ["d2"]
+
+
 @pytest.mark.parametrize("caller", _CALLERS_HELD_TO_GROUP_G)
 async def test_a_caller_held_to_a_group_creates_a_response_on_its_group(
     make_core: MakeCore, host: EndpointHost, caller: UserAPIKeyAuth

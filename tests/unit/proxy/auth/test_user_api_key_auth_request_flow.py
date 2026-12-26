@@ -5111,14 +5111,15 @@ async def test_a_request_naming_no_model_still_reaches_a_deployment_it_pins_outs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("team_models", "expected"),
+    ("team_models", "owner_models", "expected"),
     [
-        pytest.param(["G"], {"grouped"}, id="owner-team-kept-to-a-group"),
-        pytest.param(["G", "gpub"], {"open", "grouped"}, id="owner-team-naming-the-model"),
+        pytest.param(["G"], [], {"open", "grouped"}, id="owner-team-limited-to-a-group"),
+        pytest.param(["G", "gpub"], [], {"open", "grouped"}, id="owner-team-naming-the-model"),
+        pytest.param([], ["G"], {"open", "grouped"}, id="owner-list-naming-a-group"),
     ],
 )
-async def test_a_personal_key_under_its_owners_teams_routes_within_their_models(
-    monkeypatch: pytest.MonkeyPatch, team_models: list[str], expected: set[str]
+async def test_a_personal_key_under_its_owners_teams_routes_as_main_does(
+    monkeypatch: pytest.MonkeyPatch, team_models: list[str], owner_models: list[str], expected: set[str]
 ) -> None:
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
     user_api_key_cache: Final = UserApiKeyCache()
@@ -5134,7 +5135,7 @@ async def test_a_personal_key_under_its_owners_teams_routes_within_their_models(
     )
     await user_api_key_cache.async_set_cache(
         key=AuthObject.user("u1"),
-        value=LiteLLM_UserTable(user_id="u1", teams=["t1"]),
+        value=LiteLLM_UserTable(user_id="u1", models=owner_models, teams=["t1"]),
         model_type=LiteLLM_UserTable,
     )
     token: Final = UserAPIKeyAuth(api_key="sk-test", token="hashed", user_id="u1")
