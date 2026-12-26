@@ -1,6 +1,8 @@
 import json
+import re
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
@@ -38,6 +40,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     ProviderSpecificModelInfo,
+    StreamingChoices,
 )
 from litellm.utils import (
     supports_function_calling,
@@ -66,6 +69,55 @@ _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
+
+_THINK_OPEN: Final = "<think>"
+_THINK_CLOSE: Final = "</think>"
+_THINK_BLOCK: Final = re.compile(f"{_THINK_OPEN}(.*?){_THINK_CLOSE}", re.DOTALL)
+_THINK_BLOCK_OR_UNCLOSED: Final = re.compile(rf"{_THINK_OPEN}(.*?)({_THINK_CLOSE}|\Z)", re.DOTALL)
+
+
+@dataclass(frozen=True, slots=True)
+class _ThinkStreamState:
+    inside: bool = False
+    held: str = ""
+    provider_sends_reasoning: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ThinkSplit:
+    content: str
+    reasoning: str
+    state: _ThinkStreamState
+
+
+def _partial_tag_suffix(text: str, tag: str) -> str:
+    return next((tag[:size] for size in range(len(tag) - 1, 0, -1) if text.endswith(tag[:size])), "")
+
+
+def _split_think_delta(state: _ThinkStreamState, text: str, is_final: bool) -> _ThinkSplit:
+    buffered: Final = (_THINK_OPEN if state.inside else "") + state.held + text
+    blocks: Final = tuple(_THINK_BLOCK_OR_UNCLOSED.finditer(buffered))
+    inside: Final = bool(blocks) and not blocks[-1].group(2)
+    held: Final = "" if is_final else _partial_tag_suffix(buffered, _THINK_CLOSE if inside else _THINK_OPEN)
+    ready: Final = buffered.removesuffix(held)
+    return _ThinkSplit(
+        content=_THINK_BLOCK_OR_UNCLOSED.sub("", ready),
+        reasoning="".join(block.group(1) for block in _THINK_BLOCK_OR_UNCLOSED.finditer(ready)),
+        state=_ThinkStreamState(inside=inside, held=held),
+    )
+
+
+def _move_think_blocks_to_reasoning(message: Message) -> None:
+    content: Final[object] = message.content
+    if not isinstance(content, str) or getattr(message, "reasoning_content", None):
+        return
+    blocks: Final = tuple(_THINK_BLOCK.finditer(content))
+    if not blocks:
+        return
+    message.content = _THINK_BLOCK.sub("", content)
+    reasoning: Final = "".join(block.group(1) for block in blocks)
+    if reasoning:
+        message.reasoning_content = reasoning
 
 
 class _FunctionFields(TypedDict, total=False, extra_items=object):
@@ -787,6 +839,7 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
                 message=cast(Choices, choice).message,
                 tool_calls=optional_params.get("tools", None),
             )
+            _move_think_blocks_to_reasoning(cast(Choices, choice).message)
 
         response.hidden_params = {
             "additional_headers": additional_headers,
@@ -873,8 +926,32 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
 
 
 class FireworksAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
+    _think_states: Mapping[int, _ThinkStreamState] = MappingProxyType({})
+
+    def _route_think_delta(self, choice: StreamingChoices) -> None:
+        delta: Final = choice.delta
+        text: Final = delta.content or ""
+        provider_reasoning: Final[str] = getattr(delta, "reasoning_content", None) or ""
+        state: Final = self._think_states.get(choice.index, _ThinkStreamState())
+        split: Final = (
+            _ThinkSplit(
+                content=state.held + text,
+                reasoning="",
+                state=_ThinkStreamState(provider_sends_reasoning=True),
+            )
+            if state.provider_sends_reasoning or (provider_reasoning and not state.inside)
+            else _split_think_delta(state, text, is_final=choice.finish_reason is not None)
+        )
+        self._think_states = MappingProxyType({**self._think_states, choice.index: split.state})
+        if split.content != text:
+            delta.content = split.content or None
+        if split.reasoning:
+            delta.reasoning_content = provider_reasoning + split.reasoning
+
     def chunk_parser(self, chunk: dict[str, object]) -> ModelResponseStream:
         parsed: Final = super().chunk_parser(chunk)
+        for choice in parsed.choices:
+            self._route_think_delta(choice)
         fireworks_fields: Final = _extract_fireworks_hidden_params(chunk)
         if fireworks_fields:
             parsed.provider_specific_fields = {
