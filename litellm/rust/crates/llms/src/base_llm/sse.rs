@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, future::ready, stream::BoxStream};
 use litellm_framer::{
     SseError, frames,
-    sse::{SseCodec, SseEvent, decode_all},
+    sse::{SseCodec, SseEvent, blocks, decode_all},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -71,6 +71,23 @@ fn parse<E: DeserializeOwned>(event: &SseEvent) -> Result<E, Error> {
 
 pub fn invalid(error: serde_json::Error) -> Error {
     Error::InvalidResponse(ErrorDetail::invalid("stream event", error))
+}
+
+/// The stream with the data `rewrite` returns in place of each event's own, every other byte as the
+/// provider sent it.
+pub fn rewrite_data(
+    bytes: ByteStream,
+    rewrite: fn(&str) -> Option<String>,
+) -> BoxStream<'static, Result<Bytes, Error>> {
+    blocks(bytes)
+        .map_ok(
+            move |block| match block.event.as_ref().and_then(|event| rewrite(&event.data)) {
+                Some(data) => block.with_data(&data).bytes,
+                None => block.bytes,
+            },
+        )
+        .map_err(|error| framing(SseError::Body(error)))
+        .boxed()
 }
 
 fn framing(error: SseError) -> Error {

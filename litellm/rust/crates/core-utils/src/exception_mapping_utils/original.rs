@@ -41,6 +41,7 @@ pub enum ExceptionFamily {
     VertexAi,
     Cohere,
     Anthropic,
+    BigModel,
     Other,
 }
 
@@ -130,6 +131,7 @@ impl ExceptionFamily {
             "vertex_ai" | "vertex_ai_beta" | "gemini" => Self::VertexAi,
             "cohere" | "cohere_chat" => Self::Cohere,
             "anthropic" | "anthropic_text" => Self::Anthropic,
+            "bigmodel" => Self::BigModel,
             _ => Self::Other,
         }
     }

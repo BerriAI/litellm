@@ -1954,6 +1954,7 @@ mod tests {
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
                         keeps_clear_thinking_edits: false,
+                        keeps_effort_params: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,

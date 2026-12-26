@@ -15,6 +15,7 @@ from openai.types.responses import Response as OpenAIResponse
 from pydantic import JsonValue
 
 import litellm
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.bigmodel.chat.transformation import BigModelChatConfig
 from litellm.llms.bigmodel.common_utils import get_bigmodel_url
 from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
@@ -406,7 +407,7 @@ async def test_messages_forward_native_tools_thinking_and_usage(web_fetch_reques
             "extra_headers": {"x-native-message": "preserved"},
         },
     }
-    response: Final = await litellm.anthropic.messages.acreate(**params)
+    response: Final = await python_messages.anthropic_messages(**params)
     assert response["content"][0]["text"] == "Hello"
     assert response["usage"]["server_tool_use"] == {
         "web_search_requests": 1,
@@ -638,7 +639,7 @@ async def test_a_non_json_answer_surfaces_its_body_text(route: Literal["response
         (lambda: litellm.aresponses(model=f"bigmodel/{MODEL}", input="Hello"))
         if route == "responses"
         else (
-            lambda: litellm.anthropic.messages.acreate(
+            lambda: python_messages.anthropic_messages(
                 model=f"bigmodel/{MODEL}", max_tokens=16, messages=[{"role": "user", "content": "Hello"}]
             )
         )
@@ -857,7 +858,8 @@ def test_responses_preserve_explicit_tool_configuration() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_router_routes_one_model_configuration_to_three_native_endpoints() -> None:
+async def test_router_routes_one_model_configuration_to_three_native_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
     chat: Final = respx.post(f"{BASE}/api/paas/v4/chat/completions").respond(
         json={
             "id": "chat_test",
@@ -1020,7 +1022,7 @@ async def test_messages_stream_preserves_native_events() -> None:
             headers={"content-type": "text/event-stream"},
         )
     )
-    stream: Final = await litellm.anthropic.messages.acreate(
+    stream: Final = await python_messages.anthropic_messages(
         model=f"bigmodel/{MODEL}",
         max_tokens=100,
         messages=[{"role": "user", "content": "Hello"}],

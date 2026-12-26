@@ -339,6 +339,7 @@ async fn call_provider(
             joined_reads,
         );
         let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
+        let streamed = with_rewritten_events(streamed, config.stream_rewriter());
         return Ok(if whole_sse_frames {
             with_whole_sse_frames(streamed)
         } else {
@@ -394,6 +395,7 @@ async fn hosted_response(
             let streamed =
                 hosted_streaming_response(headers, chunks, config.stream_decoder(), provider_name);
             let streamed = draining_after_detach(streamed, config.stream_decoder(), detached_drain);
+            let streamed = with_rewritten_events(streamed, config.stream_rewriter());
             return Ok(if whole_sse_frames {
                 with_whole_sse_frames(streamed)
             } else {
@@ -1025,6 +1027,29 @@ fn draining_after_detach(
     }
 }
 
+fn with_rewritten_events(
+    response: MessagesCallResponse,
+    rewriter: Option<StreamDecoder>,
+) -> MessagesCallResponse {
+    match (response, rewriter) {
+        (MessagesCallResponse::Stream { head, chunks }, Some(rewrite)) => {
+            let bytes = chunks.map_err(body_failure).boxed();
+            let chunks = rewrite(bytes, head.headers.clone())
+                .map_err(Error::from)
+                .boxed();
+            MessagesCallResponse::Stream { head, chunks }
+        }
+        (response, _) => response,
+    }
+}
+
+fn body_failure(error: Error) -> std::io::Error {
+    match error {
+        Error::Http(error) => std::io::Error::other(error),
+        error => std::io::Error::other(error),
+    }
+}
+
 fn with_whole_sse_frames(response: MessagesCallResponse) -> MessagesCallResponse {
     let MessagesCallResponse::Stream { head, chunks } = response else {
         return response;
@@ -1274,6 +1299,48 @@ mod tests {
                 Vec::new()
             }
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_rewritten_stream_ends_as_the_provider_ended_it() {
+        let streamed = streaming_response(
+            upstream_stream("data: {\"type\":\"ping\"}\n\n").await,
+            None,
+            "test",
+            Duration::from_secs(5),
+            false,
+        );
+        let MessagesCallResponse::Stream { head, chunks } =
+            with_rewritten_events(streamed, Some(reencoding))
+        else {
+            panic!("a streaming response returns chunks");
+        };
+        let relayed: Vec<Bytes> = chunks.try_collect().await.unwrap();
+        assert!(head.unobserved_tail.is_none());
+        assert_eq!(
+            relayed.concat(),
+            b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_rewritten_stream_keeps_its_transport_failure() {
+        let failure = litellm_http::Error::upstream(502, "gateway went away".into());
+        let streamed = hosted_streaming_response(
+            Vec::new(),
+            futures_util::stream::iter([Err(Error::Http(failure.clone()))]).boxed(),
+            None,
+            "test",
+        );
+        let MessagesCallResponse::Stream { mut chunks, .. } = with_rewritten_events(
+            streamed,
+            Some(|bytes, _| litellm_llms::base_llm::sse::rewrite_data(bytes, |_| None)),
+        ) else {
+            panic!("a streaming response returns chunks");
+        };
+        assert_eq!(chunks.next().await, Some(Err(Error::Http(failure))));
     }
 
     #[rstest]

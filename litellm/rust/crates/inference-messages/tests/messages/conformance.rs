@@ -75,6 +75,7 @@ fn provider(name: &str, upstream: &MockServer) -> Provider {
     match name {
         "anthropic" => keyed(Some("anthropic"), MODEL, json!({})),
         "azure_ai" => keyed(Some("azure_ai"), MODEL, json!({})),
+        "bigmodel" => keyed(Some("bigmodel"), MODEL, json!({})),
         "deepseek" => keyed(Some("deepseek"), MODEL, json!({})),
         "edenai" => keyed(Some("edenai"), MODEL, json!({})),
         "minimax" => keyed(Some("minimax"), MODEL, json!({})),
@@ -384,6 +385,7 @@ async fn every_provider_sends_and_decodes_each_case_as_main_does(
         "bedrock_claude_platform",
         "bedrock_mantle",
         "vertex_ai",
+        "bigmodel",
         "deepseek",
         "tencent",
         "minimax",
