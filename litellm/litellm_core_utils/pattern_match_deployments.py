@@ -144,11 +144,6 @@ class PatternMatchRouter:
         Returns:
             str: regex pattern
         """
-        # # Replace '*' with '.*' for regex matching
-        # regex = pattern.replace("*", ".*")
-        # # Escape other special characters
-        # regex = re.escape(regex).replace(r"\.\*", ".*")
-        # return f"^{regex}$"
         return re.escape(pattern).replace(r"\*", "(.*)")
 
     _pattern_to_regex = pattern_to_regex
@@ -196,7 +191,7 @@ class PatternMatchRouter:
             for pattern, llm_deployments in self.patterns.items():
                 if filtered_model_names is not None and pattern not in regex_filtered_model_names:
                     continue
-                pattern_match = re.match(pattern, request)
+                pattern_match = re.fullmatch(pattern, request)
                 if pattern_match:
                     return self._return_pattern_matched_deployments(
                         matched_pattern=pattern_match, deployments=llm_deployments
@@ -303,7 +298,7 @@ class PatternMatchRouter:
             (
                 (pattern_match, pattern)
                 for request, pattern in requests_by_pattern
-                if (pattern_match := re.match(pattern, request)) is not None
+                if (pattern_match := re.fullmatch(pattern, request)) is not None
             ),
             None,
         )
