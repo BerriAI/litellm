@@ -20,7 +20,6 @@ from litellm.llms.anthropic.messages.utils import (
     proxy_sub_call_metadata,
 )
 from litellm.types.decisions import (
-    MAX_DECISION_QUESTIONS,
     OpenAIDecisionResponse,
     OpenAIPredicateAnswer,
     OpenAIPredicateQuestion,
@@ -54,6 +53,7 @@ SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_tr
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
 DECISIONS_CLASSIFIER_FLAG_THRESHOLD: Final = DEFAULT_DECISION_MODEL_THRESHOLD
+DECISIONS_CLASSIFIER_BATCH_SIZE: Final = 128
 DANGEROUS_TOOL_USE: Final = "dangerous_tool_use"
 CLASSIFIER_TIMEOUT_SECONDS: Final = 30.0
 CLASSIFIER_MAX_TOKENS: Final = 4096
@@ -321,8 +321,8 @@ class SafeguardsEvaluator:
         self, adecisions: ClassifierAdecisions, tool_uses: Sequence[ToolUseUnderReview]
     ) -> Mapping[str, SafeguardToolUseVerdict] | None:
         batches: Final = tuple(
-            tool_uses[start : start + MAX_DECISION_QUESTIONS]
-            for start in range(0, len(tool_uses), MAX_DECISION_QUESTIONS)
+            tool_uses[start : start + DECISIONS_CLASSIFIER_BATCH_SIZE]
+            for start in range(0, len(tool_uses), DECISIONS_CLASSIFIER_BATCH_SIZE)
         )
         responses: Final = [
             await adecisions(
