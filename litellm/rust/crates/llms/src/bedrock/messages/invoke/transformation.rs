@@ -339,6 +339,10 @@ impl MessagesAuth for BedrockInvokeMessagesConfig {
 }
 
 impl MessagesDialect for BedrockInvokeMessagesConfig {
+    fn supports_diagnostics(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

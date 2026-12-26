@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
 
 import pytest
-from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ProfileNotFound
+from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ProfileNotFound, SSOError
 from pydantic import TypeAdapter
 
 import litellm
@@ -1216,6 +1216,40 @@ async def test_bedrock_mantle_credential_failure_raises_what_python_raises(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_aws_credentials")
+@pytest.mark.parametrize("model", (MANTLE_MODEL, "bedrock/mantle/anthropic.claude-opus-4-8", BEDROCK_MODEL))
+async def test_a_bedrock_call_through_a_logged_out_sso_profile_answers_401(
+    server: RecordingServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    config: Final = tmp_path / "config"
+    config.write_text(
+        "[profile logged-out-sso]\n"
+        "sso_session = litellm-test-session-never-logged-in\n"
+        "sso_account_id = 111111111111\n"
+        "sso_role_name = Dev\n"
+        "[sso-session litellm-test-session-never-logged-in]\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+        "sso_region = us-west-2\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
+
+    with pytest.raises(litellm.AuthenticationError) as refused:
+        await _rust(
+            server,
+            model=model,
+            api_key=None,
+            aws_access_key_id=None,
+            aws_secret_access_key=None,
+            aws_profile_name="logged-out-sso",
+        )
+
+    assert refused.value.status_code == 401
+    assert isinstance(refused.value.__context__, SSOError)
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_aws_credentials")
 async def test_bedrock_invoke_missing_profile_raises_what_python_raises(server: RecordingServer) -> None:
     unsigned: Final = {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_profile_name": "absent-profile"}
 
@@ -1305,24 +1339,6 @@ async def test_bedrock_mantle_refusal_without_credentials_raises_the_transforms_
     assert type(rust_raised.value) is litellm.BadRequestError
     assert rust_raised.value.status_code == 400
     assert server.requests == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model", (MANTLE_MODEL, "bedrock/mantle/anthropic.claude-opus-4-8"))
-async def test_bedrock_mantle_reads_its_capabilities_from_the_rust_catalog(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, model: str
-) -> None:
-    from litellm.rust_bridge.host import model_capabilities
-
-    def python_probe(*_args: object) -> object:
-        raise AssertionError("a Mantle call reads its capabilities from the Rust catalog")
-
-    monkeypatch.setattr(model_capabilities, "anthropic_model_capabilities", python_probe)
-    route: Final = {"model": model, **({} if model == MANTLE_MODEL else {"api_key": None, **AWS})}
-
-    await _mantle(_RUST_ENTRY, server, **route)
-
-    assert_served_natively(server)
 
 
 @pytest.mark.asyncio

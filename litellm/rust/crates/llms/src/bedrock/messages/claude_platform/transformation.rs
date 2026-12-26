@@ -150,6 +150,14 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 }
 
 impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
+    fn filters_beta_headers(&self) -> bool {
+        false
+    }
+
+    fn supports_message_threads(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

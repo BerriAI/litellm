@@ -807,6 +807,14 @@ impl MessagesAuth for BedrockMantleMessagesConfig {
 }
 
 impl MessagesDialect for BedrockMantleMessagesConfig {
+    fn filters_beta_headers(&self) -> bool {
+        false
+    }
+
+    fn supports_diagnostics(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

@@ -25,6 +25,7 @@ from litellm.cost.provider_config.fireworks_ai import FireworksAIProviderCostMap
 from litellm.cost.provider_config.gemini import GeminiProviderCostMapConfig
 from litellm.cost.provider_config.openai import OpenAIProviderCostMapConfig
 from litellm.cost.provider_config.vertex_ai import VertexAIProviderCostMapConfig
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 verbose_logger: Final = logging.getLogger("LiteLLM")
 
@@ -205,3 +206,19 @@ def with_row_configs(
     left_unset: Final = {name for name, value in written.items() if value is None and name not in row}
     read: Final = {**(rule_filled or {}), **values.defaults, **row, **written}
     return {name: value for name, value in read.items() if name not in left_unset}
+
+
+def without_registered_config_keys(row: Mapping[str, object], registered: Set[str]) -> Mapping[str, object]:
+    """The row for a reader that puts config objects above every flat field: a key `register_model` wrote flat leaves its object."""
+    carried: Final = {
+        row_key: written
+        for row_key in ROW_CONFIG_TYPES
+        if registered and (written := as_str_mapping(row.get(row_key))) is not None
+    }
+    kept: Final = {
+        row_key: {
+            key: value for key, value in written.items() if ROW_CONFIG_TYPES[row_key].flat_name(key) not in registered
+        }
+        for row_key, written in carried.items()
+    }
+    return {**row, **kept}

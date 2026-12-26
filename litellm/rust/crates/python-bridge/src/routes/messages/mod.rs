@@ -3,7 +3,6 @@ mod host;
 mod model_catalog;
 mod modify_params;
 mod plan;
-mod requests_reason;
 mod safeguards;
 mod transport;
 pub(crate) mod workload_identity;

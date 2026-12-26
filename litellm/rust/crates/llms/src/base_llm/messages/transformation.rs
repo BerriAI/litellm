@@ -117,6 +117,19 @@ pub trait MessagesAuth {
 /// How a Messages provider's body and headers differ from the request the caller sent: every edit
 /// from shaping to the JSON on the wire, and what the call logs.
 pub trait MessagesDialect {
+    /// Whether the provider takes only the `anthropic-beta` values its beta map row lists, so the
+    /// caller's are filtered before they are sent.
+    fn filters_beta_headers(&self) -> bool {
+        true
+    }
+    /// Whether the provider keeps a message `thread` on its side.
+    fn supports_message_threads(&self) -> bool {
+        false
+    }
+    /// Whether the provider takes the `diagnostics` field.
+    fn supports_diagnostics(&self) -> bool {
+        true
+    }
     fn shape_request(
         &self,
         request: MessagesRequest,

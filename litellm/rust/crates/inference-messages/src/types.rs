@@ -125,6 +125,9 @@ pub struct MessagesSettings {
     pub module_api_key: Option<SecretValue>,
     #[serde(default)]
     pub base_model: Option<String>,
+    /// The deployment's `model_info.deferred_tools`, as its operator wrote it.
+    #[serde(default)]
+    pub deferred_tools: Option<Value>,
     #[serde(default)]
     pub detached_drain_timeout: Option<f64>,
     #[serde(default)]

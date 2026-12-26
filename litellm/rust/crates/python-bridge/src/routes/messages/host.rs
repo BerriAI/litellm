@@ -10,7 +10,8 @@ use litellm_host_python::{
 };
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
-    UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    UnencodableHeader, UnsendableUrl, VertexShaping, filters_beta_headers, litellm_params,
+    messages_body,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -191,10 +192,6 @@ const MESSAGES_LOGGED_MODEL: &str = "messages_logged_model";
 /// resolving its provider, as Python's `get_llm_provider` raises it, and `bedrock` for a Mantle
 /// refusal the inherited Bedrock invoke transform raises as `BadRequestError`.
 const MESSAGES_PROVIDER: &str = "messages_provider";
-const MESSAGES_CREDENTIAL_FAILURE: &str = "messages_credential_failure";
-const REPLAYED_CREDENTIAL_FAILURE: &str = "replay";
-/// No usable credentials, which the host raises as botocore's `NoCredentialsError` unless an STS call failed.
-const UNAVAILABLE_CREDENTIALS: &str = "unavailable";
 pub(super) const MODEL_CAPABILITIES_MODULE: &str = "litellm.rust_bridge.host.model_capabilities";
 
 fn merge_headers(
@@ -774,14 +771,9 @@ impl MessagesPythonHost {
             .map(|value| python_timeout_seconds(py, value.unbind()))
             .transpose()?
             .flatten();
-        let filters_beta: bool = py
-            .import(ROUTE_HOST_MODULE)?
-            .getattr("filters_beta_headers")?
-            .call1((&model, custom_llm_provider.as_deref(), api_base.as_deref()))?
-            .extract()?;
         install_loaded_beta_headers_config(py)?;
         let settled_headers = SettledHeaders {
-            filters_beta,
+            filters_beta: filters_beta_headers(&model, custom_llm_provider.as_deref()),
             replaces_labels: custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER)
                 && !vertex_label_fields(py)?.is_empty(),
         };
@@ -811,7 +803,11 @@ impl MessagesPythonHost {
                 argument("model_info")?,
             )?,
             None if bedrock => {
-                let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
+                let requested = super::model_catalog::mapped_capabilities(
+                    py,
+                    &model,
+                    custom_llm_provider.as_deref(),
+                )?;
                 MessagesModelCapabilities {
                     bedrock: with_invoke_flags(
                         super::model_catalog::bedrock_capabilities(
@@ -825,7 +821,11 @@ impl MessagesPythonHost {
                     ..requested
                 }
             }
-            None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
+            None => super::model_catalog::mapped_capabilities(
+                py,
+                &model,
+                custom_llm_provider.as_deref(),
+            )?,
         };
         let capabilities = MessagesModelCapabilities {
             supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
@@ -855,6 +855,9 @@ impl MessagesPythonHost {
                 module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
                 global_drop_params: global_drop_params(py)?,
                 base_model,
+                deferred_tools: super::model_catalog::declared_deferred_tools(argument(
+                    "model_info",
+                )?)?,
                 ..settings.settings
             },
         };
@@ -951,19 +954,6 @@ impl MessagesPythonHost {
         from_py(&ascii_scoped_headers(&value, settled)?).map(Some)
     }
 
-    fn capabilities(
-        &self,
-        py: Python<'_>,
-        model: &str,
-        custom_llm_provider: Option<&str>,
-    ) -> PyResult<MessagesModelCapabilities> {
-        from_py(
-            &py.import(MODEL_CAPABILITIES_MODULE)?
-                .getattr("anthropic_model_capabilities")?
-                .call1((model, custom_llm_provider))?,
-        )
-    }
-
     /// The model Python's handler logs a refused `bedrock/claude_platform/` call under.
     fn claude_platform_model(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let Some(model) = self.view.request(py)?.get_item("model")? else {
@@ -1031,7 +1021,6 @@ impl MessagesPythonHost {
                     self.view.request(py)?,
                     self.failure_provider(py),
                     self.asynchronous,
-                    self.transport.read().to_vec(),
                 ))
             })
             .and_then(|mapped| {
@@ -1151,12 +1140,6 @@ impl MessagesPythonHost {
                     value.setattr(crate::errors::MESSAGES_LATE_REJECTION, true)?;
                     value.setattr(MESSAGES_RAISED_MODEL, "")?;
                 }
-                if value
-                    .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)?
-                    .is_some_and(|kind| kind.eq(REPLAYED_CREDENTIAL_FAILURE).unwrap_or(false))
-                {
-                    value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
-                }
             } else if let Some(models) = self.mantle_models(py)? {
                 let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, models.sent)?;
@@ -1165,14 +1148,6 @@ impl MessagesPythonHost {
                     // Python's Mantle configs inherit the Bedrock invoke transform, which raises
                     // its `BadRequestError` naming `bedrock`.
                     value.setattr(MESSAGES_PROVIDER, BEDROCK_PROVIDER)?;
-                }
-                // The Mantle routes map a credential Rust could not acquire from a fixed class
-                // list, never by running Python's signing again.
-                if value
-                    .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)?
-                    .is_some_and(|kind| kind.eq(REPLAYED_CREDENTIAL_FAILURE).unwrap_or(false))
-                {
-                    value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             }
             Ok(self.map_failure(py, rust))

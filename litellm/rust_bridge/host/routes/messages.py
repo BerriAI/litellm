@@ -1,25 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime
-import errno
 import functools
-import http
-import http.client
 import inspect
-import ipaddress
 import json
 import os
-import socket
-import ssl
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import (
     Final,
-    NoReturn,
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # narrows native payloads to public TypedDicts
@@ -27,8 +19,6 @@ from typing import (
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
-from aiohttp import ClientPayloadError
-from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
@@ -73,17 +63,11 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
-    anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
     with_resolved_native_advisor_models,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
-from litellm.llms.anthropic.messages.deferred_tools import (
-    native_messages_deferred_tools_refusal,
-    refusal_unless_dropped,
-    unknown_deferred_tools_refusal,
-)
 from litellm.llms.anthropic.messages.native import handler
 from litellm.llms.anthropic.messages.native import utils as native_utils
 from litellm.llms.anthropic.messages.native.handler import (
@@ -103,10 +87,6 @@ from litellm.llms.anthropic.messages.native.handler import (
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
     cleaned_native_messages,
-    continues_message_thread,
-    diagnostics_refusal,
-    message_thread_not_found_body,
-    message_thread_unsupported_body,
     normalize_native_messages,
     prepare_native_messages,
 )
@@ -131,7 +111,6 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
-    get_ssl_configuration,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -158,6 +137,9 @@ from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
 _BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
+_REFUSED_FIELDS: Final = frozenset(
+    {"thread"}
+)  # Rust refuses a thread the provider cannot serve, even one the call asks to drop
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
 ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
@@ -245,14 +227,7 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     dropped: Final = handler.additional_drop_paths(request)
     params: Final = _anthropic_metadata(
         _without_unthought_edits(
-            known_params(
-                _BODY_FIELDS.difference(
-                    dropped,
-                    _dropped_thread(request),
-                    () if _diagnostics_provider(request) is None else ("diagnostics",),
-                ),
-                request,
-            ),
+            known_params(_BODY_FIELDS.difference(dropped) | _REFUSED_FIELDS, request),
             request,
             dropped,
         )
@@ -269,121 +244,6 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
         return stamped_params
     return _with_deployment_effort(stamped_params, request)
-
-
-def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
-    """The provider and Messages config of a call, as Python's handler resolves them."""
-    model, provider, _, _ = _requested_provider(
-        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
-    )
-    return str(provider), native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
-    )
-
-
-def _thread_provider(request: Mapping[str, object]) -> str | None:
-    """The provider of a call carrying a thread its Messages config cannot serve, as Python's handler
-    resolves it, or None when the call carries no thread or its config serves threads."""
-    if request.get("thread") is None:
-        return None
-    provider, config = _messages_config(request)
-    if config is not None and config.supports_message_threads():
-        return None
-    return provider
-
-
-def _diagnostics_provider(request: Mapping[str, object]) -> str | None:
-    """The provider of a call carrying diagnostics its native Messages config rejects, or None."""
-    if request.get("diagnostics") is None or "diagnostics" in handler.additional_drop_paths(request):
-        return None
-    provider, config = _messages_config(request)
-    if config is None or config.supports_diagnostics():
-        return None
-    return provider
-
-
-def _refuse_unsupported_diagnostics(request: Mapping[str, object], asynchronous: bool) -> None:
-    """Python's handler refuses diagnostics its provider rejects, or drops them under drop_params."""
-    provider: Final = _diagnostics_provider(request)
-    if provider is None:
-        return
-    refusal: Final = diagnostics_refusal(provider, str(request["model"]), request.get("drop_params"))
-    if refusal is None:
-        return
-    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    raise refusal
-
-
-def _dropped_thread(request: Mapping[str, object]) -> tuple[str, ...]:
-    return () if _thread_provider(request) is None else ("thread",)
-
-
-def _thread_refusal(thread: object, provider: str, drop_params: object) -> AnthropicError | None:
-    if continues_message_thread(thread):
-        return AnthropicError(
-            status_code=404,
-            message=message_thread_not_found_body(
-                f"message threads are not supported for provider {provider}, "
-                "so this thread cannot be continued. Send the full conversation to start over"
-            ),
-        )
-    if not drops_unsupported_params(drop_params):
-        return AnthropicError(
-            status_code=400,
-            message=message_thread_unsupported_body(
-                f"message threads are not supported for provider {provider}. "
-                "Send the request without thread, or set drop_params to serve it without a server-side thread"
-            ),
-        )
-    verbose_logger.warning(
-        "Dropping thread for provider %s: message threads are not supported there, "
-        "so the request is served without a server-side thread",
-        provider,
-    )
-    return None
-
-
-def _refuse_unsupported_thread(request: Mapping[str, object], asynchronous: bool) -> None:
-    """Python's handler refuses a thread its provider cannot serve, or drops it under drop_params."""
-    provider: Final = _thread_provider(request)
-    if provider is None:
-        return
-    refusal: Final = _thread_refusal(request.get("thread"), provider, request.get("drop_params"))
-    if refusal is None:
-        return
-    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    _raise_provider_refusal(refusal, request, provider)
-
-
-def _refuse_unusable_deferred_tools(request: Mapping[str, object], asynchronous: bool) -> None:
-    """Python's handler refuses a model_info.deferred_tools it cannot apply, or ignores it under drop_params."""
-    model_info: Final = request.get("model_info")
-    if (as_str_mapping(model_info) or {}).get("deferred_tools") is None:
-        return
-    drop_params: Final = drops_unsupported_params(request.get("drop_params"))
-    provider, config = _messages_config(request)
-    refusal: Final = refusal_unless_dropped(
-        unknown_deferred_tools_refusal(model_info)
-        or (None if config is None else native_messages_deferred_tools_refusal(model_info, provider)),
-        drop_params,
-    )
-    if refusal is None:
-        return
-    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    _raise_provider_refusal(AnthropicError(status_code=400, message=refusal), request, provider)
-
-
-def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, object], provider: str) -> NoReturn:
-    try:
-        raise refusal
-    except AnthropicError as provider_error:
-        _exception_type(
-            model=str(request["model"]),
-            custom_llm_provider=provider,
-            original_exception=provider_error,
-            extra_kwargs={name: value for name, value in request.items() if name not in _ENTRY_PARAMS},
-        )
-        raise
 
 
 def _shape_bedrock_tools(tools: object, model: str) -> None:
@@ -799,22 +659,12 @@ _mock_response: Final = cast(  # cast-ok: the handler's mock builder takes untyp
 _exception_type: Final = cast(  # cast-ok: the legacy public exception mapper is untyped
     Callable[..., Exception], exception_mapping_utils.exception_type
 )
-_BODY_READ_TIMEOUT: Final = "Timeout on reading data from socket"  # aiohttp's SocketTimeoutError text
-_UNREACHABLE: Final = "could not reach the provider: "
 _UNSENDABLE_HEADER: Final = "invalid request: failed to parse header value"
-_AIOHTTP_UNSENDABLE_HEADER: Final = "Forbidden control character detected in headers. Potential header injection attack."  # aiohttp's `_safe_header` text
-_TOO_MANY_REDIRECTS: Final = "upstream network error: error following redirect: too many redirects"
-_SEND_FAILED: Final = "upstream network error: error sending request: client error (SendRequest): "
-_DNS_FAILURE: Final = "failed to lookup address information: "
-_HTTPX_DNS_ERRNO: Final = {
-    "Name or service not known": socket.EAI_NONAME,
-    "Temporary failure in name resolution": socket.EAI_AGAIN,
-}
-# rustls' text for a TLS peer that closed without `close_notify`, which is how a provider reached
-# through a CONNECT tunnel closes before sending headers.
-_TLS_CLOSED_WITHOUT_NOTIFY: Final = (
-    "peer closed connection without sending TLS close_notify: "
-    "https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+_UNREACHABLE: Final = "could not reach the provider"
+_TRANSPORT_FAILURES: Final = (
+    f"{_UNREACHABLE}: ",
+    "upstream network error: error following redirect: too many redirects",
+    "upstream network error: error sending request: client error (SendRequest): ",
 )
 _TRANSPORT_TIMEOUTS: Final[Mapping[object, type[httpx.TimeoutException]]] = {
     "Connection": httpx.ConnectTimeout,
@@ -891,111 +741,70 @@ def _provider_rejection(
     return _config_error(400, str(raised), (), request, request_provider)
 
 
-def _timeout_text(phase: str, request: Mapping[str, object]) -> str:
-    """`litellm.Timeout`'s text as Python's HTTP client raises it for the same timeout."""
-    seconds: Final = request.get("timeout")
-    logging_obj: Final = request.get("litellm_logging_obj")
-    start_time: Final = getattr(logging_obj, "start_time", None)
-    time_taken: Final = (
-        round(
-            (datetime.datetime.now() - start_time).total_seconds(),  # noqa: DTZ005  # the logger's start_time is naive local time
-            3,
-        )
-        if isinstance(start_time, datetime.datetime)
-        else None
-    )
-    return str(
-        litellm.Timeout(
-            message=f"{phase} timed out. Timeout passed={seconds}, time taken={time_taken} seconds",
-            model="default-model-name",
-            llm_provider="litellm-httpx-handler",
-        )
-    )
-
-
 def _body_cut(received: int, expected: int | None, reset: bool) -> httpx.TransportError:
-    if not http_transport.uses_aiohttp_transport():
-        if reset:
-            return httpx.ReadError("")
-        detail: Final = (
-            "incomplete chunked read" if expected is None else f"received {received} bytes, expected {expected}"
-        )
-        return httpx.RemoteProtocolError(f"peer closed connection without sending complete message body ({detail})")
-    payload: Final = (
-        TransferEncodingError("Not enough data to satisfy transfer length header.")
-        if expected is None
-        else ContentLengthError(
-            f"Not enough data to satisfy content length header (received {received} of {expected} bytes)."
-        )
+    """The error the HTTP client Python would have used raises for a body the connection ended early."""
+    length: Final = "" if expected is None else f" (received {received} bytes, expected {expected})"
+    text: Final = f"peer closed connection without sending complete message body{length}"
+    if reset or http_transport.uses_aiohttp_transport():
+        return httpx.ReadError(text)
+    return httpx.RemoteProtocolError(text)
+
+
+def _credential_failure(error: Exception, kind: str) -> Exception | None:
+    """The botocore or litellm class for a credential failure Rust names. A credential source that
+    failed on its own is `CredentialRetrievalError`, which stays retryable."""
+    from botocore.exceptions import (
+        CredentialRetrievalError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        ProfileNotFound,
+        SSOTokenLoadError,
+        UnauthorizedSSOTokenError,
     )
-    completed: Final = f"Response payload is not completed: {payload!r}"
-    text: Final = (
-        f"{completed}. {ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET))!r}"
-        if reset
-        else completed
-    )
-    payload_error: Final = ClientPayloadError(text)
-    payload_error.__cause__ = payload
-    read_error: Final = httpx.ReadError(text)
-    read_error.__cause__ = payload_error
-    read_error.__context__ = payload_error
-    return read_error
-
-
-@dataclass(frozen=True, slots=True)
-class _ProviderCall:
-    config: BaseAnthropicMessagesConfig
-    model: str
-    params: dict[str, object]  # mutable-ok: the config hooks take a params dict
-
-
-def _provider_call(request: Mapping[str, object]) -> _ProviderCall | None:
-    """The config, model and params Python's handler hands its provider config for the call."""
-    model, provider, _, _ = _requested_provider(
-        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
-    )
-    config: Final = native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
-    )
-    if config is None:
-        return None
-    return _ProviderCall(config=config, model=model, params=dict(_python_handler_params(request, provider)))
-
-
-def _complete_url(call: _ProviderCall, request: Mapping[str, object]) -> str:
-    return call.config.get_complete_url(  # pyright: ignore[reportUnknownMemberType]  # the config's untyped params dicts
-        api_base=optional_str(request.get("api_base")),
-        api_key=optional_str(request.get("api_key")),
-        model=call.model,
-        optional_params=call.params,
-        litellm_params=call.params,
-        stream=request.get("stream") is True,
-    )
-
-
-def _signing_failure(kind: str, profile: str | None) -> Exception | None:
-    """The exception Python's AWS signing raises for a credential failure whose outcome needs no STS,
-    IMDS or secret manager call. botocore's environment provider raises `PartialCredentialsError`
-    for an access key without its secret, where Rust's default chain finds nothing."""
-    from botocore.exceptions import NoCredentialsError, ProfileNotFound
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    if kind == "web_identity_reference":
-        return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
-    if kind == "missing_web_identity_token":
-        return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
-    if kind == "no_credentials" and not os.environ.get("AWS_ACCESS_KEY_ID"):
-        return NoCredentialsError()
-    if kind == "profile_not_found" and profile is not None:
-        return ProfileNotFound(profile=profile)
-    return None
+    match kind:
+        case "web_identity_reference":
+            return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
+        case "missing_web_identity_token":
+            return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
+        case "profile_not_found":
+            return ProfileNotFound(profile=optional_str(getattr(error, "messages_missing_profile", None)) or "")
+        case "sso_login":
+            return SSOTokenLoadError(error_msg="the saved login is missing or expired, run `aws sso login`")
+        case "sso_login_refused":
+            return UnauthorizedSSOTokenError()
+        case "no_credentials" if os.environ.get("AWS_ACCESS_KEY_ID"):
+            return PartialCredentialsError(provider="env", cred_var="AWS_SECRET_ACCESS_KEY")
+        case "no_credentials":
+            return NoCredentialsError()
+        case "unavailable":
+            return _sts_failure(getattr(error, "messages_sts_failure", None)) or CredentialRetrievalError(
+                provider="aws", error_msg=str(error)
+            )
+        case _:
+            return None
+
+
+@functools.lru_cache(maxsize=64)
+def _sts_refusal_class(code: str) -> type[Exception]:
+    """The class boto3 raises for an STS error `code`: the `ClientError` subclass STS documents for it, such as
+    `ExpiredTokenException`, or `ClientError` itself."""
+    from botocore.errorfactory import ClientExceptionsFactory
+    from botocore.loaders import Loader
+    from botocore.model import ServiceModel
+
+    description: Final = _METADATA.validate_python(Loader().load_service_model("sts", "service-2"))
+    exceptions: Final = ClientExceptionsFactory().create_client_exceptions(ServiceModel(description, "sts"))
+    refusal: Final = exceptions.from_code(code)
+    return refusal  # pyright: ignore[reportReturnType]  # botocore-stubs types the class as an instance
 
 
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
-    from botocore.exceptions import ClientError, EndpointConnectionError
+    from botocore.exceptions import EndpointConnectionError
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
@@ -1004,126 +813,29 @@ def _sts_failure(failure: object) -> Exception | None:
     if failure.kind == "invalid_web_identity_token":
         return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
     if failure.kind == "rejected":
-        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+        refusal: Final = _sts_refusal_class(failure.code)
+        return refusal({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
     return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
-def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:
-    # TODO: Rust migration: this reruns Python's signing to produce the exception for credential failures Rust
-    # does not name yet. Have Rust name each kind (as it does for `profile_not_found`) and drop the replay.
-    call: Final = _provider_call(request)
-    if call is None:
-        return None
-    try:
-        call.config.sign_request(  # pyright: ignore[reportUnknownMemberType]  # the config's untyped params dicts
-            headers={},
-            optional_params=call.params,
-            request_data={},
-            api_base=_complete_url(call, request),
-            api_key=optional_str(request.get("api_key")),
-            model=call.model,
-            stream=request.get("stream") is True,
-            fake_stream=False,
-        )
-    except Exception as python_failure:  # noqa: BLE001  # the exception Python's signing raises is the answer
-        return python_failure
-    return None
+def _bedrock_credential_failure(error: Exception, request_provider: str) -> Exception | None:
+    """The exception for a Bedrock call whose AWS credentials Rust could not acquire. Bedrock Mantle
+    also takes a Bearer token, so its error for absent credentials names both."""
+    from botocore.exceptions import CredentialRetrievalError
 
-
-def _bedrock_credential_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str
-) -> Exception | None:
-    """The exception Python's bedrock config raises while signing a call whose credentials Rust
-    could not acquire, from botocore's `NoCredentialsError` to an STS or `AwsAuthError` failure. A failure
-    Rust does not name runs Python's signing again for its exception."""
-    from litellm.llms.bedrock.base_aws_llm import AwsAuthError
     from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED, BedrockMantleAuthError
 
     kind: Final = getattr(error, "messages_credential_failure", None)
     if not isinstance(kind, str):
         return None
-    known: Final = _signing_failure(kind, optional_str(getattr(error, "messages_missing_profile", None)))
-    if request_provider == "bedrock_mantle":
-        sts: Final = _sts_failure(getattr(error, "messages_sts_failure", None))
-        if sts is not None:
-            return _raised(sts)
-        if isinstance(known, AwsAuthError):
-            return _raised(known)
-        if kind in ("no_credentials", "profile_not_found"):
-            return _raised(BedrockMantleAuthError())
-        replayed: Final = _python_signing_failure(request)
-        return _raised(
-            replayed if replayed is not None and is_aws_credential_error(replayed) else ValueError(MANTLE_AUTH_FAILED)
-        )
-    if known is not None:
-        return _raised(known)
-    if kind == "unavailable":
-        from botocore.exceptions import NoCredentialsError
-
-        sts_failure: Final = _sts_failure(getattr(error, "messages_sts_failure", None))
-        if sts_failure is not None:
-            return _raised(sts_failure)
-        signing_failure: Final = _python_signing_failure(request)
-        return _raised(signing_failure if signing_failure is not None else NoCredentialsError())
-    return _python_signing_failure(request)
-
-
-def _sent_base(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    """The base the call was sent to: azure_ai's falls back to the `AZURE_API_BASE` the host read
-    to send it and anthropic's to its default. Bedrock's is the origin Rust could not connect to,
-    which can differ from the caller's `api_base` (Mantle rebuilds a public host in its region)."""
-    origin: Final = optional_str(getattr(error, "messages_connect_origin", None))
-    if origin is not None and request_provider in ("bedrock", "bedrock_mantle"):
-        return origin
-    api_base: Final = request.get("api_base")
-    if isinstance(api_base, str) and (api_base or request_provider != "azure_ai"):
-        return api_base
-    if request_provider == "anthropic":
-        return anthropic_pass_through_api_base()
-    if request_provider == "azure_ai":
-        return dict(secrets_read).get("AZURE_API_BASE")
-    return None
-
-
-def _connect_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    rust_error_text: Final = str(error)
-    base: Final = _sent_base(error, request, request_provider, secrets_read)
-    if base is None:
+    failure: Final = _credential_failure(error, kind)
+    if failure is None:
         return None
-    refused: Final = "tcp connect error: Connection refused" in rust_error_text
-    dns_reason: Final = rust_error_text.rsplit(_DNS_FAILURE, 1)[1] if _DNS_FAILURE in rust_error_text else None
-    tls_eof: Final = rust_error_text.endswith("tls handshake eof")
-    if not http_transport.uses_aiohttp_transport():
-        if refused:
-            return "All connection attempts failed"
-        dns_errno: Final = None if dns_reason is None else _HTTPX_DNS_ERRNO.get(dns_reason)
-        if dns_errno is not None:
-            return f"[Errno {dns_errno}] {dns_reason}"
-        return "" if tls_eof else None
-    url: Final = httpx.URL(base)
-    port: Final = url.port or (443 if url.scheme == "https" else 80)
-    if refused:
-        try:
-            address: Final = ipaddress.ip_address(url.host)
-        except ValueError:
-            return None
-        peer: Final = (str(address), port) if address.version == 4 else (str(address), port, 0, 0)
-        return _aiohttp_connect_failure(url, port, request, f"Connect call failed {peer}")
-    if dns_reason is not None:
-        return _aiohttp_connect_failure(url, port, request, dns_reason)
-    if tls_eof:
-        return _aiohttp_connect_failure(url, port, request, None)
-    return None
-
-
-def _aiohttp_connect_failure(url: httpx.URL, port: int, request: Mapping[str, object], reason: str | None) -> str:
-    ssl_verify: Final = request.get("ssl_verify")
-    ssl_config: Final = get_ssl_configuration(ssl_verify if isinstance(ssl_verify, bool | str) else None)
-    return f"Cannot connect to host {url.host}:{port} ssl:{'default' if ssl_config is True else ssl_config} [{reason}]"
+    if request_provider != "bedrock_mantle":
+        return _raised(failure)
+    if kind in ("no_credentials", "profile_not_found"):
+        return _raised(BedrockMantleAuthError())
+    return _raised(ValueError(MANTLE_AUTH_FAILED) if isinstance(failure, CredentialRetrievalError) else failure)
 
 
 @functools.cache
@@ -1157,44 +869,24 @@ def _google_login_failure(error: Exception) -> Exception | None:
     return None if login_failure is None else login_failure(message)
 
 
-def _transport_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    """The text Python's HTTP client raises for a call that failed before any response arrived."""
+def _transport_failure(error: Exception, request_provider: str) -> str | None:
+    """The text of a call that failed before any response arrived, naming the host it could not reach."""
     body_cut: Final = getattr(error, "messages_body_cut", None)
     if body_cut is not None:
         return str(_body_cut(*_BODY_CUT.validate_python(body_cut)))
-    rust_error: Final = str(error)
-    if rust_error == _UNSENDABLE_HEADER and request_provider not in _MAIN_NATIVE_ERROR_PROVIDERS:
-        # httpx names the header value in its text, which may be a credential.
-        return _AIOHTTP_UNSENDABLE_HEADER if http_transport.uses_aiohttp_transport() else rust_error
-    if rust_error == _TOO_MANY_REDIRECTS:
-        return "Exceeded maximum allowed redirects."
-    if rust_error.startswith(_SEND_FAILED):
-        reset: Final = rust_error.endswith(f"Connection reset by peer (os error {errno.ECONNRESET})")
-        closed: Final = rust_error.endswith("connection closed before message completed") or (
-            request_provider == "vertex_ai" and rust_error.endswith(_TLS_CLOSED_WITHOUT_NOTIFY)
-        )
-        if http_transport.uses_aiohttp_transport():
-            if reset:
-                return str(ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET)))
-            return "Server disconnected" if closed else rust_error
-        if reset:
-            return ""
-        return "Server disconnected without sending a response." if closed else rust_error
-    if not rust_error.startswith(_UNREACHABLE):
+    text: Final = str(error)
+    if text == _UNSENDABLE_HEADER and request_provider not in _MAIN_NATIVE_ERROR_PROVIDERS:
+        return text
+    if not text.startswith(_TRANSPORT_FAILURES):
         return None
-    connect: Final = _connect_failure(error, request, request_provider, secrets_read)
-    return rust_error if connect is None else connect
+    origin: Final = optional_str(getattr(error, "messages_connect_origin", None))
+    return text if origin is None else text.replace(_UNREACHABLE, f"{_UNREACHABLE} at {origin}", 1)
 
 
-def _upstream_failure(
-    error: Exception, request: Mapping[str, object]
-) -> tuple[int, str, Sequence[tuple[str, str]]] | None:
+def _upstream_failure(error: Exception) -> tuple[int, str, Sequence[tuple[str, str]]] | None:
     """The status, text and headers Python's HTTP client reports for the same failure."""
-    timeout_phase: Final = getattr(error, "messages_timeout", None)
-    if isinstance(timeout_phase, str):
-        return 408, _timeout_text(timeout_phase, request), ()
+    if getattr(error, "messages_timeout", None) is not None:
+        return 408, str(error), ()
     try:
         status, text = _UPSTREAM_ARGS.validate_python(error.args)
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
@@ -1214,12 +906,10 @@ def _upstream_failure(
     return status, text, tuple(rebuilt.headers.items())
 
 
-def _provider_error(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> Exception | None:
+def _provider_error(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception | None:
     """The provider exception Python's `_handle_error` builds for the same failure."""
-    transport: Final = _transport_failure(error, request, request_provider, secrets_read)
-    failure: Final = _upstream_failure(error, request) if transport is None else (500, transport, ())
+    transport: Final = _transport_failure(error, request_provider)
+    failure: Final = _upstream_failure(error) if transport is None else (500, transport, ())
     if failure is None:
         return None
     status, text, headers = failure
@@ -1390,10 +1080,8 @@ def map_failure(
     request: Mapping[str, object],
     request_provider: str,
     asynchronous: bool = False,
-    secrets_read: _SecretsRead | None = None,
 ) -> Exception:
-    """Raises what Python's Messages handler raises for the same failure. `secrets_read` are the
-    secrets the host read to send the call, such as azure_ai's `AZURE_API_BASE`."""
+    """Raises what Python's Messages handler raises for the same failure."""
     if request_provider == "bedrock" and getattr(error, "messages_stream_failure", False):
         stream_error: Final = _bedrock_stream_error(error, request)
         if stream_error is not None:
@@ -1401,11 +1089,7 @@ def map_failure(
     if getattr(error, "messages_timeout", None) == "Body":
         # Python reads a stream's body outside its HTTP client's error mapping, so the transport's
         # own timeout reaches the caller unmapped.
-        return _with_deployment_debug_info(
-            httpx.ReadTimeout(_BODY_READ_TIMEOUT if http_transport.uses_aiohttp_transport() else ""),
-            request,
-            request_provider,
-        )
+        return _with_deployment_debug_info(httpx.ReadTimeout(str(error)), request, request_provider)
     body_cut: Final = getattr(error, "messages_body_cut", None)
     if body_cut is not None and request.get("stream") is True:
         # Python reads a stream's body outside its HTTP client's error mapping, so a body the
@@ -1448,14 +1132,14 @@ def map_failure(
     if google_login_failure is not None:
         return map_token_failure(_raised(google_login_failure), request, request_provider, asynchronous)
     credential_failure: Final = (
-        _bedrock_credential_failure(error, request, request_provider)
+        _bedrock_credential_failure(error, request_provider)
         if request_provider in ("bedrock", "bedrock_mantle")
         else None
     )
     if credential_failure is not None:
         log_resolved_call(request, request_provider, _provider_model(error, request, request_provider))
         return map_token_failure(credential_failure, request, request_provider, asynchronous)
-    provider_error: Final = _provider_error(error, request, request_provider, secrets_read or [])
+    provider_error: Final = _provider_error(error, request, request_provider)
     if provider_error is None:
         return failures.map_native_failure(
             error,
@@ -1488,14 +1172,6 @@ def _resolved_provider(request: Mapping[str, object]) -> str | None:
 
 def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
-
-
-def filters_beta_headers(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
-    """Whether the call's provider config filters the caller's `anthropic-beta` before Python's client encodes it."""
-    config: Final = native_messages_config(
-        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base
-    )
-    return config is not None and config.should_filter_anthropic_beta_headers()
 
 
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
@@ -1577,12 +1253,7 @@ def settings(
     )
     if request is None:
         return asdict(configured)
-    call_settings: Final = _with_call_settings(configured, request, kwargs.get("litellm_logging_obj"))
-    if call_settings.mock_response is None and not call_settings.mcp_gateway:
-        _refuse_unsupported_thread(request, asynchronous)
-        _refuse_unsupported_diagnostics(request, asynchronous)
-        _refuse_unusable_deferred_tools(request, asynchronous)
-    return asdict(call_settings)
+    return asdict(_with_call_settings(configured, request, kwargs.get("litellm_logging_obj")))
 
 
 def _flag_messages_call(logger: object, asynchronous: bool) -> None:
@@ -1944,106 +1615,13 @@ def non_string_azure_ad_token(token: object) -> TypeError:
     return _raised(TypeError(f"Azure AD token must be a string, got {type(token)}"))
 
 
-def entra_token_failure(reason: str) -> Exception:
-    """What `get_azure_ad_token` raises when azure-identity's `ClientSecretCredential` fails for `reason`."""
+def entra_token_failure(reason: str, status: int | None) -> Exception:
+    """What `get_azure_ad_token` raises when Entra ID gave Rust no token for `reason`, answering `status` if it answered."""
     from azure.core.exceptions import ClientAuthenticationError
 
-    return azure_ad_token_failure(ClientAuthenticationError(message=f"Authentication failed: {reason}"))
-
-
-def requests_proxy_unreachable(host: str, port: int, code: int) -> str:
-    """What `requests` reports when it cannot open a connection to its proxy."""
-    from urllib3.connection import HTTPSConnection
-    from urllib3.exceptions import NewConnectionError, ProxyError
-
-    refused: Final = NewConnectionError(
-        HTTPSConnection(host, port), f"Failed to establish a new connection: [Errno {code}] {os.strerror(code)}"
-    )
-    return str(ProxyError(_PROXY_UNREACHABLE, refused))
-
-
-def requests_proxy_unresolved(host: str, port: int, code: int, lookup: str) -> str:
-    """What `requests` reports when the name of its proxy does not resolve."""
-    from urllib3.connection import HTTPSConnection
-    from urllib3.exceptions import NameResolutionError, ProxyError
-
-    unresolved: Final = NameResolutionError(host, HTTPSConnection(host, port), socket.gaierror(code, lookup))
-    return str(ProxyError(_PROXY_UNREACHABLE, unresolved))
-
-
-def requests_proxy_authentication_required() -> str:
-    """What `requests` reports when its proxy answers the tunnel with 407."""
-    from urllib3.exceptions import ProxyError
-
-    status: Final = http.HTTPStatus.PROXY_AUTHENTICATION_REQUIRED
-    return str(ProxyError(_PROXY_UNREACHABLE, OSError(f"Tunnel connection failed: {status.value} {status.phrase}")))
-
-
-def requests_proxy_disconnected() -> str:
-    """What `requests` reports when the tunnel through its proxy closes before the token response."""
-    from urllib3.exceptions import ProxyError
-
-    return str(ProxyError(_PROXY_UNREACHABLE, http.client.RemoteDisconnected(_REMOTE_CLOSED)))
-
-
-def requests_connection_aborted(code: int | None) -> str:
-    """What `requests` reports when the connection is reset (errno `code`) or closed (None) before an answer."""
-    from urllib3.exceptions import ProtocolError
-
-    cause: Final = http.client.RemoteDisconnected(_REMOTE_CLOSED) if code is None else OSError(code, os.strerror(code))
-    return str(ProtocolError("Connection aborted.", cause))
-
-
-def requests_tls_eof() -> str:
-    """What `requests` reports when the connection ends inside the TLS handshake, as this build's `ssl` words it."""
-    incoming: Final = ssl.MemoryBIO()
-    handshake: Final = ssl.create_default_context().wrap_bio(incoming, ssl.MemoryBIO(), server_hostname="eof.invalid")
-    with contextlib.suppress(ssl.SSLWantReadError):
-        handshake.do_handshake()
-    incoming.write_eof()
-    try:
-        handshake.do_handshake()
-    except ssl.SSLError as eof:
-        return str(eof)
-    raise AssertionError("a handshake over a closed connection completed")
-
-
-def requests_certificate_rejected(reason: str) -> str:
-    """What `requests` reports when OpenSSL rejects the server certificate for `reason`."""
-    site: Final = requests_tls_eof().rsplit(" ", 1)[-1]
-    return f"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: {reason} {site}"
-
-
-def requests_read_timeout(host: str, port: int) -> str:
-    """What `requests` reports when azure-identity's default read timeout passes with no answer."""
-    from azure.core.configuration import ConnectionConfiguration
-    from urllib3 import HTTPSConnectionPool
-    from urllib3.exceptions import ReadTimeoutError
-
-    seconds: Final = ConnectionConfiguration().read_timeout
-    return str(ReadTimeoutError(HTTPSConnectionPool(host, port), None, f"Read timed out. (read timeout={seconds})"))
-
-
-_PROXY_UNREACHABLE: Final = "Unable to connect to proxy"
-_REMOTE_CLOSED: Final = "Remote end closed connection without response"
-
-
-def entra_token_response_failure(status: int, headers: Sequence[tuple[str, str]], body: bytes) -> Exception | None:
-    """What `get_azure_ad_token` raises when the token endpoint gave a native client secret flow this
-    final answer, read by azure-identity's own `ClientSecretCredential` replaying it."""
-    from azure.core.exceptions import ClientAuthenticationError
-
-    from litellm.rust_bridge.host.routes.entra_replay import replayed_credential
-
-    with replayed_credential(status, tuple(headers), body) as credential:
-        try:
-            credential.get_token(_ENTRA_SCOPE)
-        except ClientAuthenticationError as error:
-            return azure_ad_token_failure(error)
-    return None
-
-
-_ENTRA_SCOPE: Final = "https://cognitiveservices.azure.com/.default"
+    failure: Final = ClientAuthenticationError(message=f"Authentication failed: {reason}")
+    failure.status_code = status
+    return azure_ad_token_failure(failure)
 
 
 def workload_identity_token(params: Mapping[str, object], api_base: str | None) -> str | None:
