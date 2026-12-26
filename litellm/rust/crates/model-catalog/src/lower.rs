@@ -6,8 +6,9 @@ use litellm_cost::call::{CompletionWindow, InferenceGeo, Speed};
 use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
-    GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock, WebSearchUnit, When,
+    GuardrailUnit, ImageSize, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices,
+    Residency, Resolution, SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock,
+    WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
 
@@ -60,7 +61,7 @@ impl BilledPrices {
 /// - A row whose token tiers price input is `Tiered`. The flat text token prices the tiers replace
 ///   are dropped from `tiers`, and a tier's missing cache and reasoning rates are that tier's
 ///   input and output rate
-/// - Result tiers are left out, the search calculator prices them
+/// - Result tiers are kept beside the flat prices, the search calculator picks one by the result count
 /// - A modality input token price Python could not parse is 0, where a missing one borrows the text rate
 /// - Any other contradiction keeps the price read first
 pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
@@ -180,12 +181,14 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
             let (rates, registered_text_output_from) = tier_prices(wire, &mut problems);
             (with_tier_fallbacks(rates), registered_text_output_from)
         }
-        Tiers::Unread => (Vec::new(), None),
+        Tiers::Unread => (result_tier_prices(wire), None),
     };
     let sourced = flat_prices(flat)
         .chain(tiered)
         .chain(search_context_prices(wire))
-        .chain(guardrail_prices(wire));
+        .chain(guardrail_prices(wire))
+        .chain(video_clip_prices(wire))
+        .chain(provider_image_prices(wire));
     let rates = dedupe(sourced, &mut problems);
     let off_peak = wire
         .off_peak
@@ -197,6 +200,21 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
             .with_registered_text_output_from(registered_text_output_from),
         problems,
     )
+}
+
+/// The result tiers of a search row, which no prompt size picks: the search calculator reads them whatever the
+/// token reading of the row. A row that mixes them with token tiers lists none
+fn result_tier_prices(wire: &EntryWire) -> Vec<Sourced> {
+    let only_result_tiers = wire
+        .tier_rows
+        .iter()
+        .flatten()
+        .all(|row| row.range.is_none() && row.max_results_range.is_some());
+    if only_result_tiers {
+        tier_prices(wire, &mut Vec::new()).0
+    } else {
+        Vec::new()
+    }
 }
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
@@ -619,6 +637,69 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
     })
 }
 
+/// A clip length or resolution the table spells in a way no call can ask for (`5s` and `720p` are the forms) is
+/// left out, as Python's lookup never reaches it
+fn video_clip_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
+    wire.output_cost_per_video_clip
+        .iter()
+        .flatten()
+        .flat_map(|(length, by_resolution)| {
+            by_resolution
+                .iter()
+                .map(move |(resolution, rate)| (length, resolution, *rate))
+        })
+        .filter_map(|(length, resolution, rate)| {
+            let seconds = length.strip_suffix('s')?.parse().ok()?;
+            let parent = pointer_child(&pointer_for_key("output_cost_per_video_clip"), length);
+            Some(Sourced {
+                price: Price::online(
+                    Meter::Output(OutputUnit::VideoClip {
+                        seconds,
+                        resolution: Resolution::new(resolution)?,
+                    }),
+                    When::default(),
+                ),
+                rate,
+                source: format!("output_cost_per_video_clip.{length}.{resolution}"),
+                path: pointer_child(&parent, resolution),
+            })
+        })
+}
+
+/// The image prices `provider_specific_entry` nests under `runwayml_image` and `volcengine_image`, which only those
+/// providers' image calculators read. A key neither calculator can ask for is left out
+fn provider_image_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
+    let entry = wire.attributes.provider_specific_entry.iter().flatten();
+    entry
+        .filter_map(|(provider, prices)| Some((provider, prices.as_object()?)))
+        .flat_map(|(provider, prices)| prices.iter().map(move |(key, rate)| (provider, key, rate)))
+        .filter_map(|(provider, key, rate)| {
+            let unit = match provider.as_str() {
+                "runwayml_image" => OutputUnit::ImageAt(Resolution::new(
+                    key.strip_prefix("output_cost_per_image_")?,
+                )?),
+                "volcengine_image" => {
+                    let (layer, size) = match key.strip_prefix("layer_output_cost_per_image_") {
+                        Some(size) => (true, size),
+                        None => (false, key.strip_prefix("output_cost_per_image_")?),
+                    };
+                    OutputUnit::EntryImage {
+                        size: ImageSize::new(size)?,
+                        layer,
+                    }
+                }
+                _ => return None,
+            };
+            let parent = pointer_child(&pointer_for_key("provider_specific_entry"), provider);
+            Some(Sourced {
+                price: Price::online(Meter::Output(unit), When::default()),
+                rate: UnitPrice::new(rate.as_f64()?)?,
+                source: format!("provider_specific_entry.{provider}.{key}"),
+                path: pointer_child(&parent, key),
+            })
+        })
+}
+
 fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
     let rates = off_peak_rates(&block.prices, problems);
     let reasoning_by_tier = match &block.registered_reasoning_by_tier {
@@ -794,6 +875,34 @@ mod tests {
     #[case::guardrail(
         json!({"guardrail_cost_per_unit": {"contentPolicyUnits": 1e-6}}),
         online(Meter::Guardrail(GuardrailUnit::new("contentPolicyUnits")), ServiceTier::Standard, Band::Base)
+    )]
+    #[case::video_clip(
+        json!({"output_cost_per_video_clip": {"5s": {"720p": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::VideoClip { seconds: 5, resolution: Resolution::new("720p").unwrap() }),
+            ServiceTier::Standard,
+            Band::Base
+        )
+    )]
+    #[case::runwayml_image_tier(
+        json!({"provider_specific_entry": {"runwayml_image": {"output_cost_per_image_720p": 1e-6}}}),
+        online(Meter::Output(OutputUnit::ImageAt(Resolution::new("720p").unwrap())), ServiceTier::Standard, Band::Base)
+    )]
+    #[case::volcengine_image_tier(
+        json!({"provider_specific_entry": {"volcengine_image": {"output_cost_per_image_4K": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::EntryImage { size: ImageSize::new("4K").unwrap(), layer: false }),
+            ServiceTier::Standard,
+            Band::Base
+        )
+    )]
+    #[case::volcengine_layer_image_tier(
+        json!({"provider_specific_entry": {"volcengine_image": {"layer_output_cost_per_image_1K": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::EntryImage { size: ImageSize::new("1K").unwrap(), layer: true }),
+            ServiceTier::Standard,
+            Band::Base
+        )
     )]
     fn every_spelling_lowers_to_one_price(#[case] entry: Value, #[case] expected: Price) {
         assert_eq!(prices(entry).unwrap().get(&expected), UnitPrice::new(1e-6));
@@ -1056,7 +1165,7 @@ mod tests {
         "input_cost_per_token": 5e-6,
         "cache_read_input_token_cost": 1e-6,
         "tiered_pricing": [{"max_results_range": [0, 25], "input_cost_per_query": 1e-3}]
-    }), 2)]
+    }), 3)]
     #[case::a_ladder_the_catalog_rejects_still_prices(json!({
         "tiered_pricing": [
             {"range": [0, 128000], "input_cost_per_token": 1e-6},
@@ -1153,13 +1262,24 @@ mod tests {
     }
 
     #[rstest]
-    fn billing_leaves_result_tiers_to_the_search_calculator() {
+    fn billing_keeps_result_tiers_for_the_search_calculator() {
         let billed = billed_wire(json!({"tiered_pricing": [
             {"max_results_range": [0, 25], "input_cost_per_query": 5e-3},
             {"max_results_range": [26, 100], "input_cost_per_query": 2.5e-2}
         ]}));
 
-        assert_eq!(rates(billed.for_prompt(1)), []);
+        let query = |over| {
+            Meter::Input(InputUnit::Query {
+                over_results: NonZeroU64::new(over),
+            })
+        };
+        assert_eq!(
+            rates(billed.for_prompt(1)),
+            [
+                (query(0), Band::Base, 5e-3),
+                (query(25), Band::Base, 2.5e-2)
+            ]
+        );
     }
 
     #[rstest]

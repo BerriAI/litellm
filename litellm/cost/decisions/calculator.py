@@ -3,6 +3,7 @@ from typing import Final
 import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.model_resolution import model_info_with_rates
+from litellm.cost.shared.rust_routes import rust_token_kind_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import cached_model_info_for_call
@@ -27,13 +28,16 @@ def decisions_cost(
     request_price: Final = decisions_request_price(decisions_model_info, decisions_overrides)
     if request_price is not None:
         return request_price, 0.0
-    if decisions_overrides:
-        return generic_cost_per_token(
-            model=model,
-            usage=usage_block,
-            custom_llm_provider=custom_llm_provider,
-            service_tier=service_tier,
-            data_residency=data_residency,
-            model_info=model_info_with_rates(decisions_model_info, decisions_overrides),
-        )
-    return None
+    if not decisions_overrides:
+        return None
+    decisions_row: Final = model_info_with_rates(decisions_model_info, decisions_overrides)
+    return rust_token_kind_cost(
+        "generic_tokens", model, custom_llm_provider, usage_block, service_tier, data_residency, row=dict(decisions_row)
+    ) or generic_cost_per_token(
+        model=model,
+        usage=usage_block,
+        custom_llm_provider=custom_llm_provider,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        model_info=decisions_row,
+    )

@@ -12,7 +12,8 @@ use litellm_cost::bound::{
     BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
 };
 use litellm_cost::candidates::{
-    PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
+    PricingRows, PricingTable, TokenCall, price_query as price_any, price_token_call, priced_ref,
+    pricing_rows,
 };
 use litellm_cost::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_cost::rates::{Pricing, RatesQuery};
@@ -129,6 +130,36 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
     let per_call =
         row.map(|fields| move |provider: &str| LoweredRow::lower(Arc::new(fields), provider));
     price_token_call(lookup, call, per_call)
+        .map(|receipt| RustReceipt::new(py, &receipt))
+        .transpose()
+}
+
+/// Prices a query of any kind, `None` when the core leaves it to Python. `rows` are price rows the caller resolved for
+/// this call alone, which the query names by key
+pub(crate) fn price_query<V: CatalogView + ?Sized>(
+    py: Python<'_>,
+    lookup: &CostLookup<'_, V>,
+    document: &Bound<'_, PyAny>,
+    rows: Vec<(String, Bound<'_, PyMapping>)>,
+) -> PyResult<Option<RustReceipt>> {
+    let query: litellm_cost::query::PriceQuery = from_py_argument(document)?;
+    let provider = query
+        .header()
+        .candidates
+        .first()
+        .map(|candidate| candidate.provider.to_string())
+        .unwrap_or_default();
+    let fields = rows
+        .iter()
+        .map(|(key, row)| Ok((key.as_str(), Arc::new(row_fields(row)?))))
+        .collect::<PyResult<Vec<_>>>()?;
+    let per_call = || {
+        fields
+            .iter()
+            .map(|(key, fields)| ((*key).into(), LoweredRow::lower(fields.clone(), &provider)))
+            .collect()
+    };
+    price_any(lookup, &query, per_call)
         .map(|receipt| RustReceipt::new(py, &receipt))
         .transpose()
 }

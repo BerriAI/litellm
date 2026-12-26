@@ -31,3 +31,85 @@ def test_image_calculator_uses_deployment_prices_for_every_generated_image(image
         None,
         None,
     )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["qwencloud", "qwen_ai_platform"])
+def test_qwen_image_edit_bills_every_returned_image_and_each_billed_input_image(custom_llm_provider: str) -> None:
+    response: Final = ImageResponse(data=[ImageObject(url="https://example.com/image")] * 3)
+    response._hidden_params["billable_input_image_count"] = 2
+    request: Final = ImageGenerationCostRequest(
+        model="test-image-edit",
+        custom_llm_provider=custom_llm_provider,
+        completion_response=response,
+        model_info={"output_cost_per_image": 0.07, "input_cost_per_image": 0.02},
+        call_type="image_edit",
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(3 * 0.07 + 2 * 0.02)
+
+
+def test_token_billed_image_bills_its_usage_on_a_deployments_own_prices() -> None:
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-1",
+        custom_llm_provider="openai",
+        completion_response=ImageResponse(
+            data=[ImageObject(url="https://example.com/image")],
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 30,
+                "total_tokens": 40,
+                "input_tokens_details": {"text_tokens": 10, "image_tokens": 0},
+                "output_tokens_details": {"text_tokens": 0, "image_tokens": 30},
+            },
+        ),
+        model_info={"input_cost_per_token": 0.001, "output_cost_per_image_token": 0.002},
+        n=1,
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(10 * 0.001 + 30 * 0.002)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "model_info", "optional_params", "expected"),
+    [
+        pytest.param(
+            "runwayml",
+            "gen4_image",
+            {"output_cost_per_image_2K": 0.03},
+            {"ratio": "1280:720"},
+            2 * 0.05,
+            id="runwayml_row_without_a_tier_price_bills_the_cost_map_tier",
+        ),
+        pytest.param(
+            "xai", "grok-imagine-image", {"output_cost_per_image_1K": 0.03}, {"resolution": "1k"}, 2 * 0.03, id="xai"
+        ),
+        pytest.param(
+            "tencent", "seedream-image-v5.0-flash", {"output_cost_per_image": 0.04}, None, 2 * 0.04, id="tencent"
+        ),
+        pytest.param(
+            "volcengine", "doubao-seedream-4-0-260415", {"output_cost_per_image": 0.05}, None, 2 * 0.05, id="volcengine"
+        ),
+    ],
+)
+def test_image_on_a_deployments_own_prices_bills_from_rust_alone(
+    provider: str,
+    model: str,
+    model_info: dict[str, object],
+    optional_params: dict[str, object] | None,
+    expected: float,
+) -> None:
+    request: Final = ImageGenerationCostRequest(
+        model=model,
+        custom_llm_provider=provider,
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/image")] * 2),
+        model_info=model_info,
+        optional_params=optional_params,
+        quality="low",
+        n=2,
+    )
+
+    assert ProviderImageGenerationCostCalculator().calculate(request).total_cost == pytest.approx(expected)

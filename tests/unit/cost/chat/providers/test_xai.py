@@ -12,10 +12,7 @@ from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
 from litellm.cost.chat.providers.xai import (
-    _DEFAULT_WEB_SEARCH_COST_PER_CALL,
-    _web_search_cost_per_call_from_model_info,
     apply_server_side_tool_usage_details_to_usage,
-    cost_per_token,
     cost_per_web_search_request,
 )
 from litellm.types.utils import (
@@ -25,6 +22,32 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     Usage,
 )
+from contextlib import nullcontext
+from datetime import datetime
+from litellm._internal_context import pinned_billing_time
+
+
+def cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "xai",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
+
+
+# xAI list price per web search call, https://docs.x.ai/developers/pricing#tools-pricing (2026-12)
+_DEFAULT_WEB_SEARCH_COST_PER_CALL = 5.0 / 1000.0
+
+
+def _web_search_cost_per_call_from_model_info(model_info):
+    usage = Usage(prompt_tokens=1, completion_tokens=1)
+    usage.server_side_tool_usage_details = {"web_search_calls": 1}
+    return cost_per_web_search_request(usage=usage, model_info=model_info)
 
 
 class TestXAICostCalculator:

@@ -105,6 +105,7 @@ pub(crate) fn basis() -> Basis {
         service_tier: ServiceTier::Standard,
         data_residency: None,
         vertex_location: None,
+        completion_window: None,
         at: call().at,
     }
 }
@@ -268,9 +269,118 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
         .filter_map(|(key, value)| Some((fixture_price(key)?, value.as_f64()?)))
         .map(|((meter, tier, band), rate)| (meter, tier, band, rate))
         .collect();
-    let tiers = fields
+    let result_tiers = |tier: &serde_json::Value| {
+        let from = tier.get("max_results_range")?.get(0)?.as_u64()?;
+        Some((
+            Meter::Input(InputUnit::Query {
+                over_results: std::num::NonZeroU64::new(from.saturating_sub(1)),
+            }),
+            ServiceTier::Standard,
+            BASE,
+            tier["input_cost_per_query"].as_f64()?,
+        ))
+    };
+    let written_tiers = fields
         .get("tiered_pricing")
-        .and_then(serde_json::Value::as_array)
+        .and_then(serde_json::Value::as_array);
+    let guardrail_units = fields
+        .get("guardrail_cost_per_unit")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(unit, rate)| {
+            Some((
+                Meter::Guardrail(crate::price::GuardrailUnit::new(unit)),
+                ServiceTier::Standard,
+                BASE,
+                rate.as_f64()?,
+            ))
+        });
+    let clips =
+        fields
+            .get("output_cost_per_video_clip")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .flat_map(|(length, by_resolution)| {
+                let seconds: u64 = length.trim_end_matches('s').parse().unwrap();
+                by_resolution.as_object().into_iter().flatten().filter_map(
+                    move |(resolution, rate)| {
+                        Some((
+                            Meter::Output(OutputUnit::VideoClip {
+                                seconds,
+                                resolution: crate::price::Resolution::new(resolution)?,
+                            }),
+                            ServiceTier::Standard,
+                            BASE,
+                            rate.as_f64()?,
+                        ))
+                    },
+                )
+            });
+    let image_tiers = fields.iter().filter_map(|(key, rate)| {
+        let size = crate::price::ImageSize::new(key.strip_prefix("output_cost_per_image_")?)?;
+        Some((
+            Meter::Output(OutputUnit::Image(Some(size))),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let nested = |provider: &'static str| {
+        fields
+            .get("provider_specific_entry")
+            .and_then(|entry| entry.get(provider)?.as_object())
+            .into_iter()
+            .flatten()
+    };
+    let runwayml_tiers = nested("runwayml_image").filter_map(|(key, rate)| {
+        let tier = crate::price::Resolution::new(key.strip_prefix("output_cost_per_image_")?)?;
+        Some((
+            Meter::Output(OutputUnit::ImageAt(tier)),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let volcengine_tiers = nested("volcengine_image").filter_map(|(key, rate)| {
+        let (layer, size) = match key.strip_prefix("layer_output_cost_per_image_") {
+            Some(size) => (true, size),
+            None => (false, key.strip_prefix("output_cost_per_image_")?),
+        };
+        let size = crate::price::ImageSize::new(size)?;
+        Some((
+            Meter::Output(OutputUnit::EntryImage { size, layer }),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let free_input_images = nested("volcengine_image")
+        .find_map(|(key, count)| (key == "free_input_images").then(|| count.as_u64())?)
+        .unwrap_or(0);
+    let listed: Vec<(Meter, ServiceTier, Band, f64)> = listed
+        .into_iter()
+        .chain(clips)
+        .chain(image_tiers)
+        .chain(runwayml_tiers)
+        .chain(volcengine_tiers)
+        .chain(written_tiers.into_iter().flatten().filter_map(result_tiers))
+        .chain(guardrail_units)
+        .chain(
+            fields
+                .get("search_context_cost_per_query")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| {
+                    let (meter, tier, band) = fixture_price(key)?;
+                    Some((meter, tier, band, value.as_f64()?))
+                }),
+        )
+        .collect();
+    let tiers = written_tiers
+        .filter(|tiers| tiers.iter().all(|tier| tier.get("range").is_some()))
         .map(|tiers| {
             let bands = std::iter::once(BASE).chain(
                 tiers
@@ -298,8 +408,30 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
         let factor = entry?.get(key)?.as_f64()?;
         Some((uplift, crate::money::Multiplier::new(factor)?))
     };
+    let decisions: Vec<(Meter, f64)> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let (meter, _, _) = fixture_price(key.strip_suffix("_decisions")?)?;
+            Some((meter, value.as_f64()?))
+        })
+        .collect();
+    let batches: Vec<(Meter, f64)> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let (meter, _, _) = fixture_price(key.strip_suffix("_batches")?)?;
+            Some((meter, value.as_f64()?))
+        })
+        .collect();
     TestRow {
-        prices: prices(&listed),
+        prices: channel_over(
+            channel_over(
+                prices(&listed),
+                crate::price::Channel::Decisions,
+                &decisions,
+            ),
+            crate::price::Channel::Batch,
+            &batches,
+        ),
         tiers,
         adjustments: Adjustments::new(
             [
@@ -326,6 +458,7 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
             },
             max_input_tokens: rate("max_input_tokens").map(|tokens| tokens as u64),
             max_output_tokens: rate("max_output_tokens").map(|tokens| tokens as u64),
+            free_input_images,
             ..RowFacts::default()
         },
     }
@@ -344,15 +477,56 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
     .into_iter()
     .find_map(|(suffix, floor)| Some((key.strip_suffix(suffix)?, over(floor))))
     .unwrap_or((key, BASE));
+    if let Some(resolution) = key.strip_prefix("output_cost_per_second_") {
+        let meter = Meter::Output(OutputUnit::Second(crate::price::Resolution::new(
+            resolution,
+        )));
+        return Some((meter, tier, band));
+    }
     let meter = match key {
+        "ocr_cost_per_page" => Meter::Feature(crate::price::Feature::OcrPage),
+        "ocr_cost_per_credit" => Meter::Feature(crate::price::Feature::OcrCredit),
+        "annotation_cost_per_page" => Meter::Feature(crate::price::Feature::AnnotationPage),
+        "vector_store_cost_per_gb_per_day" => {
+            Meter::Feature(crate::price::Feature::VectorStoreGbDay)
+        }
+        "computer_use_input_cost_per_1k_tokens" => {
+            Meter::Feature(crate::price::Feature::ComputerUseInputKiloToken)
+        }
+        "file_search_cost_per_1k_calls" => Meter::Feature(crate::price::Feature::FileSearch),
+        "file_search_cost_per_gb_per_day" => Meter::Feature(crate::price::Feature::FileSearchGbDay),
+        "code_interpreter_cost_per_session" => {
+            Meter::Feature(crate::price::Feature::CodeInterpreterSession)
+        }
+        "input_cost_per_query" => Meter::Input(InputUnit::Query { over_results: None }),
+        "input_cost_per_character" => Meter::Input(InputUnit::Character),
+        "input_cost_per_second" => Meter::Input(InputUnit::Second),
+        "output_cost_per_second" => Meter::Output(OutputUnit::Second(None)),
+        "output_cost_per_video" => Meter::Output(OutputUnit::Video),
+        "output_cost_per_video_per_second" => Meter::Output(OutputUnit::VideoSecond),
+        "input_cost_per_pixel" => Meter::Input(InputUnit::Pixel),
         "input_cost_per_token" => Meter::TEXT_INPUT,
         "output_cost_per_token" => Meter::TEXT_OUTPUT,
         "output_cost_per_reasoning_token" => Meter::REASONING,
         "cache_read_input_token_cost" => Meter::CACHE_READ,
+        "output_cost_per_audio_token" => {
+            Meter::Output(OutputUnit::Token(crate::price::TokenKind::Audio))
+        }
+        "input_cost_per_audio_token" => {
+            Meter::Input(InputUnit::Token(crate::price::TokenKind::Audio))
+        }
+        "input_cost_per_image_token" => Meter::Input(crate::price::InputUnit::Token(
+            crate::price::TokenKind::Image,
+        )),
+        "output_cost_per_image_token" => {
+            Meter::Output(OutputUnit::Token(crate::price::TokenKind::Image))
+        }
         "cache_creation_input_token_cost" => Meter::CACHE_WRITE,
         "cache_creation_input_token_cost_above_1hr" => CACHE_WRITE_HOUR,
         "input_cost_per_image" => Meter::Input(InputUnit::Image),
         "output_cost_per_image" => Meter::Output(OutputUnit::Image(None)),
+        "citation_cost_per_token" => Meter::Feature(crate::price::Feature::CitationToken),
+        "search_context_size_low" => Meter::WebSearch(crate::price::SearchContextSize::Low),
         "search_context_size_medium" => Meter::WebSearch(crate::price::SearchContextSize::Medium),
         "search_context_size_high" => Meter::WebSearch(crate::price::SearchContextSize::High),
         _ => return None,
@@ -376,5 +550,65 @@ pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -
         },
         usage,
         requested_model: None,
+        model_router_fee: None,
     }
+}
+
+/// A catalog-priced header over `candidates` with no adjustments
+pub(crate) fn header(candidates: Vec<Candidate>) -> crate::query::Header {
+    crate::query::Header {
+        candidates,
+        source: crate::query::PriceSource::Catalog,
+        basis: basis(),
+        adjustments: crate::query::AdjustmentPolicy::None,
+        reported: None,
+    }
+}
+
+/// A row with these standard base rates and nothing else
+pub(crate) fn unit_row(rates: &[(Meter, f64)]) -> TestRow {
+    let rates: Vec<_> = rates
+        .iter()
+        .map(|(meter, rate)| (meter.clone(), ServiceTier::Standard, BASE, *rate))
+        .collect();
+    TestRow {
+        prices: prices(&rates),
+        ..TestRow::default()
+    }
+}
+
+/// The total of a priced outcome
+pub(crate) fn total_of(outcome: crate::receipt::PriceOutcome) -> f64 {
+    match outcome {
+        crate::receipt::PriceOutcome::Priced(receipt) => receipt.total,
+        crate::receipt::PriceOutcome::Unpriced(why) => {
+            panic!("expected a priced call, got {why:?}")
+        }
+    }
+}
+
+/// `prices` with another channel's prices at the standard tier and base band laid beside the online ones
+pub(crate) fn channel_over(
+    prices: Prices,
+    channel: crate::price::Channel,
+    listed: &[(Meter, f64)],
+) -> Prices {
+    Prices::new(
+        prices
+            .iter()
+            .map(|(price, rate)| (price.clone(), rate))
+            .chain(listed.iter().map(|(meter, rate)| {
+                (
+                    Price {
+                        meter: meter.clone(),
+                        channel,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(*rate).unwrap(),
+                )
+            }))
+            .collect(),
+        None,
+        prices.billing(),
+    )
 }

@@ -15,14 +15,14 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 
 - `cost_route` in `routes.py` is the only place a call type is mapped to a route, and the `match` at the end of `completion_cost` is the only place a route is dispatched. A new kind of call gets a route type, a line in `cost_route`, and a `case` in that `match`
 - `TokenRoute` is the fallthrough. A call type no other route claims, including one LiteLLM has never seen, still reaches token pricing at runtime. `assert_never` in the `match` is a type check on the `CostRoute` union and is never a reason to raise on an unknown call type
-- `cost_per_token` in `dispatch.py` keeps its call type branches and its provider branches. `litellm.cost_per_token` is public and callers reach those branches without `completion_cost`
+- `cost_per_token` in `dispatch.py` asks the Rust cost core first, for every call type and provider it can build a typed query for (`shared/rust_routes.py`). `litellm.cost_per_token` is public and callers reach it without `completion_cost`, so both entry points bill the Rust number. A Python call type branch or provider branch stays only while Rust still answers `None` for a case it priced, and is deleted once Rust covers what it covered
 - A route function that prices a candidate takes `(CostRequest, ResolvedCandidate)` and returns a float. Resolve inputs once in `_cost_request` in `entry.py` and read them from `CostRequest`, which is frozen
 - The candidate loop lives in `first_priced_candidate_cost` in `shared/candidates.py`. Do not write a second loop over model names in a route
 
 ## One code path per pricing rule
 
 - A provider's token pricing rule lives in its file under `chat/providers/`, called from its branch in `cost_per_token`. Do not copy the rule into a route, into `completion_cost`, or into a provider's `litellm/llms/` folder
-- Rust prices completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` before Python does (`shared/rust_pricing.py`), for every model it accepts. On `bedrock` and `azure_ai` that is more than Claude, and on `vertex_ai` it is only Claude. `completion_cost` bills the Rust number and a direct `cost_per_token` call runs the Python file. A rule change for those providers is made in `litellm/rust/crates/cost` and in the Python fallback together, so both give the same number
+- Rust prices a call before Python does: completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` through `shared/rust_pricing.py`, and the other call types and chat providers through the typed queries in `shared/rust_routes.py`. A pricing rule changes in `litellm/rust/crates/cost`. While a Python calculator remains as the fallback for the cases Rust declines, change it together with the Rust rule, so both give the same number
 - Code used by more than one route goes in `shared/`
 
 ## Import paths

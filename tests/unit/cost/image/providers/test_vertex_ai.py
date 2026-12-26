@@ -11,8 +11,8 @@ from litellm.cost.chat.providers.vertex_ai_gemini import cost_per_web_search_req
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import (
     VertexAIGeminiImageEditConfig,
 )
-from litellm.cost.image.providers.vertex_ai import (
-    cost_calculator as vertex_image_generation_cost_calculator,
+from litellm.cost.image.dispatch import (
+    vertex_ai_image_cost as vertex_image_generation_cost_calculator,
 )
 from litellm.types.utils import (
     ImageObject,
@@ -120,9 +120,7 @@ def test_vertex_image_generation_cost_adds_web_search_grounding(monkeypatch):
     )
 
     expected_web_search_cost = cost_per_web_search_request(
-        usage=Usage(
-            prompt_tokens_details=PromptTokensDetailsWrapper(web_search_requests=3)
-        ),
+        usage=Usage(prompt_tokens_details=PromptTokensDetailsWrapper(web_search_requests=3)),
         model_info=model_info,
     )
     assert expected_web_search_cost > 0

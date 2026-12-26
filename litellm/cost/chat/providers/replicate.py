@@ -2,19 +2,19 @@ from typing import Final
 
 import litellm
 from litellm.constants import DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND
+from litellm.rust_bridge._rust import provider_tool_fee
 
 
 def get_replicate_completion_pricing(completion_response: dict[str, float], total_time: float = 0.0) -> float:
-    # see https://replicate.com/pricing
-    # for all litellm currently supported LLMs, almost all requests go to a100_80gb
-    a100_80gb_price_per_second_public: Final = (
-        DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND  # assume all calls sent to A100 80GB for now
+    ended: Final = None if total_time != 0.0 else completion_response.get("ended")
+    return provider_tool_fee(
+        {
+            "fee": "replicate_runtime",
+            "per_second": DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND,
+            "total_time_ms": total_time,
+            "runtime_seconds": 0.0 if ended is None else ended - completion_response.get("created", ended),
+        }
     )
-    if total_time != 0.0:
-        return a100_80gb_price_per_second_public * total_time / 1000
-    ended: Final = completion_response.get("ended")
-    runtime_seconds: Final = 0.0 if ended is None else ended - completion_response.get("created", ended)
-    return a100_80gb_price_per_second_public * runtime_seconds
 
 
 def is_unmapped_replicate_model(model: str) -> bool:

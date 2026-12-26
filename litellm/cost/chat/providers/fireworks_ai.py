@@ -2,7 +2,6 @@
 For calculating cost of fireworks ai serverless inference models.
 """
 
-from datetime import datetime
 from typing import Final
 
 from litellm.constants import (
@@ -11,8 +10,7 @@ from litellm.constants import (
     FIREWORKS_AI_56_B_MOE,
     FIREWORKS_AI_176_B_MOE,
 )
-from litellm.cost.shared.token_cost import generic_cost_per_token
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import ModelInfo
 from litellm.utils import get_model_info
 
 
@@ -55,39 +53,16 @@ def get_base_model_for_pricing(model_name: str) -> str:
     return "fireworks-ai-default"
 
 
-def _resolve_model_info(model: str) -> ModelInfo:
-    try:
-        return get_model_info(model=model, custom_llm_provider="fireworks_ai")
-    except Exception:
-        return _resolve_routed_model_info(model)
-
-
-def _resolve_routed_model_info(model: str) -> ModelInfo:
-    try:
-        return get_model_info(model=model.removeprefix("fireworks_ai/"))
-    except Exception:
-        base_model: Final = get_base_model_for_pricing(model_name=model)
-        return get_model_info(model=base_model, custom_llm_provider="fireworks_ai")
-
-
-def cost_per_token(model: str, usage: Usage, current_time: datetime | None = None) -> tuple[float, float]:
-    """
-    Calculates the cost per token for a given model, prompt tokens, and completion tokens,
-    swapping in the model's off_peak_pricing rates while one of its windows is open.
-
-    Input:
-        - model: str, the model name without provider prefix
-        - usage: LiteLLM Usage block, containing anthropic caching information
-        - current_time: the moment the request is billed at; defaults to now, UTC
-
-    Returns:
-        Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
-    """
-    model_info: Final = _resolve_model_info(model)
-    return generic_cost_per_token(
-        model=model,
-        usage=usage,
-        custom_llm_provider=model_info["litellm_provider"],
-        model_info=model_info,
-        current_time=current_time,
-    )
+def unlisted_model_row(model: str) -> ModelInfo | None:
+    """The row a model Rust finds no Fireworks AI row for is billed on: the row its short name resolves to, else
+    the row another provider lists it under, else its size tier row. None for a model with no row at all."""
+    for name, provider in (
+        (model, "fireworks_ai"),
+        (model.removeprefix("fireworks_ai/"), None),
+        (get_base_model_for_pricing(model_name=model), "fireworks_ai"),
+    ):
+        try:
+            return get_model_info(model=name, custom_llm_provider=provider)
+        except Exception:  # noqa: BLE001, S112  # the next name is tried when the cost map lacks this one
+            continue
+    return None

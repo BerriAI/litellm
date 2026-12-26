@@ -9,9 +9,6 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import completion, get_llm_provider
-from litellm.cost.chat.providers.dashscope import (
-    cost_per_token as dashscope_cost_per_token,
-)
 from litellm.llms.dashscope.chat.transformation import DashScopeChatConfig
 from litellm.llms.dashscope.common_utils import missing_dashscope_family_key_message
 from litellm.llms.dashscope.embed.transformation import DashScopeEmbeddingConfig
@@ -39,6 +36,23 @@ from litellm.llms.dashscope.qwencloud import (
 from litellm.llms.dashscope.rerank.transformation import DashScopeRerankConfig
 from litellm.types.utils import LlmProviders, Usage
 from litellm.utils import ProviderConfigManager
+from contextlib import nullcontext
+from datetime import datetime
+from litellm._internal_context import pinned_billing_time
+
+
+def dashscope_cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "dashscope",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
+
 
 DASHSCOPE_FAMILY_ENV_VARS = [
     "DASHSCOPE_API_KEY",
@@ -54,7 +68,6 @@ DASHSCOPE_FAMILY_ENV_VARS = [
     "QWEN_AI_PLATFORM_API_BASE_RERANK",
     "QWEN_AI_PLATFORM_API_BASE_IMAGE",
 ]
-
 
 
 class BrandCase(TypedDict):
@@ -231,7 +244,9 @@ class TestQwenBrandDefaultUrls:
         assert url == f"{brand['default_base']}/embeddings"
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    @pytest.mark.parametrize(("config_key", "route"), [("chat_config", "chat/completions"), ("embedding_config", "embeddings")])
+    @pytest.mark.parametrize(
+        ("config_key", "route"), [("chat_config", "chat/completions"), ("embedding_config", "embeddings")]
+    )
     def test_openai_routes_derive_from_a_domain_root(
         self, brand: BrandCase, config_key: Literal["chat_config", "embedding_config"], route: str
     ) -> None:
@@ -283,7 +298,9 @@ class TestQwenBrandDefaultUrls:
         assert url == brand["default_image_base"]
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_image_generation_uses_its_own_configured_base(self, monkeypatch: pytest.MonkeyPatch, brand: BrandCase) -> None:
+    def test_image_generation_uses_its_own_configured_base(
+        self, monkeypatch: pytest.MonkeyPatch, brand: BrandCase
+    ) -> None:
         monkeypatch.setenv("DASHSCOPE_API_BASE", "https://legacy.example.com/images")
         monkeypatch.setenv(brand["base_env"], "https://gateway.example.com/qwen/images")
         url: Final = brand["image_config"]().get_complete_url(
@@ -351,7 +368,9 @@ class TestQwenBrandUserFacingNames:
     )
     def test_supported_endpoints_matrix_display_name(self, brand, matrix_path):
         matrix = json.loads(matrix_path.read_text())
-        assert matrix["providers"][brand["provider"]]["display_name"] == f"{brand['display_name']} (`{brand['provider']}`)"
+        assert (
+            matrix["providers"][brand["provider"]]["display_name"] == f"{brand['display_name']} (`{brand['provider']}`)"
+        )
 
 
 class TestQwenBrandCostParity:

@@ -2168,7 +2168,11 @@ def test_ocr_rows_are_priced_per_page_at_batch_rate(monkeypatch):
 
 
 def test_ocr_rows_fall_back_to_sync_page_rate_without_batch_price(monkeypatch):
-    monkeypatch.setattr(litellm, "get_model_info", lambda model, custom_llm_provider=None: {"ocr_cost_per_page": 0.004})
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "mistral/mistral-ocr-latest",
+        {"litellm_provider": "mistral", "mode": "ocr", "ocr_cost_per_page": 0.004},
+    )
     result = bu._aggregate_batch_cost_usage_models(entries=[_ocr_row(2)], custom_llm_provider="mistral")
     assert result.cost == pytest.approx(2 * 0.004)
 
@@ -2243,20 +2247,22 @@ def test_ocr_rows_bill_the_deployment_sync_page_rate_over_the_published_batch_ra
 
 
 def test_ocr_rows_without_pricing_bill_zero_but_count_as_successful(monkeypatch):
-    monkeypatch.setattr(litellm, "get_model_info", lambda model, custom_llm_provider=None: {"mode": "ocr"})
+    monkeypatch.setitem(
+        litellm.model_cost, "mistral/mistral-ocr-latest", {"litellm_provider": "mistral", "mode": "ocr"}
+    )
     result = bu._aggregate_batch_cost_usage_models(entries=[_ocr_row(3)], custom_llm_provider="mistral")
     assert result.cost == 0.0
     assert (result.successful_requests, result.failed_requests) == (1, 0)
 
 
 def test_chat_rows_from_mistral_still_use_token_pricing(monkeypatch):
-    monkeypatch.setattr(
-        litellm.utils,
-        "get_model_info_for_call",
-        lambda *_args: {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "mistral/mistral-chat-row",
+        {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
     )
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_success_row(model="mistral-small-latest", usage=_usage(10, 5))],
+        entries=[_success_row(model="mistral-chat-row", usage=_usage(10, 5))],
         custom_llm_provider="mistral",
     )
     assert result.cost == pytest.approx((10 * 0.001 + 5 * 0.002) / 2)

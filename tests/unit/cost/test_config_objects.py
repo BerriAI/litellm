@@ -148,7 +148,9 @@ def test_a_realtime_key_reads_as_written_on_the_gemini_realtime_model_config() -
             {"computer_use_tool_type": "computer_2025124"},
             id="misspelled_computer_use_tool_type",
         ),
-        pytest.param(AnthropicChatModelCostMapConfig, {"computer_use_tool_type": ""}, id="empty_computer_use_tool_type"),
+        pytest.param(
+            AnthropicChatModelCostMapConfig, {"computer_use_tool_type": ""}, id="empty_computer_use_tool_type"
+        ),
         pytest.param(
             AnthropicChatModelCostMapConfig,
             {"computer_use_tool_type": "bash_20250124"},

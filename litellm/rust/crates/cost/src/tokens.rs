@@ -8,12 +8,14 @@ mod breakdown;
 mod custom;
 mod rule;
 
+pub use custom::{FlatAmounts, FlatCounts, flat_token_cost};
+
 use crate::adjust::{Adjusted, AdjustmentKey, Discount, Margin, adjust};
 use crate::calculate;
 use crate::call::CallContext;
 use crate::money::Usd;
 use crate::priced::Outcome;
-use crate::query::{AdjustmentPolicy, Candidate, Kind, PriceSource, TokensQuery};
+use crate::query::{AdjustmentPolicy, Candidate, Kind, PriceSource, Provider, TokensQuery};
 use crate::quote::Quote;
 use crate::receipt::{PriceOutcome, Receipt, Unpriced};
 use crate::row::{LoweredRow, RowRef, RowSource};
@@ -22,10 +24,27 @@ use rule::{Lookup, Rule};
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() {
+    if header.reported.is_some() && !rule::bills_reported_cost(header) {
         return Unpriced::NotPorted(Kind::Tokens).into();
     }
     let no_row = || {
+        // Perplexity and xAI bill the cost they report as completion cost on a model no row names
+        if let (Some(reported), PriceSource::Catalog) = (&header.reported, &header.source)
+            && let Some(completion) = Usd::new(reported.usd)
+        {
+            return reported_alone(query, completion).into();
+        }
+        // an Azure AI Model Router deployment no row names bills the routing fee alone
+        if let (Some(candidate), PriceSource::Catalog) = (header.candidates.first(), &header.source)
+            && query.model_router_fee.is_some()
+            && candidate.provider == Provider::AzureAi
+            && rule::is_model_router(&candidate.model)
+        {
+            return match rule::model_router_fee(source, candidate, query) {
+                Some(fee) => fee_alone(query, fee).into(),
+                None => Unpriced::NotPorted(Kind::Tokens).into(),
+            };
+        }
         Unpriced::NoRow {
             tried: header.candidates.clone(),
         }
@@ -46,7 +65,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
                 header
                     .candidates
                     .iter()
-                    .find_map(|candidate| attempt(source, query, candidate, at, row, lookup))
+                    .find_map(|candidate| attempt(source, query, candidate, at, row, lookup, None))
             })
             .unwrap_or_else(no_row),
         PriceSource::Catalog => header
@@ -55,10 +74,78 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
             .find_map(|candidate| {
                 let at = source.resolve(candidate)?;
                 let row = source.row(&at)?;
-                attempt(source, query, candidate, &at, row, Lookup::Catalog)
+                attempt(source, query, candidate, &at, row, Lookup::Catalog, None)
             })
             .unwrap_or_else(no_row),
     }
+}
+
+/// Usage on a catalog row that Python prices with `generic_cost_per_token` whatever the provider, as
+/// `calculate_image_token_cost` and `calculate_transcription_cost` do
+pub(crate) fn price_generic_usage<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+) -> PriceOutcome {
+    price_forced(source, query, kind, Rule::Generic)
+}
+
+/// `price_generic_usage` for a kind whose Python calculator also hands `generic_cost_per_token` the call's Vertex AI
+/// location, so a regional endpoint bills the row's uplift
+pub(crate) fn price_located_usage<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+) -> PriceOutcome {
+    price_forced(source, query, kind, Rule::GenericAsCalled)
+}
+
+/// A token call on a row the caller passed as an override, which `cost_per_token` prices with
+/// `generic_cost_per_token` whatever the provider, handing it the call's residency and Vertex AI location
+pub(crate) fn price_override_row<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
+    price_forced(source, query, Kind::Tokens, Rule::GenericAsCalled)
+}
+
+fn price_forced<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+    rule: Rule,
+) -> PriceOutcome {
+    let header = &query.header;
+    if header.reported.is_some() {
+        return Unpriced::NotPorted(kind).into();
+    }
+    let generic = Some(rule);
+    let priced = match &header.source {
+        PriceSource::Catalog => header.candidates.iter().find_map(|candidate| {
+            let at = source.resolve(candidate)?;
+            let row = source.row(&at)?;
+            attempt(source, query, candidate, &at, row, Lookup::Catalog, generic)
+        }),
+        // the row a deployment laid over the catalog row, which Python hands to the same generic pricing
+        PriceSource::Row {
+            row: at,
+            breakdown_by_name,
+        } => source.row(at).and_then(|row| {
+            let lookup = Lookup::Given {
+                breakdown_by_name: *breakdown_by_name,
+            };
+            header
+                .candidates
+                .iter()
+                .find_map(|candidate| attempt(source, query, candidate, at, row, lookup, generic))
+        }),
+        PriceSource::FlatPerToken(_) | PriceSource::PerSecond { .. } => {
+            return Unpriced::NotPorted(kind).into();
+        }
+    };
+    priced.unwrap_or_else(|| {
+        Unpriced::NoRow {
+            tried: header.candidates.clone(),
+        }
+        .into()
+    })
 }
 
 /// Prices the call under one candidate's row. `None` where Python's pricing raises, so the next candidate is tried
@@ -69,14 +156,15 @@ fn attempt<S: RowSource>(
     at: &RowRef,
     row: &S::Row,
     lookup: Lookup,
+    forced: Option<Rule>,
 ) -> Option<PriceOutcome> {
-    let rule = match Rule::new(candidate, at, row, lookup, query) {
+    let rule = match forced.map_or_else(|| Rule::new(candidate, at, row, lookup, query), Ok) {
         Ok(rule) => rule,
         Err(kind) => return Some(Unpriced::NotPorted(kind).into()),
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
-    let usage = query.usage.to_billed_usage();
+    let usage = rule.billed(&query.usage, row).to_billed_usage();
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =
@@ -92,13 +180,52 @@ fn attempt<S: RowSource>(
     let named = source
         .resolve(candidate)
         .and_then(|named| source.row(&named));
-    let tools = match named.map(|named| {
-        rule.web_search_fee(&quote_of(named, &call, usage.prompt_tokens), &query.usage)
+    let given = matches!(lookup, Lookup::Given { .. });
+    // `chat/providers/perplexity.py` reads its search fee off the row it was handed
+    let fee_row = if rule == Rule::Perplexity && given {
+        Some(row)
+    } else {
+        named
+    };
+    let tools = match fee_row.map(|priced| {
+        rule.web_search_fee(&quote_of(priced, &call, usage.prompt_tokens), &query.usage)
     }) {
         Some(Err(kind)) => return Some(Unpriced::NotPorted(kind).into()),
         Some(Ok(fee)) => fee,
         None => Usd::ZERO,
     };
+    let (prompt, completion, tools) = match (rule, &query.header.reported) {
+        (Rule::Perplexity, None) => (prompt, completion + tools, Usd::ZERO),
+        (_, None) => (prompt, completion, tools),
+        (Rule::Perplexity, Some(reported)) => (Usd::ZERO, Usd::new(reported.usd)?, Usd::ZERO),
+        (Rule::Xai, Some(reported)) => {
+            // the ratio comes from the row the model names, whatever row the caller handed over
+            let (prompt, completion) = if given {
+                named.map_or((Usd::ZERO, Usd::ZERO), |named| {
+                    let prices = named.prices().for_prompt(usage.prompt_tokens);
+                    match calculate(prices, named.adjustments(), &usage, &call) {
+                        Outcome::Priced(priced) => (priced.prompt, priced.completion),
+                        Outcome::Unpriced { .. } => (Usd::ZERO, Usd::ZERO),
+                    }
+                })
+            } else {
+                (prompt, completion)
+            };
+            let (prompt, completion) = split_reported(reported.usd, prompt, completion)?;
+            (prompt, completion, Usd::ZERO)
+        }
+        (_, Some(_)) => return Some(Unpriced::NotPorted(Kind::Tokens).into()),
+    };
+    let (prompt, completion) = if rule == Rule::Vertex {
+        rule::vertex_characters(candidate, row, &call, &query.usage, (prompt, completion))
+    } else {
+        (prompt, completion)
+    };
+    let completion = completion + rule::song_fee(candidate, row, &query.usage);
+    let Some(router_fee) = rule::model_router_fee(source, candidate, query) else {
+        return Some(Unpriced::NotPorted(Kind::Tokens).into());
+    };
+    let prompt = prompt + router_fee;
     let breakdown_row = match lookup {
         Lookup::Given {
             breakdown_by_name: true,
@@ -142,6 +269,46 @@ fn attempt<S: RowSource>(
         total: 0.0,
     };
     Some(apply_adjustments(source, query, candidate, receipt).into())
+}
+
+fn fee_alone(query: &TokensQuery, prompt: Usd) -> Receipt {
+    Receipt {
+        prompt,
+        completion: Usd::ZERO,
+        total: prompt.get(),
+        ..reported_alone(query, Usd::ZERO)
+    }
+}
+
+fn reported_alone(query: &TokensQuery, completion: Usd) -> Receipt {
+    Receipt {
+        candidate: query.header.candidates.first().cloned(),
+        row: None,
+        lines: Vec::new(),
+        defaulted_to_zero: Vec::new(),
+        breakdown: crate::receipt::Breakdown::default(),
+        rates: None,
+        prompt: Usd::ZERO,
+        completion,
+        tools: Usd::ZERO,
+        additional: Usd::ZERO,
+        discount: Discount::default(),
+        margin: Margin::default(),
+        cache_savings: None,
+        basis: query.header.basis.clone(),
+        total: completion.get(),
+    }
+}
+
+/// xAI reports one total, attributed to input and output in the ratio the token math gives
+/// (`chat/providers/xai.py` `_split_reported_cost`)
+fn split_reported(reported: f64, prompt: Usd, completion: Usd) -> Option<(Usd, Usd)> {
+    let priced = prompt.get() + completion.get();
+    if priced <= 0.0 {
+        return Some((Usd::ZERO, Usd::new(reported)?));
+    }
+    let input = reported * prompt.get() / priced;
+    Some((Usd::new(input)?, Usd::new(reported - input)?))
 }
 
 fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64) -> Quote<'a> {
@@ -331,6 +498,7 @@ mod parity {
             },
             usage: usage(&case["usage"]),
             requested_model: None,
+            model_router_fee: None,
         };
         match price(&source, &query) {
             PriceOutcome::Priced(receipt) => *receipt,
@@ -449,6 +617,25 @@ mod tests {
     use crate::query::{Provider, TokenUsage};
     use crate::row::{Provenance, ProviderEntry, RowFacts};
     use crate::testing::{TestRow, TestSource, candidate, row_ref, text_row, tokens_query, usage};
+
+    #[rstest]
+    #[case::split_in_the_token_ratio(1.0, 3.0, Some((0.5, 1.5)))]
+    #[case::nothing_priced_bills_the_output(0.0, 0.0, Some((0.0, 2.0)))]
+    fn a_reported_total_is_split_as_the_token_math_splits(
+        #[case] prompt: f64,
+        #[case] completion: f64,
+        #[case] expected: Option<(f64, f64)>,
+    ) {
+        let split = split_reported(
+            2.0,
+            Usd::new(prompt).unwrap(),
+            Usd::new(completion).unwrap(),
+        );
+        assert_eq!(
+            split.map(|(input, output)| (input.get(), output.get())),
+            expected
+        );
+    }
 
     fn priced(outcome: PriceOutcome) -> Receipt {
         match outcome {
@@ -594,6 +781,174 @@ mod tests {
     }
 
     #[rstest]
+    #[case::gemini_song_row("gemini", true, 3, 0.75)]
+    #[case::gemini_image_row("gemini", false, 3, 0.0)]
+    #[case::no_song("gemini", true, 0, 0.0)]
+    #[case::another_provider("mistral", true, 3, 0.0)]
+    fn a_gemini_song_row_bills_each_song_at_its_flat_output_price(
+        #[case] provider: &str,
+        #[case] bills_each_song: bool,
+        #[case] songs: u64,
+        #[case] expected: f64,
+    ) {
+        let provider = Provider::Other(provider.into());
+        let row = TestRow {
+            facts: crate::row::RowFacts {
+                bills_each_song,
+                ..Default::default()
+            },
+            ..crate::testing::unit_row(&[(
+                Meter::Output(crate::price::OutputUnit::Image(None)),
+                0.25,
+            )])
+        };
+        let source = TestSource::with_row("song", row);
+        let spent = TokenUsage {
+            generated_songs: songs,
+            ..usage(0, 0)
+        };
+        let receipt = priced(price(&source, &tokens_query(provider, "song", spent)));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::each_side_by_character("medlm", Some(4_000.0), Some(2_000.0), false, 0.0012 + 0.001)]
+    #[case::a_side_not_counted_bills_tokens("medlm", None, Some(2_000.0), false, 0.001 + 0.001)]
+    #[case::past_128k_tokens_without_that_price_bills_tokens(
+        "medlm",
+        Some(600_000.0),
+        Some(2_000.0),
+        false,
+        0.001 + 0.001
+    )]
+    #[case::a_token_priced_model_ignores_characters(
+        "claude",
+        Some(4_000.0),
+        Some(2_000.0),
+        false,
+        0.001 + 0.001
+    )]
+    #[case::a_deployment_row_bills_any_model_by_character(
+        "claude",
+        Some(4_000.0),
+        Some(2_000.0),
+        true,
+        0.0012 + 0.001
+    )]
+    fn vertex_bills_a_counted_side_by_character(
+        #[case] model: &str,
+        #[case] prompt: Option<f64>,
+        #[case] completion: Option<f64>,
+        #[case] any_model: bool,
+        #[case] expected: f64,
+    ) {
+        let row = crate::testing::unit_row(&[
+            (Meter::TEXT_INPUT, 1e-6),
+            (Meter::TEXT_OUTPUT, 2e-6),
+            (Meter::Input(crate::price::InputUnit::Character), 3e-7),
+            (Meter::Output(crate::price::OutputUnit::Character), 5e-7),
+        ]);
+        let source = TestSource::with_row(model, row);
+        let spent = TokenUsage {
+            vertex_characters: Some(crate::query::VertexCharacters {
+                prompt,
+                completion,
+                completion_tokens: 500,
+                any_model,
+            }),
+            ..usage(1_000, 500)
+        };
+        let receipt = priced(price(
+            &source,
+            &tokens_query(Provider::VertexAi, model, spent),
+        ));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::under_128k(1_000, 500, 1_000.0 * 1e-6 + 500.0 * 2e-6)]
+    #[case::prompt_past_128k(200_000, 500, 200_000.0 * 3e-6 + 500.0 * 2e-6)]
+    #[case::completion_past_128k(1_000, 200_000, 1_000.0 * 1e-6 + 200_000.0 * 5e-6)]
+    fn vertex_bills_a_row_with_128k_token_prices_by_each_reported_count(
+        #[case] prompt_tokens: u64,
+        #[case] completion_tokens: u64,
+        #[case] expected: f64,
+    ) {
+        let row = TestRow {
+            prices: crate::testing::prices(&[
+                (
+                    Meter::TEXT_INPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::BASE,
+                    1e-6,
+                ),
+                (
+                    Meter::TEXT_OUTPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::BASE,
+                    2e-6,
+                ),
+                (
+                    Meter::TEXT_INPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::over(128_000),
+                    3e-6,
+                ),
+                (
+                    Meter::TEXT_OUTPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::over(128_000),
+                    5e-6,
+                ),
+            ]),
+            ..TestRow::default()
+        };
+        let source = TestSource::with_row("claude", row);
+        let spent = TokenUsage {
+            vertex_characters: Some(crate::query::VertexCharacters {
+                completion_tokens,
+                ..Default::default()
+            }),
+            ..usage(prompt_tokens, completion_tokens)
+        };
+        let receipt = priced(price(
+            &source,
+            &tokens_query(Provider::VertexAi, "claude", spent),
+        ));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::a_router_named_model_owes_the_fee("model-router/gpt", None, 1_000.0 * 1e-6 + 1_000.0 * 1e-7)]
+    #[case::a_routed_request_owes_the_fee("gpt", Some("my-model_router"), 1_000.0 * 1e-6 + 1_000.0 * 1e-7)]
+    #[case::the_fee_entry_already_carries_it("model_router", Some("model-router"), 1_000.0 * 1e-7)]
+    #[case::a_request_past_the_router_owes_nothing("gpt", Some("gpt"), 1_000.0 * 1e-6)]
+    #[case::a_router_deployment_no_row_names_bills_the_fee_alone("model-router-prod", None, 1_000.0 * 1e-7)]
+    fn azure_ai_adds_the_model_router_fee_to_the_prompt_cost_once(
+        #[case] model: &str,
+        #[case] request_model: Option<&str>,
+        #[case] expected_prompt: f64,
+    ) {
+        let priced_row = crate::testing::unit_row(&[(Meter::TEXT_INPUT, 1e-6)]);
+        let fee_row = crate::testing::unit_row(&[(Meter::TEXT_INPUT, 1e-7)]);
+        let source = TestSource::with_row("gpt", priced_row.clone())
+            .and_row("model-router/gpt", priced_row)
+            .and_row("model_router", fee_row);
+        let query = TokensQuery {
+            model_router_fee: Some(crate::query::ModelRouterFee {
+                request_model: request_model.map(Into::into),
+            }),
+            ..tokens_query(Provider::AzureAi, model, usage(1_000, 0))
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!(receipt.prompt.get(), expected_prompt);
+    }
+
+    #[rstest]
     fn no_candidate_with_a_row_is_unpriced() {
         let source = TestSource::default();
         let query = tokens_query(Provider::Anthropic, "missing", usage(10, 10));
@@ -608,7 +963,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::other_provider(Provider::Other("openai".to_owned()), "gpt-5")]
     #[case::vertex_gemini(Provider::VertexAi, "gemini-3-pro")]
     #[case::azure_model_router(Provider::AzureAi, "model-router")]
     fn a_provider_or_model_not_ported_yet_is_left_to_python(
@@ -689,5 +1043,94 @@ mod tests {
 
         assert_eq!(receipt.total, 30.0);
         assert_eq!(receipt.rates.map(|rates| rates.input), breakdown_input_rate);
+    }
+
+    #[rstest]
+    #[case::split_in_the_named_rows_ratio(true, (1.0, 3.0))]
+    #[case::no_named_row_bills_the_output(false, (0.0, 4.0))]
+    fn xai_splits_a_reported_total_on_a_given_row_by_the_named_row(
+        #[case] named_row: bool,
+        #[case] expected: (f64, f64),
+    ) {
+        let given = TestSource::with_row("override", text_row(3.0, 3.0));
+        let source = if named_row {
+            given.and_row("grok", text_row(1.0, 3.0))
+        } else {
+            given
+        };
+        let query = tokens_query(Provider::Other("xai".into()), "grok", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                source: PriceSource::Row {
+                    row: row_ref("override"),
+                    breakdown_by_name: true,
+                },
+                reported: Some(crate::query::ReportedCost {
+                    source: "usage.cost".into(),
+                    usd: 4.0,
+                }),
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!((receipt.prompt.get(), receipt.completion.get()), expected);
+    }
+
+    #[rstest]
+    #[case::openai_discounts_the_window_the_call_names("openai", Some("2h"), 15.0)]
+    #[case::openai_bills_an_unknown_window_in_full("openai", Some("24h"), 30.0)]
+    #[case::openai_bills_no_window_in_full("openai", None, 30.0)]
+    #[case::a_provider_whose_rule_never_reads_the_window("deepseek", Some("2h"), 30.0)]
+    fn only_the_openai_rule_reads_the_completion_window(
+        #[case] provider: &str,
+        #[case] window: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let half = crate::money::Multiplier::from(
+            crate::money::DiscountMultiplier::new(0.5).expect("a discount"),
+        );
+        let row = TestRow {
+            adjustments: crate::price::Adjustments::new([(
+                crate::price::Uplift::CompletionWindow(crate::call::CompletionWindow::TwoHours),
+                half,
+            )]),
+            ..text_row(1.0, 2.0)
+        };
+        let source = TestSource::with_row("gpt", row);
+        let query = tokens_query(Provider::Other(provider.into()), "gpt", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                basis: crate::query::Basis {
+                    completion_window: window.map(Into::into),
+                    ..query.header.basis
+                },
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    fn the_generic_rule_prices_a_given_row_whatever_the_provider() {
+        let source = TestSource::with_row("override", text_row(3.0, 2.0));
+        let query = tokens_query(Provider::Other("dashscope".into()), "qwen", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                source: PriceSource::Row {
+                    row: row_ref("override"),
+                    breakdown_by_name: true,
+                },
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price_override_row(&source, &query));
+
+        assert_eq!(receipt.total, 50.0);
     }
 }

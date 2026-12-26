@@ -53,9 +53,23 @@ impl CapabilityRules {
                 .filter(|rule| rule.fills(provider) && rule.matches(model)),
         )
     }
+
+    /// The prices `filling` adds, which is all billing reads of a fill. Rules that fill no price are skipped before
+    /// their pattern runs, since most fill only capabilities
+    pub fn filling_prices(&self, model: &str, provider: &str) -> Fields {
+        merge_model_info(
+            self.0
+                .iter()
+                .filter(|rule| rule.fills_a_price() && rule.fills(provider) && rule.matches(model)),
+        )
+    }
 }
 
 impl CapabilityRule {
+    fn fills_a_price(&self) -> bool {
+        self.model_info.keys().any(|key| key.contains("cost"))
+    }
+
     fn compile(rule: &FallbackRule) -> Option<Self> {
         let Some(Value::Object(model_info)) = rule.extra.get("model_info") else {
             return None;

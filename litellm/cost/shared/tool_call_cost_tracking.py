@@ -4,6 +4,7 @@ Helper utilities for tracking the cost of built-in tools.
 
 import itertools
 from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import Final, Literal, cast
 
 from pydantic import ValidationError
@@ -12,6 +13,12 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
+from litellm.cost.shared.rust_routes import (
+    rust_azure_assistant_tools_cost,
+    rust_file_search_cost,
+    rust_image_tool_token_cost,
+    rust_web_search_per_call_cost,
+)
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
@@ -95,6 +102,23 @@ def _usage_reports_server_side_web_search_calls(usage: Usage) -> bool:
         return False
     calls: Final = details.get("web_search_calls")
     return isinstance(calls, int) and calls > 0
+
+
+_NOT_PLAIN_NUMBERS: Final = (float("nan"), float("nan"))
+
+
+def _stored_gigabyte_days(vector_store_usage: object) -> tuple[float, float] | None:
+    """``storage_gb`` and ``days`` of a vector store usage, each 0 when unset. None for a usage that is not a dict,
+    which bills nothing, and ``_NOT_PLAIN_NUMBERS`` for a count that is not a number."""
+    if not isinstance(vector_store_usage, dict):
+        return None
+    gigabytes: Final[object] = vector_store_usage.get("storage_gb", 0.0)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the usage is an untyped dict
+    days: Final[object] = vector_store_usage.get("days", 0.0)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the usage is an untyped dict
+    if isinstance(gigabytes, bool) or isinstance(days, bool):
+        return _NOT_PLAIN_NUMBERS
+    if not isinstance(gigabytes, (int, float)) or not isinstance(days, (int, float)):
+        return _NOT_PLAIN_NUMBERS
+    return float(gigabytes), float(days)
 
 
 class StandardBuiltInToolCostTracking:
@@ -252,13 +276,28 @@ class StandardBuiltInToolCostTracking:
             if result is not None:
                 return result
 
-        per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
-            web_search_options=standard_built_in_tools_params.get("web_search_options", None),
-            model_info=model_info,
-        )
-        return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
+        calls: Final = StandardBuiltInToolCostTracking._billable_web_search_calls(
             resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
+        web_search_options: Final = standard_built_in_tools_params.get("web_search_options", None)
+        rust_cost: Final = (
+            None
+            if model_info is None
+            else rust_web_search_per_call_cost(
+                model,
+                resolved_provider,
+                calls,
+                (web_search_options or {}).get("search_context_size", None),
+                model_info,
+            )
+        )
+        if rust_cost is not None:
+            return rust_cost
+        per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
+            web_search_options=web_search_options,
+            model_info=model_info,
+        )
+        return per_call_cost * calls
 
     @staticmethod
     def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:
@@ -404,19 +443,30 @@ class StandardBuiltInToolCostTracking:
             verbose_logger.debug("Could not resolve pricing for image tool model %s: %s", tool_model, e)
             return None
         deployment_rates: Final = StandardBuiltInToolCostTracking._image_tool_deployment_rates(tool_model)
+        image_gen: Final = tool_usage.image_gen
+        input_details: Final = image_gen.input_tokens_details
+        output_details: Final = image_gen.output_tokens_details
+        counts: Final = (
+            ("input_cost_per_token", input_details.text_tokens if input_details else 0),
+            ("input_cost_per_image_token", input_details.image_tokens if input_details else 0),
+            ("output_cost_per_token", output_details.text_tokens if output_details else 0),
+            ("output_cost_per_image_token", output_details.image_tokens if output_details else 0),
+        )
 
         def rate(field: str) -> float:
             configured: Final = deployment_rates.get(field)
             return configured if configured is not None else cast(float, model_info.get(field) or 0)  # cast-ok: price
 
-        image_gen: Final = tool_usage.image_gen
-        input_details: Final = image_gen.input_tokens_details
-        output_details: Final = image_gen.output_tokens_details
-        token_cost: Final = (
-            (input_details.text_tokens if input_details else 0) * rate("input_cost_per_token")
-            + (input_details.image_tokens if input_details else 0) * rate("input_cost_per_image_token")
-            + (output_details.image_tokens if output_details else 0) * rate("output_cost_per_image_token")
-            + (output_details.text_tokens if output_details else 0) * rate("output_cost_per_token")
+        input_text, input_image, output_text, output_image = (count if rate(field) else 0 for field, count in counts)
+        bill: Final = partial(
+            rust_image_tool_token_cost,
+            tool_model,
+            custom_llm_provider or "",
+            row={"litellm_provider": custom_llm_provider or "", **{field: rate(field) for field, _ in counts}},
+        )
+        # Two queries keep the order Python added the four token types in, so the last bit of the total is the same
+        token_cost: Final = (bill(input_text, input_image, 0, output_image) or 0.0) + (
+            bill(0, 0, output_text, 0) or 0.0
         )
         priced_at_zero: Final = bool(deployment_rates) and (input_details is not None or output_details is not None)
         return token_cost if token_cost > 0 or priced_at_zero else None
@@ -497,6 +547,15 @@ class StandardBuiltInToolCostTracking:
         # Convert model_info to dict and extract usage parameters
         model_info_dict: Final = dict(model_info) if model_info is not None else None
         storage_gb, days = StandardBuiltInToolCostTracking._extract_file_search_params(file_search_usage)
+        rust_cost: Final = rust_file_search_cost(
+            model,
+            custom_llm_provider,
+            None if storage_gb is None or days is None else (storage_gb, days),
+            model_info_dict,
+            requested=file_search_usage is not None,
+        )
+        if rust_cost is not None:
+            return rust_cost
 
         return StandardBuiltInToolCostTracking.get_cost_for_file_search(
             file_search=file_search_usage,
@@ -517,6 +576,12 @@ class StandardBuiltInToolCostTracking:
         if custom_llm_provider != "azure":
             return 0.0
 
+        rust_cost: Final = StandardBuiltInToolCostTracking._rust_azure_assistant_costs(
+            model, standard_built_in_tools_params, deployment_row
+        )
+        if rust_cost is not None:
+            return rust_cost
+
         model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -533,6 +598,30 @@ class StandardBuiltInToolCostTracking:
         )
 
         return total_cost
+
+    @staticmethod
+    def _rust_azure_assistant_costs(
+        model: str, standard_built_in_tools_params: StandardBuiltInToolsParams, deployment_row: ModelInfo | None = None
+    ) -> float | None:
+        """The Rust cost core's price for the add-ons. None when a count is not a plain number, which Python reads
+        its own way."""
+        vector_store_usage: Final[object] = standard_built_in_tools_params.get("vector_store_usage", None)
+        storage: Final = _stored_gigabyte_days(vector_store_usage) if vector_store_usage else None
+        if storage is _NOT_PLAIN_NUMBERS:
+            return None
+        input_tokens, output_tokens = StandardBuiltInToolCostTracking._extract_token_counts(
+            standard_built_in_tools_params.get("computer_use_usage", {})
+        )
+        sessions: Final = StandardBuiltInToolCostTracking._safe_convert_to_int(
+            standard_built_in_tools_params.get("code_interpreter_sessions", None)
+        )
+        return rust_azure_assistant_tools_cost(
+            model,
+            storage,
+            (input_tokens or 0, output_tokens or 0),
+            sessions or 0,
+            row=None if deployment_row is None else dict(deployment_row),
+        )
 
     @staticmethod
     def _extract_file_search_params(

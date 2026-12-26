@@ -11,7 +11,6 @@ from litellm.types.utils import (
     ModelInfo,
     ModelInfoBase,
     ServiceTier,
-    Usage,
 )
 
 _DEPLOYMENT_PRICING_KEYS: Final[frozenset[str]] = frozenset(CustomPricingLiteLLMParams.model_fields)
@@ -104,10 +103,6 @@ _BATCH_TIER_KEY: Final = re.compile(rf"^({'|'.join(_BATCH_TIER_PREFIXES)})_above
 _NON_STANDARD_THRESHOLD_SUFFIXES: Final = (*_SERVICE_TIER_SUFFIXES, _BATCH_KEY_SUFFIX)
 
 
-def uses_inclusive_token_thresholds(custom_llm_provider: str | None) -> bool:
-    return custom_llm_provider in _INCLUSIVE_THRESHOLD_PROVIDERS
-
-
 def is_above_128k(tokens: float) -> bool:
     if tokens > 128000:
         return True
@@ -158,18 +153,6 @@ def get_service_tier_cost_key(base_key: str, service_tier: str | None) -> str:
 _get_service_tier_cost_key = get_service_tier_cost_key
 
 
-def _parse_token_threshold(threshold: str) -> float:
-    return float(threshold.replace("k", "")) * (1000 if "k" in threshold else 1)
-
-
-def _parse_above_token_threshold(key: str) -> float:
-    return _parse_token_threshold(key.rsplit("_above_", 1)[1].split("_tokens")[0])
-
-
-def _prompt_exceeds_threshold(prompt_tokens: int, threshold: float, inclusive: bool) -> bool:
-    return prompt_tokens > threshold or (inclusive and prompt_tokens == threshold)
-
-
 @dataclass(frozen=True, slots=True)
 class BatchCostRates:
     input: float | None
@@ -178,70 +161,6 @@ class BatchCostRates:
     cache_creation: float | None
     cache_creation_rates_by_ttl: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
     cache_read_image: float | None = None
-
-
-def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
-    value: Final = model_info.get(key)
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
-
-
-def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | None:
-    tier_rate: Final = _batch_rate(model_info, tier_key)
-    return _batch_rate(model_info, flat_key) if tier_rate is None else tier_rate
-
-
-def _batch_tier_thresholds(model_info: ModelInfo, prefix: str) -> frozenset[str]:
-    return frozenset(
-        tier.group(2)
-        for key, value in model_info.items()
-        if value is not None and (tier := _BATCH_TIER_KEY.match(key)) is not None and tier.group(1) == prefix
-    )
-
-
-def _crossed_batch_tier(model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool) -> str | None:
-    return next(
-        (
-            threshold
-            for threshold in sorted(
-                _batch_tier_thresholds(model_info, prefix), key=_parse_token_threshold, reverse=True
-            )
-            if _prompt_exceeds_threshold(usage.prompt_tokens, _parse_token_threshold(threshold), inclusive)
-        ),
-        None,
-    )
-
-
-def _batch_rate_for_prefix(model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool) -> float | None:
-    flat_key: Final = f"{prefix}{_BATCH_KEY_SUFFIX}"
-    threshold: Final = _crossed_batch_tier(model_info, prefix, usage, inclusive)
-    if threshold is None:
-        return _batch_rate(model_info, flat_key)
-    return _batch_tier_rate(model_info, f"{prefix}_above_{threshold}_tokens{_BATCH_KEY_SUFFIX}", flat_key)
-
-
-def get_batch_cost_rates(model_info: ModelInfo, usage: Usage, custom_llm_provider: str | None) -> BatchCostRates:
-    inclusive: Final = custom_llm_provider in _INCLUSIVE_THRESHOLD_PROVIDERS
-    return BatchCostRates(
-        input=_batch_rate_for_prefix(model_info, "input_cost_per_token", usage, inclusive),
-        output=_batch_rate_for_prefix(model_info, "output_cost_per_token", usage, inclusive),
-        cache_read=_batch_rate_for_prefix(model_info, "cache_read_input_token_cost", usage, inclusive),
-        cache_creation=_batch_rate_for_prefix(model_info, "cache_creation_input_token_cost", usage, inclusive),
-        cache_creation_rates_by_ttl=MappingProxyType(
-            {
-                ttl: rate
-                for ttl, key in _TTL_PRICED_CACHE_WRITE_RATE_KEYS.items()
-                if (rate := _batch_rate_for_prefix(model_info, key, usage, inclusive)) is not None
-            }
-        ),
-        cache_read_image=_batch_rate_for_prefix(model_info, "cache_read_input_image_token_cost", usage, inclusive),
-    )
 
 
 def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float | None = 0.0) -> float | None:
@@ -303,29 +222,3 @@ def deployment_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
     if not pricing:
         return None
     return pricing  # pyright: ignore[reportReturnType]  # a read-only subset of ModelInfo pricing keys, values validated above
-
-
-def get_modality_token_cost_key(
-    model_info: Mapping[str, object],
-    cost_key: str,
-    prompt_tokens: int,
-    *,
-    threshold_is_inclusive: bool = False,
-) -> str:
-    suffix: Final = next((suffix for suffix in _NON_STANDARD_THRESHOLD_SUFFIXES if cost_key.endswith(suffix)), "")
-    base_key: Final = cost_key.removesuffix(suffix)
-    threshold_key: Final = max(
-        (
-            key
-            for key in model_info
-            if key.startswith(f"{base_key}_above_")
-            and key.endswith(("_tokens", f"_tokens{suffix}"))
-            and model_info.get(key) is not None
-            and _prompt_exceeds_threshold(prompt_tokens, _parse_above_token_threshold(key), threshold_is_inclusive)
-        ),
-        key=_parse_above_token_threshold,
-        default=None,
-    )
-    if threshold_key is None:
-        return cost_key
-    return f"{threshold_key.removesuffix(suffix)}{suffix}"

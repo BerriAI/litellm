@@ -4,6 +4,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.cost.shared.rust_routes import rust_image_cost
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.types.llms.openai import ImageGenerationRequestQuality
 from litellm.types.utils import ModelInfo
@@ -20,6 +21,14 @@ _IMAGE_UNIT_PRICE_KEYS: Final[tuple[str, ...]] = (
 def prices_image_units(model_info: ModelInfo) -> bool:
     """Whether the price table sets a per-image or per-pixel price for ``default_image_cost_calculator`` to bill."""
     return any(model_info.get(key) is not None for key in _IMAGE_UNIT_PRICE_KEYS)
+
+
+def _unit_prices(table: Mapping[str, object]) -> Mapping[str, float]:
+    return {
+        key: price
+        for key in _IMAGE_UNIT_PRICE_KEYS
+        if (price := _IMAGE_PRICE.validate_python(table.get(key))) is not None
+    }
 
 
 def default_image_cost_calculator(
@@ -79,25 +88,28 @@ def default_image_cost_calculator(
         _IMAGE_COST_INFO.validate_python(cost_map[matched_model]) if matched_model is not None else None
     )
     deployment_cost_info: Final = _IMAGE_COST_INFO.validate_python(model_info) if model_info is not None else None
-    price_tables: Final = tuple(table for table in (deployment_cost_info, shared_cost_info) if table is not None)
-    image_count: Final = n if n is not None else 1
-    unit_counts: Final = (
-        ("input_cost_per_image", image_count),
-        ("output_cost_per_image", image_count),
-        ("input_cost_per_pixel", height * width * image_count),
+    prices: Final = next(
+        (
+            unit_prices
+            for table in (deployment_cost_info, shared_cost_info)
+            if table is not None and (unit_prices := _unit_prices(table))
+        ),
+        None,
     )
-    table_costs: Final = (
-        next(
-            (
-                price * units
-                for key, units in unit_counts
-                if (price := _IMAGE_PRICE.validate_python(table.get(key))) is not None
-            ),
-            None,
-        )
-        for table in price_tables
-    )
-    cost: Final = next((table_cost for table_cost in table_costs if table_cost is not None), None)
-    if cost is None:
+    if prices is None:
         raise Exception(f"No pricing information found for model {model}. Tried checking {models_to_check}")
-    return cost
+    image_count: Final = n if n is not None else 1
+    if type(image_count) is not int or min(image_count, height, width) < 0:
+        return 0.0
+    provider: Final = custom_llm_provider or ""
+    rust_cost: Final = rust_image_cost(
+        matched_model or "",
+        provider,
+        {"images": image_count, "size": {"height": height, "width": width}, "first_listed_unit": True},
+        {"litellm_provider": provider, **prices},
+    )
+    if rust_cost is not None:
+        return rust_cost
+    # Rust declines a size its unsigned 64-bit fields cannot hold, and the provider may still have made the image
+    unit, price = next(iter(prices.items()))
+    return price * (height * width * image_count if unit == "input_cost_per_pixel" else image_count)

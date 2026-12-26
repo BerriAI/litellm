@@ -12,7 +12,7 @@ from litellm.cost.shared.token_cost import (
     generic_cost_per_token,
     get_token_type_cost_breakdown,
 )
-from litellm.cost.chat.providers.fireworks_ai import cost_per_token
+from litellm._internal_context import pinned_billing_time
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     OffPeakPricing,
@@ -33,6 +33,13 @@ def restore_model_cost() -> Generator[None, None, None]:
     yield
     litellm.model_cost = original
     litellm.get_model_info.cache_clear()
+
+
+def cost_per_token(model: str, usage: Usage, current_time: datetime | None = None) -> tuple[float, float]:
+    if current_time is None:
+        return litellm.cost_per_token(model=model, custom_llm_provider="fireworks_ai", usage_object=usage)
+    with pinned_billing_time(current_time):
+        return litellm.cost_per_token(model=model, custom_llm_provider="fireworks_ai", usage_object=usage)
 
 
 def _usage(prompt_tokens: int, cached_tokens: int, completion_tokens: int) -> Usage:

@@ -4,8 +4,6 @@ from typing import Final, Literal, TypeAlias
 from typing_extensions import assert_never
 
 import litellm
-from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import ModelInfo, ModelInfoBase
 
 _TranscriptionRateKey: TypeAlias = Literal[
@@ -79,38 +77,14 @@ def _transcription_rate(keys: tuple[_TranscriptionRateKey, ...], *infos: ModelIn
     return first_declared_transcription_rate(keys, infos) or 0.0
 
 
-def transcription_usage_cost(
-    usage: Mapping[str, object],
-    model_info: ModelInfo | None,
-    override_info: ModelInfo | None = None,
-) -> float:
-    if model_info is None and override_info is None:
-        return 0.0
-
-    usage_type: Final = usage.get("type")
-    if usage_type == "duration":
-        seconds: Final = normalized_audio_duration_seconds(usage.get("seconds")) or 0.0
-        context_tokens: Final = normalized_audio_duration_seconds(usage.get("input_text_tokens")) or 0.0
-        duration_cost: Final = float(seconds) * _transcription_rate(
-            ("input_cost_per_second",), override_info, model_info
-        )
-        context_cost: Final = float(context_tokens) * _transcription_rate(
-            ("input_cost_per_token",), override_info, model_info
-        )
-        return duration_cost + context_cost
-    if usage_type == "tokens":
-        input_token_details: Final = as_str_mapping(usage.get("input_token_details")) or {}
-        audio_tokens: Final = normalized_audio_duration_seconds(input_token_details.get("audio_tokens")) or 0.0
-        text_tokens: Final = normalized_audio_duration_seconds(input_token_details.get("text_tokens")) or 0.0
-        output_tokens: Final = normalized_audio_duration_seconds(usage.get("output_tokens")) or 0.0
-        audio_cost: Final = float(audio_tokens) * _transcription_rate(
+def transcription_clip_rates(model_info: ModelInfo | None, override_info: ModelInfo | None) -> Mapping[str, float]:
+    """What a transcribed clip bills per second and per token, each at the first of the override and the model row
+    that declares it. Audio tokens bill at the text input price of a row with no audio token price."""
+    return {
+        "second": _transcription_rate(("input_cost_per_second",), override_info, model_info),
+        "audio_token": _transcription_rate(
             ("input_cost_per_audio_token", "input_cost_per_token"), override_info, model_info
-        )
-        text_cost: Final = float(text_tokens) * _transcription_rate(
-            ("input_cost_per_token",), override_info, model_info
-        )
-        output_cost: Final = float(output_tokens) * _transcription_rate(
-            ("output_cost_per_token",), override_info, model_info
-        )
-        return audio_cost + text_cost + output_cost
-    return 0.0
+        ),
+        "text_input": _transcription_rate(("input_cost_per_token",), override_info, model_info),
+        "text_output": _transcription_rate(("output_cost_per_token",), override_info, model_info),
+    }

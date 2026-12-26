@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, Mock
 
 import httpx
 
-from litellm.cost.chat.providers.xai import cost_per_token
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import (
@@ -22,6 +21,23 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import LlmProviders, Usage
 from litellm.utils import ProviderConfigManager
+from contextlib import nullcontext
+from datetime import datetime
+import litellm
+from litellm._internal_context import pinned_billing_time
+
+
+def cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "xai",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
 
 
 class TestXAIResponsesAPITransformation:

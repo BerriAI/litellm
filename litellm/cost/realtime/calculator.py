@@ -18,14 +18,15 @@ from litellm.constants import (
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
-from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
+from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything, raw_cost_map_entry
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
+from litellm.cost.shared.rust_routes import rust_session_meter_cost, rust_token_kind_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
-from litellm.cost.transcription.pricing import transcription_usage_cost as _transcription_usage_cost
+from litellm.cost.transcription.pricing import transcription_clip_rates as _transcription_clip_rates
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -410,6 +411,33 @@ def _live_model_rate(
     return None
 
 
+def _session_meter_cost(
+    quantity: float,
+    potential_model_names: Sequence[str | None],
+    custom_llm_provider: str,
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
+    meter: Literal["voice", "audio", "text_messages", "characters"],
+) -> float:
+    """``quantity`` of one session meter at the first listed rate, priced by the Rust cost core."""
+    if not quantity:
+        return 0.0
+    facts: Final = {meter: quantity}
+    rust_cost: Final = rust_session_meter_cost(potential_model_names, custom_llm_provider, facts)
+    if rust_cost is not None:
+        return rust_cost
+    rate: Final = _first_live_model_rate(potential_model_names, custom_llm_provider, rate_field)
+    return rust_session_meter_cost((), custom_llm_provider, facts, {_METER_RATE[rate_field]: rate}) or 0.0
+
+
+_METER_RATE: Final = MappingProxyType(
+    {
+        "input_cost_per_second": "second",
+        "input_cost_per_text_message": "text_message",
+        "input_cost_per_character": "character",
+    }
+)
+
+
 def _first_live_model_rate(
     potential_model_names: Sequence[str | None],
     custom_llm_provider: str,
@@ -497,6 +525,11 @@ def _candidate_realtime_token_costs(
     data_residency: str | None,
 ) -> tuple[float, float] | None:
     try:
+        rust_costs: Final = rust_token_kind_cost(
+            "tokens", model_name, custom_llm_provider, combined_usage_object, data_residency=data_residency
+        )
+        if rust_costs is not None:
+            return rust_costs
         return generic_cost_per_token(
             model=model_name,
             usage=combined_usage_object,
@@ -671,10 +704,8 @@ def handle_realtime_stream_cost_calculation(
     live_model_names: Final = (
         (custom_pricing_model, base_pricing_model, received_model, litellm_model_name) if live_event_seen else ()
     )
-    live_voice_cost: Final = voice_seconds * _first_live_model_rate(
-        live_model_names,
-        custom_llm_provider,
-        "input_cost_per_second",
+    live_voice_cost: Final = _session_meter_cost(
+        voice_seconds, live_model_names, custom_llm_provider, "input_cost_per_second", "voice"
     )
     xai_metered: Final = (
         _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
@@ -686,27 +717,26 @@ def handle_realtime_stream_cost_calculation(
         if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
-    audio_duration_cost: Final = billed_audio_seconds * _first_live_model_rate(
+    audio_duration_cost: Final = _session_meter_cost(
+        billed_audio_seconds, potential_model_names, custom_llm_provider, "input_cost_per_second", "audio"
+    )
+    text_message_cost: Final = _session_meter_cost(
+        xai_metered.text_messages if xai_metered is not None else 0,
         potential_model_names,
         custom_llm_provider,
-        "input_cost_per_second",
-    )
-    text_message_cost: Final = (xai_metered.text_messages if xai_metered is not None else 0) * _first_live_model_rate(
-        potential_model_names, custom_llm_provider, "input_cost_per_text_message"
+        "input_cost_per_text_message",
+        "text_messages",
     )
     characters: Final = (
         sum(map(realtime_speech_characters, results)) if custom_llm_provider == LlmProviders.ELEVENLABS.value else 0
     )
     character_rate: Final = token_model_info.get("input_cost_per_character") if token_model_info is not None else None
     speech_cost: Final = (
-        characters
-        * (
-            character_rate
-            if character_rate is not None
-            else _first_live_model_rate(potential_model_names, custom_llm_provider, "input_cost_per_character")
+        characters * character_rate
+        if characters and character_rate is not None
+        else _session_meter_cost(
+            characters, potential_model_names, custom_llm_provider, "input_cost_per_character", "characters"
         )
-        if characters
-        else 0.0
     )
     live_response_costs: Final = tuple(
         _live_response_token_costs(
@@ -799,10 +829,88 @@ def handle_realtime_translation_cost_calculation(
     input_seconds, output_seconds = _translation_session_seconds(results)
     if input_seconds <= 0 and output_seconds <= 0:
         return 0.0
-    input_rate, output_rate = _translation_per_second_rates(
-        (*deployment_pricing_models, litellm_model_name, session_model), custom_llm_provider
+    models: Final = (*deployment_pricing_models, litellm_model_name, session_model)
+    facts: Final = {"audio": input_seconds, "translated": output_seconds}
+    rust_cost: Final = rust_session_meter_cost(models, custom_llm_provider, facts)
+    if rust_cost is not None:
+        return rust_cost
+    input_rate, output_rate = _translation_per_second_rates(models, custom_llm_provider)
+    return (
+        rust_session_meter_cost((), custom_llm_provider, facts, {"second": input_rate, "output_second": output_rate})
+        or 0.0
     )
-    return input_seconds * (input_rate or 0.0) + output_seconds * (output_rate or 0.0)
+
+
+def _count(value: object) -> float:
+    return normalized_audio_duration_seconds(value) or 0.0
+
+
+def _rust_clip_facts(usage: Mapping[str, object]) -> Mapping[str, object] | None:
+    """What a transcribed clip bills, as the session query reads it. None for a clip that bills nothing."""
+    match usage.get("type"):
+        case "duration":
+            return {
+                "audio": _count(usage.get("seconds")),
+                "transcribed": {"text": _count(usage.get("input_text_tokens"))},
+            }
+        case "tokens":
+            details: Final = as_str_mapping(usage.get("input_token_details")) or {}
+            return {
+                "transcribed": {
+                    "audio": _count(details.get("audio_tokens")),
+                    "text": _count(details.get("text_tokens")),
+                    "output": _count(usage.get("output_tokens")),
+                }
+            }
+        case _:
+            return None
+
+
+_CLIP_RATE_KEYS: Final = (
+    "input_cost_per_second",
+    "input_cost_per_audio_token",
+    "input_cost_per_token",
+    "output_cost_per_token",
+)
+
+
+def _prices_as_its_cost_map_row(info: ModelInfo | None, custom_llm_provider: str) -> bool:
+    """Whether ``info`` bills a clip at the rates of the cost map row it names, which is the row Rust reads for
+    the call's provider. A deployment's own rates laid over that row, or a row of another provider, are not."""
+    if info is None:
+        return True
+    declared: Final = raw_cost_map_entry(info["key"])
+    return (
+        declared is not None
+        and declared.get("litellm_provider") == custom_llm_provider
+        and all(declared.get(key) is None or info.get(key) == declared.get(key) for key in _CLIP_RATE_KEYS)
+    )
+
+
+def _clip_cost(
+    usage: Mapping[str, object],
+    model_info: ModelInfo | None,
+    custom_llm_provider: str,
+    override_info: ModelInfo | None = None,
+) -> float:
+    """One transcribed clip at the first of the override and the model row that declares each price, from the
+    Rust cost core where it prices the clip."""
+    facts: Final = _rust_clip_facts(usage)
+    if facts is None or (model_info is None and override_info is None):
+        return 0.0
+    rust_cost: Final = (
+        rust_session_meter_cost(
+            [info["key"] for info in (override_info, model_info) if info is not None], custom_llm_provider, facts
+        )
+        if _prices_as_its_cost_map_row(override_info, custom_llm_provider)
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return (
+        rust_session_meter_cost((), custom_llm_provider, facts, _transcription_clip_rates(model_info, override_info))
+        or 0.0
+    )
 
 
 def handle_realtime_transcription_cost_calculation(
@@ -845,18 +953,23 @@ def handle_realtime_transcription_cost_calculation(
         else None
     )
     base_cost: Final = sum(
-        (_transcription_usage_cost(dict(usage), model_infos[model], override_info) for usage, model in clip_models),
+        (_clip_cost(usage, model_infos[model], custom_llm_provider, override_info) for usage, model in clip_models),
         0.0,
     )
     addon_cost: Final = sum(
-        (_clips_cost(clips, _cost_map_model_info(addon, custom_llm_provider)) for addon in addon_pricing_models),
+        (
+            _clips_cost(clips, _cost_map_model_info(addon, custom_llm_provider), custom_llm_provider)
+            for addon in addon_pricing_models
+        ),
         0.0,
     )
     return base_cost + addon_cost
 
 
-def _clips_cost(clips: Sequence[tuple[Mapping[str, object], str | None]], model_info: ModelInfo | None) -> float:
-    return sum((_transcription_usage_cost(dict(usage), model_info) for usage, _ in clips), 0.0)
+def _clips_cost(
+    clips: Sequence[tuple[Mapping[str, object], str | None]], model_info: ModelInfo | None, custom_llm_provider: str
+) -> float:
+    return sum((_clip_cost(usage, model_info, custom_llm_provider) for usage, _ in clips), 0.0)
 
 
 _TRANSCRIPTION_SESSION_EVENT_TYPES: Final = frozenset(

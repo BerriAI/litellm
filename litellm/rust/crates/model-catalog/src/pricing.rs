@@ -24,7 +24,34 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
     fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        self.table.lower_row(key, provider)
+        let lowered = self.table.lower_row(key, provider)?;
+        let fills_this_mode = lowered
+            .fields
+            .get("mode")
+            .is_none_or(|mode| matches!(mode.as_str(), Some("chat" | "responses")));
+        let entry_provider = lowered
+            .fields
+            .get("litellm_provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let filled = if fills_this_mode {
+            self.context.rules.filling_prices(key, entry_provider)
+        } else {
+            Fields::new()
+        };
+        if filled.keys().all(|name| lowered.fields.contains_key(name)) {
+            return Some(lowered);
+        }
+        let fields: Fields = filled
+            .into_iter()
+            .chain(
+                lowered
+                    .fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            )
+            .collect();
+        Some(Arc::new(LoweredRow::lower(Arc::new(fields), provider)))
     }
 
     fn row_at(&self, key: &str) -> Option<RowRef> {
@@ -87,6 +114,26 @@ pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
         max_output_tokens: count("max_output_tokens"),
         provider_entry: provider_entry(fields.get("provider_specific_entry")),
         declared: declared_price_keys(fields),
+        free_input_images: fields
+            .get("provider_specific_entry")
+            .and_then(|entry| {
+                entry
+                    .get("volcengine_image")?
+                    .get("free_input_images")?
+                    .as_u64()
+            })
+            .unwrap_or(0),
+        bills_each_song: {
+            let outputs = |modality: &str| {
+                fields
+                    .get("supported_output_modalities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|listed| {
+                        listed.iter().any(|named| named.as_str() == Some(modality))
+                    })
+            };
+            outputs("audio") && !outputs("image")
+        },
     }
 }
 
@@ -150,6 +197,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::fallback::{CapabilityRules, FallbackRule};
     use crate::store::Store;
     use crate::test_support::{TestRows, bundled_rows, context, names};
     use crate::view::PricingContext;
@@ -179,6 +227,7 @@ mod tests {
                     service_tier: Default::default(),
                     data_residency: None,
                     vertex_location: None,
+                    completion_window: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
                 },
                 adjustments: AdjustmentPolicy::Apply {
@@ -190,6 +239,7 @@ mod tests {
             },
             usage: usage(),
             requested_model: None,
+            model_router_fee: None,
         }))
     }
 
@@ -360,6 +410,41 @@ mod tests {
             (receipt.total - listed).abs() < 1e-12,
             "{} vs {listed}",
             receipt.total
+        );
+    }
+
+    #[rstest]
+    #[case::the_rule_names_the_missing_rates("openai", Some(5e-6))]
+    #[case::the_rule_fills_another_provider("azure", None)]
+    fn a_row_without_rates_bills_the_rates_a_fill_rule_gives_it(
+        #[case] filled_provider: &str,
+        #[case] input_rate: Option<f64>,
+    ) {
+        let table =
+            Catalog::parse(br#"{"sol-fill": {"litellm_provider": "openai", "mode": "chat"}}"#)
+                .unwrap()
+                .value;
+        let rule: FallbackRule = serde_json::from_value(json!({
+            "name": "sol-fill-rates",
+            "pattern": "^sol-fill$",
+            "fill_missing_for_providers": [filled_provider],
+            "model_info": {"input_cost_per_token": 5e-6, "output_cost_per_token": 11e-6},
+        }))
+        .unwrap();
+        let context = PricingContext {
+            rules: CapabilityRules::new(&[rule]),
+            ..PricingContext::default()
+        };
+
+        let row = CostLookup::new(&table, &context)
+            .find_lowered_row("sol-fill", "openai")
+            .unwrap();
+
+        assert_eq!(
+            row.fields
+                .get("input_cost_per_token")
+                .and_then(Value::as_f64),
+            input_rate
         );
     }
 

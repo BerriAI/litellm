@@ -9,7 +9,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.cost.chat.providers.xai import cost_per_token
 from litellm.llms.xai.chat.transformation import (
     XAI_API_BASE,
     XAIChatCompletionStreamingHandler,
@@ -20,6 +19,22 @@ from litellm.types.utils import (
     ModelResponse,
     Usage,
 )
+from contextlib import nullcontext
+from datetime import datetime
+from litellm._internal_context import pinned_billing_time
+
+
+def cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "xai",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
 
 
 class TestXAIReasoningTokenFolding:

@@ -4,8 +4,6 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.utils import get_model_info
-
 PARALLEL_AI_DEFAULT_RESULTS: Final = 10
 PARALLEL_AI_ADDITIONAL_RESULT_COST: Final = 0.001
 PARALLEL_AI_USAGE_PARAM: Final = "_parallel_ai_usage"
@@ -61,12 +59,6 @@ def _effective_max_results(optional_params: Mapping[str, object]) -> int:
     return max_results if max_results is not None else PARALLEL_AI_DEFAULT_RESULTS
 
 
-def _request_cost(mode: str) -> float:
-    pricing_model: Final = PARALLEL_AI_PRICING_MODEL_BY_MODE.get(mode, PARALLEL_AI_STANDARD_SEARCH_MODEL)
-    model_info: Final = get_model_info(model=pricing_model, custom_llm_provider="parallel_ai")
-    return float(model_info.get("input_cost_per_query") or 0.0)
-
-
 def _additional_results(
     optional_params: Mapping[str, object],
     usage: Sequence[Mapping[str, object]] | None,
@@ -83,8 +75,15 @@ def parallel_ai_search_cost(
     optional_params: Mapping[str, object],
     usage: Sequence[Mapping[str, object]] | None,
 ) -> float:
-    request_cost: Final = _request_cost(_effective_mode(optional_params))
+    from litellm.cost.shared.rust_routes import rust_parallel_ai_search_cost
+
+    mode: Final = _effective_mode(optional_params)
     request_count_from_usage: Final = _usage_count(usage, "sku_search") if usage is not None else None
     request_count: Final = request_count_from_usage if request_count_from_usage is not None else 1
     additional_results: Final = _additional_results(optional_params, usage)
-    return request_count * request_cost + additional_results * PARALLEL_AI_ADDITIONAL_RESULT_COST
+    rust_priced: Final = rust_parallel_ai_search_cost(
+        mode, request_count, additional_results, PARALLEL_AI_ADDITIONAL_RESULT_COST
+    )
+    if rust_priced is None:
+        raise ValueError(f"Parallel AI search has no price for mode {mode}")
+    return rust_priced[0]

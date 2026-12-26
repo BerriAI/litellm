@@ -2125,12 +2125,17 @@ def test_realtime_transcription_no_completed_events_is_zero(monkeypatch):
     )
 
 
-def test_transcription_usage_cost_returns_zero_for_unknown_type():
-    """An unrecognized usage type yields 0 (safe fallback, no exception)."""
-    from litellm.cost.transcription.pricing import transcription_usage_cost as _transcription_usage_cost
+@pytest.mark.parametrize("usage", [{"type": "future_billing_type"}, {}])
+def test_a_realtime_clip_with_a_usage_type_no_rule_bills_is_free(usage: dict[str, object]) -> None:
+    from litellm.cost.realtime.calculator import handle_realtime_transcription_cost_calculation
 
-    assert _transcription_usage_cost({"type": "future_billing_type"}, {}) == 0.0
-    assert _transcription_usage_cost({}, {}) == 0.0
+    cost: Final = handle_realtime_transcription_cost_calculation(
+        results=[{"type": "conversation.item.input_audio_transcription.completed", "usage": usage}],
+        custom_llm_provider="openai",
+        litellm_model_name="gpt-4o-transcribe",
+    )
+
+    assert cost == 0.0
 
 
 @pytest.mark.parametrize("malformed_seconds", [-1.0, float("nan"), float("inf"), 10**1000, True])
@@ -13343,7 +13348,6 @@ def test_completion_cost_params_2():
 
 
 def test_completion_cost_params_gemini_3():
-    from litellm.cost.chat.providers.vertex_ai import cost_per_character
     from litellm.utils import Choices, Message, ModelResponse, Usage
 
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -13394,19 +13398,17 @@ def test_completion_cost_params_gemini_3():
         vertex_ai_citation_metadata=[],
     )
 
-    pc, cc = cost_per_character(
-        **{
-            "model": "gemini-3.8-flash",
-            "custom_llm_provider": "vertex_ai",
-            "prompt_characters": None,
-            "completion_characters": 3,
-            "usage": usage,
-        }
+    pc, cc = cost_per_token(
+        model="gemini-3.8-flash",
+        custom_llm_provider="vertex_ai",
+        prompt_characters=None,
+        completion_characters=3,
+        usage_object=usage,
     )
 
     model_info = litellm.get_model_info("gemini-3.8-flash")
 
-    # gemini-3.8-flash has no per-character pricing, so cost_per_character
+    # gemini-3.8-flash has no per-character pricing, so the character rule
     # falls back to per-token pricing using usage.prompt_tokens / usage.completion_tokens
     assert round(pc, 10) == round(3771 * model_info["input_cost_per_token"], 10)
     assert round(cc, 10) == round(
@@ -18196,3 +18198,226 @@ def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_
     assert fast_premium == pytest.approx(
         _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
     )
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "rust_enabled", "rust_priced"),
+    [
+        ("openai", True, 1),
+        ("openai", False, 0),
+        # Rust prices DashScope with its own rule, and an override row with the generic one
+        ("dashscope", True, 1),
+        ("dashscope", False, 0),
+    ],
+)
+def test_override_row_token_cost_is_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, rust_enabled: bool, rust_priced: int
+) -> None:
+    from litellm.cost import dispatch
+
+    priced: Final[list[tuple[float, float]]] = []
+    rust_token_kind_cost: Final = dispatch.rust_token_kind_cost
+
+    def priced_by_rust(*args: object, **kwargs: object) -> tuple[float, float] | None:
+        cost: Final = rust_token_kind_cost(*args, **kwargs) if rust_enabled else None  # type: ignore[arg-type]
+        priced.extend([] if cost is None else [cost])
+        return cost
+
+    monkeypatch.setattr(dispatch, "rust_token_kind_cost", priced_by_rust)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            usage=Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+            )
+        ),
+        model="a-model-no-cost-map-row-names",
+        custom_llm_provider=custom_llm_provider,
+        requested_model_info_override=ModelInfo(
+            input_cost_per_token=2e-3, output_cost_per_token=3e-3, cache_read_input_token_cost=5e-4
+        ),
+    )
+
+    assert (cost, len(priced)) == (pytest.approx(600 * 2e-3 + 400 * 5e-4 + 100 * 3e-3), rust_priced)
+
+
+def test_realtime_add_ons_bill_each_second_at_the_models_row(_local_model_cost_map) -> None:
+    from litellm.cost.realtime import calculator
+
+    asr: Final = "gpt-4o-transcribe"
+    translator: Final = "gpt-realtime-translate"
+
+    transcription: Final = calculator.handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.updated", "session": {"input_audio_transcription": {"model": asr}}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 2.5},
+            },
+        ],
+        custom_llm_provider="openai",
+        litellm_model_name=asr,
+    )
+    translation: Final = calculator.handle_realtime_translation_cost_calculation(
+        results=[{"type": "session.closed", "usage": {"input_seconds": 4, "output_seconds": 6}}],
+        custom_llm_provider="openai",
+        litellm_model_name=translator,
+    )
+
+    assert (transcription, translation) == (
+        2.5 * litellm.model_cost[asr]["input_cost_per_second"],
+        4 * litellm.model_cost[translator]["input_cost_per_second"]
+        + 6 * litellm.model_cost[translator].get("output_cost_per_second", 0.0),
+    )
+
+
+@pytest.mark.parametrize(("own_rate", "seconds"), [(None, 2.5), (0.25, 2.5), (0.25, 0.1234567891)])
+def test_realtime_clip_bills_the_override_rows_own_second_price_over_the_models(
+    _local_model_cost_map, own_rate: float | None, seconds: float
+) -> None:
+    from litellm.cost.realtime import calculator
+
+    asr: Final = "gpt-4o-transcribe"
+    deployment: Final = "deployment-with-its-own-clip-rate"
+    litellm.register_model(
+        {deployment: {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_second": own_rate}}
+    )
+
+    cost: Final = calculator.handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.updated", "session": {"input_audio_transcription": {"model": asr}}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": seconds},
+            },
+        ],
+        custom_llm_provider="openai",
+        litellm_model_name=asr,
+        custom_pricing_model=asr if own_rate is None else deployment,
+    )
+
+    rate: Final = litellm.model_cost[asr]["input_cost_per_second"] if own_rate is None else own_rate
+    assert cost == seconds * rate
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "own_row", "data_residency", "vertex_location", "uplift"),
+    [
+        (100_000, False, None, None, 1.0),
+        (300_000, False, None, None, 1.0),
+        (300_000, True, None, None, 1.0),
+        (100_000, False, "eu", None, 1.25),
+        (100_000, True, "eu", None, 1.25),
+        (100_000, True, None, "us-east1", 1.5),
+        (100_000, True, None, "global", 1.0),
+    ],
+)
+def test_batch_line_bills_the_rows_band_and_the_uplifts_the_call_names(
+    monkeypatch: pytest.MonkeyPatch,
+    _local_model_cost_map,
+    prompt_tokens: int,
+    own_row: bool,
+    data_residency: str | None,
+    vertex_location: str | None,
+    uplift: float,
+) -> None:
+    from litellm.cost.batch import calculator
+    from litellm.types.utils import Usage
+
+    model: Final = "batch-row-with-a-prompt-band"
+    row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 8e-06,
+        "input_cost_per_token_batches": 1e-06,
+        "output_cost_per_token_batches": 4e-06,
+        "input_cost_per_token_above_200k_tokens_batches": 3e-06,
+        "output_cost_per_token_above_200k_tokens_batches": 6e-06,
+        "regional_processing_uplift_multiplier_eu": 1.25,
+        "regional_endpoint_uplift_multiplier": 1.5,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, row)
+
+    cost: Final = calculator.batch_cost_calculator(
+        Usage(prompt_tokens=prompt_tokens, completion_tokens=10, total_tokens=prompt_tokens + 10),
+        model,
+        "openai",
+        row if own_row else None,  # type: ignore[arg-type]
+        data_residency,
+        vertex_location=vertex_location,
+    )
+
+    input_rate, output_rate = (3e-06, 6e-06) if prompt_tokens > 200_000 else (1e-06, 4e-06)
+    assert cost == (prompt_tokens * input_rate * uplift, 10 * output_rate * uplift)
+
+
+def test_a_batch_line_bills_reasoning_and_image_output_within_its_completion_tokens(
+    monkeypatch: pytest.MonkeyPatch, _local_model_cost_map
+) -> None:
+    from litellm.cost.batch import calculator
+    from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
+
+    model: Final = "batch-row-with-an-image-output-price"
+    row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token_batches": 1e-06,
+        "output_cost_per_token_batches": 4e-06,
+        "output_cost_per_image_token_batches": 16e-06,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, row)
+
+    cost: Final = calculator.batch_cost_calculator(
+        Usage(
+            prompt_tokens=0,
+            completion_tokens=10,
+            total_tokens=10,
+            completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=10, image_tokens=4),
+        ),
+        model,
+        "openai",
+    )
+
+    assert cost == (0.0, 6 * 4e-06 + 4 * 16e-06)
+
+
+def test_a_negative_character_count_bills_nothing_for_speech() -> None:
+    billed: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=-5, call_type="speech"
+    )
+
+    assert billed == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("field", ["data_residency", "service_tier"])
+def test_a_request_field_that_is_not_text_does_not_make_speech_free(field: str) -> None:
+    priced: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=100, call_type="speech"
+    )
+
+    billed: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=100, call_type="speech", **{field: {}}
+    )
+
+    assert priced[0] > 0
+    assert billed == priced
+
+
+def test_a_transcription_add_on_is_billed_on_the_prompt_side() -> None:
+    seconds: Final = 60.0
+    response: Final = TranscriptionResponse(text="hello")
+    response._hidden_params = {"transcription_addon_pricing_models": ["zoom_ai/add-on/diarization"]}
+
+    billed: Final = litellm.cost_per_token(
+        model="zoom-scribe-ar",
+        custom_llm_provider="zoom_ai",
+        call_type="transcription",
+        audio_transcription_file_duration=seconds,
+        response=response,
+    )
+
+    assert billed == (5.5e-05 * seconds + 1.333e-05 * seconds, 0.0)

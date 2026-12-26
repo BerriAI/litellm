@@ -509,7 +509,8 @@ def test_web_search_gate_reads_server_side_tool_usage_details_without_citations(
     usage.server_side_tool_usage_details; a searched answer with no url_citation
     annotations must still be billed for its web search calls.
     """
-    from litellm.cost.chat.providers.xai import _DEFAULT_WEB_SEARCH_COST_PER_CALL
+    # xAI list price per web search call, https://docs.x.ai/developers/pricing#tools-pricing (2026-12)
+    _DEFAULT_WEB_SEARCH_COST_PER_CALL = 5.0 / 1000.0
     from litellm.types.utils import Usage
 
     usage = Usage(
@@ -1101,16 +1102,18 @@ def _register_priced_deployment(
             {
                 "model_name": "priced-deployment",
                 "litellm_params": {"model": model, "api_key": "k", "vertex_project": "p", "vertex_location": "global"},
-                "model_info": {**token_rates, **search_rates, **({} if deployment_id is None else {"id": deployment_id})},
+                "model_info": {
+                    **token_rates,
+                    **search_rates,
+                    **({} if deployment_id is None else {"id": deployment_id}),
+                },
             }
         ]
     )
     return router.model_list[0]["model_info"]["id"]
 
 
-def _claude_chat_response(
-    web_search_requests: int, model: str = "claude-sonnet-5-5"
-) -> tuple[object, Usage | None]:
+def _claude_chat_response(web_search_requests: int, model: str = "claude-sonnet-5-5") -> tuple[object, Usage | None]:
     usage: Final = Usage(
         prompt_tokens=1840,
         completion_tokens=412,

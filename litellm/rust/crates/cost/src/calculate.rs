@@ -99,6 +99,10 @@ fn prompt_charges(quote: &Quote<'_>, usage: &Usage) -> Vec<Vec<Charge>> {
             unit(InputUnit::Query { over_results: None }),
             Quantity::Count(usage.search.queries),
         )],
+        vec![(
+            Meter::Feature(crate::price::Feature::CitationToken),
+            Quantity::Count(usage.tokens.citation),
+        )],
     ]
 }
 
@@ -182,6 +186,7 @@ fn is_zero(quantity: Quantity) -> bool {
     match quantity {
         Quantity::Count(units) => units == 0,
         Quantity::Duration(duration) => duration == Duration::ZERO,
+        Quantity::Fraction(units) => units == 0.0,
     }
 }
 

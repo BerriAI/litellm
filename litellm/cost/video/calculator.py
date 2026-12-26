@@ -4,11 +4,11 @@ from typing import Final, Protocol
 
 from pydantic import TypeAdapter
 
-import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.types.utils import ModelInfo
+from litellm.utils import get_model_info
 
 _VIDEO_USAGE_NUMBER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _VIDEO_COST_INFO: Final = TypeAdapter(Mapping[str, object])
@@ -29,8 +29,6 @@ class VideoGenerationCostCalculator(Protocol):
 
 class ProviderVideoGenerationCostCalculator:
     def calculate(self, request: VideoGenerationCostRequest) -> float:
-        from litellm.cost.video.pricing import video_generation_cost
-
         duration_seconds: Final = _VIDEO_USAGE_NUMBER.validate_python(
             _video_usage_value(request.usage, "duration_seconds")
         )
@@ -42,23 +40,57 @@ class ProviderVideoGenerationCostCalculator:
 
         if request.model_info is None and provider_reported_cost is not None:
             return float(provider_reported_cost)
-        if duration_seconds is not None:
-            return video_generation_cost(
+        if duration_seconds is None:
+            return default_video_cost_calculator(
                 model=request.model,
-                duration_seconds=duration_seconds,
+                duration_seconds=0.0,
                 custom_llm_provider=request.custom_llm_provider,
                 model_info=request.model_info,
                 video_resolution=video_resolution,
-            ) * _video_count(request.usage) + _video_input_image_cost(
-                request.requested_model or request.model, request.custom_llm_provider, request.model_info, request.usage
-            )
-        return default_video_cost_calculator(
-            model=request.model,
-            duration_seconds=0.0,
-            custom_llm_provider=request.custom_llm_provider,
-            model_info=request.model_info,
-            video_resolution=video_resolution,
-        ) * _video_count(request.usage)
+            ) * _video_count(request.usage)
+        provider: Final = request.custom_llm_provider or "openai"
+        row: Final = (
+            request.model_info
+            if request.model_info is not None
+            else get_model_info(model=request.model, custom_llm_provider=provider)
+        )
+        billed_images: Final = _billed_input_images(request.usage)
+        return row_video_cost(
+            request.model,
+            provider,
+            # the input images are billed at the deployment's rate, or the one the requested model's row lists
+            {**row, "input_cost_per_image": _input_image_rate(request)} if billed_images > 0 else row,
+            duration_seconds,
+            video_resolution,
+            _video_count(request.usage),
+            billed_images,
+        )
+
+
+def row_video_cost(
+    model: str,
+    custom_llm_provider: str,
+    row: Mapping[str, object],
+    duration_seconds: float,
+    video_resolution: str | None,
+    video_count: int = 1,
+    billable_input_images: int = 0,
+) -> float:
+    """What the Rust cost core bills a video at the prices of ``row``: nothing for a row with no video price."""
+    from litellm.cost.shared.rust_routes import rust_video_cost
+
+    return (
+        rust_video_cost(
+            model,
+            custom_llm_provider,
+            duration_seconds,
+            video_resolution,
+            video_count,
+            billable_input_images,
+            dict(row),
+        )
+        or 0.0
+    )
 
 
 def _video_usage_value(usage: object, field: str) -> object:
@@ -71,25 +103,24 @@ def _video_count(usage: object) -> int:
     return count if type(count) is int and count > 1 else 1
 
 
-def _video_input_image_cost(
-    model: str,
-    custom_llm_provider: str | None,
-    model_info: ModelInfo | None,
-    usage: object,
-) -> float:
+def _billed_input_images(usage: object) -> int:
     match usage:
-        case {"billable_input_image_count": int(billable_input_images)} if billable_input_images > 0:
-            deployment_rate: Final = model_info.get("input_cost_per_image") if model_info is not None else None
-            image_rate: Final = (
-                deployment_rate
-                if deployment_rate is not None
-                else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider).get(
-                    "input_cost_per_image"
-                )
-            )
-            return billable_input_images * image_rate if isinstance(image_rate, (int, float)) else 0.0
+        case {"billable_input_image_count": int(count)} if count > 0:
+            return int(count)
         case _:
-            return 0.0
+            return 0
+
+
+def _input_image_rate(request: VideoGenerationCostRequest) -> float | None:
+    deployment_rate: Final = request.model_info.get("input_cost_per_image") if request.model_info is not None else None
+    rate: Final = (
+        deployment_rate
+        if deployment_rate is not None
+        else get_model_info(
+            model=request.requested_model or request.model, custom_llm_provider=request.custom_llm_provider
+        ).get("input_cost_per_image")
+    )
+    return rate if isinstance(rate, (int, float)) else None
 
 
 def default_video_cost_calculator(
@@ -99,8 +130,6 @@ def default_video_cost_calculator(
     model_info: ModelInfo | None = None,
     video_resolution: str | None = None,
 ) -> float:
-    from litellm.cost.video.pricing import video_clip_cost, video_output_cost_per_second
-
     cost_info: Final = (
         _VIDEO_COST_INFO.validate_python(model_info)
         if model_info is not None
@@ -108,26 +137,7 @@ def default_video_cost_calculator(
     )
     if cost_info is None:
         raise Exception(f"Model not found in cost map for model={model}")
-
-    clip_cost: Final = video_clip_cost(cost_info, duration_seconds, video_resolution)
-    if clip_cost is not None:
-        return clip_cost
-    video_cost: Final = _VIDEO_USAGE_NUMBER.validate_python(cost_info.get("output_cost_per_video"))
-    if video_cost is not None:
-        return video_cost
-    video_cost_per_second: Final = _VIDEO_USAGE_NUMBER.validate_python(
-        cost_info.get("output_cost_per_video_per_second")
-    )
-    if video_cost_per_second is not None:
-        return video_cost_per_second * duration_seconds
-    output_cost_per_second: Final = video_output_cost_per_second(cost_info, video_resolution)
-    if output_cost_per_second is not None:
-        return output_cost_per_second * duration_seconds
-    verbose_logger.info(
-        "No cost information found for video model %s. Please add pricing to model_prices_and_context_window.json",
-        model,
-    )
-    return 0.0
+    return row_video_cost(model, custom_llm_provider or "openai", cost_info, duration_seconds, video_resolution)
 
 
 def _video_cost_info(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:

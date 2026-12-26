@@ -1,4 +1,5 @@
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
 
@@ -6,22 +7,14 @@ import litellm
 from litellm import verbose_logger
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.chat.providers import anthropic as anthropic_pricing
-from litellm.cost.chat.providers import azure as azure_pricing
-from litellm.cost.chat.providers import azure_ai as azure_ai_pricing
 from litellm.cost.chat.providers import bedrock as bedrock_pricing
-from litellm.cost.chat.providers import dashscope as dashscope_pricing
 from litellm.cost.chat.providers import databricks as databricks_pricing
-from litellm.cost.chat.providers import deepseek as deepseek_pricing
 from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
 from litellm.cost.chat.providers import gemini as gemini_pricing
-from litellm.cost.chat.providers import lemonade as lemonade_pricing
-from litellm.cost.chat.providers import openai as openai_pricing
 from litellm.cost.chat.providers import perplexity as perplexity_pricing
-from litellm.cost.chat.providers import tencent as tencent_pricing
-from litellm.cost.chat.providers import vertex_ai as vertex_ai_pricing
 from litellm.cost.chat.providers import xai as xai_pricing
 from litellm.cost.decisions.calculator import decisions_cost
-from litellm.cost.ocr.calculator import OCRPricing, ocr_cost
+from litellm.cost.ocr.calculator import OCRPricing, unpriced_ocr_cost
 from litellm.cost.rerank.calculator import rerank_cost
 from litellm.cost.search.calculator import search_provider_cost_per_query
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
@@ -41,17 +34,36 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
+from litellm.cost.shared.rust_routes import (
+    rust_ocr_cost,
+    rust_rerank_cost,
+    rust_speech_cost,
+    rust_token_kind_cost,
+    rust_transcription_cost,
+)
 from litellm.cost.shared.token_cost import generic_cost_per_token
-from litellm.cost.speech.calculator import speech_cost
-from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
+from litellm.cost.speech.calculator import unpriced_speech_cost
+from litellm.cost.transcription.calculator import (
+    deployment_row_transcription_cost,
+    transcription_addon_pricing_models_of,
+    transcription_pricing_provider,
+    transcription_reports_tokens,
+    transcription_uses_token_pricing,
+    unpriced_transcription_cost,
+)
+from litellm.cost.transcription.providers.groq import transcription_billed_duration
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
-from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
+from litellm.litellm_core_utils.core_helpers import (
+    claude_subscription_covers_cost,
+    claude_subscription_usage,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
-from litellm.utils import CostPerToken, cached_model_info_for_call
+from litellm.utils import CostPerToken, cached_get_model_info_helper, cached_model_info_for_call
 
 
 def cost_per_token(
@@ -231,7 +243,8 @@ def cost_per_token(
     if per_second is not None:
         return per_second
 
-    return _provider_cost(call)
+    rust_priced: Final = _rust_provider_cost(call)
+    return rust_priced if rust_priced is not None else _provider_cost(call)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -346,7 +359,11 @@ def _override_row_cost(
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
-        return rerank_cost(
+        return (
+            rust_rerank_cost(model, custom_llm_provider, rerank_billed_units, dict(row))
+            if custom_llm_provider
+            else None
+        ) or rerank_cost(
             model=model,
             custom_llm_provider=custom_llm_provider,
             billed_units=rerank_billed_units,
@@ -354,7 +371,10 @@ def _override_row_cost(
         )
     character_price: Final = row.get("input_cost_per_character")
     if call_type in _SPEECH_CALL_TYPES and character_price is not None:
-        return (prompt_characters or 0) * character_price, 0.0
+        return _rust_override_row_speech_cost(row, model, custom_llm_provider, usage, prompt_characters) or (
+            (prompt_characters or 0) * character_price,
+            0.0,
+        )
     transcription_priced: Final = (
         deployment_row_transcription_cost(
             deployment_row,
@@ -402,6 +422,12 @@ def _override_row_cost(
             model_info=row,
             custom_llm_provider=custom_llm_provider,
         )
+    songs: Final = gemini_pricing.generated_songs(response) if custom_llm_provider == "gemini" else 0
+    rust_priced: Final = _rust_override_row_token_cost(
+        row, model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, completion_window, songs
+    )
+    if rust_priced is not None:
+        return rust_priced
     prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
@@ -413,8 +439,56 @@ def _override_row_cost(
         completion_window=completion_window,
     )
     if custom_llm_provider == "gemini":
-        return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
+        return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(songs, row)
     return prompt_cost, completion_cost
+
+
+def _rust_override_row_speech_cost(
+    row: ModelInfo, model: str, custom_llm_provider: str | None, usage: Usage, prompt_characters: int | None
+) -> tuple[float, float] | None:
+    """Rust's cost for a speech call on an override row that prices characters, which bills them at the row's
+    base rate whatever the tier. None leaves it to the Python product."""
+    if not custom_llm_provider:
+        return None
+    # the row's one character price, so a tier price or a flat price per output on the row never bills
+    return rust_speech_cost(
+        model,
+        custom_llm_provider,
+        usage,
+        prompt_characters or 0,
+        None,
+        None,
+        {"input_cost_per_character": row.get("input_cost_per_character")},
+    )
+
+
+def _rust_override_row_token_cost(
+    row: ModelInfo,
+    model: str,
+    custom_llm_provider: str | None,
+    usage: Usage,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+    completion_window: str | None,
+    generated_songs: int = 0,
+) -> tuple[float, float] | None:
+    """Rust's token cost on an override row, the generic rule whatever the provider. None leaves the call to the
+    Python generic rule."""
+    if not custom_llm_provider:
+        return None
+    return rust_token_kind_cost(
+        "generic_tokens",
+        model,
+        custom_llm_provider,
+        usage,
+        service_tier,
+        data_residency,
+        vertex_location,
+        row=dict(row),
+        generated_songs=generated_songs,
+        completion_window=completion_window,
+    )
 
 
 def _deployment_row_cost(
@@ -441,22 +515,54 @@ def _deployment_row_cost(
         return decisions_priced
     match custom_llm_provider:
         case "vertex_ai" if call_type not in ("embedding", "aembedding"):
-            return vertex_ai_pricing.cost_per_character(
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                prompt_characters=prompt_characters,
-                completion_characters=completion_characters,
-                usage=usage,
-                service_tier=service_tier,
+            return rust_token_kind_cost(
+                "tokens",
+                model,
+                custom_llm_provider,
+                usage,
+                service_tier,
                 vertex_location=vertex_location,
-                row=row,
+                row=dict(row),
+                vertex_characters=(prompt_characters, completion_characters),
+                vertex_bills_any_model_by_character=True,
             )
         case "perplexity":
-            return perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage)
         case "xai":
-            return xai_pricing.cost_per_token(model=model, usage=usage, row=row)
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage)
         case _:
             return None
+
+
+def _rust_deployment_row_token_cost(
+    row: ModelInfo, model: str, custom_llm_provider: str, usage: Usage
+) -> tuple[float, float] | None:
+    """Rust's cost on a deployment's own row with the provider's token rule. None leaves it to the Python rule."""
+    reported: Final = (
+        perplexity_pricing.reported_cost(usage)
+        if custom_llm_provider == "perplexity"
+        else xai_pricing.reported_cost(usage)
+    )
+    legacy_search_fee: Final[object] = row.get("search_queries_cost_per_query")
+    if legacy_search_fee is None or custom_llm_provider != "perplexity":
+        return rust_token_kind_cost("tokens", model, custom_llm_provider, usage, reported_cost=reported, row=dict(row))
+    search_fee: Final[object] = (
+        legacy_search_fee.get("search_context_size_low", 0)
+        if isinstance(legacy_search_fee, Mapping)
+        else legacy_search_fee
+    )
+    # the fee's older key, which the Python rule reads ahead of the per-context-size prices
+    return rust_token_kind_cost(
+        "tokens",
+        model,
+        custom_llm_provider,
+        usage,
+        reported_cost=reported,
+        row={
+            **{key: value for key, value in row.items() if key != "search_queries_cost_per_query"},
+            "search_context_cost_per_query": {"search_context_size_low": search_fee},
+        },
+    )
 
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
@@ -510,9 +616,87 @@ def _resolved_cost_map_key(with_region: str | None, without_region: str, deduped
     return _CostMapKey(model=key, model_without_prefix=model_without_prefix, custom_llm_provider=provider)
 
 
+def _rust_call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """The call types Rust prices from a typed query. None leaves the call to its Python calculator."""
+    match call.call_type:
+        case "speech" | "aspeech":
+            return rust_speech_cost(
+                call.model_without_prefix,
+                call.custom_llm_provider,
+                call.usage,
+                call.prompt_characters,
+                call.service_tier,
+                call.data_residency,
+            )
+        case "rerank" | "arerank":
+            return rust_rerank_cost(call.model, call.custom_llm_provider, call.rerank_billed_units)
+        case "ocr" | "aocr":
+            return rust_ocr_cost(call.model, call.custom_llm_provider, call.response, call.custom_model_info)
+        case "transcription" | "atranscription":
+            return _rust_transcription_cost(call)
+        case "retrieve_batch" | "aretrieve_batch":
+            return rust_token_kind_cost(
+                "batch_line",
+                call.model,
+                call.custom_llm_provider,
+                call.usage,
+                data_residency=call.data_residency,
+                vertex_location=call.vertex_location,
+            )
+        case _:
+            return None
+
+
+def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
+    pricing_provider: Final = transcription_pricing_provider(call.model_without_prefix, call.custom_llm_provider)
+    row_key: Final = _row_key(call.model_without_prefix, pricing_provider)
+    if row_key is None:
+        return None
+    addons: Final = [
+        addon for addon in transcription_addon_pricing_models_of(call.response) if raw_cost_map_entry(addon) is not None
+    ]
+    reports_tokens: Final = transcription_reports_tokens(call.usage)
+    uses_tokens: Final = transcription_uses_token_pricing(call.model_without_prefix, pricing_provider, call.usage)
+    # a Bedrock row is named for its region, so the row is looked up here and named by its key. Tokens are priced on
+    # the row the full model name finds, seconds on the one the name without its provider finds
+    priced_model: Final = (
+        (_row_key(call.model, pricing_provider) if uses_tokens else row_key)
+        if call.custom_llm_provider == "bedrock"
+        else call.model_without_prefix
+    )
+    if priced_model is None:
+        return None
+    if not uses_tokens and not all(_row_key(addon, pricing_provider) for addon in addons):
+        # an add-on its provider has no row for is an unmapped model, which the fallback raises on
+        return None
+    return rust_transcription_cost(
+        priced_model,
+        pricing_provider,
+        call.usage,
+        reports_tokens,
+        transcription_billed_duration(
+            call.model_without_prefix, call.custom_llm_provider, call.audio_transcription_file_duration
+        ),
+        call.service_tier,
+        call.data_residency,
+        addons,
+    )
+
+
+def _row_key(model: str, custom_llm_provider: str | None) -> str | None:
+    """The key of the row a model resolves to, None for an unmapped model."""
+    try:
+        return cached_get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)["key"]
+    except Exception:  # noqa: BLE001  # any failure to resolve the row means the model is unmapped
+        return None
+
+
 def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
     """Price a call whose call type has its own calculator. None sends the call on to provider token pricing."""
     if is_decisions_call_type(call.call_type):
+        rust_decision_cost: Final = _rust_decisions_cost(call)
+        if rust_decision_cost is not None:
+            return rust_decision_cost
         decision_cost: Final = decisions_cost(
             call.model,
             call.custom_llm_provider,
@@ -525,17 +709,17 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
         if decision_cost is not None:
             return decision_cost
 
+    rust_priced: Final = _rust_call_type_cost(call)
+    if rust_priced is not None:
+        return rust_priced
+
     match call.call_type:
         case "speech" | "aspeech":
-            return speech_cost(
+            return unpriced_speech_cost(
                 model=call.model,
                 model_without_prefix=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
-                usage_block=call.usage,
                 prompt_characters=call.prompt_characters,
-                completion_characters=call.completion_characters,
-                service_tier=call.service_tier,
-                data_residency=call.data_residency,
                 call_type=call.call_type,
             )
         case "rerank" | "arerank":
@@ -553,7 +737,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 ),
             )
         case "ocr" | "aocr":
-            return ocr_cost(
+            return unpriced_ocr_cost(
                 model=call.model,
                 custom_llm_provider=call.custom_llm_provider,
                 response=call.response,
@@ -568,15 +752,10 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 vertex_location=call.vertex_location,
             )
         case "transcription" | "atranscription":
-            return calculate_transcription_cost(
-                model=call.model,
+            return unpriced_transcription_cost(
                 model_without_prefix=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
-                usage_block=call.usage,
-                service_tier=call.service_tier,
-                data_residency=call.data_residency,
                 response=call.response,
-                audio_transcription_file_duration=call.audio_transcription_file_duration,
             )
         case "search" | "asearch":
             return search_provider_cost_per_query(
@@ -590,14 +769,108 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             return None
 
 
+def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
+    if _reads_a_price_rust_has_no_meter_for(call):
+        return _rust_deployment_row_token_cost(
+            litellm.get_model_info(model=call.model, custom_llm_provider="perplexity"),
+            call.model,
+            call.custom_llm_provider,
+            call.usage,
+        )
+    listed: Final = rust_token_kind_cost(
+        "tokens",
+        call.model,
+        call.custom_llm_provider,
+        call.usage,
+        call.service_tier,
+        call.data_residency,
+        call.vertex_location,
+        _reported_cost(call),
+        row=dict(call.bedrock_model_info)
+        if call.custom_llm_provider == "bedrock" and call.bedrock_model_info
+        else None,
+        generated_songs=gemini_pricing.generated_songs(call.response) if call.custom_llm_provider == "gemini" else 0,
+        vertex_characters=_vertex_characters(call.call_type, call.prompt_characters, call.completion_characters)
+        if call.custom_llm_provider == "vertex_ai"
+        else None,
+        model_router_fee_request_model=_model_router_fee_request_model(call),
+        completion_window=_openai_completion_window(call),
+    )
+    if listed is not None or call.custom_llm_provider != "fireworks_ai":
+        return listed
+    unlisted_row: Final = fireworks_ai_pricing.unlisted_model_row(call.model)
+    if unlisted_row is None:
+        return None
+    return rust_token_kind_cost(
+        "generic_tokens", call.model, unlisted_row["litellm_provider"], call.usage, row=dict(unlisted_row)
+    )
+
+
+def _openai_completion_window(call: _PricedCall) -> str | None:
+    """The background completion window, which only the OpenAI rule reads."""
+    return call.completion_window if call.custom_llm_provider == "openai" else None
+
+
+def _model_router_fee_request_model(call: _PricedCall) -> tuple[str | None] | None:
+    """The model the client asked for, on an Azure AI call, which bills the Model Router fee in its prompt cost."""
+    return (call.request_model,) if call.custom_llm_provider == "azure_ai" else None
+
+
+def _vertex_characters(
+    call_type: str, prompt_characters: float | None, completion_characters: float | None
+) -> tuple[float | None, float | None]:
+    """The character counts Vertex AI bills a chat call by. An embedding call bills by token."""
+    if call_type in ("embedding", "aembedding"):
+        return None, None
+    return prompt_characters, completion_characters
+
+
+def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """A decisions call on the row's decisions prices, or as the token call it otherwise is."""
+    if _reads_a_price_rust_has_no_meter_for(call):
+        return None
+    return rust_token_kind_cost(
+        "decisions",
+        call.model,
+        call.custom_llm_provider,
+        call.usage,
+        call.service_tier,
+        call.data_residency,
+        call.vertex_location,
+        _reported_cost(call),
+        model_router_fee_request_model=_model_router_fee_request_model(call),
+        completion_window=_openai_completion_window(call),
+    )
+
+
+def _reads_a_price_rust_has_no_meter_for(call: _PricedCall) -> bool:
+    """A Perplexity row that sets the legacy ``search_queries_cost_per_query``, which the Rust catalog does not lower."""
+    if call.custom_llm_provider != "perplexity":
+        return False
+    return any(
+        (litellm.model_cost.get(name) or {}).get("search_queries_cost_per_query") is not None  # pyright: ignore[reportUnknownMemberType]  # model cost map is dynamically loaded
+        for name in (call.model, f"perplexity/{call.model}")
+    )
+
+
+def _reported_cost(call: _PricedCall) -> float | None:
+    """The cost the provider stated on the usage, for the two providers whose rule bills it."""
+    match call.custom_llm_provider:
+        case "perplexity":
+            return perplexity_pricing.reported_cost(call.usage)
+        case "xai":
+            return xai_pricing.reported_cost(call.usage)
+        case _:
+            return None
+
+
 def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     """Price a token call with its provider's rule, or with the generic cost map rule when the provider has none."""
     model: Final = call.model
     usage: Final = call.usage
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
-        case "vertex_ai":
-            return _vertex_ai_cost(call)
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return anthropic_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
@@ -605,75 +878,38 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "bedrock":
             return _bedrock_cost(call)
         case "openai":
-            return openai_pricing.cost_per_token(
+            return generic_cost_per_token(
                 model=model,
                 usage=usage,
+                custom_llm_provider="openai",
                 service_tier=service_tier,
                 data_residency=call.data_residency,
                 completion_window=call.completion_window,
             )
         case "databricks":
-            return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
-        case "fireworks_ai":
-            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
-        case "azure":
-            return azure_pricing.cost_per_token(
-                model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
-            )
-        case "gemini":
-            return gemini_pricing.cost_per_token(
-                model=model, usage=usage, service_tier=service_tier, response=call.response
-            )
-        case "deepseek":
-            return deepseek_pricing.cost_per_token(model=model, usage=usage)
-        case "tencent":
-            return tencent_pricing.cost_per_token(model=model, usage=usage)
-        case "perplexity":
-            return perplexity_pricing.cost_per_token(model=model, usage=usage)
-        case "xai":
-            return xai_pricing.cost_per_token(model=model, usage=usage)
-        case "lemonade":
-            return lemonade_pricing.cost_per_token(model=model, usage=usage)
-        case "dashscope" | "qwencloud" | "qwen_ai_platform":
-            return dashscope_pricing.cost_per_token(
-                model=model, usage=usage, custom_llm_provider=call.custom_llm_provider
-            )
-        case "azure_ai":
-            return azure_ai_pricing.cost_per_token(
-                model=model,
+            return generic_cost_per_token(
+                model=databricks_pricing.registry_key(model),
                 usage=usage,
-                response_time_ms=call.response_time_ms,
-                request_model=call.request_model,
+                custom_llm_provider="databricks",
                 service_tier=service_tier,
             )
+        case "fireworks_ai" | "lemonade":
+            # a call Rust did not price costs nothing: a local Lemonade server, or a Fireworks AI count Rust bills zero
+            return 0.0, 0.0
+        case "azure" | "azure_ai" as provider:
+            return generic_cost_per_token(
+                model=model, usage=usage, custom_llm_provider=provider, service_tier=service_tier
+            )
+        case "gemini":
+            return generic_cost_per_token(
+                model=model, usage=usage, custom_llm_provider="gemini", service_tier=service_tier
+            )
+        case "deepseek" | "tencent" as provider:
+            return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)
+        case "perplexity" | "xai" | "dashscope" | "qwencloud" | "qwen_ai_platform" as provider:
+            return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)
         case _:
             return _cost_map_row_cost(call)
-
-
-def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
-    match vertex_ai_pricing.cost_router(
-        model=call.model_without_prefix,
-        custom_llm_provider=call.custom_llm_provider,
-        call_type=call.call_type,
-    ):
-        case "cost_per_character":
-            return vertex_ai_pricing.cost_per_character(
-                model=call.model_without_prefix,
-                custom_llm_provider=call.custom_llm_provider,
-                prompt_characters=call.prompt_characters,
-                completion_characters=call.completion_characters,
-                usage=call.usage,
-                service_tier=call.service_tier,
-                vertex_location=call.vertex_location,
-            )
-        case "cost_per_token":
-            return vertex_ai_pricing.cost_per_token(
-                model=call.model_without_prefix,
-                custom_llm_provider=call.custom_llm_provider,
-                usage=call.usage,
-                service_tier=call.service_tier,
-                vertex_location=call.vertex_location,
-            )
 
 
 def _bedrock_cost(call: _PricedCall) -> tuple[float, float]:
