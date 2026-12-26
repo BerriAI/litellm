@@ -3759,8 +3759,13 @@ def _web_identity_login(
 
 @pytest.mark.parametrize(
     ("deployment_external_id", "env_external_id", "warns"),
-    [("litellm-external-id", None, True), (None, "litellm-external-id-from-env", True), (None, "", False)],
-    ids=["deployment-param", "env-var", "empty-env-var"],
+    [
+        ("litellm-external-id", None, True),
+        (None, "litellm-external-id-from-env", True),
+        (None, "", False),
+        ("", "litellm-external-id-from-env", False),
+    ],
+    ids=["deployment-param", "env-var", "empty-env-var", "empty-param-over-env-var"],
 )
 def test_web_identity_login_succeeds_and_warns_only_for_a_real_external_id(
     deployment_external_id: str | None, env_external_id: str | None, warns: bool, caplog: pytest.LogCaptureFixture
