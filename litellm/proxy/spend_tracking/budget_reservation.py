@@ -1499,23 +1499,33 @@ def _routed_groups(
     """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
     through every alias request preparation applies first, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
-    call to it, only to those deployments. Aliases resolve only on the routes whose body model request preparation
-    renames, and a pass-through route forwards the name as sent, so it is priced as sent."""
+    call to it, only to those deployments. Aliases resolve the way `_served_name` says request preparation applies
+    them, and a pass-through route forwards the name as sent, so it is priced as sent."""
     return MappingProxyType({model: _caller_groups(model, route, llm_router, caller) for model in models})
 
 
 def _caller_groups(model: str, route: str, llm_router: Router | None, caller: HoldCaller | None) -> tuple[str, ...]:
     if caller is None or _forwards_the_name_as_sent(route, model, llm_router, caller.auth.team_id):
         return (model,)
-    from litellm.proxy.auth.user_api_key_auth import ALIASED_BODY_MODEL_ROUTES
-    from litellm.proxy.litellm_pre_call_utils import request_served_model
-
-    target: Final = (
-        request_served_model(model, caller.auth, caller.group_alias, llm_router)
-        if route in ALIASED_BODY_MODEL_ROUTES and not caller.named_as_served
-        else model
-    )
+    target: Final = _served_name(model, route, llm_router, caller)
     return _team_model_groups(target, llm_router, caller.auth) or (target,)
+
+
+def _served_name(model: str, route: str, llm_router: Router | None, caller: HoldCaller) -> str:
+    """The name request preparation serves `model` as. A body model on the chat, completions, responses, and messages
+    routes goes through the team's and key's aliases, the global alias map, and the router `group_alias`. A model a
+    router route names in its URL goes through the global alias map and the key's aliases only. Anything else, or a
+    model its caller already resolved, is served as named."""
+    from litellm.proxy.auth.user_api_key_auth import ALIASED_BODY_MODEL_ROUTES
+    from litellm.proxy.litellm_pre_call_utils import global_then_key_alias_target, request_served_model
+
+    if caller.named_as_served:
+        return model
+    if route in ALIASED_BODY_MODEL_ROUTES:
+        return request_served_model(model, caller.auth, caller.group_alias, llm_router)
+    if RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route):
+        return global_then_key_alias_target(model, caller.auth)
+    return model
 
 
 def _forwards_the_name_as_sent(route: str, model: str, llm_router: Router | None, team_id: str | None) -> bool:
