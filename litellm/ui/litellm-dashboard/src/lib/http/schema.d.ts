@@ -43105,6 +43105,16 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * Mint Gateway Name
+             * @description Gateway name you entered in Mint. Required unless api_base is set.
+             */
+            mint_gateway_name?: string | null;
+            /**
+             * Mint Region
+             * @description Region of your Mint tenant. Defaults to us.
+             */
+            mint_region?: ("us" | "eu") | null;
+            /**
              * Mock Redacted Text
              * @description Mock redacted text for testing
              */

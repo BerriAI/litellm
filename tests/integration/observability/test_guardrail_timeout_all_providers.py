@@ -158,6 +158,7 @@ PROVIDERS: Final = (
         False,
         id="realmlabs",
     ),
+    pytest.param("mint-security", "mint-security", {}, "pre_call", False, id="mint-security"),
     pytest.param("singulr", "singulr", {}, "pre_call", False, id="singulr"),
     pytest.param("headroom", "headroom", {}, "pre_call", True, id="headroom"),
     pytest.param("onyx", "onyx", {}, "post_call", False, id="onyx"),
