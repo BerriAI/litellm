@@ -163,3 +163,46 @@ def test_the_audit_pages_list_rows_that_share_a_time_once_each_in_id_order(gatew
     assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
     logs: Final = chain.from_iterable(list_value(object_value(page.json())["audit_logs"]) for page in pages)
     assert tuple(object_value(log)["id"] for log in logs) == tuple(sorted(ids))
+
+
+def _user_update_entries(candidate: Gateway, user_id: str) -> int:
+    page: Final = candidate.request(
+        "GET",
+        "/audit",
+        params={"table_name": "LiteLLM_UserTable", "action": "updated", "object_id": user_id, "page_size": "100"},
+    )
+    return len(list_value(object_value(page.json())["audit_logs"]))
+
+
+@pytest.mark.timeout(OWNED_PROXY_TIMEOUT)
+def test_an_all_users_bulk_update_lists_each_changed_user_once_and_nothing_for_a_resend(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: audit logs are an enterprise feature"
+    with (
+        owned_proxy_process(gateway, tmp_path, {"LITELLM_STORE_AUDIT_LOGS": "true"}) as owned,
+        owned.gateway.scenario() as scenario,
+    ):
+        candidate: Final = owned.gateway
+        users: Final = (scenario.user(metadata={"team": "infra", "on": 1}), scenario.user(max_budget=9))
+        update: Final = {
+            "all_users": True,
+            "user_updates": {
+                "metadata": {"team": "ml", "on": True},
+                "budget_limits": [{"budget_duration": "1d", "max_budget": 5}],
+                "max_budget": None,
+            },
+        }
+
+        candidate.post("/user/bulk_update", update)
+        eventually(
+            lambda: tuple(_user_update_entries(candidate, user) for user in users),
+            lambda counts: counts == (1, 1),
+            seconds=30,
+        )
+        candidate.post("/user/bulk_update", update)
+        candidate.post("/user/update", {"user_id": users[0], "max_budget": 3})
+        eventually(lambda: _user_update_entries(candidate, users[0]), lambda count: count == 2, seconds=30)
+
+        assert tuple(_user_update_entries(candidate, user) for user in users) == (2, 1)
+

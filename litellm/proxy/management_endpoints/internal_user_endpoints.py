@@ -14,7 +14,6 @@ These are members of a Team on LiteLLM
 
 import asyncio
 import contextlib
-import json
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -31,7 +30,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_get
-from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str, safe_dumps, safe_json_structure
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
@@ -2281,47 +2280,38 @@ def _prepare_bulk_all_users_update_data(
     }
 
 
-def _audit_document(values: Mapping[str, object]) -> object:
-    return safe_json_structure(jsonable_or_str(values), non_finite_as_null=True)
-
-
-def _canonical_json(document: object) -> str:
-    return json.dumps(json.loads(json.dumps(document), parse_int=float), sort_keys=True)
-
-
-def _bulk_user_audit_change(
-    prior: "prisma_models.LiteLLM_UserTable", written: Mapping[str, object]
-) -> UserAuditChange | None:
-    before_row: Final = LiteLLM_UserTable.model_validate(prior.model_dump(exclude_none=True)).model_dump(
+def _audit_snapshot(row: "prisma_models.LiteLLM_UserTable") -> str:
+    return LiteLLM_UserTable.model_validate(row.model_dump(exclude_none=True)).model_dump_json(
         exclude_none=True, exclude={"updated_at"}
     )
-    after_row: Final = {field: value for field, value in {**before_row, **written}.items() if value is not None}
-    before: Final = _audit_document(before_row)
-    after: Final = _audit_document(after_row)
-    if _canonical_json(before) == _canonical_json(after):
-        return None
-    return UserAuditChange(user_id=prior.user_id, before_value=json.dumps(before), after_value=json.dumps(after))
 
 
 def _bulk_user_audit_changes(
-    prior_rows: "Sequence[prisma_models.LiteLLM_UserTable]", results: Sequence[UserUpdateResult]
+    prior_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
+    stored_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
 ) -> tuple[UserAuditChange, ...]:
-    changes: Final = (
-        _bulk_user_audit_change(prior, result.updated_user or {})
-        for prior, result in zip(prior_rows, results, strict=True)
+    stored_by_id: Final = MappingProxyType({row.user_id: row for row in stored_rows})
+    snapshots: Final = (
+        (prior.user_id, _audit_snapshot(prior), _audit_snapshot(stored_by_id[prior.user_id]))
+        for prior in prior_rows
+        if prior.user_id in stored_by_id
     )
-    return tuple(change for change in changes if change is not None)
+    return tuple(
+        UserAuditChange(user_id=user_id, before_value=before, after_value=after)
+        for user_id, before, after in snapshots
+        if before != after
+    )
 
 
 async def _audit_bulk_user_update(
     prior_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
-    results: Sequence[UserUpdateResult],
+    stored_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
     litellm_changed_by: str | None,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_proxy_admin_name: str | None,
 ) -> None:
     await UserManagementEventHooks.create_internal_users_updated_audit_logs(
-        changes=await asyncio.to_thread(_bulk_user_audit_changes, prior_rows, results),
+        changes=await asyncio.to_thread(_bulk_user_audit_changes, prior_rows, stored_rows),
         litellm_changed_by=litellm_changed_by,
         user_api_key_dict=user_api_key_dict,
         litellm_proxy_admin_name=litellm_proxy_admin_name,
@@ -2513,6 +2503,11 @@ async def bulk_user_update(
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
                     )
+                stored_rows: Final = (
+                    await find_many_in(user_tx_db(transaction), "user_id", (user.user_id for user in locked_users))
+                    if is_audit_logging_enabled()
+                    else ()
+                )
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
                 await asyncio.gather(
@@ -2555,17 +2550,17 @@ async def bulk_user_update(
                 )
                 successful_updates += 1
 
-            if is_audit_logging_enabled():
+            if stored_rows:
                 track_audit_task(
                     asyncio.create_task(
                         _audit_bulk_user_update(
                             prior_rows=locked_users,
-                            results=tuple(results),
+                            stored_rows=stored_rows,
                             litellm_changed_by=litellm_changed_by or user_api_key_dict.user_id,
                             user_api_key_dict=user_api_key_dict,
                             litellm_proxy_admin_name=litellm_proxy_admin_name,
                         ),
-                        name=f"{len(results)} bulk updated user audit logs",
+                        name=f"{len(stored_rows)} bulk updated user audit logs",
                     )
                 )
 
