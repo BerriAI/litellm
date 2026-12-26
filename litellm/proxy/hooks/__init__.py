@@ -71,7 +71,25 @@ def get_proxy_hook(
 try:
     from litellm.enterprise.enterprise_hooks import ENTERPRISE_PROXY_HOOKS
 except ImportError:
-    ENTERPRISE_PROXY_HOOKS = {}
+    # The PyPI wheel does not ship `litellm/enterprise`, but the proxy extra
+    # installs the hook classes as the `litellm_enterprise` package. Fall back
+    # to registering them directly so pip installs get the same managed
+    # files / vector stores hooks (and batch cost tracking) as the Docker
+    # image instead of silently dropping them.
+    try:
+        from litellm_enterprise.proxy.hooks.managed_files import (
+            PROXY_LiteLLMManagedFiles,
+        )
+        from litellm_enterprise.proxy.hooks.managed_vector_stores import (
+            PROXY_LiteLLMManagedVectorStores,
+        )
+
+        ENTERPRISE_PROXY_HOOKS = {
+            "managed_files": PROXY_LiteLLMManagedFiles,
+            "managed_vector_stores": PROXY_LiteLLMManagedVectorStores,
+        }
+    except ImportError:
+        ENTERPRISE_PROXY_HOOKS = {}
 
 
 ### update PROXY_HOOKS with ENTERPRISE_PROXY_HOOKS ###
