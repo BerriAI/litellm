@@ -9501,6 +9501,10 @@
       "loggingAndAlerts": "配置日志和告警",
       "adminPanel": "访问管理面板与设置"
     },
+    "previewRoleBanner": {
+      "message": "正在以 <b>{{role}}</b> 身份查看，数据仍是您的",
+      "exit": "退出"
+    },
     "sidebarAccountMenu": {
       "toggles": {
         "newBadge": {
@@ -9528,6 +9532,7 @@
       "premium": "高级版",
       "upgradeHint": "升级到高级版以使用高级功能",
       "standard": "标准版",
+      "viewAs": "查看身份",
       "role": "角色",
       "email": "邮箱",
       "copyEmail": "复制邮箱",

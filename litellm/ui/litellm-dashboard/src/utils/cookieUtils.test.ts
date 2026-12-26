@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { setPreviewRole } from "@/app/(dashboard)/hooks/previewRole";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { clearTokenCookies, getCookie, storeLoginToken } from "./cookieUtils";
 import { getToken, setToken } from "./mcpTokenStore";
@@ -132,6 +133,13 @@ describe("cookieUtils", () => {
       sessionStorage.setItem("token", "stored-token");
       clearTokenCookies();
       expect(sessionStorage.getItem("token")).toBeNull();
+    });
+
+    it("should end a role preview so the next sign-in on the tab starts as itself", () => {
+      setPreviewRole("internal_user");
+      expect(sessionStorage.getItem("litellm.previewRole")).not.toBeNull();
+      clearTokenCookies();
+      expect(sessionStorage.getItem("litellm.previewRole")).toBeNull();
     });
   });
 

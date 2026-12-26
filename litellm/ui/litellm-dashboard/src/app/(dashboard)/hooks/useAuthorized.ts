@@ -3,7 +3,14 @@
 import { clearTokenCookies, getCookie } from "@/utils/cookieUtils";
 import { checkTokenValidity, decodeToken } from "@/utils/jwtUtils";
 import { useEffect, useMemo } from "react";
-import { effectiveSessionRole, formatUserRole, isViewOnlySessionRole, userRoleDisplayLabel } from "@/utils/roles";
+import {
+  effectiveSessionRole,
+  formatUserRole,
+  isProxyAdminRole,
+  isViewOnlySessionRole,
+  userRoleDisplayLabel,
+} from "@/utils/roles";
+import { usePreviewRole } from "./previewRole";
 import { useCurrentUser } from "./currentUser/useCurrentUser";
 import { redirectToLogin } from "./redirectToLogin";
 import { useUIConfig } from "./uiConfig/useUIConfig";
@@ -22,7 +29,11 @@ const useAuthorized = () => {
     isLoading: isCurrentUserLoading,
     isError: isCurrentUserError,
   } = useCurrentUser(isTokenValid ? decoded?.key ?? null : null, decoded?.auth_header_name, !isUIConfigLoading);
-  const serverRole = currentUser?.user_role ?? "";
+  const realRole = currentUser?.user_role ?? "";
+  const canPreviewRoles = isProxyAdminRole(realRole);
+  const storedPreviewRole = usePreviewRole();
+  const previewRole = canPreviewRoles ? storedPreviewRole : null;
+  const serverRole = previewRole ?? realRole;
   const isLoading = isUIConfigLoading || isCurrentUserLoading;
   const isAuthorized = isTokenValid && !uiConfig?.admin_ui_disabled && !isCurrentUserError;
 
@@ -56,6 +67,8 @@ const useAuthorized = () => {
       loginMethod: null,
       showSSOBanner: false,
       passwordResetRequired: false,
+      canPreviewRoles: false,
+      previewRole: null,
     };
   }
 
@@ -75,6 +88,8 @@ const useAuthorized = () => {
     loginMethod: decoded?.login_method ?? null,
     showSSOBanner: decoded?.login_method === "username_password",
     passwordResetRequired: decoded?.password_reset_required === true,
+    canPreviewRoles,
+    previewRole,
   };
 };
 

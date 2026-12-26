@@ -9803,6 +9803,10 @@
       "loggingAndAlerts": "Set up logging and alert configurations",
       "adminPanel": "Access admin panel and settings"
     },
+    "previewRoleBanner": {
+      "message": "Viewing as <b>{{role}}</b>, with your data",
+      "exit": "Exit"
+    },
     "sidebarAccountMenu": {
       "toggles": {
         "newBadge": {
@@ -9830,6 +9834,7 @@
       "premium": "Premium",
       "upgradeHint": "Upgrade to Premium for advanced features",
       "standard": "Standard",
+      "viewAs": "View as",
       "role": "Role",
       "email": "Email",
       "copyEmail": "Copy email",

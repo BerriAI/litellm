@@ -1,5 +1,7 @@
 "use client";
 
+import { PreviewRoleBanner } from "@/components/PreviewRoleBanner";
+import { usePreviewRole } from "@/app/(dashboard)/hooks/previewRole";
 import React, { Suspense, useState, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { DashboardHeader } from "@/components/DashboardHeader";
@@ -243,7 +245,9 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const routeSegment = routeSegmentForPathname(pathname);
   const mode = useDashboardPluginMode(routeSegment, Boolean(controlPlane));
-  const { nativeTitle, visibleContent } = useControlPlanePage(routeSegment, pathname, children);
+  const { nativeTitle, visibleContent: pageContent } = useControlPlanePage(routeSegment, pathname, children);
+  const previewRole = usePreviewRole();
+  const visibleContent = <React.Fragment key={previewRole ?? "self"}>{pageContent}</React.Fragment>;
   useEffect(() => {
     if (!controlPlane) void recordUiEvent({ page: routeSegment || "home", action: "view" });
   }, [controlPlane, routeSegment]);
@@ -275,6 +279,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
         <DeploymentHealthBanner handle={deploymentHealthHandle} />
         <DeploymentHealthPanel handle={deploymentHealthHandle} />
         <UserBanner accessToken={accessToken} />
+        <PreviewRoleBanner />
         <main className="flex min-h-0 flex-1 overflow-hidden">
           <AgentControlPlaneView />
         </main>
@@ -309,6 +314,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
                 <DeploymentHealthBanner handle={deploymentHealthHandle} />
                 <DeploymentHealthPanel handle={deploymentHealthHandle} />
                 <UserBanner accessToken={accessToken} />
+                <PreviewRoleBanner />
               </>
             )}
             <div

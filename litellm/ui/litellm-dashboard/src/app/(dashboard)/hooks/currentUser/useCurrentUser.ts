@@ -7,7 +7,7 @@ import { createQueryKeys } from "../common/queryKeysFactory";
 
 export type CurrentUser = components["schemas"]["CurrentUserResponse"];
 
-const currentUserKeys = createQueryKeys("currentUser");
+export const currentUserKeys = createQueryKeys("currentUser");
 
 const getCurrentUser = async (accessToken: string, authHeaderName: string): Promise<CurrentUser> => {
   const { data } = await fetchClient.GET("/management/v1/users/me", {
