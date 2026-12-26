@@ -13134,6 +13134,10 @@ class ProviderConfigManager:
             )
 
             return GradiumTextToSpeechConfig()
+        elif litellm.LlmProviders.LOKUTOR == provider:
+            from litellm.llms.lokutor.text_to_speech.transformation import LokutorTextToSpeechConfig
+
+            return LokutorTextToSpeechConfig()
         elif litellm.LlmProviders.RUNWAYML == provider:
             from litellm.llms.runwayml.text_to_speech.transformation import (
                 RunwayMLTextToSpeechConfig,
