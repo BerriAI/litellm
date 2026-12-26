@@ -196,6 +196,9 @@ describe("ProposalEditor", () => {
 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.pointerUp(screen.getByRole("button", { name: "More settings" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More settings" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(await screen.findByRole("alert")).toHaveTextContent("Check the field: Cost per request (USD).");
   });
 
