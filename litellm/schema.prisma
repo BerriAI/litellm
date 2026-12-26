@@ -449,6 +449,7 @@ model LiteLLM_TeamTable {
     @@index([organization_id])
     @@index([team_alias])
     @@index([created_at])
+    @@index([created_at(sort: Desc), team_id])
 }
 
 // Projects sit between teams and keys for use-case management
@@ -524,6 +525,7 @@ model LiteLLM_DeletedTeamTable {
     @@index([organization_id])
     @@index([team_alias])
     @@index([created_at])
+    @@index([created_at(sort: Desc), team_id])
 }
 
 // Track spend, rate limit, budget Users
