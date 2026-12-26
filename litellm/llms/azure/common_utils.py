@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import closing
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import httpx
 from aiohttp import ClientSession
@@ -605,17 +606,93 @@ def is_azure_openai_v1_base(api_base: str | None) -> bool:
 def default_azure_api_version(api_base: str | None, env_api_version: str | None) -> str:
     if is_azure_openai_v1_base(api_base):
         return AZURE_V1_API_VERSION
-    return env_api_version or litellm.AZURE_DEFAULT_API_VERSION
+    return env_api_version or _azure_deployment_api_version(api_base) or litellm.AZURE_DEFAULT_API_VERSION
+
+
+class _ParsedAzureDeploymentEndpoint(NamedTuple):
+    base_url: str
+    api_version: str | None
+    extra_query: tuple[tuple[str, str], ...]
+
+
+_AZURE_DEPLOYMENT_OPERATION_SUFFIXES: Final[tuple[str, ...]] = (
+    "/chat/completions",
+    "/completions",
+    "/embeddings",
+    "/audio/speech",
+    "/audio/transcriptions",
+    "/images/generations",
+)
+
+
+def _deployment_base_path(trimmed_path: str, suffix: str) -> str | None:
+    if not trimmed_path.endswith(suffix):
+        return None
+    candidate: Final = trimmed_path.removesuffix(suffix).rstrip("/")
+    _, deployments_sep, deployment = candidate.rpartition("/openai/deployments/")
+    return candidate if deployments_sep and deployment and "/" not in deployment else None
+
+
+def _parse_azure_deployment_endpoint(url: str) -> _ParsedAzureDeploymentEndpoint:
+    parsed: Final = urlsplit(url)
+    trimmed_path: Final = parsed.path.rstrip("/")
+    stripped_path: Final = next(
+        (
+            matched_path
+            for suffix in _AZURE_DEPLOYMENT_OPERATION_SUFFIXES
+            if (matched_path := _deployment_base_path(trimmed_path, suffix)) is not None
+        ),
+        None,
+    )
+    base_path: Final = trimmed_path if stripped_path is None else stripped_path
+    query_items: Final = parse_qsl(parsed.query, keep_blank_values=True)
+    api_version: Final = next((value for key, value in query_items if key == "api-version" and value), None)
+    extra_query: Final = tuple((key, value) for key, value in query_items if key != "api-version")
+    return _ParsedAzureDeploymentEndpoint(
+        base_url=urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")),
+        api_version=api_version,
+        extra_query=extra_query,
+    )
+
+
+def _azure_deployment_api_version(api_base: str | None) -> str | None:
+    if api_base is None or "/openai/deployments" not in api_base:
+        return None
+    api_version: Final = _parse_azure_deployment_endpoint(api_base).api_version
+    return None if BaseAzureLLM.is_azure_v1_api_version(api_version) else api_version
+
+
+def _azure_deployment_client_updates(
+    azure_endpoint: str, existing_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    endpoint: Final = _parse_azure_deployment_endpoint(azure_endpoint)
+    api_version_update: Final = (
+        (("api_version", endpoint.api_version),)
+        if endpoint.api_version is not None and not existing_params.get("api_version")
+        else ()
+    )
+    existing_query: Final = as_str_mapping(existing_params.get("default_query"))
+    default_query_update: Final = (
+        (
+            (
+                "default_query",
+                {**dict(endpoint.extra_query), **existing_query}
+                if existing_query is not None
+                else dict(endpoint.extra_query),
+            ),
+        )
+        if endpoint.extra_query
+        else ()
+    )
+    return MappingProxyType(dict((("base_url", endpoint.base_url), *api_version_update, *default_query_update)))
 
 
 def select_azure_base_url_or_endpoint(azure_client_params: dict):
-    azure_endpoint: Final = azure_client_params.get("azure_endpoint", None)
-    if azure_endpoint is not None:
-        # see : https://github.com/openai/openai-python/blob/3d61ed42aba652b547029095a7eb269ad4e1e957/src/openai/lib/azure.py#L192
-        if "/openai/deployments" in azure_endpoint:
-            # this is base_url, not an azure_endpoint
-            azure_client_params["base_url"] = azure_endpoint
-            azure_client_params.pop("azure_endpoint")
+    params: Final = as_str_mapping(azure_client_params)  # pyright: ignore[reportUnknownArgumentType]  # untyped dict
+    azure_endpoint: Final = params.get("azure_endpoint") if params is not None else None
+    if params is not None and isinstance(azure_endpoint, str) and "/openai/deployments" in azure_endpoint:
+        azure_client_params.update(_azure_deployment_client_updates(azure_endpoint, params))
+        azure_client_params.pop("azure_endpoint")
 
     return azure_client_params
 
@@ -1031,7 +1108,11 @@ class BaseAzureLLM(BaseOpenAILLM):
             except ValueError:
                 verbose_logger.debug("Azure AD Token Provider could not be used.")
         if api_version is None:
-            api_version = os.getenv("AZURE_API_VERSION", litellm.AZURE_DEFAULT_API_VERSION)
+            api_version = (
+                os.getenv("AZURE_API_VERSION")
+                or _azure_deployment_api_version(api_base)
+                or litellm.AZURE_DEFAULT_API_VERSION
+            )
 
         _api_key = api_key
         if _api_key is not None and isinstance(_api_key, str):

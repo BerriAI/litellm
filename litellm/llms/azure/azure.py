@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
@@ -94,6 +94,12 @@ def check_dynamic_azure_params(
 
 
 _check_dynamic_azure_params = check_dynamic_azure_params
+
+
+def _with_default_query(url: str, default_query: Mapping[str, object]) -> str:
+    if not default_query:
+        return url
+    return str(httpx.URL(url).copy_merge_params({key: str(value) for key, value in default_query.items()}))
 
 
 class AzureChatCompletion(BaseAzureLLM, BaseLLM):
@@ -926,18 +932,15 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             api_version=api_version,
             route="/openai/images/generations",
         )
+        params: Final = as_str_mapping(azure_client_params)  # pyright: ignore[reportUnknownArgumentType]  # untyped dict
+        default_query: Final = (as_str_mapping(params.get("default_query")) if params is not None else None) or {}
         if v1_url is not None:
-            return v1_url
+            return _with_default_query(v1_url, default_query)
 
-        if "/openai/deployments/" in api_base:
-            base_url_with_deployment = api_base
-        else:
-            base_url_with_deployment = api_base + "/openai/deployments/" + model
-
-        base_url_with_deployment += "/images/generations"
-        base_url_with_deployment += "?api-version=" + api_version
-
-        return base_url_with_deployment
+        deployment_base: Final = (
+            api_base if "/openai/deployments/" in api_base else f"{api_base}/openai/deployments/{model}"
+        )
+        return _with_default_query(f"{deployment_base}/images/generations?api-version={api_version}", default_query)
 
     async def aimage_generation(
         self,

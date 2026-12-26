@@ -31,6 +31,7 @@ from litellm.llms.azure.common_utils import (
     get_azure_ad_token_from_entra_id,
     get_azure_ad_token_from_oidc,
     get_azure_ad_token_from_username_password,
+    select_azure_base_url_or_endpoint,
     uses_azure_entra_id_auth,
 )
 from litellm.secret_managers.get_azure_ad_token_provider import (
@@ -3601,3 +3602,340 @@ def test_base_validate_azure_environment_explicit_api_key_wins_over_deployment_e
     )
 
     assert headers == {"api-key": "explicit-deployment-key"}
+
+
+@pytest.mark.parametrize(
+    "operation_suffix",
+    [
+        "/chat/completions",
+        "/completions",
+        "/embeddings",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "/images/generations",
+    ],
+)
+@pytest.mark.parametrize("trailing_slash", ["", "/"], ids=["no-trailing-slash", "trailing-slash"])
+@pytest.mark.parametrize("query", ["", "?api-version=2024-06-01"], ids=["no-query", "with-api-version"])
+def test_select_azure_base_url_strips_deployment_operation_suffix(
+    operation_suffix: str, trailing_slash: str, query: str
+) -> None:
+    deployment_base: Final = "https://example.openai.azure.com/openai/deployments/gpt-4o"
+    params: Final = {
+        "azure_endpoint": f"{deployment_base}{operation_suffix}{trailing_slash}{query}",
+        "api_version": "2025-01-01-preview",
+    }
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {"base_url": deployment_base, "api_version": "2025-01-01-preview"}
+
+
+@pytest.mark.parametrize(
+    ("input_params", "expected_params"),
+    [
+        pytest.param(
+            {
+                "azure_endpoint": "https://example.openai.azure.com/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+            },
+            id="plain-deployment-base",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": "https://example.openai.azure.com/openai/deployments/gpt-4o/",
+                "api_version": "2024-06-01",
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+            },
+            id="plain-deployment-base-trailing-slash",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": (
+                    "https://example.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01#frag"
+                ),
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+            },
+            id="plain-deployment-base-moves-query-api-version-and-drops-fragment",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": (
+                    "https://example.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+                ),
+                "api_version": None,
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+            },
+            id="target-uri-fills-none-api-version",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": "https://example.openai.azure.com/openai/deployments/completions",
+                "api_version": "2024-06-01",
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/completions",
+                "api_version": "2024-06-01",
+            },
+            id="deployment-named-completions",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": "https://example.openai.azure.com/openai/deployments/completions/completions",
+                "api_version": "2024-06-01",
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/completions",
+                "api_version": "2024-06-01",
+            },
+            id="deployment-named-completions-with-suffix",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": "https://example.openai.azure.com/openai/deployments/gpt-4o/extra/completions",
+                "api_version": "2024-06-01",
+            },
+            {
+                "base_url": "https://example.openai.azure.com/openai/deployments/gpt-4o/extra/completions",
+                "api_version": "2024-06-01",
+            },
+            id="nested-subpath-not-stripped",
+        ),
+        pytest.param(
+            {
+                "azure_endpoint": (
+                    "https://apim.example.com/team%2Fa/openai/deployments/gpt-4o/chat/completions"
+                    "?api-version=2024-06-01&tier=1"
+                ),
+            },
+            {
+                "base_url": "https://apim.example.com/team%2Fa/openai/deployments/gpt-4o",
+                "api_version": "2024-06-01",
+                "default_query": {"tier": "1"},
+            },
+            id="apim-percent-encoded-prefix-moves-extra-query-to-default-query",
+        ),
+    ],
+)
+def test_select_azure_base_url_normalizes_deployment_endpoint_and_query_params(
+    input_params: dict[str, object], expected_params: dict[str, object]
+) -> None:
+    params: Final = dict(input_params)
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == expected_params
+
+
+def test_select_azure_base_url_merges_extra_query_without_mutating_caller_default_query() -> None:
+    caller_default_query: Final = {"region": "eastus", "tier": "2"}
+    params: Final = {
+        "azure_endpoint": (
+            "https://apim.example.com/openai/deployments/gpt-4o/chat/completions"
+            "?api-version=2024-06-01&tier=1&tenant=example"
+        ),
+        "api_version": "2025-01-01-preview",
+        "default_query": caller_default_query,
+    }
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {
+        "base_url": "https://apim.example.com/openai/deployments/gpt-4o",
+        "api_version": "2025-01-01-preview",
+        "default_query": {"tier": "2", "tenant": "example", "region": "eastus"},
+    }
+    assert result["default_query"] is not caller_default_query
+    assert caller_default_query == {"region": "eastus", "tier": "2"}
+
+
+@pytest.mark.parametrize(
+    "azure_endpoint",
+    [
+        pytest.param("https://example.openai.azure.com", id="resource-root"),
+        pytest.param("https://example.openai.azure.com/openai/v1", id="v1-base"),
+        pytest.param(None, id="none-endpoint"),
+    ],
+)
+def test_select_azure_base_url_leaves_non_deployment_endpoint_untouched(azure_endpoint: str | None) -> None:
+    params: Final = {"azure_endpoint": azure_endpoint, "api_version": "2024-06-01"}
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {"azure_endpoint": azure_endpoint, "api_version": "2024-06-01"}
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_raw_path", "expected_query"),
+    [
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01",
+            b"/openai/deployments/gpt-4o/chat/completions",
+            {"api-version": "2024-06-01"},
+            id="portal-target-uri",
+        ),
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01",
+            b"/openai/deployments/gpt-4o/chat/completions",
+            {"api-version": "2024-06-01"},
+            id="plain-deployment-with-api-version",
+        ),
+        pytest.param(
+            "https://apim.example.com/team%2Fa/openai/deployments/gpt-4o/chat/completions"
+            "?api-version=2024-06-01&tier=1",
+            b"/team%2Fa/openai/deployments/gpt-4o/chat/completions",
+            {"api-version": "2024-06-01", "tier": "1"},
+            id="apim-percent-encoded-prefix-with-extra-query",
+        ),
+    ],
+)
+def test_azure_openai_client_built_from_deployment_target_uri_requests_single_operation_path(
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str,
+    expected_raw_path: bytes,
+    expected_query: dict[str, str],
+) -> None:
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+
+    with httpx.Client(transport=httpx.MockTransport(capture)) as mock_http_client:
+        monkeypatch.setattr(litellm, "client_session", mock_http_client)
+        client_params: Final = BaseAzureLLM().initialize_azure_sdk_client(
+            litellm_params={},
+            api_key="test-key",
+            api_base=api_base,
+            model_name="gpt-4o",
+            api_version=None,
+            is_async=False,
+        )
+        client: Final = openai.AzureOpenAI(**client_params)
+        response: Final = client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "ok"
+    assert len(captured_requests) == 1
+    sent_url: Final = captured_requests[0].url
+    assert sent_url.raw_path.split(b"?", 1)[0] == expected_raw_path
+    assert dict(sent_url.params) == expected_query
+
+
+@pytest.mark.parametrize(
+    ("case_host", "env_api_version", "explicit_api_version", "expected_api_version"),
+    [
+        pytest.param("url-fallback", None, None, "2024-06-01", id="url-api-version-when-omitted-and-env-unset"),
+        pytest.param(
+            "env-precedence",
+            "2023-12-01-preview",
+            None,
+            "2023-12-01-preview",
+            id="env-api-version-beats-url-api-version",
+        ),
+        pytest.param(
+            "explicit-precedence",
+            "2023-12-01-preview",
+            "2024-10-21",
+            "2024-10-21",
+            id="explicit-api-version-beats-env-and-url",
+        ),
+    ],
+)
+def test_completion_on_azure_deployment_target_uri_follows_api_version_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    case_host: str,
+    env_api_version: str | None,
+    explicit_api_version: str | None,
+    expected_api_version: str,
+) -> None:
+    monkeypatch.setattr(litellm, "api_version", None)
+    if env_api_version is None:
+        monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_API_VERSION", env_api_version)
+
+    target_uri: Final = (
+        f"https://{case_host}.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+    )
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+
+    with httpx.Client(transport=httpx.MockTransport(capture)) as mock_http_client:
+        monkeypatch.setattr(litellm, "client_session", mock_http_client)
+        sdk_params: Final = BaseAzureLLM().initialize_azure_sdk_client(
+            litellm_params={},
+            api_key="test-key",
+            api_base=target_uri,
+            model_name="gpt-4o",
+            api_version=explicit_api_version,
+            is_async=False,
+        )
+        completion_kwargs: Final[dict[str, object]] = {
+            "model": "azure/gpt-4o",
+            "api_base": target_uri,
+            "api_key": "test-key",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        if explicit_api_version is not None:
+            completion_kwargs["api_version"] = explicit_api_version
+        response: Final = litellm.completion(**completion_kwargs)
+
+    assert sdk_params["api_version"] == expected_api_version
+    assert response.choices[0].message.content == "ok"
+    assert len(captured_requests) == 1
+    sent_url: Final = captured_requests[0].url
+    assert sent_url.raw_path.split(b"?", 1)[0] == b"/openai/deployments/gpt-4o/chat/completions"
+    assert dict(sent_url.params) == {"api-version": expected_api_version}
+
+
+@pytest.mark.parametrize("url_api_version", ["preview", "latest", "v1"])
+def test_completion_on_azure_deployment_target_uri_ignores_v1_api_version_alias_in_url(
+    monkeypatch: pytest.MonkeyPatch, url_api_version: str
+) -> None:
+    monkeypatch.setattr(litellm, "api_version", None)
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    target_uri: Final = (
+        f"https://alias-{url_api_version}.openai.azure.com/openai/deployments/gpt-4o/chat/completions"
+        f"?api-version={url_api_version}"
+    )
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+
+    with httpx.Client(transport=httpx.MockTransport(capture)) as mock_http_client:
+        monkeypatch.setattr(litellm, "client_session", mock_http_client)
+        response: Final = litellm.completion(
+            model="azure/gpt-4o",
+            api_base=target_uri,
+            api_key="test-key",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert response.choices[0].message.content == "ok"
+    assert len(captured_requests) == 1
+    sent_url: Final = captured_requests[0].url
+    assert sent_url.raw_path.split(b"?", 1)[0] == b"/openai/deployments/gpt-4o/chat/completions"
+    assert dict(sent_url.params) == {"api-version": litellm.AZURE_DEFAULT_API_VERSION}
