@@ -6,7 +6,7 @@ import pytest
 from pydantic import JsonValue
 
 from tests.integration._support.client import Gateway, Scenario, delete_key_if_present, object_value, string_value
-from tests.integration._support.database import read_rows
+from tests.integration._support.database import read_rows, write_rows
 
 MemberDimension = Literal["user_id", "user_email"]
 PROXY_ADMIN_USER_ID: Final = "default_user_id"
@@ -220,6 +220,24 @@ def test_member_delete_removes_once_and_rejects_repeats(gateway: Gateway) -> Non
         after: Final = _member_ids(gateway, team)
         assert member not in after
         assert len(after) == len(before) - 1
+
+
+def test_member_delete_clears_every_copy_of_a_team_left_on_the_user_without_a_roster_entry(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        other: Final = scenario.team()
+        member: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(_delete_users_if_present, gateway, [member])
+        gateway.post("/user/new", {"user_id": member})
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET teams = ARRAY[%s, %s, %s] WHERE user_id = %s', (team, other, team, member)
+        )
+        assert member not in _member_ids(gateway, team)
+
+        assert _member_delete(gateway, team, member) == 200
+
+        teams: Final = read_rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (member,))[0]["teams"]
+        assert teams == [other]
 
 
 def test_member_delete_of_a_non_member_is_a_bad_request(gateway: Gateway) -> None:

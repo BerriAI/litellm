@@ -383,3 +383,44 @@ def test_a_team_recreated_while_the_write_waits_on_its_lock_stays_on_the_user(
         assert response.status_code == 200, response.text
         assert users_referencing(recreated) == frozenset({user})
         assert users_referencing(team) == frozenset({user})
+
+
+def _team_member_delete(candidate: Gateway, user: str, removed_team: str, kept_team: str) -> httpx.Response:
+    return candidate.request("POST", "/team/member_delete", {"team_id": removed_team, "user_id": user})
+
+
+def _put_keeping_one_group(candidate: Gateway, user: str, removed_team: str, kept_team: str) -> httpx.Response:
+    return _put_groups(candidate, user, [{"value": kept_team}], None)
+
+
+def _patch_keeping_one_group(candidate: Gateway, user: str, removed_team: str, kept_team: str) -> httpx.Response:
+    return _patch_groups(candidate, user, [{"value": kept_team}], None)
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [_team_member_delete, _put_keeping_one_group, _patch_keeping_one_group],
+    ids=["team_member_delete", "scim_put", "scim_patch"],
+)
+def test_removing_a_member_keeps_a_team_appended_while_the_removal_waited_on_the_user_row(
+    gateway: Gateway, remove: Callable[[Gateway, str, str, str], httpx.Response]
+) -> None:
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        (user,) = seed_users(scenario, 1)
+        removed_team: Final = created_team(scenario, create_group(gateway, (user,)))
+        kept_team: Final = created_team(scenario, create_group(gateway, (user,)))
+        pushed_team: Final = created_team(scenario, create_group(gateway, ()))
+
+        with _held_user_row(user) as holder:
+            pending: Final = pool.submit(remove, gateway, user, removed_team, kept_team)
+            eventually(
+                lambda: waiters_on_rows_locked_by(holder.info.backend_pid), lambda waiting: waiting >= 1, seconds=30
+            )
+            holder.execute(APPEND_TEAM_SQL, (pushed_team, user))
+        response: Final = pending.result()
+
+        assert response.status_code == 200, response.text
+        assert _roster(removed_team) == []
+        assert users_referencing(removed_team) == frozenset()
+        assert users_referencing(kept_team) == frozenset({user})
+        assert users_referencing(pushed_team) == frozenset({user}), "the removal overwrote the concurrently added team"

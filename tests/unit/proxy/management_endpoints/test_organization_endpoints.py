@@ -1982,6 +1982,15 @@ class _OrgMemberDeleteTx:
         team: Final = self._db.litellm_teamtable.rows.get(team_id)
         return [] if team is None else [{"members_with_roles": team["members_with_roles"]}]
 
+    async def execute_raw(self, sql: str, team_id: str, user_ids: Sequence[str]) -> int:
+        from litellm.proxy.management_endpoints.team_endpoints import DETACH_TEAM_FROM_USERS_SQL
+
+        assert sql == DETACH_TEAM_FROM_USERS_SQL, sql
+        users: Final = self._db.litellm_usertable.rows
+        for user_id in user_ids:
+            users[user_id]["teams"] = [team for team in cast(Sequence[str], users[user_id]["teams"]) if team != team_id]
+        return len(user_ids)
+
 
 class _OrgMemberDeletePrisma:
     def __init__(
