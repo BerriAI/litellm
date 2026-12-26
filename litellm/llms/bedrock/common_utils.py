@@ -2595,11 +2595,11 @@ class BedrockModelInfo(BaseLLMModelInfo):
         profile_id: Final = strip_bedrock_throughput_suffix(
             extract_model_name_from_bedrock_arn(split_bedrock_region_path(model)[1])
         )
+        if _OPENAI_FAMILY_MODEL_RE.search(base_model):
+            return "converse"
         if profile_id.startswith(_GEO_PREFIXES_ROUTED_BY_OWN_ROW):
             return "converse" if profile_id in litellm.bedrock_converse_models else None
         if base_model in litellm.bedrock_converse_models:
-            return "converse"
-        if _OPENAI_FAMILY_MODEL_RE.search(base_model):
             return "converse"
         return None
 
