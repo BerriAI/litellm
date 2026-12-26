@@ -1731,6 +1731,7 @@ async def _working_tool() -> str:
 class _TracedRequest(NamedTuple):
     request_span: "ReadableSpan"
     finished: tuple["ReadableSpan", ...]
+    failure_payloads: tuple[Mapping[str, object], ...]
 
     @property
     def tool_errors(self) -> tuple["ReadableSpan", ...]:
@@ -1761,6 +1762,7 @@ async def _trace_a_request(
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
     from opentelemetry.trace import use_span
 
     from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
@@ -1775,7 +1777,7 @@ async def _trace_a_request(
     respx_mock.post("https://llm.test/v1/chat/completions").mock(side_effect=_fake_llm)
 
     exporter: Final = InMemorySpanExporter()
-    provider: Final = TracerProvider()
+    provider: Final = TracerProvider(sampler=ALWAYS_ON)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     logger: Final = (
         OpenTelemetryV2(config=OpenTelemetryV2Config(), tracer_provider=provider)
@@ -1787,6 +1789,8 @@ async def _trace_a_request(
     monkeypatch.setattr(litellm, "callbacks", [logger])
     for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
         monkeypatch.setattr(litellm, registered, [])
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [logged])
     litellm.in_memory_llm_clients_cache.flush_cache()
     _serve_an_in_process_tool(monkeypatch, tool)
     request_span: Final = provider.get_tracer("proxy").start_span("POST /v1/" + route)
@@ -1820,7 +1824,7 @@ async def _trace_a_request(
         await drain_logging_tasks()
         await GLOBAL_LOGGING_WORKER.flush()
     is_otel_v2_enabled.cache_clear()
-    return _TracedRequest(request_span, exporter.get_finished_spans())
+    return _TracedRequest(request_span, exporter.get_finished_spans(), logged.failure_payloads)
 
 
 @pytest.mark.asyncio
@@ -1876,6 +1880,10 @@ async def test_an_error_result_from_the_tools_server_leaves_the_requests_trace_s
         monkeypatch, respx_mock, tool=_working_tool, otel_v2=otel_v2, ambient=ambient
     )
 
+    (payload,) = traced.failure_payloads
+    assert payload["call_type"] == CallTypes.call_mcp_tool.value
+    assert payload["status"] == "failure"
+    assert len(traced.tool_errors) == (0 if ambient and not otel_v2 else 1)
     assert traced.request_span.end_time is None
     assert traced.request_span.status.status_code.name != "ERROR"
     assert traced.request_span.events == ()

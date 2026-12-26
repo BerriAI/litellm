@@ -111,11 +111,11 @@ def _page_sql(scope: PerformanceScope, wrapped: bool) -> LiteralString:
     source: Final = _SOURCES[scope]
     where: Final = "" if scope == "gateway" else _bounds(source, wrapped)
     group: Final = (
-        " HAVING COUNT(*) > 0"
+        ' HAVING COUNT(*) > 0 OR EXISTS (SELECT 1 FROM "LiteLLM_DailyGatewayRequests" WHERE date BETWEEN $2 AND $1)'
         if scope == "gateway"
         else f" GROUP BY {source.resource_id} ORDER BY {source.resource_id}"
     )
-    return f"""SELECT {source.resource_id} AS resource_id,
+    usage: Final = f"""SELECT {source.resource_id} AS resource_id,
         COALESCE(SUM(spend) FILTER (WHERE date = $1), 0)::float8 AS spend,
         COALESCE(SUM(spend) FILTER (WHERE date < $1), 0)::float8 AS base_spend,
         COALESCE(SUM({source.requests}) FILTER (WHERE date = $1), 0)::bigint AS requests,
@@ -131,6 +131,19 @@ def _page_sql(scope: PerformanceScope, wrapped: bool) -> LiteralString:
     FROM {source.table}
     WHERE date BETWEEN $2 AND $1{where}{group}
     LIMIT $3::int"""
+    if scope != "gateway":
+        return usage
+    # Aggregate independently. A request can invoke several tools or fail before it reaches a model.
+    return f"""SELECT usage.*, row_to_json(http) AS gateway_http
+    FROM ({usage}) usage CROSS JOIN (
+        SELECT COALESCE(SUM(successful_requests + failed_requests) FILTER (WHERE date = $1), 0)::bigint AS requests,
+            COALESCE(SUM(successful_requests + failed_requests) FILTER (WHERE date < $1), 0)::bigint AS base_requests,
+            COALESCE(SUM(failed_requests) FILTER (WHERE date = $1), 0)::bigint AS failed,
+            COALESCE(SUM(failed_requests) FILTER (WHERE date < $1), 0)::bigint AS base_failed,
+            COUNT(DISTINCT date) FILTER (WHERE date < $1 AND successful_requests + failed_requests > 0) AS active_days
+        FROM "LiteLLM_DailyGatewayRequests"
+        WHERE date BETWEEN $2 AND $1
+    ) http"""
 
 
 def _next_id_sql(scope: PerformanceScope, wrapped: bool) -> LiteralString:

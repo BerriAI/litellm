@@ -113,7 +113,8 @@ _HISTORY_SOURCES: Final[
 
 def _history_sql(scope: AlertResourceType) -> LiteralString:
     table, resource, requests, metadata, name = _HISTORY_SOURCES[scope]
-    return f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date,
+    condition: Final = " AND r.type <> 'reliability'" if scope == "gateway" else ""
+    usage: Final = f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date,
         COALESCE(SUM(d.spend), 0)::float8 AS spend,
         COALESCE(SUM(d.{requests}), 0)::bigint AS requests,
         COALESCE(SUM(d.failed_requests), 0)::bigint AS failed,
@@ -122,8 +123,18 @@ def _history_sql(scope: AlertResourceType) -> LiteralString:
     FROM requested r
     LEFT JOIN {table} d ON {resource} = r.resource_id AND d.date BETWEEN r.start AND r.day
     {metadata}
-    WHERE r.resource_type = '{scope}'
+    WHERE r.resource_type = '{scope}'{condition}
     GROUP BY r.id, LEFT({name}, 1024), d.date"""
+    if scope != "gateway":
+        return usage
+    return f"""{usage} UNION ALL
+    SELECT r.id, 'Gateway' AS resource_name, d.date, 0::float8 AS spend,
+        COALESCE(SUM(d.successful_requests + d.failed_requests), 0)::bigint AS requests,
+        COALESCE(SUM(d.failed_requests), 0)::bigint AS failed, 0::bigint AS response_ms, 0::bigint AS timed
+    FROM requested r
+    LEFT JOIN "LiteLLM_DailyGatewayRequests" d ON r.resource_id = 'gateway' AND d.date BETWEEN r.start AND r.day
+    WHERE r.resource_type = 'gateway' AND r.type = 'reliability'
+    GROUP BY r.id, d.date"""
 
 
 class AlertTransaction(Protocol):
@@ -288,6 +299,7 @@ class AlertRepository:
                 "id": alert.id,
                 "resource_id": alert.resource_id,
                 "resource_type": alert.resource_type,
+                "type": alert.type,
                 "day": alert.window_start.date().isoformat(),
                 "start": (alert.window_start.date() - timedelta(days=7)).isoformat(),
             }
@@ -302,7 +314,7 @@ class AlertRepository:
         histories: Final = " UNION ALL ".join(_history_sql(scope) for scope in scopes)
         query: Final = f"""WITH requested AS (
             SELECT * FROM jsonb_to_recordset($1::jsonb)
-            AS r(id text, resource_id text, resource_type text, day text, start text)
+            AS r(id text, resource_id text, resource_type text, type text, day text, start text)
         ) {histories} ORDER BY id, date"""
         try:
             async with self._database.tx(timeout=timedelta(seconds=3)) as transaction:

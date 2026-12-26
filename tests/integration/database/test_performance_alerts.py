@@ -13,7 +13,14 @@ import pytest_asyncio
 from litellm_proxy_extras.request_log_indexes import ensure_request_log_indexes
 from psycopg import sql
 
-from litellm.models.alert import AlertDetection, DeprecationEvidence, PromptCacheEvidence
+from litellm.models.alert import (
+    AlertDetection,
+    AlertView,
+    AlertViewPage,
+    DeprecationEvidence,
+    MetricEvidence,
+    PromptCacheEvidence,
+)
 from litellm.models.performance_alert import (
     DEFAULT_THRESHOLDS,
     FREE_ALERT_LIMIT,
@@ -140,6 +147,7 @@ async def fixture() -> AsyncIterator[Fixture]:
                 'DELETE FROM "LiteLLM_DailyUserSpend" WHERE user_id LIKE %s OR api_key = %s',
                 (pattern, built.key("slow")),
             )
+            write_rows('DELETE FROM "LiteLLM_DailyGatewayRequests" WHERE route LIKE %s', (pattern,))
             write_rows('DELETE FROM "LiteLLM_DailyModelUsage" WHERE model_group LIKE %s', (pattern,))
             write_rows('DELETE FROM "LiteLLM_UserTable" WHERE user_id LIKE %s', (pattern,))
             write_rows(
@@ -150,6 +158,60 @@ async def fixture() -> AsyncIterator[Fixture]:
             write_rows('DELETE FROM "LiteLLM_PerformanceAlertState"', ())
         finally:
             await client.disconnect()
+
+
+def _seed_http(route: str, *, successes: int, failures: int, days: int = 4) -> None:
+    rows: Final = tuple((route, (DAY - timedelta(days=offset)).isoformat(), 99, 1) for offset in range(1, days + 1)) + (
+        (route, DAY.isoformat(), successes, failures),
+    )
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
+        cursor.executemany(
+            'INSERT INTO "LiteLLM_DailyGatewayRequests" (route, date, successful_requests, failed_requests,'
+            " category, updated_at) VALUES (%s, %s, %s, %s, 'mcp', now())",
+            rows,
+        )
+
+
+def _gateway_reliability(gateway: Gateway) -> tuple[AlertView, ...]:
+    response: Final = gateway.request("GET", "/alerts", params={"type": "reliability"})
+    assert response.status_code == 200, response.text
+    return tuple(
+        alert
+        for alert in AlertViewPage.model_validate_json(response.content).data
+        if alert.resource_type == "gateway" and alert.window_start.date() == DAY
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_failures_only_alert_on_the_model_when_http_succeeds(fixture: Fixture, gateway: Gateway) -> None:
+    tool: Final = f"{fixture.prefix}-get_issue"
+    _seed("model", tool, STEADY, Day(failed=900))
+    _seed_http(fixture.prefix, successes=600, failures=0)
+    await fixture.sweep()
+    assert fixture.saved() == {(tool, "reliability"): ("model", "open")}
+    assert _gateway_reliability(gateway) == ()
+
+
+@pytest.mark.asyncio
+async def test_gateway_counts_http_failures_even_without_model_calls(fixture: Fixture, gateway: Gateway) -> None:
+    _seed_http(f"{fixture.prefix}-a", successes=450, failures=0)
+    _seed_http(f"{fixture.prefix}-b", successes=0, failures=50)
+    await fixture.sweep()
+    (alert,) = _gateway_reliability(gateway)
+    assert alert.evidence == MetricEvidence(value=0.1, baseline=0.01, unit="ratio", sample_size=500)
+    assert alert.history is not None
+    assert tuple(point.value for point in alert.history) == (0.01, 0.01, 0.01, 0.01, 0.1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requests", "days"), [(499, 4), (500, 3)])
+async def test_gateway_reliability_requires_enough_http_history(
+    fixture: Fixture, gateway: Gateway, requests: int, days: int
+) -> None:
+    _seed("model", fixture.prefix, STEADY, Day(failed=900))
+    _seed_http(fixture.prefix, successes=0, failures=requests, days=days)
+    await fixture.sweep()
+    assert _gateway_reliability(gateway) == ()
 
 
 @pytest.mark.asyncio

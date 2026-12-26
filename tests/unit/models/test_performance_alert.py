@@ -163,6 +163,22 @@ def test_latency_and_failure_rate_are_weighted_by_requests_not_averaged_per_day(
     }
 
 
+def test_only_gateway_reliability_uses_http_counts() -> None:
+    usage: Final = _window(resource_id="a" * 64, spend=60.0, requests=10_000, failed=9000, response_ms=600_000)
+    http: Final = {"requests": 500, "failed": 50, "base_requests": 2000, "base_failed": 20, "active_days": 4}
+    window: Final = ResourceWindow.model_validate({**usage.model_dump(), "gateway_http": http})
+    assert {alert.type: alert.evidence for alert in detect("gateway", window, DAY)} == {
+        "spend": MetricEvidence(value=60, baseline=10, unit="usd", sample_size=10_000),
+        "traffic": MetricEvidence(value=10_000, baseline=1000, unit="requests", sample_size=10_000),
+        "latency": MetricEvidence(value=600, baseline=100, unit="milliseconds", sample_size=1000),
+        "reliability": MetricEvidence(value=0.1, baseline=0.01, unit="ratio", sample_size=500),
+    }
+    assert tuple(alert.type for alert in detect("gateway", usage, DAY)) == ("spend", "traffic", "latency")
+    for scope in SCOPES:
+        if scope != "gateway":
+            assert detect(scope, window, DAY) == detect(scope, usage, DAY)
+
+
 def test_gateway_alerts_use_the_gateway_resource_id() -> None:
     alerts: Final = detect("gateway", _window(resource_id="anything", spend=60.0), DAY)
     assert tuple((alert.resource_type, alert.resource_id) for alert in alerts) == (("gateway", "gateway"),)
