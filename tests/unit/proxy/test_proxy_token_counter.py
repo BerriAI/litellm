@@ -2601,7 +2601,9 @@ async def test_an_xai_count_adds_the_turn_framing_for_each_later_user_turn_and_e
         },
         {"role": "tool", "tool_call_id": "call_0", "content": "18C"},
         {"role": "tool", "tool_call_id": "call_1", "content": "19C"},
-        {"role": "assistant", "content": "18C in Paris and 19C in Rome."},
+        {"role": "assistant", "content": None, "function_call": {"name": "get_weather", "arguments": "{}"}},
+        {"role": "function", "name": "get_weather", "content": "20C"},
+        {"role": "assistant", "content": "18C in Paris, 19C in Rome and 20C in Oslo."},
         {"role": "user", "content": "And tomorrow?"},
     ]
     with respx.mock:
@@ -2610,7 +2612,7 @@ async def test_an_xai_count_adds_the_turn_framing_for_each_later_user_turn_and_e
             request=TokenCountRequest(model="grok", messages=conversation), call_endpoint=True
         )
 
-    assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + 7 + 5 + 2 * 9, "provider")
+    assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + 7 + 5 + 3 * 9, "provider")
 
 
 def test_responses_input_tokens_sends_a_json_schema_text_format_to_xai_with_the_prompt(
@@ -6038,7 +6040,7 @@ async def _route_count(route: str, conversation: tuple[dict[str, object], ...], 
             id="azure-utils-6-tool-calls",
         ),
         pytest.param(
-            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 100,
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 90,
             id="azure-responses-6-tool-calls",
         ),
     ],
@@ -6065,21 +6067,29 @@ async def test_a_multi_turn_conversation_counts_at_or_just_over_the_bill_on_a_ho
     ), f"{model} counted {counted} on {route} for a conversation billed {billed_prompt_tokens}"
 
 
-@pytest.mark.usefixtures("checked_in_cost_map")
-@pytest.mark.asyncio
-async def test_an_operator_framing_keeps_the_per_turn_tokens_the_host_bills(monkeypatch: pytest.MonkeyPatch):
+async def _count_six_pairs_on_perplexity(monkeypatch: pytest.MonkeyPatch, model_info: dict[str, object]) -> int:
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
         _single_deployment_router(
-            {"model": _PERPLEXITY_GROK_4_3, "api_base": _NATIVE_RESPONSES_BASE[_PERPLEXITY_GROK_4_3]},
-            {"token_count_framing": 204},
+            {"model": _PERPLEXITY_GROK_4_3, "api_base": _NATIVE_RESPONSES_BASE[_PERPLEXITY_GROK_4_3]}, model_info
         ),
     )
+    return await _route_count("utils", _earlier_pairs(6), False)
 
-    counted: Final = await _route_count("utils", _earlier_pairs(6), False)
 
-    assert 538 <= counted <= 538 + _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+async def test_an_operator_flat_framing_turns_the_turn_framing_off_unless_the_operator_sets_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    flat_alone: Final = await _count_six_pairs_on_perplexity(monkeypatch, {"token_count_framing": 204})
+    with_turns: Final = await _count_six_pairs_on_perplexity(
+        monkeypatch, {"token_count_framing": 204, "token_count_user_turn_framing": 19}
+    )
+
+    assert with_turns - flat_alone == 6 * 19
+    assert 538 <= with_turns <= 538 + _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
 
 
 @pytest.mark.usefixtures("checked_in_cost_map")

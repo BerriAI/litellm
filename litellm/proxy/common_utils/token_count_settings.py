@@ -183,11 +183,6 @@ def _configured_framing(configured: Mapping[str, object], default: Mapping[str, 
     return _first_framing(configured if operator_sets_one else default, keys)
 
 
-def _turn_framing(configured: Mapping[str, object], default: Mapping[str, object], key: str) -> int:
-    configured_value: Final = _first_framing(configured, (key,))
-    return configured_value if configured_value is not None else _first_framing(default, (key,)) or 0
-
-
 def _has_thinking_total(default: Mapping[str, object]) -> bool:
     return _framing(default.get("token_count_thinking_framing")) is not None
 
@@ -389,8 +384,8 @@ def resolve_token_count_settings(
             "token_count_tool_framing",
         ),
         turn_framing=TurnFraming(
-            user_turn=_turn_framing(configured, default, "token_count_user_turn_framing"),
-            tool_call=_turn_framing(configured, default, "token_count_tool_call_framing"),
+            user_turn=_configured_framing(configured, default, "token_count_user_turn_framing") or 0,
+            tool_call=_configured_framing(configured, default, "token_count_tool_call_framing") or 0,
         ),
         thinking=_thinking_framing(configured, default),
     )
