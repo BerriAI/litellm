@@ -1,8 +1,10 @@
 import json
+import posixpath
 import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from itertools import accumulate, chain, islice, repeat
 from operator import sub
 from types import MappingProxyType, UnionType
@@ -19,6 +21,7 @@ from typing import (
     get_args,
     get_origin,
 )
+from urllib.parse import unquote
 
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
@@ -956,16 +959,72 @@ def is_assemblyai_upload(route: str, content_type: str) -> bool:
     )
 
 
-def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
+_MAX_GEMINI_UPLOAD_PATH_DECODE_ROUNDS: Final = 8
+_GEMINI_UPLOAD_HTTP_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+
+
+def is_gemini_upload(route: str, method: str | None = None) -> bool:
+    if method is not None and method.upper() not in _GEMINI_UPLOAD_HTTP_METHODS:
+        return False
+    if not route.startswith("/gemini/upload/"):
+        return False
+    raw_subpath: Final = route[len("/gemini") :]
+    if "//" in raw_subpath or "\\" in raw_subpath or "?" in raw_subpath or "#" in raw_subpath:
+        return False
+    if _has_control_chars(raw_subpath):
+        return False
+    decoded: Final = reduce(
+        lambda current, _: unquote(current),
+        range(_MAX_GEMINI_UPLOAD_PATH_DECODE_ROUNDS),
+        raw_subpath,
+    )
+    if unquote(decoded) != decoded:
+        return False
+    if "//" in decoded or "\\" in decoded or "?" in decoded or "#" in decoded or _has_control_chars(decoded):
+        return False
+    raw_segments: Final = raw_subpath.split("/")
+    decoded_segments: Final = decoded.split("/")
+    if len(raw_segments) != len(decoded_segments):
+        return False
+    if any(segment in {".", ".."} for segment in decoded_segments):
+        return False
+    normalized: Final = posixpath.normpath(decoded)
+    return normalized == "/upload" or normalized.startswith("/upload/")
+
+
+def is_opaque_pass_through_request(route: str, content_type: str, method: str | None = None) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
         return True
     if is_assemblyai_upload(route, content_type):
         return True
+    if is_gemini_upload(route, method=method):
+        return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (
         media_type.startswith("audio/") or media_type == "multipart/form-data"
     )
+
+
+async def read_raw_request_body(request: Request) -> bytes:
+    """Read raw request bytes, mapping client disconnects to HTTP 499."""
+    try:
+        return await request.body()
+    except ClientDisconnect as e:
+        from litellm.proxy.proxy_server import (
+            _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private
+        )
+
+        verbose_proxy_logger.info("Client disconnected before the request body was fully received")
+        disconnected: Final = HTTPException(
+            status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+        )
+        _close_dangling_otel_server_span(request, LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, exc=disconnected)
+        raise disconnected from e
 
 
 async def read_raw_json_body(request: Request | None) -> bytes | None:

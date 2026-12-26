@@ -2045,6 +2045,7 @@ async def _read_request_body_deferring_parse_failure(
     if is_opaque_pass_through_request(
         route=get_request_route(request=request),
         content_type=safe_get_request_headers(request=request).get("content-type", ""),
+        method=request.method,
     ):
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None

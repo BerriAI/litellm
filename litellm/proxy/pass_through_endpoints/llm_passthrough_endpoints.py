@@ -155,8 +155,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_assemblyai_upload,
+    is_gemini_upload,
     is_json_content_type,
     parse_json_route_body,
+    read_raw_request_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -773,7 +775,10 @@ async def gemini_proxy_route(
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {google_ai_studio_api_key}")
 
     base_target_url: Final = os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"
-    encoded_endpoint = httpx.URL(endpoint).path
+    try:
+        encoded_endpoint = httpx.URL("/" + endpoint.lstrip("/")).path
+    except httpx.InvalidURL as exc:
+        raise HTTPException(status_code=400, detail="Invalid Gemini endpoint path") from exc
 
     # Ensure endpoint starts with '/' for proper URL construction
     if not encoded_endpoint.startswith("/"):
@@ -802,15 +807,30 @@ async def gemini_proxy_route(
     merged_params: Final = dict(request.query_params)
     merged_params.update({"key": gemini_api_key})
 
+    raw_content_type: Final = request.headers.get("content-type", "")
+    resolved_endpoint_path: Final = HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(
+        httpx.URL("https://generativelanguage.googleapis.com"), encoded_endpoint
+    )
+    is_raw_upload: Final = is_gemini_upload(get_request_route(request), method=request.method) and (
+        resolved_endpoint_path == "/upload" or resolved_endpoint_path.startswith("/upload/")
+    )
+    upload_headers: Final[Mapping[str, str] | None] = (
+        MappingProxyType({"content-type": raw_content_type}) if is_raw_upload and raw_content_type else None
+    )
+    if is_raw_upload:
+        setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await read_raw_request_body(request))
+        safe_set_request_parsed_body(request, {})
+
     ## check for streaming
     is_streaming_request = False
-    if "stream" in str(updated_url):
+    if not is_raw_upload and "stream" in str(updated_url):
         is_streaming_request = True
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
+        custom_headers=upload_headers,
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
