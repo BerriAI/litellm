@@ -357,7 +357,8 @@ class VertexAIBatchPrediction(VertexLLM):
             endpoint = default_api_base.split(":")[-1]
         else:
             endpoint = ""
-
+        caller_supplied_api_base: Final = api_base is not None
+        
         _, api_base = self._check_custom_proxy(
             api_base=api_base,
             custom_llm_provider="vertex_ai",
@@ -371,7 +372,8 @@ class VertexAIBatchPrediction(VertexLLM):
             vertex_location=vertex_location or "us-central1",
             vertex_api_version="v1",
         )
-
+        validate_url: Final = caller_supplied_api_base or api_base != default_api_base
+        
         headers: Final = {
             "Content-Type": "application/json; charset=utf-8",
             "Authorization": f"Bearer {access_token}",
@@ -382,6 +384,7 @@ class VertexAIBatchPrediction(VertexLLM):
                 api_base=api_base,
                 headers=headers,
                 logging_obj=logging_obj,
+                validate_url=validate_url,
             )
 
         # Log the request using logging_obj if available
@@ -406,19 +409,24 @@ class VertexAIBatchPrediction(VertexLLM):
                     },
                 )
 
-        # ``api_base`` here can come from caller-supplied request kwargs
-        # (clientside override). Wrap the fetch in ``safe_get`` so DNS
-        # rebind / private / cloud-metadata targets are rejected; the
-        # proxy auth gate already blocks malicious clientside ``api_base``
-        # at the boundary — this is defense-in-depth for SDK callers.
-        fetched: Final[_FetchedResponseView] = {
-            "response": safe_get(
-                sync_handler,
-                api_base,
+       # Only wrap caller-supplied or proxy-overridden URLs in ``safe_get``
+        # so DNS rebind / private / cloud-metadata targets are rejected while
+        # LiteLLM-generated Google API URLs work on private networks (e.g. PSC).
+        if validate_url:
+            fetched: Final[_FetchedResponseView] = {
+                "response": safe_get(
+                    sync_handler,
+                    api_base,
+                    headers=headers,
+                )
+            }
+            response = fetched["response"]
+        else:
+            response = sync_handler.get(
+                url=api_base,
                 headers=headers,
+                follow_redirects=False,
             )
-        }
-        response: Final = fetched["response"]
 
         if response.status_code != 200:
             raise VertexAIError(
@@ -435,6 +443,7 @@ class VertexAIBatchPrediction(VertexLLM):
         api_base: str,
         headers: dict[str, str],
         logging_obj: "LiteLLMLoggingObj | None" = None,
+        validate_url: bool = True,
     ) -> LiteLLMBatch:
         client: Final = get_async_httpx_client(
             llm_provider=litellm.LlmProviders.VERTEX_AI,
@@ -462,18 +471,24 @@ class VertexAIBatchPrediction(VertexLLM):
                     },
                 )
 
-        # Mirror the sync path: ``api_base`` may come from caller-supplied
-        # request kwargs, so wrap the fetch in ``async_safe_get`` to reject
-        # DNS-rebind / private / cloud-metadata targets. Defense-in-depth
-        # behind the proxy auth gate's clientside ``api_base`` check.
-        fetched: Final[_FetchedResponseView] = {
-            "response": await async_safe_get(
-                client,
-                api_base,
+       # Mirror the sync path: only wrap caller-supplied or proxy-overridden
+        # URLs in ``async_safe_get``, and fetch LiteLLM-generated Google URLs
+        # directly without following redirects so private-network DNS (e.g. PSC) works.
+        if validate_url:
+            fetched: Final[_FetchedResponseView] = {
+                "response": await async_safe_get(
+                    client,
+                    api_base,
+                    headers=headers,
+                )
+            }
+            response = fetched["response"]
+        else:
+            response = await client.get(
+                url=api_base,
                 headers=headers,
+                follow_redirects=False,
             )
-        }
-        response: Final = fetched["response"]
         if response.status_code != 200:
             raise VertexAIError(
                 status_code=response.status_code, message=f"Error: {response.status_code} {response.text}"
