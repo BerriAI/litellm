@@ -33,3 +33,24 @@ def test_core_manifest_preserves_runtime_dependencies_without_extras() -> None:
     assert retained_requirements <= core_requirements
     assert not core["project"].get("optional-dependencies")
     assert not core["project"].get("scripts")
+
+
+def test_core_distribution_workflow_aligns_tokenizers_constraint() -> None:
+    import shlex
+
+    legacy: Final = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    legacy_tokenizers: Final = next(
+        Requirement(dep) for dep in legacy["project"]["dependencies"] if Requirement(dep).name == "tokenizers"
+    )
+    workflow: Final = (ROOT / ".github/workflows/test-mcp-dependency-resolution.yml").read_text()
+    install_lines: Final = [
+        line.strip()
+        for line in workflow.splitlines()
+        if "uv pip install" in line and ".venv-core-highest" in line and "tokenizers" in line
+    ]
+    assert len(install_lines) == 1
+    tokens: Final = shlex.split(install_lines[0])
+    workflow_tokenizers: Final = next(Requirement(token) for token in tokens if token.startswith("tokenizers"))
+    assert workflow_tokenizers.specifier == legacy_tokenizers.specifier
+    assert "0.21.0" in workflow_tokenizers.specifier
+    assert "1.0.0" not in workflow_tokenizers.specifier
