@@ -164,19 +164,48 @@ def _thinking_texts(blocks: object) -> tuple[str, ...]:
     )
 
 
-def _block_with_masked_thinking(block: object, masked: Mapping[str, str]) -> object:
-    fields: Final = as_str_mapping(block)
-    thinking: Final = fields.get("thinking") if fields is not None else None
-    if fields is None or not isinstance(thinking, str):
-        return block
-    return {**fields, "thinking": masked.get(thinking, thinking)}
+_REASONING_ITEM_PARTS: Final = ("summary", "content")
+
+
+def _reasoning_item_parts(item: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(item) or {}
+    return tuple(chain.from_iterable(as_object_list(fields.get(part)) or () for part in _REASONING_ITEM_PARTS))
+
+
+def _reasoning_item_texts(items: object) -> tuple[str, ...]:
+    parts: Final = chain.from_iterable(_reasoning_item_parts(item) for item in as_object_list(items) or ())
+    return tuple(text for part in parts if isinstance(text := (as_str_mapping(part) or {}).get("text"), str))
+
+
+def _entry_with_masked_field(entry: object, field: str, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(entry)
+    text: Final = fields.get(field) if fields is not None else None
+    if fields is None or not isinstance(text, str):
+        return entry
+    return {**fields, field: masked.get(text, text)}
 
 
 def _with_masked_thinking(blocks: object, masked: Mapping[str, str]) -> object:
     entries: Final = as_object_list(blocks)
     if entries is None:
         return blocks
-    return [_block_with_masked_thinking(block, masked) for block in entries]
+    return [_entry_with_masked_field(block, "thinking", masked) for block in entries]
+
+
+def _reasoning_item_with_masked_text(item: object, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(item) or {}
+    return {
+        **fields,
+        **{
+            part: [_entry_with_masked_field(entry, "text", masked) for entry in entries]
+            for part in _REASONING_ITEM_PARTS
+            if (entries := as_object_list(fields.get(part))) is not None
+        },
+    }
+
+
+def _with_masked_reasoning_items(items: object, masked: Mapping[str, str]) -> object:
+    return [_reasoning_item_with_masked_text(item, masked) for item in as_object_list(items) or ()]
 
 
 async def _masked_reasoning_fields(
@@ -187,10 +216,12 @@ async def _masked_reasoning_fields(
     thinking_blocks: Final = attribute_or_none(message, "thinking_blocks")
     provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
     provider_blocks: Final = provider_fields.get("thinking_blocks") if provider_fields is not None else None
+    reasoning_items: Final = attribute_or_none(message, "reasoning_items")
     texts: Final = (
         *((reasoning_content,) if isinstance(reasoning_content, str) else ()),
         *_thinking_texts(thinking_blocks),
         *_thinking_texts(provider_blocks),
+        *_reasoning_item_texts(reasoning_items),
     )
     distinct_texts: Final = tuple(text for index, text in enumerate(texts) if text and text not in texts[:index])
     masked: Final = MappingProxyType({text: await masked_text(text) for text in distinct_texts})
@@ -216,6 +247,11 @@ async def _masked_reasoning_fields(
                     }
                 }
                 if provider_fields is not None and provider_blocks is not None
+                else {}
+            ),
+            **(
+                {"reasoning_items": _with_masked_reasoning_items(reasoning_items, masked)}
+                if reasoning_items is not None
                 else {}
             ),
         }

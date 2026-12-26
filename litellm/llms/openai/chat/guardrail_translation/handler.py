@@ -111,11 +111,18 @@ class _ReasoningCopy(NamedTuple):
     text: str
 
 
+def _reasoning_item_parts(item: object) -> tuple[object, ...]:
+    return (*stream_item_items(item, "summary"), *stream_item_items(item, "content"))
+
+
 def _message_reasoning_copies(message: object) -> tuple[_ReasoningCopy, ...]:
     reasoning_content: Final = stream_item_field(message, "reasoning_content")
     thinking_blocks: Final = (
         *stream_item_items(message, "thinking_blocks"),
         *stream_item_items(stream_item_field(message, "provider_specific_fields"), "thinking_blocks"),
+    )
+    reasoning_item_parts: Final = chain.from_iterable(
+        _reasoning_item_parts(item) for item in stream_item_items(message, "reasoning_items")
     )
     return (
         *(
@@ -127,6 +134,11 @@ def _message_reasoning_copies(message: object) -> tuple[_ReasoningCopy, ...]:
             _ReasoningCopy(block, "thinking", thinking)
             for block in thinking_blocks
             if isinstance(thinking := stream_item_field(block, "thinking"), str) and thinking
+        ),
+        *(
+            _ReasoningCopy(part, "text", text)
+            for part in reasoning_item_parts
+            if isinstance(text := stream_item_field(part, "text"), str) and text
         ),
     )
 

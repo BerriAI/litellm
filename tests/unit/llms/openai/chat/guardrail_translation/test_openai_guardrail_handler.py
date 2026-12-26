@@ -3429,6 +3429,35 @@ def _reply_with_reasoning(content: str | None, reasoning: str | None) -> ModelRe
     )
 
 
+def _bridged_reply_with_reasoning_items(content: str, summary: str, reasoning_text: str) -> ModelResponse:
+    return ModelResponse(
+        id="chatcmpl-bridged",
+        created=1,
+        model="gpt-5.6-sol",
+        object="chat.completion",
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=content,
+                    reasoning_content=summary,
+                    reasoning_items=[
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "encrypted_content": "enc-a",
+                            "summary": [{"type": "summary_text", "text": summary}, {"type": "summary_text"}],
+                            "content": [{"type": "reasoning_text", "text": reasoning_text}],
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+
 def _message_reasoning(response: ModelResponse) -> tuple[object, ...]:
     message: Final = response.choices[0].message
     return (message.reasoning_content, message.thinking_blocks, message.provider_specific_fields)
@@ -3467,6 +3496,44 @@ class TestReasoningText:
         assert message.thinking_blocks == [masked_block, _REDACTED_THINKING_BLOCK]
         assert message.provider_specific_fields == {"thinking_blocks": [masked_block, _REDACTED_THINKING_BLOCK]}
         assert guardrail.text_calls == [("Write to alice@example.com", "The user wants alice@example.com")]
+
+    @pytest.mark.asyncio
+    async def test_reasoning_item_text_joins_the_reply_call_and_keeps_its_encrypted_content(self):
+        response: Final = _bridged_reply_with_reasoning_items(
+            "Write to alice@example.com", "The user wants alice@example.com", "Step: alice@example.com"
+        )
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_response(response=response, guardrail_to_apply=guardrail)
+
+        message: Final = response.choices[0].message
+        assert message.reasoning_content == "The user wants <EMAIL>"
+        assert message.reasoning_items == [
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "encrypted_content": "enc-a",
+                "summary": [{"type": "summary_text", "text": "The user wants <EMAIL>"}, {"type": "summary_text"}],
+                "content": [{"type": "reasoning_text", "text": "Step: <EMAIL>"}],
+            }
+        ]
+        assert guardrail.text_calls == [
+            ("Write to alice@example.com", "The user wants alice@example.com", "Step: alice@example.com")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_reasoning_items_stay_as_written_for_a_guardrail_that_does_not_scan_reasoning(self):
+        response: Final = _bridged_reply_with_reasoning_items(
+            "Write to alice@example.com", "The user wants alice@example.com", "Step: alice@example.com"
+        )
+        reasoning_items_before: Final = deepcopy(response.choices[0].message.reasoning_items)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_TextCallRecordingEmailMaskingGuardrail(scans_reasoning=False)
+        )
+
+        assert response.choices[0].message.content == "Write to <EMAIL>"
+        assert response.choices[0].message.reasoning_items == reasoning_items_before
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

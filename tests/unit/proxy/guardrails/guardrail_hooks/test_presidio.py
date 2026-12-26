@@ -2587,6 +2587,49 @@ async def test_apply_to_output_chat_response_masks_reasoning_and_leaves_provider
     assert message.provider_specific_fields == {"thinking_blocks": provider_blocks}
 
 
+@pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_item_text_and_keeps_its_encrypted_content():
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "enc-a",
+        "summary": [{"type": "summary_text", "text": f"Restating it: {_PHONE}."}, {"type": "summary_text"}],
+        "content": [{"type": "reasoning_text", "text": f"Digits {_PHONE}"}],
+    }
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content="Saved.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    reasoning_items=[reasoning_item, {"type": "reasoning", "id": "rs_2", "encrypted_content": "enc-b"}],
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    message: Final = result.choices[0].message
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.reasoning_items == [
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "enc-a",
+            "summary": [{"type": "summary_text", "text": "Restating it: <PHONE_NUMBER>."}, {"type": "summary_text"}],
+            "content": [{"type": "reasoning_text", "text": "Digits <PHONE_NUMBER>"}],
+        },
+        {"type": "reasoning", "id": "rs_2", "encrypted_content": "enc-b"},
+    ]
+
+
 def _messages_reply_with_thinking(number: str) -> dict[str, object]:
     return {
         "type": "message",
