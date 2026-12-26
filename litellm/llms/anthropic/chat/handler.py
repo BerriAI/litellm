@@ -1150,6 +1150,11 @@ class ModelResponseIterator:
         # tokens from regular output tokens.
         self.reasoning_content_chunks: list[str] = []
 
+        # Ordered thinking/text segments, mirroring the non-streaming
+        # transform's provider_specific_fields["thinking_text_segments"], so
+        # a streamed interleaved answer keeps its block order for replay.
+        self._thinking_text_segments: list[dict[str, object]] = []
+
         # Track server tool use inputs and results for code_interpreter_results
         self._server_tool_inputs: dict[object, object] = {}
         self.tool_results: list[dict[str, object]] = []
@@ -1223,6 +1228,9 @@ class ModelResponseIterator:
         thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = []
 
         if "text" in content_block["delta"]:
+            if self._thinking_text_segments and self._thinking_text_segments[-1].get("type") == "text":
+                segment = self._thinking_text_segments[-1]
+                segment["text"] = str(segment.get("text") or "") + content_block["delta"]["text"]
             return (
                 self._hold_prose(content_block["delta"]["text"]),
                 tool_use,
@@ -1421,6 +1429,15 @@ class ModelResponseIterator:
             )
         return results
 
+    def _thinking_text_segments_snapshot(self) -> tuple[dict[str, object], ...] | None:
+        segments: Final = tuple(
+            dict(segment)
+            for segment in self._thinking_text_segments
+            if segment.get("type") == "thinking" or segment.get("text")
+        )
+        types: Final = {segment.get("type") for segment in segments}
+        return segments if {"thinking", "text"} <= types else None
+
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
             type_chunk: Final = chunk.get("type", "") or ""
@@ -1459,7 +1476,13 @@ class ModelResponseIterator:
                 self.current_content_block_type = content_block_start["content_block"]["type"]
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
                     self.thinking_block_index += 1
+                    self._thinking_text_segments.append(
+                        {"type": "thinking", "index": self.thinking_block_index}
+                    )
                 if content_block_start["content_block"]["type"] == "text":
+                    self._thinking_text_segments.append(
+                        {"type": "text", "text": content_block_start["content_block"].get("text") or ""}
+                    )
                     text = self._release_answer_close() + self._hold_prose(
                         content_block_start["content_block"].get("text") or ""
                     )
@@ -1620,6 +1643,8 @@ class ModelResponseIterator:
             elif type_chunk == "message_delta":
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
                 provider_specific_fields.update(stop_reason_fields)
+                if (segments := self._thinking_text_segments_snapshot()) is not None:
+                    provider_specific_fields["thinking_text_segments"] = segments
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
                 self._released_offsets_sent = True

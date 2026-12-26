@@ -2420,6 +2420,40 @@ def test_responses_over_anthropic_report_a_paused_turn_as_completed_with_its_pen
     assert _last_item(response.output) == ("web_search_call", "in_progress")
 
 
+def test_non_streamed_responses_over_anthropic_keep_interleaved_thinking_and_text_order(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **ANTHROPIC_DOCS_REFUSAL_MESSAGE,
+                "content": [
+                    {"type": "thinking", "thinking": "Analyse eins.", "signature": "sig1"},
+                    {"type": "text", "text": "Erster Teil."},
+                    {"type": "thinking", "thinking": "Analyse zwei.", "signature": "sig2"},
+                    {"type": "text", "text": "Zweiter Teil."},
+                ],
+                "stop_reason": "end_turn",
+                "stop_details": None,
+            },
+        )
+    )
+
+    response: Final = litellm.responses(model=_MODEL, input="Tell me in two parts.", api_key="<redacted>")
+
+    assert [item.type for item in response.output] == ["reasoning", "message", "reasoning", "message"]
+    assert [item.content[0].text for item in response.output] == [
+        "Analyse eins.",
+        "Erster Teil.",
+        "Analyse zwei.",
+        "Zweiter Teil.",
+    ]
+    assert [
+        json.loads(item.encrypted_content)[0]["signature"] for item in response.output if item.type == "reasoning"
+    ] == ["sig1", "sig2"]
+
+
 def _server_tool_use_events(index: int, block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     return (
         {"type": "content_block_start", "index": index, "content_block": {**block, "input": {}}},

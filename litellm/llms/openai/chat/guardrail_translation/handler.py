@@ -1193,10 +1193,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
+                if guardrail_response != content:
+                    _drop_thinking_text_segments(choice)
                 choice.message.content = guardrail_response
 
             elif isinstance(content, list) and content_idx_optional is not None:
                 # Replace specific text item in list content
+                if guardrail_response != content[content_idx_optional]["text"]:
+                    _drop_thinking_text_segments(choice)
                 content[content_idx_optional]["text"] = guardrail_response
 
     async def _apply_guardrail_responses_to_output_tool_calls(
@@ -1408,12 +1412,47 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # Key: (choice_idx, content_idx), Value: boolean (True if already set)
         already_set: Final[dict[tuple[int, int | None], bool]] = {}
 
+        # Determine which choices actually had their text rewritten so we only
+        # drop thinking_text_segments when the answer changed.
+        original_chunks: dict[tuple[int, int | None], list[str]] = {}
+        for response in responses:
+            for choice in response.choices:
+                if isinstance(choice, litellm.StreamingChoices):
+                    c_content = choice.delta.content
+                elif isinstance(choice, litellm.Choices):
+                    c_content = choice.message.content
+                else:
+                    continue
+                if isinstance(c_content, str):
+                    original_chunks.setdefault((choice.index, None), []).append(c_content)
+                elif isinstance(c_content, list):
+                    for c_idx, c_item in enumerate(c_content):
+                        if isinstance(c_item, dict) and isinstance(c_item.get("text"), str):
+                            original_chunks.setdefault((choice.index, c_idx), []).append(c_item["text"])
+                r_text = choice_refusal(choice)
+                if isinstance(r_text, str):
+                    original_chunks.setdefault((choice.index, _REFUSAL_CONTENT_POSITION), []).append(r_text)
+                p_text = _choice_json_mode_preamble_text(choice)
+                if isinstance(p_text, str):
+                    original_chunks.setdefault((choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION), []).append(p_text)
+        changed_choice_indices: Final = frozenset(
+            choice_idx
+            for (choice_idx, content_idx), new_text in guardrail_map.items()
+            if "".join(original_chunks.get((choice_idx, content_idx), ())) != new_text
+        )
+
         # Iterate through all responses and update content, matching each chunk's
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
         rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
+            if changed_choice_indices and (
+                not response.choices or any(c.index in changed_choice_indices for c in response.choices)
+            ):
+                _drop_thinking_text_segments_from_fields(response)
             for choice in response.choices:
+                if choice.index in changed_choice_indices:
+                    _drop_thinking_text_segments(choice)
                 if choice.index in rewritten_choice_indices and attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
@@ -1631,6 +1670,19 @@ def _write_choice_json_mode_preamble_text(choice: Choices | StreamingChoices, pr
     payload: Final = choice.message if isinstance(choice, Choices) else choice.delta
     existing: Final = as_str_mapping(payload.provider_specific_fields) or {}
     payload.provider_specific_fields = {**existing, JSON_MODE_PREAMBLE_TEXT_KEY: preamble}
+
+
+def _drop_thinking_text_segments_from_fields(owner: object) -> None:
+    fields: Final = getattr(owner, "provider_specific_fields", None)
+    if not isinstance(fields, dict) or "thinking_text_segments" not in fields:
+        return
+    remaining: Final = {key: value for key, value in fields.items() if key != "thinking_text_segments"}
+    setattr(owner, "provider_specific_fields", remaining or None)
+
+
+def _drop_thinking_text_segments(choice: Choices | StreamingChoices) -> None:
+    payload: Final = choice.message if isinstance(choice, Choices) else choice.delta
+    _drop_thinking_text_segments_from_fields(payload)
 
 
 def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tuple[tuple[int, int | None], str]]:
