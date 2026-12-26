@@ -86,6 +86,7 @@ class _CallerField:
     name: str
     blamed_for: _AnyFailure | _OnlyStatuses
     configured_as: tuple[str, ...] = ()
+    selects_account: bool = False
 
 
 _ANY_FAILURE: Final = _AnyFailure()
@@ -105,7 +106,7 @@ _VERTEX_FIELDS: Final = (
     _CallerField("vertex_ai_location", _NOT_FOUND, ("vertex_location",)),
 )
 _AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
-_OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
+_OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED, selects_account=True),)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
         "bedrock": _AWS_FIELDS,
@@ -122,7 +123,10 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "text-completion-openai": _OPENAI_FIELDS,
     }
 )
-_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "openai-organization", "openai-project"})
+_ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
+_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
+_KEY_REJECTED_CODE: Final = "invalid_api_key"
+_KEY_REJECTED_MESSAGE: Final = "Incorrect API key provided"
 _CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
         "openai": _OPENAI_CREDENTIAL_HEADERS,
@@ -1025,6 +1029,7 @@ def is_caller_credential_failure(
     router_defaults: Mapping[str, object],
     model_call_details: Mapping[str, object],
     exception_status: object,
+    exception: object = None,
 ) -> bool:
     if deployment is None:
         return False
@@ -1033,14 +1038,23 @@ def is_caller_credential_failure(
     )
     status: Final = cast_exception_status_to_int(exception_status)
     call_params: Final = _call_credential_values(model_call_details)
+    key_rejected: Final = _rejected_the_key(exception)
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
-        if _blamed(field.blamed_for, status) and call_params.get(field.name)
+        if _blamed(field.blamed_for, status)
+        and call_params.get(field.name)
+        and not (field.selects_account and key_rejected)
     )
     call_type: Final = model_call_details.get("call_type")
-    sent_headers: Final = (
-        _caller_credential_headers(call_params, provider or "", call_type) if _blamed(_AUTH_REJECTED, status) else ()
+    sent_headers: Final = tuple(
+        header
+        for header in (
+            _caller_credential_headers(call_params, provider or "", call_type)
+            if _blamed(_AUTH_REJECTED, status)
+            else ()
+        )
+        if not (key_rejected and header[0] in _ACCOUNT_HEADERS)
     )
     if not sent and not sent_headers:
         return False
@@ -1129,6 +1143,11 @@ def _credential_headers(headers: object) -> Mapping[str, str]:
             and value.strip()
         }
     )
+
+
+def _rejected_the_key(exception: object) -> bool:
+    """The provider rejected the API key itself, so an organization or project the caller picked did not cause it."""
+    return getattr(exception, "code", None) == _KEY_REJECTED_CODE or _KEY_REJECTED_MESSAGE in str(exception)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

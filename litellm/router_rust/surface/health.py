@@ -307,7 +307,7 @@ class RustHealthCallbacks:
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         details: Final = {"litellm_params": sent, "call_type": call_type}
         status: Final[object] = raised_status(exception)
-        if is_caller_credential_failure(deployment, defaults, details, status):
+        if is_caller_credential_failure(deployment, defaults, details, status, exception):
             return True
         return is_caller_entra_credential_failure(deployment, defaults, details, status, exception)  # pyright: ignore[reportArgumentType]  # the status as raised
 

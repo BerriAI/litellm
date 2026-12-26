@@ -17183,6 +17183,36 @@ async def test_router_messages_failure_under_a_caller_x_api_key_leaves_the_anthr
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("caller_fields", "cooled"),
+    [
+        pytest.param({"extra_headers": {**_CALLER_ORGANIZATION_HEADER}}, True, id="organization_header"),
+        pytest.param({"extra_headers": {"OpenAI-Project": "proj-caller"}}, True, id="project_header"),
+        pytest.param({"organization": "org-caller"}, True, id="body_organization"),
+        pytest.param({"extra_headers": {"Authorization": _CALLER_BEARER}}, False, id="caller_key_header"),
+    ],
+)
+async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_the_caller_account(
+    caller_fields: Mapping[str, object], cooled: bool
+) -> None:
+    router: Final = _shared_pair_router({"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT})
+
+    with pytest.raises(litellm.AuthenticationError):
+        await router.acompletion(
+            model="shared-model",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.AuthenticationError(
+                message="OpenAIException - Incorrect API key provided: qa-dead*****key.",
+                llm_provider="openai",
+                model="m",
+            ),
+            **caller_fields,
+        )
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 async def test_router_image_deployment_rejecting_its_own_key_cools_down_when_the_caller_sends_other_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
