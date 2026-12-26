@@ -4344,6 +4344,58 @@ def test_build_json_schema_declares_a_required_name_from_every_alternatives_keyw
     assert build_json_schema(schema, pin_consts=False) == {**schema, "properties": {"name": _NAME_AS_ENUMS}}
 
 
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf", "any_of"])
+def test_build_json_schema_leaves_an_untyped_node_gemini_reads_through_its_alternatives_as_sent(keyword: str) -> None:
+    schema: Final = {keyword: list(_NAME_BRANCHES), "required": ["name"]}
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"type": ["object", "null"], "oneOf": list(_NAME_BRANCHES), "required": ["name"]}, id="null"),
+        pytest.param({"type": ["object", "string"], "oneOf": list(_NAME_BRANCHES), "required": ["name"]}, id="string"),
+        pytest.param(
+            {"type": ["object", "null"], "oneOf": [_NAME_BRANCHES[0], {"type": "null"}], "required": ["name"]},
+            id="null-alternative",
+        ),
+        pytest.param(
+            {"type": ["object", "integer"], "oneOf": [_NAME_BRANCHES[0], {"type": "number"}], "required": ["name"]},
+            id="integer-matches-number",
+        ),
+        pytest.param(
+            {"type": ["object", "number"], "oneOf": [_NAME_BRANCHES[0], {"type": "integer"}], "required": ["name"]},
+            id="number-matches-integer",
+        ),
+    ],
+)
+def test_build_json_schema_leaves_a_one_of_a_non_object_value_matches_twice_as_sent(
+    schema: dict[str, JsonValue],
+) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_leaves_a_definition_only_the_copied_node_alternatives_reach_as_sent() -> None:
+    schema: Final = {
+        "$defs": {"Item": {"type": "object", "anyOf": list(_NAME_BRANCHES), "required": ["name"]}},
+        "type": "object",
+        "anyOf": [{"$ref": "#/$defs/Item"}],
+        "required": ["name"],
+    }
+
+    built: Final = build_json_schema(schema, pin_consts=False)
+
+    assert built["properties"] == {"name": _NAME_AS_ENUMS}
+    assert built["$defs"] == schema["$defs"]
+
+
+def test_build_json_schema_declares_a_one_of_name_on_a_nullable_node_when_null_matches_one_alternative() -> None:
+    schema: Final = {"type": ["object", "null"], "oneOf": [_NAME_BRANCHES[0], {"type": "string"}], "required": ["name"]}
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
+
+
 @pytest.mark.parametrize(
     ("schema", "path"),
     [
@@ -4362,7 +4414,8 @@ def test_build_json_schema_declares_a_required_name_from_every_alternatives_keyw
         ({"properties": {"name": {"type": "string"}, "item": _UNION}}, ("properties", "item")),
         ({"anyOf": [_UNION]}, ("anyOf", 0)),
         ({"oneOf": [_UNION]}, ("oneOf", 0)),
-        ({"allOf": [_UNION]}, ("allOf", 0)),
+        ({"type": "object", "anyOf": [_UNION]}, ("anyOf", 0)),
+        ({"properties": {"name": {"type": "string"}}, "anyOf": [_UNION]}, ("anyOf", 0)),
         (
             {"properties": {"a": {"items": {"properties": {"b": _UNION}}}}},
             ("properties", "a", "items", "properties", "b"),
@@ -4387,6 +4440,7 @@ def test_build_json_schema_keeps_declared_properties_and_their_definitions() -> 
 
 def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> None:
     schema: Final = {
+        "type": "object",
         "properties": {"other": {"type": "integer"}},
         "anyOf": [{"properties": {"name": {"const": "People"}, "unasked": {"const": 1}}}],
         "required": ["name", "other"],
@@ -4401,6 +4455,7 @@ def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> No
 
 def test_build_json_schema_finds_names_through_nested_branches() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [{"oneOf": [{"allOf": [{"properties": {"name": {"type": "string"}}}]}]}],
         "required": ["name"],
     }
@@ -4443,10 +4498,10 @@ def test_build_json_schema_declares_alternatives_beside_an_all_of_branch_that_de
     }
 
 
-def test_build_json_schema_leaves_a_branch_as_sent_once_its_parent_declares_the_name() -> None:
+def test_build_json_schema_leaves_the_branches_of_a_node_it_declares_as_sent() -> None:
     branch: Final = {"anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
-    built: Final = build_json_schema({"anyOf": [branch], "required": ["name"]}, pin_consts=False)
+    built: Final = build_json_schema({"type": "object", "anyOf": [branch], "required": ["name"]}, pin_consts=False)
 
     assert built["properties"] == {"name": _NAME_AS_ENUMS}
     assert built["anyOf"] == [branch]
@@ -4455,6 +4510,7 @@ def test_build_json_schema_leaves_a_branch_as_sent_once_its_parent_declares_the_
 @pytest.mark.parametrize("defs_keyword", ["$defs", "definitions"])
 def test_build_json_schema_follows_local_refs_into_branches(defs_keyword: str) -> None:
     schema: Final = {
+        "type": "object",
         defs_keyword: {"People": _NAME_BRANCHES[0], "Email": _NAME_BRANCHES[1]},
         "anyOf": [{"$ref": f"#/{defs_keyword}/People"}, {"$ref": f"#/{defs_keyword}/Email"}],
         "required": ["name"],
@@ -4471,7 +4527,12 @@ def test_build_json_schema_follows_local_refs_into_branches(defs_keyword: str) -
 def test_build_json_schema_follows_refs_to_definition_names_with_escaped_characters(
     definition_name: str, ref: str
 ) -> None:
-    schema: Final = {"$defs": {definition_name: _NAME_BRANCHES[0]}, "anyOf": [{"$ref": ref}], "required": ["name"]}
+    schema: Final = {
+        "type": "object",
+        "$defs": {definition_name: _NAME_BRANCHES[0]},
+        "anyOf": [{"$ref": ref}],
+        "required": ["name"],
+    }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
 
@@ -4482,6 +4543,7 @@ def test_build_json_schema_stops_at_a_ref_cycle() -> None:
             "A": {"anyOf": [{"$ref": "#/$defs/B"}, {"$ref": "#/$defs/A"}]},
             "B": {"anyOf": [{"$ref": "#/$defs/A"}, {"properties": {"name": {"type": "string"}}}]},
         },
+        "type": "object",
         "anyOf": [{"$ref": "#/$defs/A"}],
         "required": ["name"],
     }
@@ -4492,6 +4554,7 @@ def test_build_json_schema_stops_at_a_ref_cycle() -> None:
 def test_build_json_schema_merges_a_ref_two_branches_share_into_one_definition() -> None:
     schema: Final = {
         "$defs": {"Named": {"properties": {"name": {"type": "string"}}}},
+        "type": "object",
         "anyOf": [{"allOf": [{"$ref": "#/$defs/Named"}]}, {"allOf": [{"$ref": "#/$defs/Named"}]}],
         "required": ["name"],
     }
@@ -4501,6 +4564,7 @@ def test_build_json_schema_merges_a_ref_two_branches_share_into_one_definition()
 
 def test_build_json_schema_copies_number_values_gemini_enforces() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [{"properties": {"name": {"const": 1}}}, {"properties": {"name": {"enum": [1.5, "People"]}}}],
         "required": ["name"],
     }
@@ -4512,6 +4576,7 @@ def test_build_json_schema_copies_number_values_gemini_enforces() -> None:
 
 def test_build_json_schema_declares_hoisted_names_in_required_order() -> None:
     schema: Final = {
+        "type": "object",
         "properties": {"z": {"type": "string"}},
         "anyOf": [{"properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}}}],
         "required": ["c", "z", "a", "c", "b"],
@@ -4522,6 +4587,7 @@ def test_build_json_schema_declares_hoisted_names_in_required_order() -> None:
 
 def test_build_json_schema_treats_definitions_with_reordered_keys_as_one() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [
             {"properties": {"name": {"type": "string", "description": "the kind"}}},
             {"properties": {"name": {"description": "the kind", "type": "string"}}},
@@ -4549,6 +4615,7 @@ _KIND_AND_VALUE_BRANCHES: Final = (
         ),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [
                     {
                         "properties": {"kind": {"const": "text"}},
@@ -4564,7 +4631,12 @@ _KIND_AND_VALUE_BRANCHES: Final = (
             id="a-nested-branch-pairs-two-names",
         ),
         pytest.param(
-            {"properties": {"value": {}}, "anyOf": list(_KIND_AND_VALUE_BRANCHES), "required": ["kind", "value"]},
+            {
+                "type": "object",
+                "properties": {"value": {}},
+                "anyOf": list(_KIND_AND_VALUE_BRANCHES),
+                "required": ["kind", "value"],
+            },
             id="pairs-a-name-with-one-the-node-declares",
         ),
     ],
@@ -4585,6 +4657,7 @@ _CONTACT_BRANCHES: Final = (
         pytest.param({"type": "object", "anyOf": list(_CONTACT_BRANCHES), "required": ["kind"]}, id="inline-branches"),
         pytest.param(
             {
+                "type": "object",
                 "$defs": {"Email": _CONTACT_BRANCHES[0], "Phone": _CONTACT_BRANCHES[1]},
                 "anyOf": [{"$ref": "#/$defs/Email"}, {"$ref": "#/$defs/Phone"}],
                 "required": ["kind"],
@@ -4636,6 +4709,7 @@ def test_build_json_schema_leaves_one_of_alternatives_no_value_tells_apart_as_se
 
 def test_build_json_schema_copies_nothing_from_a_branch_an_all_of_arm_keeps_from_being_an_object() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [{**_NAME_BRANCHES[0], "allOf": [{"type": "null"}]}, _NAME_BRANCHES[1]],
         "required": ["name"],
     }
@@ -4645,6 +4719,7 @@ def test_build_json_schema_copies_nothing_from_a_branch_an_all_of_arm_keeps_from
 
 def test_build_json_schema_keeps_values_of_different_types_as_separate_alternatives() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [{"properties": {"name": {"const": 1}}}, {"properties": {"name": {"const": "People"}}}],
         "required": ["name"],
     }
@@ -4656,7 +4731,7 @@ def test_build_json_schema_keeps_values_of_different_types_as_separate_alternati
 
 def test_build_json_schema_pins_a_const_nested_inside_the_copied_definition() -> None:
     payload: Final = {"type": "object", "properties": {"name": {"const": "People"}}, "required": ["name"]}
-    schema: Final = {"anyOf": [{"properties": {"payload": payload}}], "required": ["payload"]}
+    schema: Final = {"type": "object", "anyOf": [{"properties": {"payload": payload}}], "required": ["payload"]}
 
     copied: Final = build_json_schema(schema, pin_consts=False)["properties"]["payload"]
 
@@ -4701,6 +4776,7 @@ def test_build_json_schema_reads_the_google_genai_sdk_any_of_as_alternatives() -
     [
         pytest.param(
             {
+                "type": "object",
                 "properties": {"x": {"properties": {"name": {"const": "a"}}}},
                 "anyOf": [{"$ref": "#/properties/x", "properties": {"name": {"type": "string"}}}],
                 "required": ["name"],
@@ -4709,6 +4785,7 @@ def test_build_json_schema_reads_the_google_genai_sdk_any_of_as_alternatives() -
         ),
         pytest.param(
             {
+                "type": "object",
                 "$defs": {"Base": {"allOf": [{"properties": {"name": {"const": "a"}}}]}},
                 "anyOf": [{"$ref": "#/$defs/Base/allOf/0", "properties": {"name": {"type": "string"}}}],
                 "required": ["name"],
@@ -4728,6 +4805,7 @@ def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cann
     [
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [{"properties": {"check": {"type": "object", "properties": {"passed": {"const": True}}}}}],
                 "required": ["check"],
             },
@@ -4736,6 +4814,7 @@ def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cann
         pytest.param(
             {
                 "$defs": {"Check": {"type": "object", "properties": {"passed": {"const": True}}}},
+                "type": "object",
                 "anyOf": [{"properties": {"check": {"$ref": "#/$defs/Check"}}}],
                 "required": ["check"],
             },
@@ -4747,10 +4826,23 @@ def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cann
                     "Check": {"type": "object", "properties": {"result": {"$ref": "#/$defs/Result"}}},
                     "Result": {"type": "object", "properties": {"passed": {"const": True}}},
                 },
+                "type": "object",
                 "anyOf": [{"properties": {"check": {"$ref": "#/$defs/Check"}}}],
                 "required": ["check"],
             },
             id="two-refs-deep",
+        ),
+        pytest.param(
+            {
+                "$defs": {
+                    **{f"Link{index}": {"$ref": f"#/$defs/Link{index + 1}"} for index in range(60)},
+                    "Link60": {"type": "object", "properties": {"passed": {"const": True}}},
+                },
+                "type": "object",
+                "anyOf": [{"properties": {"check": {"$ref": "#/$defs/Link0"}}}],
+                "required": ["check"],
+            },
+            id="a-long-ref-chain",
         ),
     ],
 )
@@ -4765,10 +4857,12 @@ def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere
     "schema",
     [
         pytest.param(
-            {"anyOf": list(_NAME_BRANCHES), "not": {"required": ["other"]}, "required": ["name"]}, id="node-not"
+            {"type": "object", "anyOf": list(_NAME_BRANCHES), "not": {"required": ["other"]}, "required": ["name"]},
+            id="node-not",
         ),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": list(_NAME_BRANCHES),
                 "if": {"required": ["name"]},
                 "then": {"required": ["why"]},
@@ -4778,17 +4872,23 @@ def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere
         ),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [{"properties": {"name": {"type": "boolean", "not": {"const": False}}}}],
                 "required": ["name"],
             },
             id="not-in-the-copy",
         ),
         pytest.param(
-            {"anyOf": [{"properties": {"name": {"type": "string", "pattern": "^P"}}}], "required": ["name"]},
+            {
+                "type": "object",
+                "anyOf": [{"properties": {"name": {"type": "string", "pattern": "^P"}}}],
+                "required": ["name"],
+            },
             id="pattern-in-the-copy",
         ),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [
                     {"properties": {"name": {"type": "string", "anyOf": [{"enum": ["People"]}, {"enum": ["Email"]}]}}}
                 ],
@@ -4837,7 +4937,7 @@ def _long_name_branches(count: int) -> list[JsonValue]:
 
 
 def test_build_json_schema_keeps_the_pinned_schema_when_copies_would_pass_the_enum_budget() -> None:
-    schema: Final = {"anyOf": _long_name_branches(40), "required": ["name"]}
+    schema: Final = {"type": "object", "anyOf": _long_name_branches(40), "required": ["name"]}
 
     built: Final = build_json_schema(schema)
 
@@ -4849,7 +4949,7 @@ def test_build_json_schema_keeps_the_pinned_schema_when_copies_would_pass_the_en
 _PICK_DEFINITION: Final = {"type": "object", "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
 
-def test_build_json_schema_leaves_a_definition_every_user_declares_the_name_of_as_sent() -> None:
+def test_build_json_schema_leaves_a_definition_only_ignored_alternatives_reach_as_sent() -> None:
     schema: Final = {
         "$defs": {"Pick": _PICK_DEFINITION},
         "type": "object",
@@ -4862,7 +4962,7 @@ def test_build_json_schema_leaves_a_definition_every_user_declares_the_name_of_a
     assert build_json_schema(schema, pin_consts=False) == schema
 
 
-def test_build_json_schema_declares_names_in_a_definition_one_user_needs_them_in() -> None:
+def test_build_json_schema_declares_names_in_a_definition_a_checked_position_reaches() -> None:
     schema: Final = {
         "$defs": {"Pick": _PICK_DEFINITION},
         "type": "object",
@@ -4928,6 +5028,7 @@ def test_build_json_schema_stops_copying_once_refused_copies_spent_the_copy_budg
 
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],
         "required": ["name"],
     }
@@ -4952,6 +5053,7 @@ def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() 
 
 def test_build_json_schema_declares_a_varying_name_beside_one_every_branch_defines_alike() -> None:
     schema: Final = {
+        "type": "object",
         "anyOf": [
             {"properties": {"kind": {"const": "text"}, "value": {"type": "string"}}},
             {"properties": {"kind": {"const": "count"}, "value": {"type": "string"}}},
@@ -4992,14 +5094,14 @@ def test_build_json_schema_declares_names_on_nodes_typed_in_uppercase(node_type:
     ids=["own-properties", "nested-branch"],
 )
 def test_build_json_schema_copies_no_definition_from_alternatives_that_cannot_be_objects(other: JsonValue) -> None:
-    schema: Final = {"anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
+    schema: Final = {"type": "object", "anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
 
 
 def test_build_json_schema_keeps_a_const_definitions_other_keywords() -> None:
     definition: Final = {"type": "string", "description": "the kind", "const": "People"}
-    schema: Final = {"anyOf": [{"properties": {"name": definition}}], "required": ["name"]}
+    schema: Final = {"type": "object", "anyOf": [{"properties": {"name": definition}}], "required": ["name"]}
 
     assert build_json_schema(schema, pin_consts=False)["properties"]["name"] == {
         "type": "string",
@@ -5009,12 +5111,12 @@ def test_build_json_schema_keeps_a_const_definitions_other_keywords() -> None:
 
 
 def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
-    schema: Final = {"anyOf": [{"properties": {"item": _UNION}}], "required": ["item"]}
+    schema: Final = {"type": "object", "anyOf": [{"properties": {"item": _UNION}}], "required": ["item"]}
 
     built: Final = build_json_schema(schema, pin_consts=False)
 
     assert built["properties"]["item"]["properties"] == {"name": _NAME_AS_ENUMS}
-    assert built["anyOf"][0]["properties"]["item"]["properties"] == {"name": _NAME_AS_ENUMS}
+    assert built["anyOf"] == schema["anyOf"]
 
 
 @pytest.mark.parametrize(
@@ -5034,22 +5136,29 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
         ),
         pytest.param({"$ref": "#/$defs/N", "anyOf": list(_NAME_BRANCHES), "required": ["name"]}, id="ref-node"),
         pytest.param({"type": "object", "required": ["name"]}, id="declared-nowhere"),
-        pytest.param({"anyOf": list(_NAME_BRANCHES), "required": ["unknown"]}, id="not-in-any-branch"),
         pytest.param(
-            {"additionalProperties": False, "anyOf": list(_NAME_BRANCHES), "required": ["name"]}, id="closed-node"
+            {"type": "object", "anyOf": list(_NAME_BRANCHES), "required": ["unknown"]}, id="not-in-any-branch"
+        ),
+        pytest.param(
+            {"type": "object", "additionalProperties": False, "anyOf": list(_NAME_BRANCHES), "required": ["name"]},
+            id="closed-node",
         ),
         pytest.param(
             {
+                "type": "object",
                 "additionalProperties": {"type": "integer"},
                 "anyOf": [{"properties": {"name": {"type": "number"}}}],
                 "required": ["name"],
             },
             id="constrained-extra-properties",
         ),
-        pytest.param({"anyOf": [{"properties": {"name": True}}], "required": ["name"]}, id="boolean-definition"),
+        pytest.param(
+            {"type": "object", "anyOf": [{"properties": {"name": True}}], "required": ["name"]}, id="boolean-definition"
+        ),
         pytest.param({"allOf": list(_NAME_BRANCHES), "required": ["name"]}, id="all-of-unlike-definitions"),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [{"properties": {"name": {"type": "string"}}, "anyOf": [_NAME_BRANCHES[0]]}],
                 "required": ["name"],
             },
@@ -5057,6 +5166,7 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
         ),
         pytest.param(
             {
+                "type": "object",
                 "$defs": {"N": _NAME_BRANCHES[0]},
                 "anyOf": [{"$ref": "#/$defs/N", "properties": {"name": {"type": "string"}}}],
                 "required": ["name"],
@@ -5064,27 +5174,40 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
             id="unlike-definitions-beside-a-ref",
         ),
         pytest.param(
-            {"anyOf": [{"allOf": list(_NAME_BRANCHES)}, _NAME_BRANCHES[0]], "required": ["name"]},
+            {"type": "object", "anyOf": [{"allOf": list(_NAME_BRANCHES)}, _NAME_BRANCHES[0]], "required": ["name"]},
             id="unlike-definitions-under-one-alternative",
         ),
         pytest.param(
-            {"anyOf": [_NAME_BRANCHES[0], {"properties": {"other": {"type": "string"}}}], "required": ["name"]},
+            {
+                "type": "object",
+                "anyOf": [_NAME_BRANCHES[0], {"properties": {"other": {"type": "string"}}}],
+                "required": ["name"],
+            },
             id="one-alternative-defines-the-name",
         ),
         pytest.param(
             {
-                "properties": {"name": {"type": "string"}, "other": {"type": "string"}},
-                "anyOf": [{"required": ["name"], "anyOf": [_NAME_BRANCHES[0], {"properties": {"other": {}}}]}],
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "required": ["name"],
+                        "anyOf": [_NAME_BRANCHES[0], {"properties": {"other": {}}}],
+                    }
+                ],
             },
             id="one-nested-alternative-defines-the-name",
         ),
         pytest.param(
-            {"anyOf": [_NAME_BRANCHES[0], {"$ref": "#/$defs/Missing"}], "required": ["name"]},
+            {"type": "object", "anyOf": [_NAME_BRANCHES[0], {"$ref": "#/$defs/Missing"}], "required": ["name"]},
             id="an-alternative-is-a-missing-def",
         ),
-        pytest.param({"anyOf": [_NAME_BRANCHES[0], True], "required": ["name"]}, id="an-alternative-is-not-a-schema"),
+        pytest.param(
+            {"type": "object", "anyOf": [_NAME_BRANCHES[0], True], "required": ["name"]},
+            id="an-alternative-is-not-a-schema",
+        ),
         pytest.param(
             {
+                "type": "object",
                 "anyOf": [
                     reduce(lambda inner, _: {"anyOf": [inner]}, range(DEFAULT_MAX_RECURSE_DEPTH), _NAME_BRANCHES[1]),
                     _NAME_BRANCHES[0],
@@ -5098,34 +5221,53 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
             {"type": "STRING", "anyOf": list(_NAME_BRANCHES), "required": ["name"]}, id="node-not-an-object-uppercase"
         ),
         pytest.param(
-            {"anyOf": [_NAME_BRANCHES[0], {"properties": {"name": {"const": True}}}], "required": ["name"]},
+            {
+                "type": "object",
+                "anyOf": [_NAME_BRANCHES[0], {"properties": {"name": {"const": True}}}],
+                "required": ["name"],
+            },
             id="boolean-const",
         ),
-        pytest.param({"anyOf": [{"properties": {"name": {"const": None}}}], "required": ["name"]}, id="null-const"),
         pytest.param(
-            {"anyOf": [{"properties": {"name": {"const": {"x": 1}}}}], "required": ["name"]}, id="object-const"
+            {"type": "object", "anyOf": [{"properties": {"name": {"const": None}}}], "required": ["name"]},
+            id="null-const",
         ),
-        pytest.param({"anyOf": [{"properties": {"name": {"const": [1]}}}], "required": ["name"]}, id="array-const"),
         pytest.param(
-            {"anyOf": [{"properties": {"name": {"enum": ["People", None]}}}], "required": ["name"]},
+            {"type": "object", "anyOf": [{"properties": {"name": {"const": {"x": 1}}}}], "required": ["name"]},
+            id="object-const",
+        ),
+        pytest.param(
+            {"type": "object", "anyOf": [{"properties": {"name": {"const": [1]}}}], "required": ["name"]},
+            id="array-const",
+        ),
+        pytest.param(
+            {"type": "object", "anyOf": [{"properties": {"name": {"enum": ["People", None]}}}], "required": ["name"]},
             id="enum-with-null",
         ),
         *(
             pytest.param(
-                {
-                    "properties": {"name": {"type": "string"}},
-                    keyword: [{"anyOf": list(_NAME_BRANCHES), "required": ["name"]}],
-                },
-                id=f"{keyword}-parent-declares-the-name",
+                {"type": "object", "properties": {"a": {}}, keyword: [_UNION]}, id=f"{keyword}-of-a-declared-node"
             )
-            for keyword in ("anyOf", "oneOf", "allOf")
+            for keyword in ("anyOf", "oneOf", "any_of")
+        ),
+        pytest.param({"type": "object", "allOf": [_UNION]}, id="all-of-part"),
+        pytest.param({"type": "object", "properties": {"item": {"allOf": [_UNION]}}}, id="all-of-part-of-a-property"),
+        pytest.param(
+            {
+                "$defs": {"Item": _UNION},
+                "type": "object",
+                "properties": {"a": {}},
+                "anyOf": [{"properties": {"item": {"$ref": "#/$defs/Item"}}}],
+            },
+            id="def-used-only-in-alternatives-a-declared-node-drops",
         ),
         pytest.param(
             {
-                "properties": {"name": {"type": "string"}},
-                "anyOf": [{"oneOf": [{"anyOf": list(_NAME_BRANCHES), "required": ["name"]}]}],
+                "$defs": {"Item": _UNION},
+                "type": "object",
+                "allOf": [{"properties": {"item": {"$ref": "#/$defs/Item"}}}],
             },
-            id="grandparent-declares-the-name",
+            id="def-used-only-in-an-all-of-part",
         ),
         pytest.param({"$defs": {"Item": _UNION}}, id="unreferenced-def"),
         pytest.param({"definitions": {"Item": _UNION}}, id="unreferenced-definition"),
@@ -5137,18 +5279,29 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
             {"type": ["string", "null"], "anyOf": list(_NAME_BRANCHES), "required": ["name"]},
             id="node-types-without-object",
         ),
-        pytest.param({"anyOf": list(_NAME_BRANCHES), "required": [{"name": 1}]}, id="non-string-name"),
-        pytest.param({"anyOf": list(_NAME_BRANCHES), "required": True}, id="required-not-a-list"),
-        pytest.param({"anyOf": 1, "required": ["name"]}, id="anyof-not-a-list"),
-        pytest.param({"anyOf": ["name"], "required": ["name"]}, id="branch-not-a-schema"),
-        pytest.param({"anyOf": [{"properties": "name"}], "required": ["name"]}, id="properties-not-a-map"),
-        pytest.param({"anyOf": [{"$ref": "#/$defs/Missing"}], "required": ["name"]}, id="missing-def"),
-        pytest.param({"anyOf": [{"$ref": "#"}], "required": ["name"]}, id="root-ref"),
-        pytest.param({"anyOf": [{"$ref": {}}], "required": ["name"]}, id="ref-not-a-string"),
-        pytest.param({"anyOf": [{"$ref": "https://example.com/s.json"}], "required": ["name"]}, id="remote-ref"),
-        pytest.param({"$defs": [], "anyOf": [{"$ref": "#/$defs/N"}], "required": ["name"]}, id="defs-not-a-map"),
         pytest.param(
-            {"$defs": {"N": True}, "anyOf": [{"$ref": "#/$defs/N"}], "required": ["name"]}, id="def-not-a-schema"
+            {"type": "object", "anyOf": list(_NAME_BRANCHES), "required": [{"name": 1}]}, id="non-string-name"
+        ),
+        pytest.param({"type": "object", "anyOf": list(_NAME_BRANCHES), "required": True}, id="required-not-a-list"),
+        pytest.param({"type": "object", "anyOf": 1, "required": ["name"]}, id="anyof-not-a-list"),
+        pytest.param({"type": "object", "anyOf": ["name"], "required": ["name"]}, id="branch-not-a-schema"),
+        pytest.param(
+            {"type": "object", "anyOf": [{"properties": "name"}], "required": ["name"]}, id="properties-not-a-map"
+        ),
+        pytest.param(
+            {"type": "object", "anyOf": [{"$ref": "#/$defs/Missing"}], "required": ["name"]}, id="missing-def"
+        ),
+        pytest.param({"type": "object", "anyOf": [{"$ref": "#"}], "required": ["name"]}, id="root-ref"),
+        pytest.param({"type": "object", "anyOf": [{"$ref": {}}], "required": ["name"]}, id="ref-not-a-string"),
+        pytest.param(
+            {"type": "object", "anyOf": [{"$ref": "https://example.com/s.json"}], "required": ["name"]}, id="remote-ref"
+        ),
+        pytest.param(
+            {"type": "object", "$defs": [], "anyOf": [{"$ref": "#/$defs/N"}], "required": ["name"]}, id="defs-not-a-map"
+        ),
+        pytest.param(
+            {"type": "object", "$defs": {"N": True}, "anyOf": [{"$ref": "#/$defs/N"}], "required": ["name"]},
+            id="def-not-a-schema",
         ),
         pytest.param(
             {
@@ -5174,6 +5327,7 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
         ),
         pytest.param(
             {
+                "type": "object",
                 "$defs": {"Name": {"type": "integer"}},
                 "anyOf": [
                     {
@@ -5188,7 +5342,11 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
             id="branch-with-its-own-id",
         ),
         pytest.param(
-            {"anyOf": [{"properties": {"name": {"$anchor": "name", "type": "string"}}}], "required": ["name"]},
+            {
+                "type": "object",
+                "anyOf": [{"properties": {"name": {"$anchor": "name", "type": "string"}}}],
+                "required": ["name"],
+            },
             id="definition-with-an-anchor",
         ),
     ],
@@ -5200,7 +5358,12 @@ def test_build_json_schema_leaves_schemas_with_nothing_to_hoist_as_sent(schema: 
 @pytest.mark.parametrize("additional_properties", [True, {}], ids=["true", "empty-schema"])
 def test_build_json_schema_declares_names_beside_open_additional_properties(additional_properties: JsonValue) -> None:
     built: Final = build_json_schema(
-        {"additionalProperties": additional_properties, "anyOf": list(_NAME_BRANCHES), "required": ["name"]},
+        {
+            "type": "object",
+            "additionalProperties": additional_properties,
+            "anyOf": list(_NAME_BRANCHES),
+            "required": ["name"],
+        },
         pin_consts=False,
     )
 
@@ -5230,9 +5393,15 @@ def test_build_json_schema_stops_descending_at_the_gemini_depth_limit(levels: in
 
 
 def _nested_hoists(levels: int) -> dict[str, JsonValue]:
-    innermost: Final[dict[str, JsonValue]] = {"anyOf": [{"properties": {"x": {"type": "string"}}}], "required": ["x"]}
+    innermost: Final[dict[str, JsonValue]] = {
+        "type": "object",
+        "anyOf": [{"properties": {"x": {"type": "string"}}}],
+        "required": ["x"],
+    }
     return reduce(
-        lambda inner, _: {"anyOf": [{"properties": {"x": inner}}], "required": ["x"]}, range(levels - 1), innermost
+        lambda inner, _: {"type": "object", "anyOf": [{"properties": {"x": inner}}], "required": ["x"]},
+        range(levels - 1),
+        innermost,
     )
 
 
@@ -5247,7 +5416,7 @@ def test_build_json_schema_hoists_up_to_the_limit_on_one_path(levels: int, decla
 
 def _recursive_fan_out(names: int) -> dict[str, JsonValue]:
     required: Final = [f"p{index}" for index in range(names)]
-    node_property: Final = {"anyOf": [{"$ref": "#/$defs/Node"}], "required": required}
+    node_property: Final = {"type": "object", "anyOf": [{"$ref": "#/$defs/Node"}], "required": required}
     return {
         "$defs": {"Node": {"properties": {name: node_property for name in required}, "required": required}},
         "$ref": "#/$defs/Node",
@@ -5264,11 +5433,11 @@ def test_build_json_schema_output_stays_within_the_budget_on_a_recursive_fan_out
 
 
 def _union_with_description(size: int) -> dict[str, JsonValue]:
-    return {"anyOf": [{"properties": {"name": {"description": "x" * size}}}], "required": ["name"]}
+    return {"type": "object", "anyOf": [{"properties": {"name": {"description": "x" * size}}}], "required": ["name"]}
 
 
 def test_build_json_schema_shares_one_copy_budget_across_the_schema() -> None:
-    node: Final = {"anyOf": [{"$ref": "#/$defs/Long"}], "required": ["name"]}
+    node: Final = {"type": "object", "anyOf": [{"$ref": "#/$defs/Long"}], "required": ["name"]}
     schema: Final = {
         "$defs": {"Long": {"properties": {"name": {"description": "x" * (_JSON_SCHEMA_HOIST_BUDGET * 3 // 4)}}}},
         "properties": {"first": node, "second": node, "third": node},
@@ -5300,7 +5469,7 @@ def test_build_json_schema_declares_names_after_a_copy_larger_than_the_fixed_bud
     ("branches", "declared"), [(_JSON_SCHEMA_SEARCH_BUDGET, True), (_JSON_SCHEMA_SEARCH_BUDGET + 1, False)]
 )
 def test_build_json_schema_stops_searching_branches_past_the_budget(branches: int, declared: bool) -> None:
-    schema: Final = {"anyOf": [_NAME_BRANCHES[0]] * branches, "required": ["name"]}
+    schema: Final = {"type": "object", "anyOf": [_NAME_BRANCHES[0]] * branches, "required": ["name"]}
 
     assert ("properties" in build_json_schema(schema, pin_consts=False)) is declared
 
@@ -5309,6 +5478,7 @@ def _ref_diamond(levels: int) -> dict[str, JsonValue]:
     fan_out: Final = {f"L{level}": {"anyOf": [{"$ref": f"#/$defs/L{level + 1}"}] * 2} for level in range(levels)}
     return {
         "$defs": {**fan_out, f"L{levels}": _NAME_BRANCHES[0]},
+        "type": "object",
         "anyOf": [{"$ref": "#/$defs/L0"}],
         "required": ["name"],
     }
@@ -5334,4 +5504,6 @@ def test_build_json_schema_counts_entries_that_are_not_schemas_against_the_budge
 def test_build_json_schema_searches_branches_down_to_the_recursion_limit(levels: int, declared: bool) -> None:
     nested: Final = reduce(lambda inner, _: {"anyOf": [inner]}, range(levels - 1), _NAME_BRANCHES[0])
 
-    assert ("properties" in build_json_schema({"anyOf": [nested], "required": ["name"]}, pin_consts=False)) is declared
+    schema: Final = {"type": "object", "anyOf": [nested], "required": ["name"]}
+
+    assert ("properties" in build_json_schema(schema, pin_consts=False)) is declared
