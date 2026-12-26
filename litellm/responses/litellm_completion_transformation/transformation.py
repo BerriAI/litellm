@@ -3784,11 +3784,13 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def transform_instructions_to_system_message(
-        instructions: str | None,
+        instructions: str | tuple[object, ...] | None,
     ) -> ChatCompletionSystemMessage:
         """
         Transform a Instructions into a system message
         """
+        if isinstance(instructions, tuple):
+            return ChatCompletionSystemMessage(role="system", content=list(instructions))
         return ChatCompletionSystemMessage(role="system", content=instructions or "")
 
     @staticmethod

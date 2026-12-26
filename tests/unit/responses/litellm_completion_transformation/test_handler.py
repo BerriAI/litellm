@@ -46,6 +46,7 @@ from litellm.responses.litellm_completion_transformation.compaction_trigger impo
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
@@ -1769,6 +1770,28 @@ def test_sync_bridged_responses_past_max_messages_neither_read_nor_write_the_cac
 
     assert repeat._hidden_params.get("cache_hit") is not True
     assert anthropic_messages_route.call_count == 3, "a request past max_messages used the cache"
+
+
+_FRENCH_PART: Final = {"type": "text", "text": "Reply only with the word FRENCH."}
+
+
+@pytest.mark.parametrize("instructions", [[_FRENCH_PART], (_FRENCH_PART,)], ids=["list", "tuple"])
+def test_bridged_anthropic_turn_sends_instruction_parts_as_its_system_prompt(
+    anthropic_messages_route: respx.Route, instructions: Sequence[Mapping[str, str]]
+) -> None:
+    litellm.responses(model="anthropic/claude-sonnet-5-5", input="Which language?", instructions=instructions)
+
+    sent: Final = json.loads(anthropic_messages_route.calls.last.request.content)
+    assert [block["text"] for block in sent["system"]] == ["Reply only with the word FRENCH."]
+
+
+@pytest.mark.parametrize("instructions", [5, True, 5.5], ids=["int", "bool", "float"])
+def test_pre_call_hooks_still_read_a_request_whose_instructions_are_not_iterable(instructions: object) -> None:
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input="Which language?", responses_api_request={"instructions": instructions}
+    )
+
+    assert messages[-1] == {"role": "user", "content": "Which language?"}
 
 
 _SETTLE_TIMEOUT_SECONDS: Final = 10
