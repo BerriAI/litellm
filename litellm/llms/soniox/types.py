@@ -18,7 +18,7 @@ class SonioxTranslationTerm(TypedDict):
 class SonioxContext(TypedDict, total=False):
     """Soniox `context` request field: https://soniox.com/docs/stt/concepts/context"""
 
-    general: ReadOnly[Sequence[SonioxContextGeneralEntry]]
-    text: ReadOnly[str]
-    terms: ReadOnly[Sequence[str]]
-    translation_terms: ReadOnly[Sequence[SonioxTranslationTerm]]
+    general: ReadOnly[Sequence[SonioxContextGeneralEntry] | None]
+    text: ReadOnly[str | None]
+    terms: ReadOnly[Sequence[str] | None]
+    translation_terms: ReadOnly[Sequence[SonioxTranslationTerm] | None]

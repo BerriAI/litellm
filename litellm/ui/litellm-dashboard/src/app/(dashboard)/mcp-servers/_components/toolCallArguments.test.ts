@@ -325,6 +325,64 @@ describe("initialArgumentValues", () => {
     });
   });
 
+  it("leaves an optional JSON field unset when its seed would lack a number or boolean the schema requires", () => {
+    const properties: Record<string, InputSchemaProperty> = {
+      paging: {
+        type: "object",
+        properties: { limit: { type: "integer" }, include_archived: { type: "boolean" } },
+        required: ["limit", "include_archived"],
+      },
+      ids: { type: "array", items: { type: "integer" }, minItems: 1 },
+      filter: {
+        type: "object",
+        properties: { range: { type: "object", properties: { min: { type: "number" } }, required: ["min"] } },
+      },
+    };
+    const optional = toolArgumentFields({ type: "object", properties });
+    const required = toolArgumentFields({ type: "object", properties, required: ["paging", "ids", "filter"] });
+
+    expect(initialArgumentValues(optional)).toEqual(["", "", ""]);
+    expect(buildToolCallArguments(optional, initialArgumentValues(optional))).toEqual({});
+    expect(buildToolCallArguments(required, initialArgumentValues(required))).toEqual({
+      paging: {},
+      ids: [],
+      filter: { range: {} },
+    });
+  });
+
+  it("keeps an optional tuple's empty seed when the item missing a required value was dropped with the tuple", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        pair: {
+          type: "array",
+          items: [{ type: "object", properties: { n: { type: "integer" } }, required: ["n"] }, { type: "integer" }],
+        },
+      },
+    });
+
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({ pair: [] });
+  });
+
+  it("keeps the seed of an optional JSON field whose required numbers and booleans all declare defaults", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        paging: {
+          type: "object",
+          properties: { limit: { type: "integer", default: 0 }, include_archived: { type: "boolean", default: false } },
+          required: ["limit", "include_archived"],
+        },
+        ids: { type: "array", items: { type: "integer", default: 7 }, minItems: 1 },
+      },
+    });
+
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({
+      paging: { limit: 0, include_archived: false },
+      ids: [7],
+    });
+  });
+
   it("does not mutate the schema it seeds from", () => {
     const schema: InputSchema = {
       type: "object",
