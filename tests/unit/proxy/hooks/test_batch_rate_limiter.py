@@ -664,6 +664,40 @@ async def _model_routed_batch_data(
     return data, file_route
 
 
+@pytest.mark.asyncio
+async def test_a_batch_on_a_model_naming_an_unloaded_credential_never_reads_its_file_with_the_env_key(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "routed-batch-model",
+                    "litellm_params": {"model": f"openai/{_BATCH_MODEL}", "litellm_credential_name": "batch-cred-gone"},
+                }
+            ]
+        ),
+    )
+    env_key_file_route: Final = _serve_file(openai_files, "file-abc123", _batch_rows(("Hello",)))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch"), rpm_limit=10, tpm_limit=100_000)
+    _, _, batch_limiter = _make_limiters()
+
+    await batch_limiter.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=DualCache(),
+        data={"model": "routed-batch-model", "input_file_id": "file-abc123", "endpoint": "/v1/chat/completions"},
+        call_type="acreate_batch",
+    )
+
+    assert env_key_file_route.call_count == 0
+
+
 _MODEL_ROUTES: Final = pytest.mark.parametrize(
     "query_string, routing_headers",
     [(b"model=routed-batch-model", ()), (b"", ((b"x-litellm-model", b"routed-batch-model"),))],

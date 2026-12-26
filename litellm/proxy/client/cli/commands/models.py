@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
+import requests
 import rich
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -515,6 +516,11 @@ def _get_filtered_model_list(
     ]
 
 
+def _import_failure_detail(error: Exception) -> str:
+    response: Final = error.response if isinstance(error, requests.exceptions.RequestException) else None
+    return response.text if response is not None else str(error)
+
+
 def _import_models_get_table_title(dry_run: bool) -> str:
     if dry_run:
         return "Models that would be imported if [yellow]--dry-run[/yellow] was not provided"
@@ -567,8 +573,9 @@ def import_models(
                     model_params=model_info_obj.model_params,
                     model_info=model_info_obj.model_info,
                 )
-            except Exception:
-                pass  # For summary, ignore errors
+            except Exception as e:
+                click.echo(f"Failed to import {model_info_obj.model_name}: {_import_failure_detail(e)}", err=True)
+                continue
         added_models.append(model_info_obj)
         provider_counts[model_info_obj.provider] += 1
 

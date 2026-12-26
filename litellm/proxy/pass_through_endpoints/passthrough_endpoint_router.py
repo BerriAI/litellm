@@ -149,6 +149,7 @@ class PassthroughEndpointRouter:
     ):
         self.llm_router_getter: Final = llm_router_getter
         self.deployment_key_to_vertex_credentials: dict[str, VertexPassThroughCredentials] = {}
+        self.deployment_key_to_credential_name: Mapping[str, str] = MappingProxyType({})
         self.default_vertex_config: VertexPassThroughCredentials | None = None
 
     def get_credentials(
@@ -545,6 +546,7 @@ class PassthroughEndpointRouter:
         project_id: str,
         location: str,
         vertex_credentials: VERTEX_CREDENTIALS_TYPES | None,
+        credential_name: str | None = None,
     ):
         """
         Add the vertex credentials for the given project-id, location
@@ -563,6 +565,12 @@ class PassthroughEndpointRouter:
             vertex_credentials=vertex_credentials,
         )
         self.deployment_key_to_vertex_credentials[deployment_key] = vertex_pass_through_credentials
+        other_entries: Final = {
+            key: name for key, name in self.deployment_key_to_credential_name.items() if key != deployment_key
+        }
+        self.deployment_key_to_credential_name = MappingProxyType(
+            other_entries if credential_name is None else {**other_entries, deployment_key: credential_name}
+        )
 
     def _get_deployment_key(self, project_id: str | None, location: str | None) -> str | None:
         """
@@ -598,6 +606,9 @@ class PassthroughEndpointRouter:
         )
         if unloaded is not None:
             raise unloaded_credential_error(unloaded)
+        source_credential: Final = self.deployment_key_to_credential_name.get(deployment_key)
+        if source_credential is not None and names_unloaded_credential({"litellm_credential_name": source_credential}):
+            return self.default_vertex_config
         return self.deployment_key_to_vertex_credentials.get(deployment_key, self.default_vertex_config)
 
     def _get_region_name_from_api_base(

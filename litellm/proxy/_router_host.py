@@ -22,6 +22,7 @@ class ProxyRouterHost(RouterHost):
         project_id: str,
         location: str,
         vertex_credentials: "VERTEX_CREDENTIALS_TYPES | None",
+        credential_name: str | None = None,
     ) -> None:
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import passthrough_endpoint_router
 
@@ -29,6 +30,7 @@ class ProxyRouterHost(RouterHost):
             project_id=project_id,
             location=location,
             vertex_credentials=vertex_credentials,
+            credential_name=credential_name,
         )
 
     async def authorize_strategy_inference(

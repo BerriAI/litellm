@@ -1928,6 +1928,7 @@ class HostRegistry(HostModelInfo):
             project_id=str(project),
             location=str(location),
             vertex_credentials=credentials,  # pyright: ignore[reportArgumentType]  # the configured credentials
+            credential_name=credential_name,
         )
 
     # -- writes -----------------------------------------------------------------------------------

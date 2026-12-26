@@ -433,6 +433,45 @@ def test_a_vertex_deployment_without_a_project_leaves_the_default_account_servin
     assert resolved.vertex_project == "proxy-default-proj"
 
 
+def test_a_deleted_credential_that_held_the_default_project_hands_it_back_to_the_default_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    CredentialAccessor.upsert_credentials(
+        [
+            CredentialItem(
+                credential_name="cred_default_proj",
+                credential_values={
+                    "vertex_project": "proxy-default-proj",
+                    "vertex_location": "global",
+                    "vertex_credentials": "deleted-service-account.json",
+                },
+                credential_info={},
+            )
+        ]
+    )
+    passthrough_router: Final = PassthroughEndpointRouter(llm_router_getter=lambda: llm_router)
+    monkeypatch.setattr(llm_passthrough_endpoints, "passthrough_endpoint_router", passthrough_router)
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_default_proj")
+        ]
+    )
+    passthrough_router.set_default_vertex_config(
+        {"vertex_project": "proxy-default-proj", "vertex_location": "global", "vertex_credentials": "default.json"}
+    )
+    while_loaded: Final = passthrough_router.get_vertex_credentials(project_id="proxy-default-proj", location="global")
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    after_delete: Final = passthrough_router.get_vertex_credentials(project_id="proxy-default-proj", location="global")
+
+    assert while_loaded is not None
+    assert while_loaded.vertex_credentials == "deleted-service-account.json"
+    assert after_delete is not None
+    assert after_delete.vertex_credentials == "default.json"
+
+
 def test_a_vertex_deployment_pinned_to_the_default_project_with_a_missing_credential_refuses_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

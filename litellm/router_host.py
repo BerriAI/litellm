@@ -42,6 +42,7 @@ class RouterHost:
         project_id: str,
         location: str,
         vertex_credentials: "VERTEX_CREDENTIALS_TYPES | None",
+        credential_name: str | None = None,
     ) -> None:
         """Keep vertex credentials for pass-through endpoints. Only the proxy serves those."""
 

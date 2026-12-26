@@ -6,6 +6,8 @@ from typing import Final
 from unittest.mock import patch
 
 import pytest
+import requests
+import responses
 
 # third party imports
 from click.testing import CliRunner
@@ -320,6 +322,39 @@ def test_models_import_only_models_matching_regex(tmp_path, mock_client, cli_run
     assert "other" not in calls
     # Output summary should mention the correct providers
     assert "gpt-4".split("-")[0] in result.output or "gpt" in result.output
+
+
+@responses.activate
+def test_models_import_reports_a_model_the_proxy_refused_instead_of_listing_it_as_imported(tmp_path, cli_runner):
+    refusal: Final = "Credential 'cred-not-stored' not found. Create it via /credentials before attaching it to a model."
+
+    def answer_model_new(request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
+        body: Final = json.loads(request.body or b"{}")
+        if body["litellm_params"].get("litellm_credential_name") == "cred-not-stored":
+            return 400, {}, json.dumps({"error": {"message": refusal}})
+        return 200, {}, json.dumps({"model_id": "imported"})
+
+    responses.add_callback(responses.POST, "http://localhost:4000/model/new", callback=answer_model_new)
+    yaml_file: Final = tmp_path / "models.yaml"
+    yaml_file.write_text(
+        json.dumps(
+            {
+                "model_list": [
+                    {"model_name": "cli-good", "litellm_params": {"model": "openai/gpt-4o"}},
+                    {
+                        "model_name": "cli-miss",
+                        "litellm_params": {"model": "anthropic/claude", "litellm_credential_name": "cred-not-stored"},
+                    },
+                ]
+            }
+        )
+    )
+
+    result: Final = cli_runner.invoke(cli, ["models", "import", str(yaml_file)])
+
+    assert "Failed to import cli-miss: " in result.output
+    assert refusal in result.output
+    assert "anthropic" not in result.output
 
 
 def test_models_import_only_access_groups_matching_regex(tmp_path, mock_client, cli_runner):

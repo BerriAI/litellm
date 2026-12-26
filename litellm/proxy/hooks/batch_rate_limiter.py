@@ -126,6 +126,20 @@ class _FileContentFetchKwargs(TypedDict, total=False, extra_items=object):
     pass
 
 
+def _input_file_read_credentials(credentials: Mapping[str, object]) -> Mapping[str, object]:
+    unloaded_credential_name: Final = credentials.get("litellm_credential_name")
+    return MappingProxyType(
+        {
+            **extract_file_access_credentials(credentials),
+            **(
+                {"litellm_credential_name": unloaded_credential_name}
+                if isinstance(unloaded_credential_name, str)
+                else {}
+            ),
+        }
+    )
+
+
 def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
     body_model: Final = data.get("model")
     if isinstance(body_model, str) and body_model:
@@ -737,7 +751,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                         model_id=model_from_file_id,
                         operation_context="batch input file read (rate limiting)",
                     )
-                    fetch_kwargs.update(extract_file_access_credentials(credentials))
+                    fetch_kwargs.update(_input_file_read_credentials(credentials))
                     fetch_kwargs["model"] = model_from_file_id
                     provider = credentials.get("custom_llm_provider")
                     if provider:
@@ -755,7 +769,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                         model_id=request_model,
                         operation_context="batch input file read (rate limiting)",
                     )
-                    fetch_kwargs.update(extract_file_access_credentials(credentials))
+                    fetch_kwargs.update(_input_file_read_credentials(credentials))
                     fetch_kwargs["model"] = request_model
                     provider = credentials.get("custom_llm_provider")
                     if provider:
