@@ -418,6 +418,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
     SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
@@ -16017,6 +16018,27 @@ async def _release_realtime_max_parallel_slot(user_api_key_dict: UserAPIKeyAuth)
     await release_like_http_disconnect(user_api_key_dict)
 
 
+async def _release_realtime_holds(user_api_key_dict: UserAPIKeyAuth, *, holds: bool = True) -> None:
+    if holds:
+        await _release_realtime_budget_reservation(user_api_key_dict)
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+async def _release_realtime_holds_its_logging_kept(
+    user_api_key_dict: UserAPIKeyAuth, model_call_details: Mapping[str, object], *, holds: bool
+) -> None:
+    if not holds or model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
+        return
+    await _release_realtime_budget_reservation(user_api_key_dict)
+    if not model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+def _mark_realtime_session_holding_no_slot(logging_obj: LiteLLMLoggingObj, *, holds: bool) -> None:
+    if not holds:
+        logging_obj.model_call_details[REALTIME_SESSION_SLOT_RELEASED_KEY] = True  # rebind-ok: it took no slot
+
+
 class _RealtimeErrorBody(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
@@ -16037,6 +16059,7 @@ async def _reject_realtime_session(
     error_message: str | None = None,
     error_type: str = "guardrail_error",
     error_code: str | None = None,
+    holds: bool = True,
 ) -> None:
     try:
         if error_message is not None:
@@ -16052,8 +16075,7 @@ async def _reject_realtime_session(
                 verbose_proxy_logger.debug("Could not send realtime pre-call error event to client; closing anyway")
         await websocket.close(code=code, reason=reason)
     finally:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=holds)
 
 
 @app.websocket("/openai/v1/realtime")
@@ -16214,12 +16236,13 @@ async def _route_realtime_websocket_session(
             reason="Pre-call error",
             error_message=str(e),
             error_code=None if sideband_call_id is None and live_attach is None else SESSION_NOT_ADMITTED_CODE,
+            holds=limits_apply,
         )
         return
     except BaseException:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=limits_apply)
         raise
+    _mark_realtime_session_holding_no_slot(litellm_logging_obj, holds=limits_apply)
 
     # Phase 2: route to upstream LLM.
     try:
@@ -16249,10 +16272,9 @@ async def _route_realtime_websocket_session(
         except Exception:  # noqa: BLE001  # the lower layer may have closed the socket already; closing twice is not an error
             verbose_proxy_logger.debug("Could not close realtime client websocket; it is already gone")
     finally:
-        if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
-            await _release_realtime_budget_reservation(user_api_key_dict)
-            if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
-                await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds_its_logging_kept(
+            user_api_key_dict, litellm_logging_obj.model_call_details, holds=limits_apply
+        )
 
 
 async def _reject_invalid_live_session_start(

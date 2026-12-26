@@ -1,15 +1,18 @@
 import asyncio
 import json
 import logging
-from typing import Final
+from datetime import datetime
+from typing import Final, NoReturn
 
 import httpx
 import pytest
 import respx
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
-from websockets.exceptions import ConnectionClosedOK
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedOK, InvalidStatus
 from websockets.frames import Close
+from websockets.http11 import Response
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -426,6 +429,117 @@ async def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joi
     )
     assert [json.loads(frame)["type"] for frame in provider.received] == ["session.close"]
     assert hangup.call_count == 0, "the session ended over its sideband, which also reports what it billed"
+
+
+class _BilledSessions(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's key and cost
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        litellm_params: Final = kwargs.get("litellm_params")
+        metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, dict) else None
+        self.billed.append((metadata.get("user_api_key") if isinstance(metadata, dict) else None, kwargs.get("response_cost")))
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_create_bills_the_key_and_leaves_its_running_sessions_parallel_slot_held(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, session_ended: asyncio.Event
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+    from litellm.proxy.utils import InternalUsageCache
+
+    instant: Final = datetime(2026, 1, 31, 23, 59, 30)
+    limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: instant
+    )
+    caller: Final = UserAPIKeyAuth(api_key="owner-key-hash", token="owner-key-hash", max_parallel_requests=1)
+    await limiter.async_pre_call_hook(
+        user_api_key_dict=caller, cache=DualCache(), data={"model": "live-group"}, call_type="_arealtime"
+    )
+    billed: Final = _BilledSessions()
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderSession())
+    monkeypatch.setattr(litellm, "callbacks", [limiter, billed])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+
+    response: Final = await _create(_CREATE_BODY)
+    await asyncio.wait_for(session_ended.wait(), 5)
+    await asyncio.wait_for(billed.logged.wait(), 5)
+
+    assert response.status_code == 503, response.text
+    assert billed.billed == [
+        ("owner-key-hash", pytest.approx(15 * litellm.model_cost["gpt-live-1"]["input_cost_per_second"]))
+    ], "the seconds the provider billed for the refused session must land on the caller's key"
+    minute: Final = await limiter.internal_usage_cache.async_get_cache(
+        key=f"owner-key-hash::{instant.strftime('%Y-%m-%d-%H-%M')}::request_count", litellm_parent_otel_span=None
+    )
+    assert minute["current_requests"] == 1, "the running session's parallel slot must stay held"
+
+
+class _RefusesTheAttach:
+    def __call__(self, _url: str, **_kwargs: object) -> "_RefusesTheAttach":
+        return self
+
+    async def __aenter__(self) -> NoReturn:
+        raise InvalidStatus(Response(403, "Forbidden", Headers(), b""))
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_create_the_proxy_cannot_attach_to_leaves_its_running_sessions_parallel_slot_held(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, session_ended: asyncio.Event
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+    from litellm.proxy.utils import InternalUsageCache
+
+    instant: Final = datetime(2026, 1, 31, 23, 59, 30)
+    limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: instant
+    )
+    caller: Final = UserAPIKeyAuth(api_key="owner-key-hash", token="owner-key-hash", max_parallel_requests=1)
+    await limiter.async_pre_call_hook(
+        user_api_key_dict=caller, cache=DualCache(), data={"model": "live-group"}, call_type="_arealtime"
+    )
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+    hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_upstream/hangup").mock(
+        return_value=httpx.Response(200)
+    )
+    monkeypatch.setattr("websockets.connect", _RefusesTheAttach())
+    monkeypatch.setattr(litellm, "callbacks", [limiter])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+
+    response: Final = await _create(_CREATE_BODY)
+    await asyncio.wait_for(session_ended.wait(), 5)
+
+    assert response.status_code == 503, response.text
+    assert hangup.call_count == 1
+    minute: Final = await limiter.internal_usage_cache.async_get_cache(
+        key=f"owner-key-hash::{instant.strftime('%Y-%m-%d-%H-%M')}::request_count", litellm_parent_otel_span=None
+    )
+    assert minute["current_requests"] == 1, "a session that took no slot must not free the running session's"
 
 
 @pytest.mark.asyncio
