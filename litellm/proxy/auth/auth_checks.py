@@ -1336,6 +1336,37 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+def user_model_limit_applies(valid_token: UserAPIKeyAuth | None, team_object: LiteLLM_TeamTable | None) -> bool:
+    """A key with no team is held to its owner's ``models``, unless it is a dashboard session reaching models through
+    the owner's teams."""
+    return team_object is None and not (
+        _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token)
+    )
+
+
+def object_model_scopes(
+    valid_token: UserAPIKeyAuth,
+    team_object: LiteLLM_TeamTable | None,
+    user_object: LiteLLM_UserTable | None,
+    project_object: LiteLLM_ProjectTableCachedObj | None,
+    end_user_object: LiteLLM_EndUserTable | None,
+) -> tuple[tuple[str, ...], ...]:
+    """The model lists of the objects ``common_checks`` reads that hold the request besides the key's and team's."""
+    from litellm.proxy.auth.resolvers.grants import user_models
+
+    scopes: Final = (
+        tuple(end_user_object.models) if end_user_object is not None else (),
+        tuple(project_object.models) if project_object is not None else (),
+        (
+            user_models(user_object)
+            if user_object is not None and user_model_limit_applies(valid_token, team_object)
+            else ()
+        ),
+        tuple(sorted(_managed_agent_model_grants(valid_token))),
+    )
+    return tuple(scope for scope in scopes if scope)
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1640,12 +1671,7 @@ async def common_checks(
     )
 
     ## 2.1 If user can call model (if personal key)
-    if (
-        _model
-        and team_object is None
-        and user_object is not None
-        and not (_is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token))
-    ):
+    if _model and user_object is not None and user_model_limit_applies(valid_token, team_object):
         with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
             await can_user_call_model(
                 model=_model,

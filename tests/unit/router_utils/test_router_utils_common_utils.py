@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     PROVIDER_SCOPED_CREDENTIAL_PARAMS,
     warn_on_provider_credential_mismatch,
 )
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, FallbackSkipReason, LiteLLM_Params, ModelInfo, SkippedFallbackTarget
 from litellm.types.utils import ProviderSpecificModelInfo
 
@@ -444,6 +445,83 @@ async def test_filter_deployments_by_model_access_groups_access_group_only_key()
 
     assert [deployment["model_info"]["id"] for deployment in healthy] == ["ag2"]
     assert served == {"ag2"}
+
+
+def _shared_name_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+
+def _auth_held_to_an_end_user_or_project_list() -> UserAPIKeyAuth:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
+    auth.apply_object_model_scopes((("G",),))
+    return auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "expected"),
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key"), {"open", "grouped"}, id="unrestricted"),
+        pytest.param(_auth_held_to_an_end_user_or_project_list(), {"grouped"}, id="end-user-or-project"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G",),)),
+            {"grouped"},
+            id="customer-usage",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-key",
+                customer_hierarchy=CustomerHierarchyAuth(
+                    scopes=(CustomerScopeAuth(key="customer_member", entity_id="member", allowed_models=("G",)),)
+                ),
+            ),
+            {"grouped"},
+            id="customer-hierarchy",
+        ),
+    ],
+)
+async def test_a_callers_other_model_lists_keep_a_shared_name_to_their_access_groups(
+    auth: UserAPIKeyAuth, expected: set[str]
+) -> None:
+    router: Final = _shared_name_router()
+    metadata: Final = {"user_api_key_auth": auth}
+
+    healthy: Final = await router.select("gpub", {"metadata": metadata}, kind="healthy")
+    served: Final = {
+        (
+            await router.acompletion(
+                model="gpub", messages=[{"role": "user", "content": "hi"}], metadata=dict(metadata)
+            )
+        )._hidden_params["model_id"]
+        for _ in range(10)
+    }
+
+    assert {deployment["model_info"]["id"] for deployment in healthy} == expected
+    assert served <= expected
+
+
+@pytest.mark.asyncio
+async def test_a_model_list_reaching_a_pinned_deployment_through_a_pattern_keeps_it() -> None:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G", "gp*"),))
+
+    response: Final = await _shared_name_router().acompletion(
+        model="open", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_auth": auth}
+    )
+
+    assert response._hidden_params["model_id"] == "open"
 
 
 class TestAddModelFileIdMappings:

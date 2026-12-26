@@ -35,6 +35,8 @@ pub struct Caller<'a> {
     pub key_models: &'a [String],
     /// The caller's `models` plus `team_models`.
     pub allowed_models: &'a [String],
+    /// The other model lists the caller is held to, each narrowing on its own.
+    pub scope_models: &'a [Vec<String>],
     /// The endpoint the pick runs under (`endpoint_selection`), which deployments may refuse.
     pub endpoint: Option<&'a str>,
     /// The model `endpoint_selection` was given: the name an endpoint refusal reads.
@@ -401,6 +403,7 @@ pub fn routable(
         proxy_admin: request.proxy_admin,
         key_models: &request.key_models,
         allowed_models: &request.allowed_models,
+        scope_models: &request.scope_models,
         endpoint: request.endpoint.as_deref(),
         requested: &request.model,
         wildcard_request: request.wildcard_request.as_deref(),
@@ -457,17 +460,26 @@ pub fn resolve_request(
     {
         let group = deployment.model_name.clone();
         let litellm_model = deployment.params.model.clone();
-        let accessible = if caller.allowed_models.iter().any(|m| m == name) {
-            vec![deployment]
+        let names_id = |list: &[String]| list.iter().any(|m| m == name);
+        let (key_models, allowed_models) = if names_id(caller.allowed_models) {
+            (&[][..], &[][..])
         } else {
-            filter_by_access_groups(
-                &group,
-                vec![deployment],
-                caller.key_models,
-                caller.allowed_models,
-                || model_access_groups(registry, &group, team_id),
-            )
+            (caller.key_models, caller.allowed_models)
         };
+        let scopes: Vec<Vec<String>> = caller
+            .scope_models
+            .iter()
+            .filter(|scope| !names_id(scope))
+            .cloned()
+            .collect();
+        let accessible = filter_by_access_groups(
+            &group,
+            vec![deployment],
+            key_models,
+            allowed_models,
+            &scopes,
+            || model_access_groups(registry, &group, team_id),
+        );
         if accessible.is_empty() {
             return Ok(None);
         }
@@ -486,6 +498,7 @@ pub fn resolve_request(
             deployments,
             caller.key_models,
             caller.allowed_models,
+            caller.scope_models,
             || model_access_groups(registry, model, team_id),
         );
         filter_reserved_deployments(model, allowed, caller, now)
@@ -507,6 +520,7 @@ pub fn resolve_request(
                 deployments,
                 caller.key_models,
                 caller.allowed_models,
+                caller.scope_models,
                 || groups,
             );
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
@@ -828,6 +842,86 @@ mod tests {
             Timestamp::now(),
         );
         assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    fn owned(list: &[&str]) -> Vec<String> {
+        list.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    #[fixture]
+    fn scoped_group() -> Registry {
+        registry(json!([
+            {"model_name": "shared", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a", "access_groups": ["A"]}},
+            {"model_name": "shared", "litellm_params": {"model": "openai/ab"}, "model_info": {"id": "ab", "access_groups": ["A", "B"]}},
+            {"model_name": "shared", "litellm_params": {"model": "openai/open"}, "model_info": {"id": "open"}},
+        ]))
+    }
+
+    #[rstest]
+    #[case::a_scope_keeps_a_shared_name_to_its_group(&[], vec![vec!["A"]], "shared", &["a", "ab"])]
+    #[case::a_scope_naming_the_model_keeps_every_deployment(&[], vec![vec!["A", "shared"]], "shared", &["a", "ab", "open"])]
+    #[case::a_scope_allowing_every_model_keeps_every_deployment(&[], vec![vec!["A", "*"]], "shared", &["a", "ab", "open"])]
+    #[case::a_scope_allowing_every_proxy_model_keeps_every_deployment(&[], vec![vec!["A", "all-proxy-models"]], "shared", &["a", "ab", "open"])]
+    #[case::an_empty_scope_keeps_every_deployment(&[], vec![vec![]], "shared", &["a", "ab", "open"])]
+    #[case::a_scope_granting_none_of_the_models_groups_keeps_every_deployment(&[], vec![vec!["C", "sha*"]], "shared", &["a", "ab", "open"])]
+    #[case::two_scopes_keep_what_both_grant(&[], vec![vec!["A"], vec!["B"]], "shared", &["ab"])]
+    #[case::a_scope_and_the_keys_group_keep_what_both_grant(&["A"], vec![vec!["B"]], "shared", &["ab"])]
+    #[case::a_scope_cannot_pin_a_deployment_outside_its_group(&[], vec![vec!["A"]], "open", &[])]
+    #[case::a_scope_pins_a_deployment_in_its_group(&[], vec![vec!["B"]], "ab", &["ab"])]
+    #[case::a_key_naming_the_deployment_id_stays_kept_to_the_scopes_group(&["open"], vec![vec!["A"]], "open", &[])]
+    #[case::a_scope_naming_the_deployment_id_pins_it(&[], vec![vec!["A", "open"]], "open", &["open"])]
+    fn a_callers_scopes_each_narrow_to_their_access_groups(
+        scoped_group: Registry,
+        #[case] key: &[&str],
+        #[case] scopes: Vec<Vec<&str>>,
+        #[case] name: &str,
+        #[case] expected: &[&str],
+    ) {
+        let key_models = owned(key);
+        let scope_models: Vec<Vec<String>> = scopes.iter().map(|scope| owned(scope)).collect();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &key_models,
+            scope_models: &scope_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &scoped_group,
+            name,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    #[rstest]
+    #[case::a_team_caller(Some("t"))]
+    #[case::a_proxy_admin(None)]
+    fn a_teams_public_name_is_kept_to_a_scopes_group(#[case] team_id: Option<&str>) {
+        let registry = registry(json!([
+            {"model_name": "x", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "team_id": "t", "team_public_model_name": "pub", "access_groups": ["G"]}},
+            {"model_name": "y", "litellm_params": {"model": "openai/y"}, "model_info": {"id": "y", "team_id": "t", "team_public_model_name": "pub"}},
+        ]));
+        let scope_models = vec![owned(&["G"])];
+        let caller = Caller {
+            team_id,
+            proxy_admin: team_id.is_none(),
+            scope_models: &scope_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &registry,
+            "pub",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), ["x"]);
     }
 
     fn wildcard_group() -> Value {

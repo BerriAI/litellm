@@ -1,6 +1,7 @@
 """The caller facts the Rust core routes on, read from the request's auth metadata: whether the
-caller is a proxy admin, the models its key and team allow (which narrow an access-group-only
-caller to its groups' deployments) and, for a proxy admin, the model the request names."""
+caller is a proxy admin, the models its key and team allow and the other model lists it is held to
+(each of which narrows an access-group-only caller to its groups' deployments) and, for a proxy
+admin, the model the request names."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
 
 _NAMES: Final = TypeAdapter(tuple[object, ...])
+_SCOPES: Final = TypeAdapter(tuple[tuple[str, ...], ...])
 
 
 def _names(value: object) -> tuple[str, ...]:
@@ -30,18 +32,29 @@ def _admin_model(request: Mapping[str, object]) -> object:
     return request.get("model") or metadata.get("model_group") or litellm_metadata.get("model_group")
 
 
+def _scope_models(auth: object) -> tuple[tuple[str, ...], ...]:
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+    if not isinstance(auth, UserAPIKeyAuth):
+        return ()
+    return tuple(sorted(frozenset(tuple(sorted(frozenset(scope))) for scope in auth.model_scopes)))
+
+
 def caller_fields(request: Mapping[str, object]) -> Mapping[str, object]:
-    """``proxy_admin``, ``allowed_models``, ``key_models`` and ``admin_model`` for the Rust request document."""
+    """``proxy_admin``, ``allowed_models``, ``key_models``, ``scope_models`` and ``admin_model`` for the Rust request
+    document."""
     auth: Final[object] = request_user_api_key_auth(request)
     if auth is None:
         return {}
     key: Final = sorted({*_names(getattr(auth, "models", None))})
     allowed: Final = sorted({*key, *_names(getattr(auth, "team_models", None))})
+    scopes: Final = _scope_models(auth)
     admin: Final = is_proxy_admin_request(request)
     model: Final = _admin_model(request) if admin else None
     return {
         **({"allowed_models": allowed} if allowed else {}),
         **({"key_models": key} if key else {}),
+        **({"scope_models": scopes} if scopes else {}),
         **({"proxy_admin": True} if admin else {}),
         **({"admin_model": model} if isinstance(model, str) else {}),
     }
@@ -61,6 +74,18 @@ def pinned_deployment_wildcard_grant(
     access_groups: Final = registry.access_groups(model_name=deployment.model_name, team_id=team_id)
     patterns: Final = tuple(model for model in granted if model not in access_groups)
     return (*granted, name) if model_matches_any_wildcard_pattern_in_list(deployment.model_name, patterns) else None
+
+
+def pinned_deployment_scope_grants(
+    name: object, scope_models: object, team_id: str | None, registry: RouterRegistry
+) -> tuple[tuple[str, ...], ...] | None:
+    """Each scope a pinned deployment's model is reached through by a wildcard pattern, with the deployment's id added
+    as ``pinned_deployment_wildcard_grant`` adds it to ``allowed_models``. None when no scope changes."""
+    scopes: Final = _SCOPES.validate_python(scope_models) if scope_models else ()
+    granted: Final = tuple(
+        pinned_deployment_wildcard_grant(name, scope, team_id, registry) or scope for scope in scopes
+    )
+    return granted if granted != scopes else None
 
 
 def _router_weights_error(raw: object) -> BaseException:
