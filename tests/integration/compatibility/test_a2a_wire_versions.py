@@ -1078,7 +1078,7 @@ def test_a2a_v1_task_methods_and_extended_card_lower_to_0_3_upstream_and_answer_
 
     def upstream(request: Request) -> Reply:
         if request.method == "GET":
-            return Reply(body=json.dumps(_v1_card(wire.url, marker)).encode())
+            return Reply(body=json.dumps(_peer_card(wire.url, marker)).encode())
         body: Final = json.loads(request.body)
         results: Final[dict[str, JsonValue]] = {
             "tasks/get": {"kind": "task", "id": "t1", "contextId": "c1", "status": {"state": "working"}},
