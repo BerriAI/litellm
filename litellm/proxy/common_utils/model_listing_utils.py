@@ -22,6 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.router_api import deployment_usable_by_team
 from litellm.rust_bridge import _rust
@@ -206,8 +207,6 @@ def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, 
     index: Final = MappingProxyType(
         {name: tuple(entry for _, entry in group) for name, group in groupby(named, key=lambda pair: pair[0])}
     )
-    for name in (name for name in index if _wildcard_serves_a_known_model(llm_router, name, None)):
-        _warn_wildcard_holds(name)
     return index
 
 
@@ -219,12 +218,17 @@ def _warn_wildcard_holds(name: str) -> None:
 
 
 def _wildcard_serves_a_known_model(llm_router: Router, name: str, team_id: str | None) -> bool:
-    return _wildcard_serves_a_known_model_at(llm_router, llm_router.registry().version, name, team_id)
+    held: Final = _wildcard_serves_a_known_model_at(
+        llm_router, llm_router.registry().version, model_cost_version(apply_due_prices=False), name, team_id
+    )
+    if held:
+        _warn_wildcard_holds(name)
+    return held
 
 
 @lru_cache(maxsize=4096)
 def _wildcard_serves_a_known_model_at(
-    llm_router: Router, registry_version: int, name: str, team_id: str | None
+    llm_router: Router, registry_version: int, cost_map_version: ModelCostVersion, name: str, team_id: str | None
 ) -> bool:
     served: Final = llm_router.registry().names(name, kind="wildcard", team_id=team_id)
     return any(not isinstance(lookup_catalog_model_info(model, None), ModelInfoLookupMiss) for model in served)

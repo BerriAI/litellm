@@ -366,6 +366,18 @@ def test_an_anthropic_name_a_wildcard_route_serves_as_a_known_model_stays_with_t
     assert sum(known in record.getMessage() for record in caplog.records) == 1
 
 
+def test_a_cost_map_reload_moves_an_anthropic_name_between_its_model_and_a_wildcard(monkeypatch):
+    name = "claude-haiku-the-cost-map-lacks-eu"
+    router = Router(model_list=[_deployment(SONNET_EU, name), _deployment("claude-*", model="anthropic/claude-*")])
+    assert claude_code_requested_group(name, router, None) == SONNET_EU
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, name: litellm.model_cost[_known_claude_model()]})
+    assert claude_code_requested_group(name, router, None) != SONNET_EU
+
+    monkeypatch.undo()
+    assert claude_code_requested_group(name, router, None) == SONNET_EU
+
+
 def test_an_anthropic_name_on_a_team_wildcard_route_is_ignored():
     router = Router(
         model_list=[
