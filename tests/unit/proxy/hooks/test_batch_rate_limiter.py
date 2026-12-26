@@ -1158,7 +1158,34 @@ async def test_a_batch_whose_input_file_cannot_be_read_is_refused_under_a_limit(
 
     assert refused.value.status_code == refusal_status
     assert refused.value.detail.startswith("LiteLLM could not read batch input file file-unreadable")
-    assert refused.value.detail.endswith("Create the batch again once the provider serves the file.")
+    assert refused.value.detail.endswith(
+        "Check that the file still exists at the provider and that this key can use it."
+        if refusal_status == 400
+        else "Create the batch again once the provider serves the file."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider_status", "refusal_status"), [(404, 400), (503, 503)])
+async def test_a_managed_file_whose_provider_copy_cannot_be_read_is_refused_with_the_provider_status_kind(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider_status: int, refusal_status: int
+):
+    provider_route, _ = await _install_managed_file_hook(openai_files, monkeypatch, _batch_rows(("Hello",)))
+    provider_route.mock(return_value=httpx.Response(provider_status, json={"error": {"message": "no such file"}}))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="test-key-regression", user_id="test-user-regression", team_id="team-owner", rpm_limit=100
+            ),
+            cache=DualCache(),
+            data=dict(_create_batch_data(_MANAGED_FILE_ID)),
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == refusal_status
+    assert refused.value.detail.startswith(f"LiteLLM could not read batch input file {_MANAGED_FILE_ID}")
 
 
 _BATCH_ALIAS: Final = "nano-batch-alias"

@@ -228,8 +228,19 @@ async def _managed_file_row(file_id: str, parent_otel_span: "Span | None") -> Li
     return await managed_files_obj.get_unified_file_id(file_id, parent_otel_span)
 
 
+def _provider_status(error: Exception) -> int | None:
+    return next(
+        (
+            raised.status_code
+            for raised in (error, error.__cause__)
+            if isinstance(raised, (BaseLLMException, openai.APIStatusError))
+        ),
+        None,
+    )
+
+
 def _refusal_status(error: Exception) -> int:
-    provider_status: Final = error.status_code if isinstance(error, (BaseLLMException, openai.APIStatusError)) else None
+    provider_status: Final = _provider_status(error)
     return 400 if provider_status is not None and 400 <= provider_status < 500 and provider_status != 429 else 503
 
 
@@ -238,6 +249,8 @@ def _unreadable_batch_input_file(file_id: str, status_code: int, reupload: bool)
         "A provider that never serves back an uploaded file, such as Gemini, can only be checked when the file is "
         "uploaded through LiteLLM, so upload it through LiteLLM again and create the batch again."
         if reupload
+        else "Check that the file still exists at the provider and that this key can use it."
+        if status_code < 500
         else "Create the batch again once the provider serves the file."
     )
     return HTTPException(
@@ -1469,11 +1482,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         if recorded is not None:
             return recorded
 
-        file_content: Final = await managed_files_obj.afile_content(
-            file_id=file_id,
-            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-            llm_router=llm_router,
-        )
+        try:
+            file_content: Final = await managed_files_obj.afile_content(
+                file_id=file_id,
+                litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                llm_router=llm_router,
+            )
+        except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
+            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
     @with_service_target(RATE_LIMITS_TARGET)

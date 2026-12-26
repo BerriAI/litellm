@@ -3610,7 +3610,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         specific_model_file_id_mapping = model_file_id_mapping.get(file_id)
 
         if specific_model_file_id_mapping:
-            exception_dict = {}
+            exception_dict: dict[str, Exception] = {}
             for model_id, provider_file_id in specific_model_file_id_mapping.items():
                 try:
                     return cast(
@@ -3632,10 +3632,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                         ),
                     )
                 except Exception as e:
-                    exception_dict[model_id] = str(e)
+                    exception_dict[model_id] = e
             raise Exception(
-                f"LiteLLM Managed File object with id={file_id} not found. Checked model id's: {specific_model_file_id_mapping.keys()}. Errors: {exception_dict}"
-            )
+                f"LiteLLM Managed File object with id={file_id} not found. Checked model id's: {specific_model_file_id_mapping.keys()}. Errors: { {model_id: str(error) for model_id, error in exception_dict.items()} }"
+            ) from next(reversed(exception_dict.values()), None)
         else:
             raise Exception(f"LiteLLM Managed File object with id={file_id} not found")
 
