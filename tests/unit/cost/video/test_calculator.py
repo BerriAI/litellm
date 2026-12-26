@@ -6,6 +6,7 @@ from litellm.cost.video.calculator import (
     ProviderVideoGenerationCostCalculator,
     VideoGenerationCostCalculator,
     VideoGenerationCostRequest,
+    _video_input_image_cost,
 )
 
 
@@ -35,3 +36,11 @@ def test_video_calculator_preserves_the_provider_reported_total() -> None:
     cost: Final = calculator.calculate(request)
 
     assert cost == 0.75
+
+
+@pytest.mark.parametrize("image_count", [True, False])
+def test_a_boolean_video_input_image_count_is_not_billed(image_count: bool) -> None:
+    model_info: Final = {"input_cost_per_image": 0.01}
+    usage: Final = {"billable_input_image_count": image_count}
+
+    assert _video_input_image_cost(model="m", custom_llm_provider="dashscope", model_info=model_info, usage=usage) == 0
