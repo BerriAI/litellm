@@ -292,7 +292,6 @@ def get_image_dimensions(
 class _ImageSize:
     dimensions: tuple[int, int]
     read_from_image: bool
-    answered_with_an_image: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,16 +304,28 @@ _SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
 _image_sizes_this_call: Final[  # mutable-ok: call-scoped
     contextvars.ContextVar[dict[str, _Sizing] | None]
 ] = contextvars.ContextVar("image_sizes_this_call", default=None)
+_image_pick: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar("image_pick", default=None)
 
 
 @contextlib.contextmanager
 def image_urls_sized_once_per_call() -> Generator[None]:
     sizes: Final = _image_sizes_this_call.get()
-    token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
+    sizes_token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
+    pick_token: Final = _image_pick.set(None)
     try:
         yield
     finally:
-        _image_sizes_this_call.reset(token)
+        _image_pick.reset(pick_token)
+        _image_sizes_this_call.reset(sizes_token)
+
+
+def begin_image_pick() -> None:
+    if _image_pick.get() is None:
+        _ = _image_pick.set(object())
+
+
+def end_image_pick() -> None:
+    _ = _image_pick.set(None)
 
 
 _image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar(
@@ -324,7 +335,7 @@ _image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = con
 
 @contextlib.contextmanager
 def image_download_failures_shared() -> Generator[None]:
-    token: Final = _image_failure_sharing_batch.set(object())
+    token: Final = _image_failure_sharing_batch.set(_image_pick.get() or object())
     try:
         yield
     finally:
@@ -356,9 +367,7 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
     else:
         sizes[url] = claim
     try:
-        size: Final = (
-            _downloaded_image_size(url) if claim.batch is None else _image_size_tried_again_after_a_bad_answer(url)
-        )
+        size: Final = _downloaded_image_size(url)
     except BaseException as error:
         claim.size.set_exception(error)
         raise
@@ -366,25 +375,9 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
     return size.dimensions
 
 
-def _image_size_tried_again_after_a_bad_answer(url: str) -> _ImageSize:
-    try:
-        first: Final = _downloaded_image_size(url)
-    except ValueError as failure:
-        if not _dropped_without_timing_out(failure):
-            raise
-        return _downloaded_image_size(url)
-    return first if first.answered_with_an_image else _downloaded_image_size(url)
-
-
-def _dropped_without_timing_out(failure: ValueError) -> bool:
-    cause: Final = failure.__cause__
-    return isinstance(cause, httpx.TransportError) and not isinstance(cause, httpx.TimeoutException)
-
-
 def _downloaded_image_size(url: str) -> _ImageSize:
     body, answered_ok = _downloaded_image(url)
-    image_type: Final = get_image_type(body) if answered_ok else None
-    return _ImageSize(_image_dimensions_from_bytes(body), image_type in _SIZED_IMAGE_TYPES, image_type is not None)
+    return _ImageSize(_image_dimensions_from_bytes(body), answered_ok and get_image_type(body) in _SIZED_IMAGE_TYPES)
 
 
 def _downloaded_image(url: str) -> tuple[bytes, bool]:

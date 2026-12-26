@@ -59,6 +59,8 @@ from litellm.litellm_core_utils.token_counter import (
     get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
+    begin_image_pick,
+    end_image_pick,
     image_download_failures_shared,
     image_urls_sized_once_per_call,
     inline_pdf_token_delta,
@@ -4657,41 +4659,26 @@ def test_a_failed_image_download_is_not_shared_with_a_later_batch_of_the_same_ca
     assert downloads.urls == [url, url]
 
 
-@pytest.mark.parametrize(
-    "bad_answer",
-    [
-        httpx.Response(503, text="busy"),
-        httpx.Response(200, text="<html>not an image</html>"),
-        httpx.ConnectError("connection dropped"),
-    ],
-    ids=["error-status", "page-that-is-not-an-image", "dropped-connection"],
-)
-def test_a_batch_downloads_an_image_again_once_after_a_bad_first_answer(
-    bad_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
+def test_a_pick_and_its_attempt_share_a_failed_image_download_and_the_next_pick_downloads_again(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    downloads: Final = _ImageDownloads(bad_answer, _png_bytes(512, 384))
-    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
-    url: Final = f"https://example.com/{uuid4().hex}.png"
-
-    with image_urls_sized_once_per_call(), image_download_failures_shared():
-        sized: Final = (get_image_dimensions(url), get_image_dimensions(url))
-
-    assert sized == ((512, 384), (512, 384))
-    assert downloads.urls == [url, url]
-
-
-def test_a_batch_does_not_wait_out_an_image_download_that_timed_out_again(monkeypatch: pytest.MonkeyPatch) -> None:
     downloads: Final = _ImageDownloads(httpx.ReadTimeout("too slow"), _png_bytes(512, 384))
     monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
     url: Final = f"https://example.com/{uuid4().hex}.png"
 
-    with image_urls_sized_once_per_call(), image_download_failures_shared():
-        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+    with image_urls_sized_once_per_call():
+        begin_image_pick()
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
             get_image_dimensions(url)
-        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
             get_image_dimensions(url)
+        end_image_pick()
+        begin_image_pick()
+        with image_download_failures_shared():
+            next_pick: Final = get_image_dimensions(url)
 
-    assert downloads.urls == [url]
+    assert next_pick == (512, 384)
+    assert downloads.urls == [url, url]
 
 
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:

@@ -3248,10 +3248,11 @@ async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primar
         httpx.Response(503, text="busy"),
         httpx.Response(200, text="<html>not an image</html>"),
         httpx.ConnectError("first fetch dropped"),
+        httpx.ReadTimeout("first fetch too slow"),
     ],
-    ids=["503", "page-that-is-not-an-image", "dropped"],
+    ids=["503", "page-that-is-not-an-image", "dropped", "timed-out"],
 )
-async def test_a_request_goes_to_the_deployment_its_image_fits_when_the_first_download_answers_badly(
+async def test_the_itpm_check_counts_an_image_from_the_download_its_pick_made(
     first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
@@ -3273,8 +3274,8 @@ async def test_a_request_goes_to_the_deployment_its_image_fits_when_the_first_do
         )
         answer: Final = await router.acompletion(model="pair", messages=messages)
 
-    assert answer.choices[0].message.content == "roomy"
-    assert image.call_count == 2
+    assert answer.choices[0].message.content == "tight"
+    assert image.call_count == 1
 
 
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
