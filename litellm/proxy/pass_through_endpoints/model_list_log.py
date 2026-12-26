@@ -9,7 +9,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import EMPTY_MAPPING
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
-from litellm.proxy.auth.requested_model import LoggedModel, logged_models
+from litellm.proxy.auth.requested_model import LoggedModel, SentModels, logged_models
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 
@@ -18,11 +18,15 @@ _RUNNING: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio keeps on
 
 
 def log_models_outside_list(
-    route: str, body: object, caller: UserAPIKeyAuth, may_call: Callable[[str], Awaitable[bool]]
+    route: str,
+    body: object,
+    caller: UserAPIKeyAuth,
+    may_call: Callable[[str], Awaitable[bool]],
+    sent_models: SentModels = logged_models,
 ) -> None:
     """Checks the models ``body`` names in a background task, so the request does not wait for it."""
     try:
-        models: Final = logged_models(route, as_str_mapping(body) or EMPTY_MAPPING)
+        models: Final = sent_models(route, as_str_mapping(body) or EMPTY_MAPPING)
         if not models:
             return
         task: Final = asyncio.create_task(_log_models_outside_list(route, models, caller, may_call))
