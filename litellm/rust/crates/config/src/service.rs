@@ -1,16 +1,52 @@
-//! `services`: the APIs an agent session reaches through LiteLLM, which adds the key on the way.
+//! `services`: the APIs and databases an agent session reaches through LiteLLM, which adds the key
+//! or the login on the way.
 //! The proxy checks each entry when it starts, in `litellm/types/proxy/services.py`. Here a service
 //! is what was written, with the proxy's defaults.
 
 use litellm_python_compat::flags::lax_bool;
 use litellm_secret_value::SecretValue;
 use serde::{Deserialize, Deserializer, de::Error};
+use serde_yaml_ng::Mapping;
+
+use crate::Value;
+
+/// A service without a `type` is an HTTP one.
+#[derive(Clone, Debug)]
+pub enum Service {
+    Http(HttpService),
+    Postgres(PostgresService),
+}
+
+impl<'de> Deserialize<'de> for Service {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Written {
+            #[serde(default, rename = "type")]
+            kind: ServiceKind,
+            #[serde(flatten)]
+            fields: Mapping,
+        }
+        let Written { kind, fields } = Written::deserialize(deserializer)?;
+        let fields = Value::Mapping(fields);
+        match kind {
+            ServiceKind::Http => HttpService::deserialize(fields).map(Self::Http),
+            ServiceKind::Postgres => PostgresService::deserialize(fields).map(Self::Postgres),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceKind {
+    #[default]
+    Http,
+    Postgres,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Service {
-    #[serde(default, rename = "type")]
-    pub kind: ServiceKind,
+pub struct HttpService {
     pub name: String,
     pub url: SecretValue,
     #[serde(default)]
@@ -26,11 +62,42 @@ pub struct Service {
     pub enabled: bool,
 }
 
+/// A Postgres database. What an agent may do in it is up to the rights of the account LiteLLM logs
+/// in with.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresService {
+    pub name: String,
+    /// A host name, with a port unless it is 5432.
+    pub host: String,
+    pub database: String,
+    #[serde(default)]
+    pub tls: DatabaseTls,
+    /// The authority that signed the database's certificate, as PEM text.
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub source: KeySource,
+    pub auth: DatabaseLogin,
+    #[serde(default)]
+    pub how_to_use: String,
+    #[serde(default = "enabled", deserialize_with = "flag")]
+    pub enabled: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ServiceKind {
+pub enum DatabaseTls {
     #[default]
-    Http,
+    Required,
+    Off,
+}
+
+/// The names of the secrets that hold the account LiteLLM logs in with.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseLogin {
+    pub username_ref: String,
+    pub password_ref: String,
 }
 
 /// Where the key is.
@@ -118,18 +185,36 @@ mod tests {
     use super::*;
     use crate::{Config, Error};
 
-    fn service(fields: &str) -> Result<Service, Error> {
+    fn http(yaml: &str) -> Result<HttpService, Error> {
+        Config::from_yaml(yaml).map(|config| match &config.services[0] {
+            Service::Http(service) => service.clone(),
+            Service::Postgres(service) => panic!("{service:?} is a database"),
+        })
+    }
+
+    fn postgres(fields: &str) -> Result<PostgresService, Error> {
+        let yaml = format!(
+            "services: [{{type: postgres, name: warehouse, host: 'db.example.com:6432', \
+             database: sales, auth: {{username_ref: a/user, password_ref: a/password}}, {fields}}}]"
+        );
+        Config::from_yaml(&yaml).map(|config| match &config.services[0] {
+            Service::Postgres(service) => service.clone(),
+            Service::Http(service) => panic!("{service:?} is an API"),
+        })
+    }
+
+    fn service(fields: &str) -> Result<HttpService, Error> {
         let yaml = format!(
             "services: [{{name: stripe, url: 'https://api.stripe.com', \
              auth: [{{in: header, name: Authorization, prefix: Bearer, ref: agent/stripe}}], {fields}}}]"
         );
-        Config::from_yaml(&yaml).map(|config| config.services[0].clone())
+        http(&yaml)
     }
 
     fn placed(placement: &str) -> Result<Box<[Placement]>, Error> {
         let yaml =
             format!("services: [{{name: a, url: 'https://a.example.com', auth: [{placement}]}}]");
-        Config::from_yaml(&yaml).map(|config| config.services[0].auth.clone())
+        http(&yaml).map(|service| service.auth)
     }
 
     #[rstest]
@@ -137,7 +222,6 @@ mod tests {
         let service = service("").unwrap();
         assert_eq!(service.name, "stripe");
         assert_eq!(service.url.expose(), "https://api.stripe.com");
-        assert_eq!(service.kind, ServiceKind::Http);
         assert_eq!(service.source, KeySource::Default);
         assert!(service.enabled);
         assert_eq!(
@@ -196,7 +280,7 @@ mod tests {
     fn a_key_each_person_connects_names_no_secret() {
         let yaml = "services: [{name: a, url: 'https://a.example.com', source: user, \
                     auth: [{in: header, name: X-Key}]}]";
-        let service = Config::from_yaml(yaml).unwrap().services[0].clone();
+        let service = http(yaml).unwrap();
         assert_eq!(service.source, KeySource::User);
         assert_eq!(
             *service.auth,
@@ -245,5 +329,32 @@ mod tests {
     #[case::a_header_without_a_name("{in: header, ref: b}")]
     fn a_key_without_a_known_place_is_refused(#[case] written: &str) {
         assert!(placed(written).is_err());
+    }
+
+    #[rstest]
+    fn a_database_needs_tls_unless_the_config_turns_it_off() {
+        let service = postgres("").unwrap();
+        assert_eq!(service.name, "warehouse");
+        assert_eq!(service.host, "db.example.com:6432");
+        assert_eq!(service.database, "sales");
+        assert_eq!(service.tls, DatabaseTls::Required);
+        assert_eq!(service.source, KeySource::Default);
+        assert!(service.enabled);
+        assert_eq!(
+            service.auth,
+            DatabaseLogin {
+                username_ref: "a/user".to_owned(),
+                password_ref: "a/password".to_owned(),
+            }
+        );
+        assert_eq!(postgres("tls: 'off'").unwrap().tls, DatabaseTls::Off);
+    }
+
+    #[rstest]
+    #[case::a_misspelled_tls("tsl: 'off'")]
+    #[case::an_unknown_tls("tls: preferred")]
+    #[case::a_rule_only_an_api_has("allow: []")]
+    fn a_mistake_in_a_database_is_refused(#[case] fields: &str) {
+        assert!(postgres(fields).is_err());
     }
 }

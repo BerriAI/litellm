@@ -11,7 +11,7 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
-from litellm.proxy.services.catalog import Service
+from litellm.proxy.services.catalog import Service, other_hosts, service_url
 from litellm.proxy.services.connections import given_for
 from litellm.types.proxy.services import SERVICES_ROUTE
 
@@ -62,7 +62,7 @@ def connect_page(
     service: Service, person: SignedIn, seal: str, *, connected: bool, said: str | None = None, status_code: int = 200
 ) -> HTMLResponse:
     definition: Final = service.definition
-    addresses: Final = ", ".join((definition.url, *definition.extra_hosts))
+    addresses: Final = ", ".join((service_url(definition), *other_hosts(definition)))
     state: Final = "Connected" if connected else "Not connected"
     hidden: Final = f'<input type=hidden name=seal value="{escape(seal)}">'
     disconnect: Final = (
