@@ -163,28 +163,20 @@ class _CallerHeaders:
     call_types: frozenset[str]
 
 
-_OPENAI_CALLER_HEADERS: Final = (_CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES),)
-_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerHeaders, ...]]] = MappingProxyType(
+_OPENAI_CALLER_HEADERS: Final = _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES)
+_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, _CallerHeaders]] = MappingProxyType(
     {
         "openai": _OPENAI_CALLER_HEADERS,
         "text-completion-openai": _OPENAI_CALLER_HEADERS,
-        "gemini": (
-            _CallerHeaders(
-                frozenset({"x-goog-api-key", "authorization"}),
-                _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES,
-            ),
+        "gemini": _CallerHeaders(
+            frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES
         ),
-        "anthropic": (
-            _CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES),
-            _CallerHeaders(frozenset({"authorization"}), _NATIVE_MESSAGES_CALL_TYPES | _CHAT_CALL_TYPES),
-        ),
+        "anthropic": _CallerHeaders(frozenset({"x-api-key", "authorization"}), _NATIVE_MESSAGES_CALL_TYPES),
     }
 )
 _NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
-    itertools.chain.from_iterable(
-        rule.names for rule in itertools.chain.from_iterable(_CALLER_HEADERS_BY_PROVIDER.values())
-    )
+    itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
 )
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
@@ -1119,12 +1111,12 @@ def _caller_credential_headers(
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
-    routed: Final = frozenset(
-        itertools.chain.from_iterable(
-            rule.names for rule in _CALLER_HEADERS_BY_PROVIDER.get(provider, ()) if call_type in rule.call_types
-        )
+    caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
+    read_by_provider: Final = (
+        caller_headers.names - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
+        if caller_headers is not None and call_type in caller_headers.call_types
+        else _NO_HEADERS
     )
-    read_by_provider: Final = routed - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(

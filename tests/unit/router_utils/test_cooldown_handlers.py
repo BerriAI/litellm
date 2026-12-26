@@ -3600,13 +3600,9 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
         pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "agenerate_content", False, id="gemini_native"),
         pytest.param("anthropic/claude-opus-5-5", "x-api-key", "aanthropic_messages", True, id="anthropic_messages"),
         pytest.param("anthropic/claude-opus-5-5", "x-api-key", "acompletion", False, id="anthropic_chat"),
-        pytest.param("gemini/gemini-4-neon", "Authorization", "acompletion", True, id="gemini_chat_authorization"),
-        pytest.param("gemini/gemini-4-neon", "Authorization", "aembedding", True, id="gemini_embeddings_authorization"),
-        pytest.param("gemini/gemini-4-neon", "Authorization", "aresponses", True, id="gemini_responses_authorization"),
         pytest.param(
             "anthropic/claude-opus-5-5", "Authorization", "aanthropic_messages", True, id="anthropic_messages_bearer"
         ),
-        pytest.param("anthropic/claude-opus-5-5", "Authorization", "acompletion", True, id="anthropic_chat_bearer"),
     ],
 )
 def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
@@ -3710,6 +3706,37 @@ def test_a_whitespace_caller_value_matches_the_blank_one_the_deployment_sends() 
     details: Final = {"litellm_params": {"extra_headers": {"x-api-key": "   "}}, "call_type": "aanthropic_messages"}
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
+@pytest.mark.parametrize(
+    ("model", "call_type"),
+    [
+        pytest.param("anthropic/claude-opus-5-5", "acompletion", id="anthropic_chat"),
+        pytest.param("gemini/gemini-4-neon", "acompletion", id="gemini_chat"),
+        pytest.param("gemini/gemini-4-neon", "aembedding", id="gemini_embeddings"),
+        pytest.param("gemini/gemini-4-neon", "aresponses", id="gemini_responses"),
+    ],
+)
+@pytest.mark.parametrize("bearer", ["Bearer caller-token", ""], ids=["bearer", "blank"])
+def test_a_caller_authorization_sent_beside_the_deployment_key_header_leaves_the_deployment_blamed(
+    model: str, call_type: str, bearer: str
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": model, "api_key": "revoked-key"}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {"Authorization": bearer}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
+@pytest.mark.parametrize("bearer", ["Bearer caller-token", "", "   "], ids=["bearer", "blank", "whitespace"])
+def test_a_caller_authorization_on_native_messages_replaces_the_deployment_key(bearer: str) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"headers": {"Authorization": bearer}}, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is True
 
 
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
