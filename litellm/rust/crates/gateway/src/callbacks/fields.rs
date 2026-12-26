@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallFailure, CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -355,6 +355,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
             .attempt
             .as_ref()
             .and_then(AttemptRecord::injected_cache),
+        client_left: matches!(entries.failure, Some(CallFailure::ClientDisconnected)),
     })
 }
 
@@ -766,6 +767,25 @@ mod tests {
         });
         let read = input.fields.raw(Field::SpendLogInput).unwrap();
         assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+    }
+
+    #[rstest]
+    #[case::a_client_that_left(Some(CallFailure::ClientDisconnected), json!("499"))]
+    #[case::a_client_that_stayed(None, Value::Null)]
+    fn a_served_calls_spend_log_input_reads_from_the_record_whether_its_client_left(
+        #[case] failure: Option<CallFailure>,
+        #[case] error_code: Value,
+    ) {
+        let input = on_a_call(|entries| {
+            entries.release();
+            entries.failure = failure;
+            entries.serve(served(Some("msg_1")));
+            spend_log_input(entries).unwrap()
+        });
+        assert_eq!(
+            input["row"]["row"]["metadata"]["error_information"]["error_code"],
+            error_code
+        );
     }
 
     #[rstest]

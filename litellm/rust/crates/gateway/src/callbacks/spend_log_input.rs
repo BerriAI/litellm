@@ -15,6 +15,7 @@ use litellm_gateway_inference::{
 };
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_standard_logging::ClientDisconnected;
 use serde::Serialize;
 
 /// `cache_key` of a call no cached answer served.
@@ -124,6 +125,10 @@ struct Metadata<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
     status: &'static str,
+    /// `_apply_client_disconnect_metadata`: a call whose client left before its stream ended is
+    /// logged as served, under a 499.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_information: Option<ClientDisconnected>,
 }
 
 /// `_get_user_agent_tags`: the client the header names before a `/`, when it names one, and then
@@ -192,6 +197,7 @@ pub(super) struct Served<'a> {
     pub(super) cache_key: Option<&'a str>,
     /// The deployment whose request the gateway put cache breakpoints on.
     pub(super) injected_cache: Option<&'a str>,
+    pub(super) client_left: bool,
 }
 
 /// The `spend_log_input` document of `served`.
@@ -236,6 +242,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                 .chain(served.user_agent.into_iter().flat_map(user_agent_tags))
                 .collect(),
             status: "success",
+            error_information: served.client_left.then_some(ClientDisconnected),
         },
         litellm_params: LitellmParams {
             api_base: deployment.params.api_base.as_deref(),
@@ -372,22 +379,34 @@ mod tests {
         injected_cache: Option<&str>,
     ) -> Value {
         success(&Served {
+            stream,
+            user_agent,
+            deployment_tags,
+            cache_key,
+            injected_cache,
+            ..complete(charged, call)
+        })
+        .unwrap()
+    }
+
+    fn complete<'a>(charged: &'a Charged, call: &'a ServedCall) -> Served<'a> {
+        Served {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
             charged,
             call_id: Some("call-1"),
             trace_id: "trace-1",
-            stream,
+            stream: false,
             start: at(1_795_000_000, 250_000),
             end: at(1_795_000_002, 0),
             provider: Some("anthropic"),
-            user_agent,
-            deployment_tags,
+            user_agent: None,
+            deployment_tags: &[],
             call,
-            cache_key,
-            injected_cache,
-        })
-        .unwrap()
+            cache_key: None,
+            injected_cache: None,
+            client_left: false,
+        }
     }
 
     /// The row the spend log callback builds from `input`, under the id `spend_log_id` names.
@@ -632,6 +651,29 @@ mod tests {
                 row.model_id.as_str()
             ),
             (marker, "claude-a")
+        );
+    }
+
+    #[rstest]
+    #[case::whose_client_left(true, json!({"error_code": "499",
+        "error_message": "Client disconnected the request", "error_class": "ClientDisconnected"}))]
+    #[case::whose_client_stayed(false, Value::Null)]
+    fn a_streams_row_is_a_success_that_says_whether_its_client_left(
+        #[case] client_left: bool,
+        #[case] logged: Value,
+    ) {
+        let (charged, call) = (key(), call(None));
+        let input = success(&Served {
+            stream: true,
+            client_left,
+            ..complete(&charged, &call)
+        });
+        let row = row(&input.unwrap());
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+
+        assert_eq!(
+            (row.status, &metadata["error_information"]),
+            (SpendLogStatus::Success, &logged)
         );
     }
 }

@@ -56,6 +56,9 @@ uuid.workspace = true
 veil.workspace = true
 
 [dev-dependencies]
+aws-smithy-eventstream = "=0.61.6"
+aws-smithy-types = "1.6.1"
+base64.workspace = true
 litellm-cost = { workspace = true, features = ["test-support"] }
 litellm-redis-client.workspace = true
 litellm-redis-testing.workspace = true

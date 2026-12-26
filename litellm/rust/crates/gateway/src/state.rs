@@ -38,6 +38,10 @@ use crate::{
 /// How long shutdown gives the calls still logging and the batching callbacks, together.
 const CALLBACK_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long of that shutdown lets a stream whose client left be read on. What is left is for the
+/// logs of the calls whose stream is then closed.
+const READ_ON_AT_SHUTDOWN: Duration = Duration::from_secs(20);
+
 #[derive(Clone)]
 pub struct AppState {
     pub inference: Arc<Gateway>,
@@ -250,13 +254,22 @@ impl AppState {
         )
     }
 
-    /// Waits for the calls still logging and drains the batching callbacks, of this config and of
+    /// Waits for the calls still logging, closing the streams still read on after their client left
+    /// once [`READ_ON_AT_SHUTDOWN`] passed so their calls are charged what was read, and drains the batching callbacks, of this config and of
     /// the ones it replaced, for up to [`CALLBACK_DRAIN_DEADLINE`] in all, drains the spend logs still queued, writes the gateway request counts
     /// still in memory, then closes the database pools.
     pub async fn close(&self) {
-        self.flushes
-            .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE)
-            .await;
+        let flushed = self
+            .flushes
+            .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE);
+        tokio::pin!(flushed);
+        if tokio::time::timeout(READ_ON_AT_SHUTDOWN, &mut flushed)
+            .await
+            .is_err()
+        {
+            litellm_host::detached::stop_all();
+            flushed.await;
+        }
         if let Some(spend_logs) = &self.spend_logs {
             spend_logs.drain().await;
         }
@@ -381,7 +394,9 @@ impl FromRef<AppState> for Option<Pools> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use litellm_gateway_auth_core::Token;
+    use litellm_host::{detached::ReadOn, protocol::DetachedDrain};
     use litellm_redis_store::{
         Number, cache_invalidation::Invalidation, spend_counters::SpendCounter,
     };
@@ -412,6 +427,41 @@ mod tests {
 
         assert_eq!(state.key_limiter.window_size(), window_size);
         state.close().await;
+    }
+
+    /// Tells when it was dropped.
+    struct Dropped(Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(tokio::time::Instant::now());
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_closes_a_stream_still_read_on_in_time_for_its_call_to_be_logged() {
+        let config = Config::from_yaml("model_list: []\n").unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let (dropped, dropped_at) = tokio::sync::oneshot::channel();
+        let dropped = Dropped(Some(dropped));
+        let silent = futures_util::stream::pending::<()>().inspect(move |()| {
+            let _ = &dropped;
+        });
+        let drain = DetachedDrain {
+            timeout: Duration::from_secs(600),
+            limit: usize::MAX,
+        };
+        drop(ReadOn::new(silent, Some(drain)));
+        let closing = tokio::time::Instant::now();
+
+        state.close().await;
+
+        assert_eq!(dropped_at.await.unwrap() - closing, READ_ON_AT_SHUTDOWN);
     }
 
     #[tokio::test]

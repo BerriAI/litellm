@@ -1,8 +1,5 @@
 use crate::observation::ObservationSender;
-use std::{
-    future::Future,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::future::Future;
 
 use futures_util::{TryStreamExt, stream::BoxStream};
 
@@ -10,27 +7,6 @@ use crate::{
     machine::{CallMachine, ChannelInterceptors, HostServices, MachineFault, StreamSender},
     protocol::{DetachedDrain, Offered, Protocol},
 };
-
-static DETACHED_DRAINS: AtomicUsize = AtomicUsize::new(0);
-
-struct DrainSlot;
-
-impl DrainSlot {
-    fn claim(limit: usize) -> Option<Self> {
-        DETACHED_DRAINS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
-                (running < limit).then_some(running + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for DrainSlot {
-    fn drop(&mut self) {
-        DETACHED_DRAINS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 async fn drain_detached<P>(
     stream: &StreamSender<P>,
@@ -41,7 +17,7 @@ where
     P: Protocol,
     P::Error: From<MachineFault>,
 {
-    let Some(_slot) = DrainSlot::claim(drain.limit) else {
+    let Some(slot) = drain.claim() else {
         return Ok(());
     };
     let delivered = async {
@@ -50,9 +26,7 @@ where
         }
         Ok(())
     };
-    tokio::time::timeout(drain.timeout, delivered)
-        .await
-        .unwrap_or(Ok(()))
+    slot.run(delivered).await.unwrap_or(Ok(()))
 }
 
 pub enum CallOutput<Response, Head, Chunk, Error> {
