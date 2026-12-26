@@ -3612,32 +3612,67 @@ def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
     assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
 
 
+_KEY_REJECTED: Final = litellm.AuthenticationError(
+    message="Incorrect API key provided", llm_provider="openai", model="m"
+)
+_PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
+    message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
+)
+_UNNAMED_REJECTION: Final = litellm.AuthenticationError(message="401 unauthorized", llm_provider="openai", model="m")
+
+
 @pytest.mark.parametrize(
-    ("rejection", "caller_failure"),
+    ("sent", "rejection", "caller_failure"),
     [
-        pytest.param(_ORGANIZATION_REJECTED, True, id="organization_code"),
+        pytest.param({"organization": "org-caller"}, _ORGANIZATION_REJECTED, True, id="body_org_account_code"),
+        pytest.param({"organization": "org-caller"}, _UNNAMED_REJECTION, True, id="body_org_unnamed_rejection"),
+        pytest.param({"organization": "org-caller"}, _KEY_REJECTED, False, id="body_org_key_rejection"),
         pytest.param(
-            litellm.AuthenticationError(
-                message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
-            ),
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}},
+            _ORGANIZATION_REJECTED,
             True,
-            id="project_code_kept_only_in_the_message",
+            id="org_header_account_code",
         ),
         pytest.param(
-            litellm.AuthenticationError(message="Incorrect API key provided", llm_provider="openai", model="m"),
-            False,
-            id="key_rejection",
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}},
+            _PROJECT_REJECTED_IN_MESSAGE,
+            True,
+            id="project_header_code_kept_only_in_the_message",
         ),
-        pytest.param(None, False, id="no_exception"),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}},
+            _UNNAMED_REJECTION,
+            False,
+            id="org_header_unnamed_rejection",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}}, _KEY_REJECTED, False, id="org_header_key_rejection"
+        ),
+        pytest.param({"extra_headers": {"OpenAI-Organization": "org-caller"}}, None, False, id="org_header_no_exception"),
     ],
 )
-def test_a_caller_organization_counts_only_when_the_provider_rejected_the_account(
-    rejection: object, caller_failure: bool
+def test_a_caller_organization_is_blamed_by_what_the_provider_rejected(
+    sent: Mapping[str, object], rejection: object, caller_failure: bool
 ) -> None:
     deployment: Final = Deployment(
         model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
     )
-    details: Final = {"litellm_params": {"organization": "org-caller"}, "call_type": "acompletion"}
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
 
     assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is caller_failure
 
+
+def test_a_native_messages_entry_does_not_count_on_the_openai_messages_bridge() -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    sent: Final = {
+        "provider_specific_header": {
+            "custom_llm_provider": "openai",
+            "native_anthropic_messages_only": True,
+            "extra_headers": {"Authorization": "caller-token"},
+        }
+    }
+    details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is False

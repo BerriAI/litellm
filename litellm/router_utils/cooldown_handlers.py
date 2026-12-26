@@ -126,6 +126,9 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
 _ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
 _OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
 _ACCOUNT_REJECTION_CODES: Final = frozenset({"mismatched_organization", "invalid_project"})
+_KEY_REJECTION_CODE: Final = "invalid_api_key"
+_KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
+_NATIVE_MESSAGES_PROVIDERS: Final = frozenset({"anthropic"})
 _NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
 _CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 _RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses"})
@@ -1046,14 +1049,15 @@ def is_caller_credential_failure(
     )
     status: Final = cast_exception_status_to_int(exception_status)
     call_params: Final = _call_credential_values(model_call_details)
-    account_rejected: Final = _rejected_the_account(exception)
+    key_rejected: Final = _rejected_the_key(exception)
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
         if _blamed(field.blamed_for, status)
         and call_params.get(field.name)
-        and (account_rejected or not field.selects_account)
+        and not (field.selects_account and key_rejected)
     )
+    account_rejected: Final = _rejected_the_account(exception)
     call_type: Final = model_call_details.get("call_type")
     sent_headers: Final = tuple(
         header
@@ -1077,7 +1081,7 @@ def _caller_credential_headers(
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
-    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES
+    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
     caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
     read_by_provider: Final = (
         caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
@@ -1153,6 +1157,11 @@ def _credential_headers(headers: object) -> Mapping[str, str]:
             and value.strip()
         }
     )
+
+
+def _rejected_the_key(exception: object) -> bool:
+    """The provider said the API key itself is wrong, so an organization the caller picked did not cause it."""
+    return getattr(exception, "code", None) == _KEY_REJECTION_CODE or _KEY_REJECTION_MESSAGE in str(exception)
 
 
 def _rejected_the_account(exception: object) -> bool:

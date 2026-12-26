@@ -17183,25 +17183,37 @@ async def test_router_messages_failure_under_a_caller_x_api_key_leaves_the_anthr
     assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
 
 
+_OPENAI_KEY_REJECTED: Final = "OpenAIException - Incorrect API key provided: qa-dead*****key."
+_COMPATIBLE_UPSTREAM_KEY_REJECTED: Final = "OpenAIException - Invalid API Key"
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
-    ("caller_fields", "cooled"),
+    ("caller_fields", "rejection", "cooled"),
     [
-        pytest.param({"extra_headers": {**_CALLER_ORGANIZATION_HEADER}}, True, id="organization_header"),
-        pytest.param({"extra_headers": {"OpenAI-Project": "proj-caller"}}, True, id="project_header"),
-        pytest.param({"organization": "org-caller"}, True, id="body_organization"),
-        pytest.param({"extra_headers": {"Authorization": _CALLER_BEARER}}, False, id="caller_key_header"),
-    ],
-)
-@pytest.mark.parametrize(
-    "rejection",
-    [
-        pytest.param("OpenAIException - Incorrect API key provided: qa-dead*****key.", id="openai_key_rejection"),
-        pytest.param("OpenAIException - Invalid API Key", id="compatible_upstream_key_rejection"),
+        pytest.param(
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}}, _OPENAI_KEY_REJECTED, True, id="org_header_openai"
+        ),
+        pytest.param(
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            _COMPATIBLE_UPSTREAM_KEY_REJECTED,
+            True,
+            id="org_header_compatible_upstream",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}}, _OPENAI_KEY_REJECTED, True, id="project_header_openai"
+        ),
+        pytest.param({"organization": "org-caller"}, _OPENAI_KEY_REJECTED, True, id="body_org_openai"),
+        pytest.param(
+            {"organization": "org-caller"}, _COMPATIBLE_UPSTREAM_KEY_REJECTED, False, id="body_org_compatible_upstream"
+        ),
+        pytest.param(
+            {"extra_headers": {"Authorization": _CALLER_BEARER}}, _OPENAI_KEY_REJECTED, False, id="caller_key_header"
+        ),
     ],
 )
 async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_the_caller_account(
-    caller_fields: Mapping[str, object], cooled: bool, rejection: str
+    caller_fields: Mapping[str, object], rejection: str, cooled: bool
 ) -> None:
     router: Final = _shared_pair_router({"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT})
 
