@@ -14236,6 +14236,66 @@ async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers
     assert call_id in record.getMessage()
 
 
+class _EchoesTagsAdapter(CustomLogger):
+    def translate_completion_input_params(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
+        metadata: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["metadata"])
+        return {
+            "model": "openai/gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "Say hi"}],
+            "mock_response": json.dumps({"tags": kwargs["tags"], "routing_tags": metadata.get("tags")}),
+        }
+
+    def translate_completion_output_params(self, response: litellm.ModelResponse) -> litellm.ModelResponse:
+        return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_tags", "tags_after_auth", "routing_tags"),
+    [
+        pytest.param({"topic": "finance"}, {"topic": "finance"}, None, id="adapter-native-object"),
+        pytest.param([7, 11, 7], [7, 11, 7], [], id="numbers"),
+        pytest.param([True, 1], [True, 1], [], id="boolean-and-number"),
+        pytest.param(["litellm:review", 7, "finance"], [7, "finance"], ["finance"], id="system-tag-and-number"),
+        pytest.param(
+            ["finance", {"env": "prod"}, 7], ["finance", {"env": "prod"}, 7], ["finance"], id="object-number-and-string"
+        ),
+    ],
+)
+async def test_registered_adapter_route_gives_the_adapter_its_tags_field_as_auth_leaves_it(
+    body_tags: object, tags_after_auth: object, routing_tags: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    proxy_logging.update_request_status = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", "adapter-model")
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr(litellm, "adapters", [])
+    app: Final = FastAPI()
+    app.add_api_route(
+        "/echoes-tags",
+        create_pass_through_route(endpoint="/echoes-tags", target=_EchoesTagsAdapter()),
+        methods=["POST"],
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        response: Final = await client.post(
+            "/echoes-tags",
+            headers={"Authorization": f"Bearer {MASTER_KEY}"},
+            json={"messages": [{"role": "user", "content": "hi"}], "tags": body_tags},
+        )
+
+    assert (response.status_code, response.json()["choices"][0]["message"]["content"]) == (
+        200,
+        json.dumps({"tags": tags_after_auth, "routing_tags": routing_tags}),
+    )
+
+
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_without_a_model_answers_model_not_found_with_a_router(
     monkeypatch: pytest.MonkeyPatch,

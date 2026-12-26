@@ -3008,13 +3008,14 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
         """Every tag key, team and project policy contributes, in that order, without repeats"""
-        key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
-        team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
-        project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        inherited: Final = _OBJECT_LIST_ADAPTER.validate_python(
-            [*dict.fromkeys((*key_tags, *team_tags, *project_tags))]
+        inherited: Final = _metadata_string_tags(
+            (
+                user_api_key_dict.metadata or {},  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
+                user_api_key_dict.team_metadata or {},
+                user_api_key_dict.project_metadata or {},
+            )
         )
-        return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
+        return tuple(dict.fromkeys(tag for tag in inherited if not is_system_tag(tag)))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
@@ -4286,11 +4287,12 @@ async def add_litellm_data_to_request(
 
     # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
     # into request metadata for tag-based routing and spend attribution.
-    tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
+    _request_tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
         llm_router=llm_router,
         headers=_headers,
         data=data,
     )
+    tags: Final = None if _request_tags is None else list(_metadata_string_tags(({"tags": _request_tags},)))
 
     if tags is not None:
         data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
