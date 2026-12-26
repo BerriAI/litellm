@@ -11721,6 +11721,10 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
+        if provider == LlmProviders.NVIDIA_NIM:
+            from litellm.llms.nvidia_nim.decisions.transformation import NvidiaNimDecisionsConfig
+
+            return NvidiaNimDecisionsConfig()
         if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,

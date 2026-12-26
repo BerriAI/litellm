@@ -62011,6 +62011,14 @@
         "output_cost_per_token": 0.0,
         "source": "https://cohere.com/blog/rerank-5"
     },
+    "nvidia_nim/nvidia/nemotron-3.5-decision-8b": {
+        "litellm_provider": "nvidia_nim",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions"
+        ],
+        "source": "https://integrate.api.nvidia.com/v1/systemone"
+    },
     "nvidia_nim/01-ai/yi-large": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
