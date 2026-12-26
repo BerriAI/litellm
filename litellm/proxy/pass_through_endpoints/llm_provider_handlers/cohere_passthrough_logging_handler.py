@@ -6,6 +6,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.llms.cohere.chat.v2_stream_reply import cohere_v2_reply_from_stream
 from litellm.llms.cohere.chat.v2_transformation import CohereV2ChatConfig
 from litellm.llms.cohere.embed.transformation import CohereEmbeddingConfig, CohereEmbeddingRowShape
 from litellm.proxy.pass_through_endpoints.provider_bills import Bill, Reply
@@ -25,11 +26,12 @@ def _chat_cost(response: ModelResponse, model: str) -> float | None:
 
 
 def cohere_chat_bill(reply: Reply) -> Bill | None:
-    if not reply.body:
+    body: Final = reply.body or cohere_v2_reply_from_stream(reply.lines)
+    if not body:
         return None
     model: Final = _model(reply)
     response: Final = CohereV2ChatConfig().transform_response(
-        raw_response=httpx.Response(200, json=reply.body),
+        raw_response=httpx.Response(200, json=body),
         model_response=ModelResponse(id=reply.logging_obj.litellm_call_id),
         model=model,
         messages=[],

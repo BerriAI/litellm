@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Mapping
 from datetime import datetime
@@ -8,8 +9,10 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
-from litellm.types.utils import CallTypes
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.utils import CallTypes, ModelResponse, StandardPassThroughResponseObject
 
 COHERE_EMBED_V2_TEXT_BODY: Final[Mapping[str, object]] = {
     "id": "da6e531f-83f4-4bcb-8e9a-f1a2c6e7a1b3",
@@ -180,6 +183,10 @@ def test_cohere_embed_job_passthrough_logs_the_plain_passthrough_row(
 
 COHERE_CHAT_URL: Final = "https://api.cohere.com/v2/chat"
 COHERE_CHAT_MODEL: Final = "command-r7b-12-2024"
+COHERE_CHAT_REQUEST: Final[Mapping[str, object]] = {
+    "model": COHERE_CHAT_MODEL,
+    "messages": [{"role": "user", "content": "What is the weather in Paris and in Rome?"}],
+}
 
 
 def _log_chat(body: object, model: str, custom_llm_provider: str | None) -> Mapping[str, object]:
@@ -234,6 +241,193 @@ def test_a_cohere_chat_reply_it_cannot_read_is_logged_without_a_cost(body: objec
 
     assert logged["standard_logging_response_object"] is None
     assert "response_cost" not in logged["kwargs"]
+
+
+def _tool_call(name: str, city: str) -> Mapping[str, object]:
+    return {
+        "id": f"{name}_{city}",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps({"city": city})},
+    }
+
+
+def _tool_call_events(index: int, call: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    arguments: Final = call["function"]["arguments"]
+    opening: Final = {**call, "function": {**call["function"], "arguments": ""}}
+    return (
+        {"type": "tool-call-start", "index": index, "delta": {"message": {"tool_calls": opening}}},
+        *(
+            {
+                "type": "tool-call-delta",
+                "index": index,
+                "delta": {"message": {"tool_calls": {"function": {"arguments": part}}}},
+            }
+            for part in (arguments[:5], arguments[5:])
+        ),
+        {"type": "tool-call-end", "index": index},
+    )
+
+
+def _content_events(index: int, kind: str, parts: tuple[str, ...]) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"type": "content-start", "index": index, "delta": {"message": {"content": {"type": kind, kind: ""}}}},
+        *({"type": "content-delta", "index": index, "delta": {"message": {"content": {kind: part}}}} for part in parts),
+        {"type": "content-end", "index": index},
+    )
+
+
+def _message_end(finish_reason: str, usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "message-end", "delta": {"finish_reason": finish_reason, "usage": usage}}
+
+
+COHERE_MESSAGE_START: Final[Mapping[str, object]] = {
+    "id": "39bb34e6-fe11-483b-ab76-95311ab1bd12",
+    "type": "message-start",
+    "delta": {"message": {"role": "assistant", "content": [], "tool_plan": "", "tool_calls": [], "citations": []}},
+}
+COHERE_TEXT_USAGE: Final = {
+    "billed_units": {"input_tokens": 8, "output_tokens": 24},
+    "tokens": {"input_tokens": 503, "output_tokens": 27},
+    "cached_tokens": 480,
+}
+COHERE_TOOL_USAGE: Final = {
+    "billed_units": {"input_tokens": 30, "output_tokens": 17},
+    "tokens": {"input_tokens": 1431, "output_tokens": 47},
+    "cached_tokens": 1024,
+}
+COHERE_CITATION: Final[Mapping[str, object]] = {
+    "start": 0,
+    "end": 4,
+    "text": "It\u2019s",
+    "sources": [{"type": "document", "id": "doc:0", "document": {"id": "doc:0", "title": "Forecast"}}],
+}
+PARIS_CALL: Final = _tool_call("get_weather", "Paris")
+ROME_CALL: Final = _tool_call("get_weather", "Rome")
+
+
+def _sse(events: tuple[Mapping[str, object], ...]) -> bytes:
+    frames: Final = tuple(
+        f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events
+    )
+    return "".join((*frames, "data: [DONE]\n\n")).encode()
+
+
+def _log_streamed_chat(
+    raw_stream: bytes, custom_llm_provider: str | None = "cohere"
+) -> tuple[object, Mapping[str, object]]:
+    logging_obj: Final = _passthrough_logging_obj()
+    logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
+    return PassThroughStreamingHandler._build_passthrough_logging_result(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=COHERE_CHAT_URL,
+        request_body=dict(COHERE_CHAT_REQUEST),
+        endpoint_type=EndpointType.GENERIC,
+        start_time=_CALL_START,
+        raw_bytes=tuple(raw_stream[at : at + 50] for at in range(0, len(raw_stream), 50)),
+        end_time=_CALL_END,
+        model=None,
+    )
+
+
+def _log_plain_chat(message: Mapping[str, object], finish_reason: str, usage: Mapping[str, object]):
+    body: Final = {
+        "id": COHERE_MESSAGE_START["id"],
+        "message": {"role": "assistant", **message},
+        "finish_reason": finish_reason,
+        "usage": usage,
+    }
+    return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=httpx.Response(200, json=body, request=httpx.Request("POST", COHERE_CHAT_URL)),
+        response_body=body,
+        request_body=dict(COHERE_CHAT_REQUEST),
+        logging_obj=_passthrough_logging_obj(),
+        url_route=COHERE_CHAT_URL,
+        result="",
+        start_time=_CALL_START,
+        end_time=_CALL_END,
+        cache_hit=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("events", "message", "finish_reason", "usage"),
+    [
+        pytest.param(
+            (
+                *_content_events(0, "text", ("It\u2019s", " sunny.")),
+                {"type": "citation-start", "index": 0, "delta": {"message": {"citations": COHERE_CITATION}}},
+                {"type": "citation-end", "index": 0},
+            ),
+            {"content": [{"type": "text", "text": "It\u2019s sunny."}], "citations": [COHERE_CITATION]},
+            "COMPLETE",
+            COHERE_TEXT_USAGE,
+            id="text_with_citation",
+        ),
+        pytest.param(
+            (
+                *_content_events(0, "thinking", ("The user", " asks.")),
+                *_content_events(1, "text", ("Sunny.",)),
+            ),
+            {"content": [{"type": "thinking", "thinking": "The user asks."}, {"type": "text", "text": "Sunny."}]},
+            "MAX_TOKENS",
+            COHERE_TEXT_USAGE,
+            id="thinking_then_text",
+        ),
+        pytest.param(
+            (
+                {"type": "tool-plan-delta", "delta": {"message": {"tool_plan": "I will look it up."}}},
+                *_tool_call_events(0, PARIS_CALL),
+                *_tool_call_events(1, ROME_CALL),
+            ),
+            {"tool_plan": "I will look it up.", "tool_calls": [PARIS_CALL, ROME_CALL]},
+            "TOOL_CALL",
+            COHERE_TOOL_USAGE,
+            id="parallel_tool_calls",
+        ),
+    ],
+)
+@pytest.mark.parametrize("custom_llm_provider", ["cohere", None], ids=["cohere-route", "configured-endpoint"])
+def test_streamed_cohere_chat_is_logged_like_the_same_reply_without_streaming(
+    custom_llm_provider: str | None,
+    events: tuple[Mapping[str, object], ...],
+    message: Mapping[str, object],
+    finish_reason: str,
+    usage: Mapping[str, object],
+) -> None:
+    streamed, streamed_kwargs = _log_streamed_chat(
+        _sse((COHERE_MESSAGE_START, *events, _message_end(finish_reason, usage))), custom_llm_provider
+    )
+    plain: Final = _log_plain_chat(message, finish_reason, usage)
+    plain_response: Final = plain["standard_logging_response_object"]
+
+    assert isinstance(streamed, ModelResponse)
+    assert (streamed.usage.prompt_tokens, streamed.usage.completion_tokens) == (
+        usage["tokens"]["input_tokens"],
+        usage["tokens"]["output_tokens"],
+    )
+    assert streamed.usage == plain_response.usage
+    assert streamed.choices == plain_response.choices
+    assert streamed_kwargs["response_cost"] > 0
+    assert streamed_kwargs["response_cost"] == plain["kwargs"]["response_cost"]
+    assert streamed_kwargs["model"] == COHERE_CHAT_MODEL
+
+
+@pytest.mark.parametrize("bytes_cut", [1, 60])
+def test_cohere_chat_stream_cut_before_its_usage_keeps_the_plain_passthrough_row(bytes_cut: int) -> None:
+    unfinished: Final = b"".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n".encode()
+        for event in (
+            COHERE_MESSAGE_START,
+            *_content_events(0, "text", ("Sunny.",)),
+            _message_end("COMPLETE", COHERE_TEXT_USAGE),
+        )
+    ).rstrip()[:-bytes_cut]
+
+    logged, kwargs = _log_streamed_chat(unfinished)
+
+    assert "Sunny." in StandardPassThroughResponseObject(**logged)["response"]
+    assert "response_cost" not in kwargs
 
 
 if __name__ == "__main__":
