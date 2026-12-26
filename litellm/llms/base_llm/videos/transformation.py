@@ -114,6 +114,29 @@ class BaseVideoConfig(ABC):
     ) -> tuple[dict, RequestFiles, str]:
         pass
 
+    def estimate_video_create_cost(
+        self,
+        model: str,
+        body: Mapping[str, object],
+        headers: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        client: "HTTPHandler",
+        timeout: float | httpx.Timeout,
+    ) -> float | None:
+        """The USD price a provider quotes for this exact create, for providers that have a price endpoint"""
+        return None
+
+    async def async_estimate_video_create_cost(
+        self,
+        model: str,
+        body: Mapping[str, object],
+        headers: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        client: "AsyncHTTPHandler",
+        timeout: float | httpx.Timeout,
+    ) -> float | None:
+        return None
+
     @abstractmethod
     def transform_video_create_response(
         self,

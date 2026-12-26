@@ -157525,6 +157525,1204 @@
             "video"
         ]
     },
+    "higgsfield/alibaba/happy-horse/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-horse/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-horse/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-horse/v1.1/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1-1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-horse/v1.1/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1-1/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-horse/v1.1/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-horse-1-1/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan-prime/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.28,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.459,
+        "output_cost_per_second_720p": 0.14,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "dynamic_range", "included": "sdr", "output_cost_per_second": {"4k": 0.531}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan-prime/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan-prime/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.28,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.459,
+        "output_cost_per_second_720p": 0.14,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "video_urls", "input_cost_per_second": {"default": 0.168, "480p": 0.0408, "720p": 0.084, "1080p": 0.168, "4k": 0.279}, "input_seconds": 45}, {"field": "dynamic_range", "included": "sdr", "output_cost_per_second": {"4k": 0.531}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan-prime/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan-prime/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.28,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.459,
+        "output_cost_per_second_720p": 0.14,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "dynamic_range", "included": "sdr", "output_cost_per_second": {"4k": 0.531}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan-prime/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan-prime/video-edit": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed; rates add up the input and the output second"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.448,
+        "output_cost_per_second_1080p": 0.448,
+        "output_cost_per_second_480p": 0.1088,
+        "output_cost_per_second_4k": 0.738,
+        "output_cost_per_second_720p": 0.224,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": [], "default_duration_seconds": 45, "paid_options": [{"field": "dynamic_range", "included": "sdr", "output_cost_per_second": {"4k": 0.81}}], "accepts_duration": false}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan-prime/video-edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan-prime/video-extend": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.28,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.459,
+        "output_cost_per_second_720p": 0.14,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": [], "paid_options": [{"field": "video_url", "input_cost_per_second": {"default": 0.168, "480p": 0.0408, "720p": 0.084, "1080p": 0.168, "4k": 0.279}, "input_seconds": 45}, {"field": "dynamic_range", "included": "sdr", "output_cost_per_second": {"4k": 0.531}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan-prime/video-extend",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "video_urls", "input_cost_per_second": {"default": 0.2, "480p": 0.05, "720p": 0.1, "1080p": 0.2}, "input_seconds": 45}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan/video-edit": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed; rates add up the input and the output second"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.4,
+        "output_cost_per_second_1080p": 0.4,
+        "output_cost_per_second_480p": 0.1,
+        "output_cost_per_second_720p": 0.2,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": [], "default_duration_seconds": 45, "accepts_duration": false}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan/video-edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/happy-wan/video-extend": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": [], "paid_options": [{"field": "video_url", "input_cost_per_second": {"default": 0.2, "480p": 0.05, "720p": 0.1, "1080p": 0.2}, "input_seconds": 45}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/happy-wan/video-extend",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0-prime/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.21,
+        "output_cost_per_second_1080p": 0.21,
+        "output_cost_per_second_480p": 0.051,
+        "output_cost_per_second_720p": 0.105,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3-prime/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0-prime/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.21,
+        "output_cost_per_second_1080p": 0.21,
+        "output_cost_per_second_480p": 0.051,
+        "output_cost_per_second_720p": 0.105,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "video_urls", "output_cost_per_second": {"default": 0.4341, "480p": 0.1013, "720p": 0.2084, "1080p": 0.4341}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3-prime/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0-prime/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.21,
+        "output_cost_per_second_1080p": 0.21,
+        "output_cost_per_second_480p": 0.051,
+        "output_cost_per_second_720p": 0.105,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3-prime/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.15,
+        "output_cost_per_second_1080p": 0.15,
+        "output_cost_per_second_480p": 0.0375,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.15,
+        "output_cost_per_second_1080p": 0.15,
+        "output_cost_per_second_480p": 0.0375,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "video_urls", "output_cost_per_second": {"default": 0.3011, "480p": 0.0747, "720p": 0.1493, "1080p": 0.3011}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/alibaba/wan-3.0/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.15,
+        "output_cost_per_second_1080p": 0.15,
+        "output_cost_per_second_480p": 0.0375,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-3/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.0/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1735,
+        "output_cost_per_second_1080p": 0.4293,
+        "output_cost_per_second_480p": 0.0804,
+        "output_cost_per_second_4k": 0.8907,
+        "output_cost_per_second_720p": 0.1735,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.0/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1735,
+        "output_cost_per_second_1080p": 0.4293,
+        "output_cost_per_second_480p": 0.0804,
+        "output_cost_per_second_4k": 0.8907,
+        "output_cost_per_second_720p": 0.1735,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"], "paid_options": [{"field": "video_urls", "output_cost_per_second": {"default": 0.2128, "480p": 0.0991, "720p": 0.2128, "1080p": 0.5183, "4k": 1.0669}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.0/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1735,
+        "output_cost_per_second_1080p": 0.4293,
+        "output_cost_per_second_480p": 0.0804,
+        "output_cost_per_second_4k": 0.8907,
+        "output_cost_per_second_720p": 0.1735,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p", "4k"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.5/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2647,
+        "output_cost_per_second_1080p": 0.6518,
+        "output_cost_per_second_480p": 0.1177,
+        "output_cost_per_second_720p": 0.2647,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2-5/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.5/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2647,
+        "output_cost_per_second_1080p": 0.6518,
+        "output_cost_per_second_480p": 0.1177,
+        "output_cost_per_second_720p": 0.2647,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"], "paid_options": [{"field": "video_urls", "output_cost_per_second": {"default": 0.3264, "480p": 0.1387, "720p": 0.3264, "1080p": 0.7858}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2-5/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.5/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2647,
+        "output_cost_per_second_1080p": 0.6518,
+        "output_cost_per_second_480p": 0.1177,
+        "output_cost_per_second_720p": 0.2647,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2-5/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.5/video-edit": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3264,
+        "output_cost_per_second_1080p": 0.7858,
+        "output_cost_per_second_480p": 0.1387,
+        "output_cost_per_second_720p": 0.3264,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2-5/video-edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/bytedance/seedance-2.5/video-extend": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3264,
+        "output_cost_per_second_1080p": 0.7858,
+        "output_cost_per_second_480p": 0.1387,
+        "output_cost_per_second_720p": 0.3264,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/seedance-2-5/video-extend",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/higgsfield/cinema-studio/4.0": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; derived from the published $0.0214 per 1,000 video tokens at 1280x720 and 24 fps; 480p costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.46224,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"], "paid_options": [{"field": "video_urls", "output_cost_per_second": {"default": 0.277344}, "input_cost_per_second": {"default": 0.277344}, "input_seconds": 30}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/cinema-studio-4/generate",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/higgsfield/genjutsu/motion-transfer/v1.0": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3446,
+        "output_cost_per_second_1080p": 0.8346,
+        "output_cost_per_second_480p": 0.154,
+        "output_cost_per_second_720p": 0.3446,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["720p", "480p", "1080p"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/genjutsu/motion-transfer",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/higgsfield/genjutsu/object-swap/v1.0": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3446,
+        "output_cost_per_second_1080p": 0.8346,
+        "output_cost_per_second_480p": 0.154,
+        "output_cost_per_second_720p": 0.3446,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["720p", "480p", "1080p"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/genjutsu/object-swap",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/higgsfield/genjutsu/restyle/v1.0": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.681,
+        "output_cost_per_second_1080p": 1.632,
+        "output_cost_per_second_480p": 0.318,
+        "output_cost_per_second_720p": 0.681,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/genjutsu/restyle",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/motion-control/pro": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0779,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-6-motion-control/pro",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/motion-control/std": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0523,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-6-motion-control/std",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/o3/first-last-frame": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p; Higgsfield describes no rate for mode 4k, so it is billed at output_cost_per_second; rates are for sound off, the default"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.086,
+        "output_cost_per_second_1080p": 0.086,
+        "output_cost_per_second_720p": 0.0683,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "first_frame_url", "default_duration_seconds": 5, "quality_modes": ["std", "pro", "4k"], "aspect_ratios": ["16:9", "9:16", "1:1"], "paid_options": [{"field": "sound", "included": "off", "output_cost_per_second": {"default": 0.0911, "720p": 0.0911, "1080p": 0.1075, "4k": 0.1075}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-o3/first-last-frame",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/o3/image-reference": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p; Higgsfield describes no rate for mode 4k, so it is billed at the 1080p rate; rates are for sound off, the default"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0683,
+        "output_cost_per_second_1080p": 0.086,
+        "output_cost_per_second_4k": 0.086,
+        "output_cost_per_second_720p": 0.0683,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "quality_modes": ["std", "pro", "4k"], "aspect_ratios": ["16:9", "9:16", "1:1"], "paid_options": [{"field": "sound", "included": "off", "output_cost_per_second": {"default": 0.0911, "720p": 0.0911, "1080p": 0.1075, "4k": 0.1075}}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-o3/image-reference",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/o3/video-edit": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p; Higgsfield describes no rate for mode 4k, so it is billed at output_cost_per_second; billed on the source video duration, which the request does not carry, so the 15 second maximum is recorded"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1263,
+        "output_cost_per_second_1080p": 0.1263,
+        "output_cost_per_second_720p": 0.0945,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "quality_modes": ["std", "pro", "4k"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 15}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-o3/video-edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/o3/video-reference": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1263,
+        "output_cost_per_second_1080p": 0.1263,
+        "output_cost_per_second_720p": 0.0945,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "quality_modes": ["std", "pro"], "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-o3/video-reference",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/omni/first-last-frame": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0837,
+        "output_cost_per_second_1080p": 0.0837,
+        "output_cost_per_second_720p": 0.0632,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "first_frame_url", "default_duration_seconds": 5, "quality_modes": ["std", "pro"], "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-omni/first-last-frame",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/omni/image-reference": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0837,
+        "output_cost_per_second_1080p": 0.0837,
+        "output_cost_per_second_720p": 0.0632,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "quality_modes": ["std", "pro"], "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-omni/image-reference",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/omni/video-edit": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p; billed on the source video duration, which the request does not carry, so the 10 second maximum is recorded"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1252,
+        "output_cost_per_second_1080p": 0.1252,
+        "output_cost_per_second_720p": 0.0945,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "quality_modes": ["std", "pro"], "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 10}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-omni/video-edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/omni/video-reference": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated video; mode std is 720p and pro is 1080p"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1252,
+        "output_cost_per_second_1080p": 0.1252,
+        "output_cost_per_second_720p": 0.0945,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "quality_modes": ["std", "pro"], "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-omni/video-reference",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/kling-video/v2.5-turbo/pro/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0525,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-5-turbo/pro-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v2.5-turbo/pro/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0525,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-5-turbo/pro-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v2.5-turbo/standard/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0315,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-5-turbo/standard-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v2.6/pro/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1332,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-6/pro-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v2.6/pro/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1332,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-2-6/pro-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0-turbo/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0839,
+        "output_cost_per_second_1080p": 0.1049,
+        "output_cost_per_second_720p": 0.0839,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/turbo-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0-turbo/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0839,
+        "output_cost_per_second_1080p": 0.1049,
+        "output_cost_per_second_720p": 0.0839,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/turbo-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/4k/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3151,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/4k-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/4k/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.3151,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/4k-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/pro/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1443,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/pro-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/pro/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1443,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/pro-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/std/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1071,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/standard-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3.0/std/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1071,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "aspect_ratios": ["16:9", "9:16", "1:1"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3/standard-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3/motion-control/pro": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1189,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3-motion-control/pro",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v3/motion-control/std": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the source video duration, which the request does not carry, so the longest documented source is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.092,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 30}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-3-motion-control/std",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v4.5-preview/finalize-draft": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint and bills by the draft duration, which the request does not carry, so the longest documented draft is assumed"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "provider_specific_entry": {"higgsfield_request": {"aspect_ratios": [], "accepts_duration": false, "default_duration_seconds": 45}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-4-5-preview/finalize-draft",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v4.5-preview/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.049,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 10, "resolutions": ["480p", "1080p"], "aspect_ratios": [], "accepts_draft": true}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-4-5-preview/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/kling-video/v4.5-preview/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.049,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 10, "resolutions": ["480p", "1080p"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "accepts_draft": true}},
+        "source": "https://docs.higgsfield.ai/docs/models/kling-4-5-preview/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/lightricks/ltx-2.5/image-to-video/fast": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 6, "resolutions": ["720p", "1080p", "2k", "4k"], "aspect_ratios": ["16:9", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/ltx-2-5/image-to-video-fast",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/lightricks/ltx-2.5/image-to-video/pro": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 6, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/ltx-2-5/image-to-video-pro",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/lightricks/ltx-2.5/text-to-video/fast": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 6, "resolutions": ["720p", "1080p", "2k", "4k"], "aspect_ratios": ["16:9", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/ltx-2-5/text-to-video-fast",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/lightricks/ltx-2.5/text-to-video/pro": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 6, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/ltx-2-5/text-to-video-pro",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/meta/muse-video-2.0/edit": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 10, "resolutions": ["720p"], "aspect_ratios": ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/muse-video-2-0/edit",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/meta/muse-video-2.0/extend": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 10, "resolutions": ["720p"], "aspect_ratios": ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/muse-video-2-0/extend",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/meta/muse-video-2.0/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 10, "resolutions": ["720p"], "aspect_ratios": ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/muse-video-2-0/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/meta/muse-video-2.0/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 10, "resolutions": ["720p"], "aspect_ratios": ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/muse-video-2-0/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/minimax/h3/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["2K"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/minimax-h3/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/minimax/h3/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {"comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is per second of generated 2K video"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.13,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["2K"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "paid_options": [{"field": "image_urls", "included_items": 5, "cost_per_item": 0.08}]}},
+        "source": "https://docs.higgsfield.ai/docs/models/minimax-h3/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "higgsfield/minimax/h3/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["2K"], "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/minimax-h3/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/minimax/hailuo-2.3/standard/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 6, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/hailuo-2-3/standard-image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/minimax/hailuo-2.3/standard/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 6, "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/hailuo-2-3/standard-text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/pixverse/v6/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less; 360p and 540p cost less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.115,
+        "output_cost_per_second_720p": 0.06,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["360p", "540p", "720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/pixverse-v6/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/pixverse/v6/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video; rates are for sound on, the default; sound off costs less; 360p and 540p cost less"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "output_cost_per_second_1080p": 0.115,
+        "output_cost_per_second_720p": 0.06,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["360p", "540p", "720p", "1080p"], "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/pixverse-v6/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.6/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0752,
+        "output_cost_per_second_1080p": 0.1129,
+        "output_cost_per_second_480p": 0.0752,
+        "output_cost_per_second_720p": 0.0752,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-6/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.6/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0752,
+        "output_cost_per_second_1080p": 0.1129,
+        "output_cost_per_second_720p": 0.0752,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-6/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.6/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0752,
+        "output_cost_per_second_1080p": 0.1129,
+        "output_cost_per_second_720p": 0.0752,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-6/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.7/image-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.075,
+        "output_cost_per_second_1080p": 0.1125,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_url", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": []}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-7/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.7/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.075,
+        "output_cost_per_second_1080p": 0.1125,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-7/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/wan/v2.7/text-to-video": {
+        "litellm_provider": "higgsfield",
+        "metadata": {
+            "comment": "Higgsfield has no numeric estimate for this endpoint, so the rate is its published one per second of generated video"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.075,
+        "output_cost_per_second_1080p": 0.1125,
+        "output_cost_per_second_720p": 0.075,
+        "provider_specific_entry": {"higgsfield_request": {"default_duration_seconds": 5, "resolutions": ["720p", "1080p"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/wan-2-7/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
+    "higgsfield/xai/grok-imagine-video/v1.5/reference-to-video": {
+        "litellm_provider": "higgsfield",
+        "mode": "video_generation",
+        "provider_specific_entry": {"higgsfield_request": {"image_field": "image_urls", "default_duration_seconds": 5, "resolutions": ["480p", "720p", "1080p"], "aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]}},
+        "source": "https://docs.higgsfield.ai/docs/models/grok-video-1-5/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ]
+    },
     "opencode_go/beam-contributor": {
         "litellm_provider": "opencode_go",
         "mode": "chat",

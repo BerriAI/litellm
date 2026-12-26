@@ -761,6 +761,7 @@ inception_models: Set[str] = set()
 hyperbolic_models: Set[str] = set()
 black_forest_labs_models: Set[str] = set()
 recraft_models: Set[str] = set()
+higgsfield_models: Set[str] = set()
 cometapi_models: Set[str] = set()
 oci_models: Set[str] = set()
 vercel_ai_gateway_models: Set[str] = set()
@@ -959,6 +960,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "hyperbolic": hyperbolic_models,
             "black_forest_labs": black_forest_labs_models,
             "recraft": recraft_models,
+            "higgsfield": higgsfield_models,
             "cometapi": cometapi_models,
             "oci": oci_models,
             "volcengine": volcengine_models,
@@ -1309,6 +1311,7 @@ def _known_models() -> frozenset[str]:
         | inception_models
         | black_forest_labs_models
         | recraft_models
+        | higgsfield_models
         | cometapi_models
         | oci_models
         | heroku_models
@@ -1466,6 +1469,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "hyperbolic": hyperbolic_models,
         "black_forest_labs": black_forest_labs_models,
         "recraft": recraft_models,
+        "higgsfield": higgsfield_models,
         "cometapi": cometapi_models,
         "oci": oci_models,
         "volcengine": volcengine_models,
