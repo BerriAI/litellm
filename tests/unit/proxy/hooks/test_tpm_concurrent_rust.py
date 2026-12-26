@@ -1206,11 +1206,11 @@ async def _reserved_chat_choices(router: Router, model: str) -> int:
         pytest.param((_ANTHROPIC_CATCH_ALL,), "gpt-unlisted", 1, id="name-only-the-catch-all-serves"),
         pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-group,openai-group", 3, id="comma-list-claude-first"),
         pytest.param((_ANTHROPIC_CATCH_ALL,), "openai-group, claude-group", 3, id="comma-list-openai-first"),
-        pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-group,claude-backup", 1, id="comma-list-of-claude-groups"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-group,claude-backup", 3, id="comma-list-of-claude-groups"),
         pytest.param((), "claude-group,openai-deployment", 3, id="comma-list-naming-a-deployment"),
     ],
 )
-async def test_chat_n_reserves_the_choices_of_the_deployment_or_groups_the_request_names(
+async def test_chat_n_reserves_the_choices_of_a_named_deployment_and_every_choice_for_a_comma_list(
     catch_all: tuple[Mapping[str, object], ...], model: str, returned_choices: int
 ) -> None:
     router: Final = Router(

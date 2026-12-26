@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -494,24 +494,14 @@ def resolve_returned_outputs(
     team_id: str | None,
     outputs: RequestedOutputs,
 ) -> bool:
-    if router is None or (outputs == "choices" and forwards_every_choice(request)):
-        return True
-    groups: Final = tuple(dict.fromkeys(_groups_and_their_fallbacks(router, request, _named_groups(model))))
-    return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
-
-
-def _named_groups(model: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((model, *filter(None, (part.strip() for part in model.split(","))))))
-
-
-def _groups_and_their_fallbacks(
-    router: "Router", request: Mapping[str, object], groups: Sequence[str]
-) -> Iterator[str]:
     from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
 
-    for group in groups:
-        yield group
-        yield from sorted(reachable_fallback_groups(router, request, group))
+    if router is None or "," in model:
+        return True
+    if outputs == "choices" and forwards_every_choice(request):
+        return True
+    groups: Final = (model, *sorted(reachable_fallback_groups(router, request, model)))
+    return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
 
 
 def _resolve_returned_outputs_via_proxy_router(
