@@ -10,7 +10,7 @@ use litellm_redis_store::{
     Number, Pending, RequestRedis, Send as RedisSend, UpdateLock,
     rate_limits::{
         AcquireReply, AtomicCounter, AtomicReply, Counter, Entry, Gauge, GuardedIncrement,
-        Increment, Kind, Local, RateLimits, Scope, WindowCount,
+        Increment, Kind, Local, RateLimits, Scope, Settled, WindowCount,
     },
 };
 
@@ -1673,24 +1673,31 @@ impl Engine {
             {
                 continue;
             }
-            let outcome = match self.store.token_increment(RedisSend::Now, &members) {
-                Some(pending) => self
-                    .run_with_call_tag("token_increment_script", pending)
-                    .await
-                    .map(|_| ())
-                    .map_err(Failure::from),
-                None => Err(Failure::no_redis()),
-            };
-            if let Err(error) = outcome {
-                tracing::warn!(
-                    "TTL preservation failed, falling back to regular pipeline: {error}"
-                );
-                self.run_with_call_tag(
-                    "async_increment_pipeline",
-                    self.store.increment_many(&members),
+            let settled = self
+                .run_with_call_tag(
+                    "token_increment_script",
+                    self.store.token_increment_now(&members),
                 )
                 .await;
-            }
+            let error = match settled {
+                Some(Settled::Applied) => continue,
+                Some(Settled::MayHaveApplied(error)) => {
+                    tracing::warn!(
+                        "TTL preservation may have applied in Redis, so the tokens are counted in memory only: {}",
+                        Failure::from(error)
+                    );
+                    self.store.increment_many_local(&members);
+                    continue;
+                }
+                Some(Settled::NotApplied(error)) => Failure::from(error),
+                None => Failure::no_redis(),
+            };
+            tracing::warn!("TTL preservation failed, falling back to regular pipeline: {error}");
+            self.run_with_call_tag(
+                "async_increment_pipeline",
+                self.store.increment_many(&members),
+            )
+            .await;
         }
     }
 
@@ -1807,34 +1814,48 @@ impl Engine {
         }
         for operation in remote {
             let increment = &operation.increment;
-            if self.store.has_redis() {
-                let guarded = GuardedIncrement {
-                    counter: increment.counter.clone(),
-                    expected_window_start: operation.expected_window_start.clone(),
-                    amount: increment.amount,
-                    ttl: increment.ttl,
-                };
-                let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
-                    Some(pending) => self
-                        .run_with_call_tag("window_guarded_token_increment_script", pending)
-                        .await
-                        .map(|_| ())
-                        .map_err(Failure::from),
-                    None => Err(Failure::no_redis()),
-                };
-                match outcome {
-                    Ok(()) => continue,
-                    Err(error) => tracing::warn!(
-                        "Window-guarded token adjustment failed for {}: {error}",
-                        python_counter(&increment.counter)
-                    ),
+            let guarded = GuardedIncrement {
+                counter: increment.counter.clone(),
+                expected_window_start: operation.expected_window_start.clone(),
+                amount: increment.amount,
+                ttl: increment.ttl,
+            };
+            let settled = self
+                .run_with_call_tag(
+                    "window_guarded_token_increment_script",
+                    self.store.guarded_increment_now(&guarded),
+                )
+                .await;
+            let warn = |error| {
+                tracing::warn!(
+                    "Window-guarded token adjustment failed for {}: {}",
+                    python_counter(&increment.counter),
+                    Failure::from(error)
+                );
+            };
+            let may_have_applied = match settled {
+                Some(Settled::Applied) => continue,
+                Some(Settled::NotApplied(error)) => {
+                    warn(error);
+                    false
                 }
+                Some(Settled::MayHaveApplied(error)) => {
+                    warn(error);
+                    true
+                }
+                None => false,
+            };
+            if increment.amount.as_f64() <= 0.0 {
+                continue;
             }
-            if increment.amount.as_f64() > 0.0 {
-                let _ = self
-                    .run_with_call_tag("async_increment", self.store.increment(increment))
-                    .await;
+            if may_have_applied {
+                self.store
+                    .increment_many_local(std::slice::from_ref(increment));
+                continue;
             }
+            let _ = self
+                .run_with_call_tag("async_increment", self.store.increment(increment))
+                .await;
         }
     }
 }

@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_python_compat::Value;
 
 use super::keys::{Counter, Scope};
-use crate::{DecodeError, FromValue, Number};
+use crate::{DecodeError, Error, FromValue, Number};
 
 /// `BATCH_RATE_LIMITER_SCRIPT`'s pair for one counter: the window start it saw or opened and the
 /// counter after its `+1`.
@@ -51,6 +51,14 @@ pub struct GuardedIncrement {
 pub struct GuardedReply {
     pub applied: bool,
     pub count: i64,
+}
+
+/// How a settling script ended after its send and at most one retry.
+#[derive(Debug)]
+pub enum Settled {
+    Applied,
+    NotApplied(Error),
+    MayHaveApplied(Error),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
