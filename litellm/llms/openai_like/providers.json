@@ -477,6 +477,9 @@
     "base_url": "https://droprouter.com/v1",
     "api_key_env": "DROPROUTER_API_KEY",
     "api_base_env": "DROPROUTER_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
     "supported_endpoints": ["/v1/chat/completions"]
   }
 }

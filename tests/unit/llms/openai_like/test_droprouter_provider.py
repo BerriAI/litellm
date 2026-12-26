@@ -69,3 +69,28 @@ def test_droprouter_chat_completion_request():
         "max_completion_tokens": 64,
     }
     assert response.choices[0].message.content == "Hello from DropRouter"
+
+
+def test_droprouter_sends_tools_to_the_provider():
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            },
+        }
+    ]
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/chat/completions").respond(200, json=_CHAT_COMPLETION)
+        litellm.completion(
+            model=_MODEL,
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            tools=tools,
+            tool_choice="auto",
+            api_key="droprouter-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["tools"] == tools
+    assert body["tool_choice"] == "auto"
