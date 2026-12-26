@@ -638,9 +638,47 @@ def _dynamic_queue(value: object, default_priority: object) -> DynamicQueueSetti
     return parse_dynamic_queue(value, priority if isinstance(priority, int) else None)
 
 
+_CODEX_RESET_AFTER_HEADERS: Final = (
+    "x-codex-primary-reset-after-seconds",
+    "x-codex-secondary-reset-after-seconds",
+)
+
+
+def _codex_reset_after_seconds(error: BaseException, headers: Mapping[str, str]) -> float | None:
+    """The usage reset a ChatGPT subscription 429 reports without a ``retry-after``: the
+    codex reset-after headers, then the error body's ``resets_in_seconds`` or ``resets_at``
+    epoch. An unreadable or already-passed reset reads as none."""
+    lowercase_headers: Final = {str(name).lower(): value for name, value in headers.items()}
+    for name in _CODEX_RESET_AFTER_HEADERS:
+        value = lowercase_headers.get(name)
+        if value is None:
+            continue
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            continue
+        if seconds >= 0:
+            return seconds
+    body: Final = getattr(error, "body", None)
+    if not isinstance(body, Mapping):
+        return None
+    fields: Final = body.get("error") if isinstance(body.get("error"), Mapping) else body
+    for name in ("resets_in_seconds", "resets_at"):
+        value = fields.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        seconds = float(value)
+        if name == "resets_at":
+            seconds -= unix_time()
+        if seconds >= 0:
+            return seconds
+    return None
+
+
 def retry_after_seconds(error: BaseException) -> float | None:
     """The header cooldown of ``deployment_callback_on_failure``: ``retry-after`` alone, as a whole
-    number or a date, with a negative or unreadable one read as none."""
+    number or a date, with a negative or unreadable one read as none. A ChatGPT subscription 429
+    carries no ``retry-after``, so its reset-after headers or error body stand in for one."""
     from litellm.litellm_core_utils.exception_mapping_utils import (
         _get_response_headers,  # pyright: ignore[reportPrivateUsage]  # the failure callback's own read
     )
@@ -650,6 +688,8 @@ def retry_after_seconds(error: BaseException) -> float | None:
     if headers is None:
         return None
     seconds: Final = _get_retry_after_from_exception_header(response_headers=headers)  # pyright: ignore[reportUnknownVariableType]  # an untyped helper's int or None
+    if seconds is None or seconds < 0:
+        seconds = _codex_reset_after_seconds(error, headers)  # pyright: ignore[reportUnknownVariableType]  # see above
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
 
 
