@@ -6,15 +6,15 @@ import importlib
 import json
 import sys
 import warnings
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, groupby
+from itertools import accumulate, chain, groupby, takewhile
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
-from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data as extract_file_data,  # noqa: PLC0414  # public compatibility re-export
@@ -1092,6 +1092,55 @@ def _resolve_in_scope(scope: _DefsScope, ref: str) -> tuple[str, object] | None:
 
 class DefsRefTargetNotASchemaError(AttributeError):
     pass
+
+
+class SubschemaNotAnObjectError(ValueError):
+    pass
+
+
+_SUBSCHEMA_VARIANT_KEYWORDS: Final = ("anyOf", "allOf", "oneOf")
+
+
+def _property_subschemas(properties: object, path: str) -> tuple[tuple[str, object], ...]:
+    if properties is None:
+        return ()
+    named: Final = as_str_mapping(properties)
+    if named is None:
+        return ((path, properties),)
+    return tuple((f"{path}.{name}", value) for name, value in named.items())
+
+
+def _variant_subschemas(variants: object, path: str) -> Iterator[tuple[str, object]]:
+    return (
+        (f"{path}[{index}]", variant)
+        for index, variant in enumerate(as_object_list(variants) or ())
+        if as_str_mapping(variant) is not None
+    )
+
+
+def _named_subschemas(schema: Mapping[str, object], path: str) -> Iterator[tuple[str, object]]:
+    items: Final = schema.get("items")
+    return chain(
+        _property_subschemas(schema.get("properties"), f"{path}.properties"),
+        () if items is None else ((f"{path}.items", items),),
+        chain.from_iterable(
+            _variant_subschemas(schema.get(keyword), f"{path}.{keyword}") for keyword in _SUBSCHEMA_VARIANT_KEYWORDS
+        ),
+    )
+
+
+def _subschemas_one_level_down(level: tuple[tuple[str, object], ...], _depth: int) -> tuple[tuple[str, object], ...]:
+    return tuple(
+        chain.from_iterable(
+            _named_subschemas(fields, path) for path, node in level if (fields := as_str_mapping(node)) is not None
+        )
+    )
+
+
+def first_non_object_subschema(schema: object, path: str) -> tuple[str, object] | None:
+    levels: Final = accumulate(range(DEFAULT_MAX_RECURSE_DEPTH), _subschemas_one_level_down, initial=((path, schema),))
+    nodes: Final = chain.from_iterable(takewhile(bool, levels))
+    return next((node for node in nodes if as_str_mapping(node[1]) is None), None)
 
 
 def _definition_schema(definition: object) -> Mapping[str, object]:

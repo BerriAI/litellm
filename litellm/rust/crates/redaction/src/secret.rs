@@ -433,22 +433,29 @@ impl fmt::Display for Redacted<'_> {
 pub struct SecretRedactor {
     patterns: Patterns,
     internal_pattern: Regex,
+    any_system_folder_path: Regex,
 }
 
 impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
         let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
-            r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
+            r#"(?i)(?:(?:(?<![\w.@+~%/-])|(?<=\\[nrt]))(?:\.\.?)?/|(?:(?<=://)|(?<=:///)|(?<=[^\s:/]/))/)"#,
+            r#"(?:[\w.@+~%-]+/)*(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
             r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|",
             r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
             r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
         ))
         .expect("internal detail patterns compile");
+        let any_system_folder_path = Regex::new(
+            r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+"#,
+        )
+        .expect("system path pattern compiles");
         Self {
             patterns,
             internal_pattern,
+            any_system_folder_path,
         }
     }
 
@@ -500,8 +507,12 @@ impl SecretRedactor {
         let without_traceback = value
             .split_once("Traceback (most recent call last):")
             .map_or(value, |(prefix, _)| prefix.trim_end());
-        self.internal_pattern
-            .try_replacen(&self.try_redact(without_traceback)?, 0, NoExpand(REDACTED))
+        let without_secrets = self.try_redact(without_traceback)?;
+        let internal =
+            self.internal_pattern
+                .try_replacen(&without_secrets, 0, NoExpand(REDACTED))?;
+        self.any_system_folder_path
+            .try_replacen(&internal, 0, NoExpand(REDACTED))
             .map(|value| value.into_owned())
     }
 }
@@ -561,6 +572,70 @@ mod tests {
     fn redacts_the_same_spans_as_the_python_patterns(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(
             SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).redact(input),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::server_path("error at /etc/secrets/config", "error at REDACTED")]
+    #[case::nested_system_folder(
+        "open failed at /app/tmp/cache/key.json",
+        "open failed at REDACTED"
+    )]
+    #[case::relative_paths(
+        "cannot read ./var/lib/x and ../tmp/y",
+        "cannot read REDACTED and REDACTED"
+    )]
+    #[case::file_url_path("loaded file:///tmp/model.bin", "loaded file://REDACTED")]
+    #[case::double_slash_path(
+        "model hosted_vllm//mnt/models/llama-3 failed",
+        "model hosted_vllm/REDACTED failed"
+    )]
+    #[case::empty_host_url_path("socket unix:///var/run/engine.sock", "socket unix://REDACTED")]
+    #[case::absolute_sqlite_path("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED")]
+    #[case::doubled_slash_at_the_start("//tmp/cache/key.json missing", "/REDACTED missing")]
+    #[case::home_relative_path("config ~/tmp/app/config.yaml", "config ~REDACTED")]
+    #[case::path_after_an_at_sign("clone user@/home/git/repo.git", "clone user@REDACTED")]
+    #[case::folder_after_an_unmatched_segment(
+        "read /data/date=2026-01-01/tmp/part-0.parquet",
+        "read /data/date=2026-01-01REDACTED"
+    )]
+    #[case::file_url_with_a_folder_as_host("loaded file://tmp/model.bin", "loaded file:/REDACTED")]
+    #[case::drive_letter_scheme("open C://Users/alice/app.py failed", "open C:/REDACTED failed")]
+    #[case::folder_as_host("sock unix://var/run/docker.sock", "sock unix:/REDACTED")]
+    #[case::file_url_on_localhost(
+        "src file://localhost/home/alice/app.py",
+        "src file://localhostREDACTED"
+    )]
+    #[case::empty_host_after_user("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED")]
+    #[case::url_path_with_system_folder_is_cut_as_main_does(
+        "image https://example.com/app/tmp/cat.png returned 404",
+        "image https://example.com/appREDACTED returned 404"
+    )]
+    #[case::file_url_after_escaped_newline(
+        r"upstream said\nfile://localhost/home/alice/app.py",
+        r"upstream said\nfile://localhostREDACTED"
+    )]
+    #[case::drive_letter_scheme_with_nested_folder(
+        "open D://data/home/alice/x",
+        "open D://dataREDACTED"
+    )]
+    #[case::url_with_only_a_port("call http://:8000/home/x", "call http://:8000REDACTED")]
+    #[case::dot_host("sock unix://./var/run/docker.sock", "sock unix://.REDACTED")]
+    #[case::quoted_server_path(r#"File "/srv/app/main.py", line 3"#, r#"File "REDACTED", line 3"#)]
+    #[case::url_path_is_kept(
+        "image https://example.com/images/cat.png returned 404",
+        "image https://example.com/images/cat.png returned 404"
+    )]
+    #[case::server_path_after_escaped_tab(
+        r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
+        r"engine crashed\n\tREDACTED RuntimeError"
+    )]
+    fn redacts_every_server_path_main_redacts(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(
+            SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
+                .try_redact_internal(input)
+                .unwrap(),
             expected
         );
     }

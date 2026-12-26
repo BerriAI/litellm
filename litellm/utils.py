@@ -11131,7 +11131,7 @@ def validate_chat_completion_tool_choice(
         forces_hosted_tool: Final[bool] = (
             isinstance(tool_choice_type, str) and tool_choice_type in HOSTED_TOOL_CHOICE_TYPES
         )
-        if not forces_hosted_tool and (tool_choice_type is None or tool_choice.get("function") is None):
+        if not forces_hosted_tool and (tool_choice_type is None or not isinstance(tool_choice.get("function"), dict)):
             raise BadRequestError(
                 message=f"Invalid tool choice, tool_choice={tool_choice}. Please ensure tool_choice follows the OpenAI spec",
                 model=model,

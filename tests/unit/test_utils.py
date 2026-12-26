@@ -10039,6 +10039,8 @@ def test_validate_tool_choice_cursor_format():
         {"name": "lookup_fruit"},
         {"type": "web_search_tool"},
         {"type": ["web_search"]},
+        {"type": "function", "function": "lookup_fruit"},
+        {"type": "function", "function": ["lookup_fruit"]},
     ],
 )
 def test_validate_tool_choice_invalid_dict_is_a_400(tool_choice):
@@ -14156,6 +14158,15 @@ def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str
 
     assert len(tokens) == litellm.token_counter(model=model, text=text)
     assert litellm.decode(model=model, tokens=tokens) == text
+
+
+def test_a_null_cache_control_on_a_sync_call_is_read_as_absent() -> None:
+    response: Final = litellm.completion(
+        model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="hello", cache=None
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "hello"
 
 
 @pytest.mark.asyncio

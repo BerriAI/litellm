@@ -4964,3 +4964,190 @@ def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
 
     assert excinfo.value.status_code == 401
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
+
+
+_ROUTES_THAT_READ_CONTENT_ITEMS_AS_OBJECTS: Final = (
+    pytest.param("mistral/mistral-large-latest", {}, id="mistral"),
+    pytest.param(
+        "bedrock/converse/amazon.nova-pro-v1:0",
+        {"aws_access_key_id": "fake", "aws_secret_access_key": "fake", "aws_region_name": "us-east-1"},
+        id="bedrock-converse",
+    ),
+    pytest.param("ollama_chat/llama3", {"api_base": "http://127.0.0.1:9"}, id="ollama-chat"),
+)
+_NON_OBJECT_ITEMS: Final = (
+    pytest.param("Say hi", id="string"),
+    pytest.param(None, id="null"),
+    pytest.param(7, id="number"),
+)
+
+
+def _messages_with_content_item(item: object) -> list[object]:
+    return [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": [{"type": "text", "text": "hi"}, item]},
+    ]
+
+
+@pytest.mark.parametrize("item", _NON_OBJECT_ITEMS)
+@pytest.mark.parametrize(("model", "route_kwargs"), _ROUTES_THAT_READ_CONTENT_ITEMS_AS_OBJECTS)
+def test_a_non_object_content_item_answers_400_naming_where_it_is(
+    model: str, route_kwargs: Mapping[str, str], item: object
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(model=model, messages=_messages_with_content_item(item), api_key="fake", **route_kwargs)
+
+    assert raised.value.status_code == 400
+    assert "Invalid type for 'messages[1].content[1]': expected an object" in raised.value.message
+
+
+@pytest.mark.parametrize(("model", "route_kwargs"), _ROUTES_THAT_READ_CONTENT_ITEMS_AS_OBJECTS)
+async def test_a_non_object_content_item_answers_400_on_the_async_path_too(
+    model: str, route_kwargs: Mapping[str, str]
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(
+            model=model, messages=_messages_with_content_item("Say hi"), api_key="fake", **route_kwargs
+        )
+
+    assert raised.value.status_code == 400
+    assert "Invalid type for 'messages[1].content[1]': expected an object" in raised.value.message
+
+
+_GEMINI_ROUTES: Final = (
+    pytest.param("gemini/gemini-2.5-flash", {}, id="gemini"),
+    pytest.param("vertex_ai/gemini-2.5-flash", {"vertex_project": "p", "vertex_location": "us-central1"}, id="vertex"),
+)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        pytest.param(
+            {"type": "object", "properties": {"city": "string"}},
+            "Invalid type for 'get_weather.parameters.properties.city': expected an object, got str",
+            id="non-object-property",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"city": {"$ref": "#/$defs/City"}}, "$defs": {"City": "string"}},
+            "a $ref target must be a schema object, not str",
+            id="ref-to-a-string",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("model", "route_kwargs"), _GEMINI_ROUTES)
+def test_an_unusable_gemini_tool_schema_answers_400_naming_where_it_is(
+    model: str, route_kwargs: Mapping[str, str], parameters: Mapping[str, object], message: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "function", "function": {"name": "get_weather", "parameters": parameters}}],
+            api_key="fake",
+            **route_kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert message in raised.value.message
+
+
+def _attribute_error_reading(value: object) -> AttributeError:
+    try:
+        getattr(value, "get")
+    except AttributeError as error:
+        return error
+    raise AssertionError(f"{value!r} unexpectedly has a get attribute")
+
+
+_USER_HI_AND_FILE: Final = (
+    {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "file", "file": "not-a-file"}]},
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields", "named", "got"),
+    [
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": list(_USER_HI_AND_FILE)},
+            "messages[0].content[1].file",
+            "str",
+            id="gemini-string-file",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": "not-a-schema"}},
+            },
+            "response_format.json_schema.schema",
+            "str",
+            id="anthropic-string-schema",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": [{"type": "object"}]}},
+            },
+            "response_format.json_schema.schema",
+            "list",
+            id="anthropic-list-schema",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": [{"role": "user", "content": "hi"}], "functions": [[{"name": "get_weather"}]]},
+            "functions[0]",
+            "list",
+            id="gemini-list-function",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": [{"role": "user", "content": "hi"}], "thinking": "high"},
+            "thinking",
+            "str",
+            id="gemini-string-thinking",
+        ),
+    ],
+)
+def test_a_non_object_value_in_an_object_only_field_answers_400_naming_it(
+    model: str, request_fields: Mapping[str, object], named: str, got: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(model=model, api_key="fake", **request_fields)
+
+    assert raised.value.status_code == 400
+    assert f"Invalid type for '{named}': expected an object, got {got}" in raised.value.message
+    assert raised.value.param == named
+
+
+@pytest.mark.parametrize("thinking", [None, True], ids=["unset-thinking", "flag-thinking"])
+def test_an_attribute_error_on_an_unset_field_or_a_thinking_flag_stays_a_server_error(thinking: object) -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        raise exception_type(
+            model="mistral-large-latest",
+            original_exception=_attribute_error_reading(thinking),
+            custom_llm_provider="mistral",
+            completion_kwargs={
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": thinking,
+                "functions": None,
+                "response_format": None,
+                "tools": None,
+            },
+        )
+
+    assert raised.value.status_code == 500
+
+
+def test_an_attribute_error_on_anything_but_a_content_item_stays_a_server_error() -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        raise exception_type(
+            model="mistral-large-latest",
+            original_exception=_attribute_error_reading("a deployment setting"),
+            custom_llm_provider="mistral",
+            completion_kwargs={"messages": _messages_with_content_item("Say hi")},
+        )
+
+    assert raised.value.status_code == 500

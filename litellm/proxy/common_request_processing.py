@@ -59,7 +59,6 @@ from litellm.constants import (
     CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
-    DEFAULT_MAX_RECURSE_DEPTH,
     IMAGE_CALL_TYPES,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
@@ -176,6 +175,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
     openai_error_body_code,
+    proxy_exception_status_code,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
@@ -208,7 +208,9 @@ from litellm.proxy.common_utils.google_error_payload import (
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
+    is_form_content_type,
     resolve_inference_model,
+    safe_get_request_headers,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
@@ -216,9 +218,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
+    caller_malformed_field_error,
     detail_error_param,
     error_status_code,
     is_error_kind,
+    no_retry_headers_for_attribute_errors,
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
@@ -1453,19 +1457,23 @@ def proxy_exception_from_http_exception(
     )
 
 
+def client_error_message(exc: BaseException) -> str:
+    message: Final = attribute_of(exc, "message", str(exc))
+    return redact_internal_details_from_client_message(
+        strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
+    )
+
+
 def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     if isinstance(exc, ProxyException):
         return exc
     if isinstance(exc, HTTPException):
         return proxy_exception_from_http_exception(exc, {})
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    message: Final = attribute_of(exc, "message", str(exc))
     carried_code: Final = attribute_of(exc, "code")
     provider_fields: Final = attribute_of(exc, "provider_specific_fields")
     return ProxyException(
-        message=redact_internal_details_from_client_message(
-            strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
-        ),
+        message=client_error_message(exc),
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc),
         code=error_status,
@@ -3196,32 +3204,6 @@ def _classifier_cost_from_request_data(request_data: Mapping[str, object] | None
     return None
 
 
-def _has_attribute_error_in_chain(exc: Exception) -> bool:
-    """Walk the exception chain to find an AttributeError at any depth.
-
-    Checks __cause__, __context__, and the litellm-specific original_exception
-    attribute iteratively. Depth is capped at DEFAULT_MAX_RECURSE_DEPTH to
-    avoid infinite loops from circular exception references.
-    """
-    stack: Final[list[BaseException]] = [exc]
-    seen: Final[set[int]] = set()
-    depth = 0
-    while stack and depth < DEFAULT_MAX_RECURSE_DEPTH:
-        current = stack.pop()
-        exc_id = id(current)
-        if exc_id in seen:
-            continue
-        seen.add(exc_id)
-        if isinstance(current, AttributeError):
-            return True
-        for attr in ("__cause__", "__context__", "original_exception"):
-            inner = getattr(current, attr, None)
-            if inner is not None and isinstance(inner, BaseException):
-                stack.append(inner)
-        depth += 1
-    return False
-
-
 _CLIENT_DISCONNECT_DETAIL: Final = LITELLM_CLIENT_DISCONNECT_DETAIL
 
 
@@ -4169,7 +4151,11 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
-        raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
+        raise_if_body_param_mistyped(
+            route_type,
+            _REQUEST_FIELDS.validate_python(self.data),
+            form_body=is_form_content_type(safe_get_request_headers(request).get("content-type", "")),
+        )
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
         # guardrails actually execute on pre_call. Without this, guardrails set
@@ -6196,7 +6182,8 @@ class ProxyBaseLLMRequestProcessing:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
-        billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
+        billing_logging_obj: Final = request_fields.get("litellm_logging_obj")
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
@@ -6206,7 +6193,11 @@ class ProxyBaseLLMRequestProcessing:
             dispatched_call_type=self.route_type,
         )
         # Use transformed exception if callback returned one, otherwise use original
-        failure: Final = transformed_exception if transformed_exception is not None else answered
+        failure: Final = (
+            transformed_exception
+            if transformed_exception is not None
+            else caller_malformed_field_error(answered, request_fields) or answered
+        )
         litellm_debug_info: Final = getattr(failure, "litellm_debug_info", "")
         verbose_proxy_logger.debug(
             "An error occurred: %s %s",
@@ -6273,7 +6264,6 @@ class ProxyBaseLLMRequestProcessing:
                 detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=response_headers,
             )
-        error_msg: Final = f"{failure}"
         # Extract status_code from the exception if it carries one.
         # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
         # VertexAIError, etc.) all have a status_code attribute reflecting
@@ -6281,21 +6271,6 @@ class ProxyBaseLLMRequestProcessing:
         # instead of defaulting to 500.
         _exc_status_code: Final = getattr(failure, "status_code", None)
         own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
-        # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
-        # means a malformed request, unless the failure already carries a specific status of its own.
-        if (
-            created is None
-            and own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR)
-            and _has_attribute_error_in_chain(failure)
-        ):
-            raise ProxyException(
-                message="Invalid request format: "
-                + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
-                type="invalid_request_error",
-                param=None,
-                code=status.HTTP_400_BAD_REQUEST,
-                headers=response_headers,
-            )
         if own_status is not None:
             _code = own_status
         else:
@@ -6316,10 +6291,7 @@ class ProxyBaseLLMRequestProcessing:
                         )
                     )
                 )
-        client_message: Final = getattr(failure, "message", error_msg)
-        redacted_client_message: Final = redact_internal_details_from_client_message(
-            strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
-        )
+        redacted_client_message: Final = client_error_message(failure)
         provider_specific_fields: Final = relayed_provider_specific_fields(failure)
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
@@ -6327,6 +6299,7 @@ class ProxyBaseLLMRequestProcessing:
                 headers=response_headers,
                 provider_specific_fields=provider_specific_fields,
             )
+        answered_status: Final = int(proxy_exception_status_code(redacted_client_message, str(_code)))
         raise _with_notice_when_created(
             ProxyException(
                 message=redacted_client_message,
@@ -6335,7 +6308,10 @@ class ProxyBaseLLMRequestProcessing:
                 openai_code=getattr(failure, "code", None),
                 code=_code,
                 provider_specific_fields=provider_specific_fields,
-                headers=response_headers,
+                headers={
+                    **response_headers,
+                    **no_retry_headers_for_attribute_errors(failure, answered_status, response_headers),
+                },
             ),
             e,
             created,

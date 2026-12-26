@@ -369,7 +369,7 @@ def test_arize_otel_v2_e2_concurrent_unique_markers(gateway: Gateway, tmp_path: 
 
 @pytest.mark.parametrize(
     "shape",
-    ("object-arguments", "missing-name", "non-dict-call", "null-tool-calls", "integer-id"),
+    ("object-arguments", "missing-name", "null-tool-calls", "integer-id"),
 )
 def test_arize_otel_v2_d3_malformed_tool_calls_are_normalized(shape: str, gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = f"d3-{shape}-" + uuid.uuid4().hex
@@ -383,9 +383,7 @@ def test_arize_otel_v2_d3_malformed_tool_calls_are_normalized(shape: str, gatewa
                 "arguments": {"city": "Paris"} if shape == "object-arguments" else '{"city": "Paris"}',
             },
         }
-        tool_calls: Final[JsonValue] = (
-            None if shape == "null-tool-calls" else ["not-a-call"] if shape == "non-dict-call" else [call]
-        )
+        tool_calls: Final[JsonValue] = None if shape == "null-tool-calls" else [call]
         message: Final = {
             "role": "assistant",
             "content": None,
@@ -411,74 +409,53 @@ def test_arize_otel_v2_d3_malformed_tool_calls_are_normalized(shape: str, gatewa
     with _rig(gateway, tmp_path, upstream) as rig:
         proxy_log: Final = rig.owned.log
         response: Final = _call(rig.proxy, rig.model, marker)
-        if shape == "non-dict-call":
-            assert response.status_code == 400, response.text
-            error_body: Final = _json_object(response.content)
-            assert frozenset(error_body) == frozenset({"error"}), error_body
-            error: Final = _json_object_value(error_body["error"])
-            assert frozenset(error) == frozenset({"type", "code", "param", "message"}), error
-            assert error["type"] == "invalid_request_error", error
-            assert error["code"] == "400", error
-            assert error["param"] is None, error
-            message: Final = error["message"]
-            assert isinstance(message, str), error
-            assert "Invalid response object" in message, error
-            assert "Traceback" not in message, error
-            assert "received_args" not in message, error
-            spans: Final = tuple(_spans(rig.destination.drain()))
-            assert all(not any(".tool_calls." in key for key in attributes) for attributes in spans), spans
-            readiness: Final = rig.proxy.client.get("/health/readiness")
-            assert readiness.status_code == 200, readiness.text
-            assert _json_object(readiness.content) == {"status": "healthy", "db": "connected"}, readiness.text
-        else:
-            assert response.status_code == 200, response.text
-            assert _json_object(response.content) == _chat_caller_response(malformed_reply(), rig.model), response.text
-            attributes: Final = _matching_marker_span(rig.destination, marker)
-            indexed_prefix: Final = "llm.output_messages.0.message.tool_calls.0.tool_call."
-            expected_fields: Final = (
-                ("id", "function.name", "function.arguments"),
-                ("id", "function.arguments"),
-                (),
-                ("function.name", "function.arguments"),
-            )[("object-arguments", "missing-name", "null-tool-calls", "integer-id").index(shape)]
-            expected_keys: Final = frozenset(indexed_prefix + field for field in expected_fields)
-            observed_keys: Final = frozenset(key for key in attributes if ".tool_calls." in key)
-            assert observed_keys == expected_keys, attributes
-            if shape == "object-arguments":
-                assert attributes["llm.output_messages.0.message.tool_calls.0.tool_call.id"] == f"call_{marker}", (
-                    attributes
-                )
-                assert (
-                    attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.name"] == "lookup_weather"
-                ), attributes
-                assert (
-                    attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
-                    == '{"city": "Paris"}'
-                ), attributes
-            elif shape == "missing-name":
-                assert attributes["llm.output_messages.0.message.tool_calls.0.tool_call.id"] == f"call_{marker}", (
-                    attributes
-                )
-                assert (
-                    attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
-                    == '{"city": "Paris"}'
-                ), attributes
-            elif shape == "integer-id":
-                assert (
-                    attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.name"] == "lookup_weather"
-                ), attributes
-                assert (
-                    attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
-                    == '{"city": "Paris"}'
-                ), attributes
-            assert _json_messages(attributes["output.value"]) == _json_messages(
-                _chat_output_value(malformed_reply())
+        assert response.status_code == 200, response.text
+        assert _json_object(response.content) == _chat_caller_response(malformed_reply(), rig.model), response.text
+        attributes: Final = _matching_marker_span(rig.destination, marker)
+        indexed_prefix: Final = "llm.output_messages.0.message.tool_calls.0.tool_call."
+        expected_fields: Final = (
+            ("id", "function.name", "function.arguments"),
+            ("id", "function.arguments"),
+            (),
+            ("function.name", "function.arguments"),
+        )[("object-arguments", "missing-name", "null-tool-calls", "integer-id").index(shape)]
+        expected_keys: Final = frozenset(indexed_prefix + field for field in expected_fields)
+        observed_keys: Final = frozenset(key for key in attributes if ".tool_calls." in key)
+        assert observed_keys == expected_keys, attributes
+        if shape == "object-arguments":
+            assert attributes["llm.output_messages.0.message.tool_calls.0.tool_call.id"] == f"call_{marker}", (
+                attributes
+            )
+            assert (
+                attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.name"] == "lookup_weather"
             ), attributes
+            assert (
+                attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
+                == '{"city": "Paris"}'
+            ), attributes
+        elif shape == "missing-name":
+            assert attributes["llm.output_messages.0.message.tool_calls.0.tool_call.id"] == f"call_{marker}", (
+                attributes
+            )
+            assert (
+                attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
+                == '{"city": "Paris"}'
+            ), attributes
+        elif shape == "integer-id":
+            assert (
+                attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.name"] == "lookup_weather"
+            ), attributes
+            assert (
+                attributes["llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments"]
+                == '{"city": "Paris"}'
+            ), attributes
+        assert _json_messages(attributes["output.value"]) == _json_messages(
+            _chat_output_value(malformed_reply())
+        ), attributes
     assert "Exception while exporting Span batch" not in proxy_log.read_text(), proxy_log.read_text()
 
 
 def test_arize_otel_v2_d3_non_dict_tool_call_is_not_a_caller_error(gateway: Gateway, tmp_path: Path) -> None:
-    pytest.skip("BUG: LIT-9125 non-dict tool_calls entry returns HTTP 400")
     marker: Final = "d3-non-dict-call-" + uuid.uuid4().hex
 
     def upstream(request: Request) -> Reply:
@@ -506,7 +483,7 @@ def test_arize_otel_v2_d3_non_dict_tool_call_is_not_a_caller_error(gateway: Gate
         response: Final = _call(rig.proxy, rig.model, marker)
         assert response.status_code not in range(400, 500), response.text
         assert "Traceback" not in response.text, response.text
-        assert "AttributeError" not in response.text, response.text
+        assert 'File \\"' not in response.text, response.text
         readiness: Final = rig.proxy.client.get("/health/readiness")
         assert readiness.status_code == 200, readiness.text
         assert _json_object(readiness.content) == {"status": "healthy", "db": "connected"}, readiness.text

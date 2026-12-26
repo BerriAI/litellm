@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_content
+from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_blank_content
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, async_inline_remote_media
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    content_items_of,
     is_system_message,
     message_field,
     parts_of,
@@ -1982,6 +1983,24 @@ def transform_request_body(
 _transform_request_body = transform_request_body
 
 
+def _non_object_content_item_error(
+    messages: Sequence[object], model: str, custom_llm_provider: str
+) -> BadRequestError | None:
+    content_items: Final = chain.from_iterable(
+        content_items_of(index, message) for index, message in enumerate(messages)
+    )
+    malformed_item: Final = next(
+        ((path, item) for path, item in content_items if not isinstance(item, (Mapping, BaseModel))), None
+    )
+    if malformed_item is None:
+        return None
+    return BadRequestError(
+        message=invalid_type_message(*malformed_item, expected="an object"),
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
+
+
 def sync_transform_request_body(
     gemini_api_key: str | None,
     messages: list[AllMessageValues],
@@ -2000,6 +2019,9 @@ def sync_transform_request_body(
     context_caching: bool = True,
     stream: bool | None = None,
 ) -> RequestBody:
+    malformed_item_error: Final = _non_object_content_item_error(messages, model, custom_llm_provider)
+    if malformed_item_error is not None:
+        raise malformed_item_error
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
@@ -2149,6 +2171,9 @@ async def async_transform_request_body(
     context_caching: bool = True,
     stream: bool | None = None,
 ) -> RequestBody:
+    malformed_item_error: Final = _non_object_content_item_error(messages, model, custom_llm_provider)
+    if malformed_item_error is not None:
+        raise malformed_item_error
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
     context_caching_endpoints: Final = ContextCachingEndpoints()

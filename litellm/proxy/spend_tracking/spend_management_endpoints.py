@@ -2314,6 +2314,7 @@ async def global_view_spend_tags(
     except Exception as e:
         error_trace: Final = traceback.format_exc()
         error_str: Final = str(e) + "\n" + error_trace
+        verbose_proxy_logger.error("/global/spend/tags Error: %s", error_str)
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "detail", f"/spend/tags Error({error_str})"),
@@ -4100,6 +4101,7 @@ async def global_spend():
     except Exception as e:
         error_trace: Final = traceback.format_exc()
         error_str: Final = str(e) + "\n" + error_trace
+        verbose_proxy_logger.error("/global/spend Error: %s", error_str)
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "detail", f"/global/spend Error({error_str})"),

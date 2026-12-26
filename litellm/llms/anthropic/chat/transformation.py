@@ -76,6 +76,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_union_property_count,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    content_items_of,
     message_field,
     parts_of,
     place_mid_conversation_system,
@@ -311,6 +312,15 @@ def _is_non_string_value_behind(error: AttributeError, value: object) -> bool:
     return is_present_non_string(value) and value is error.obj
 
 
+def _is_non_object_value_behind(error: AttributeError, value: object) -> bool:
+    return value is error.obj and not isinstance(value, (Mapping, BaseModel))
+
+
+def _content_items_failing(messages: Sequence[object], fails: Callable[[object], bool]) -> Iterator[tuple[str, object]]:
+    items: Final = chain.from_iterable(content_items_of(index, message) for index, message in enumerate(messages))
+    return ((path, item) for path, item in items if fails(item))
+
+
 def _fields_behind(messages: Sequence[object], error: Exception) -> Iterable[tuple[str, object]]:
     match error:
         case TypeError():
@@ -380,9 +390,14 @@ def non_string_message_field_error(messages: Sequence[object], error: Exception)
     malformed_field: Final = next(
         chain(_roles_failing(messages, _is_non_empty_non_string), _fields_behind(messages, error)), None
     )
-    if malformed_field is None:
+    if malformed_field is not None:
+        return AnthropicError(status_code=400, message=invalid_type_message(*malformed_field))
+    if not isinstance(error, AttributeError):
         return None
-    return AnthropicError(status_code=400, message=invalid_type_message(*malformed_field))
+    malformed_item: Final = next(_content_items_failing(messages, partial(_is_non_object_value_behind, error)), None)
+    if malformed_item is None:
+        return None
+    return AnthropicError(status_code=400, message=invalid_type_message(*malformed_item, expected="an object"))
 
 
 def _is_non_list_collection(value: object) -> bool:
@@ -3122,7 +3137,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         # system message stays in the conversation: hoisting it rewrites the cached
         # prefix and re-bills the whole history at cache-write pricing (#36559).
         leading_system_run, later_messages = split_leading_system_run(request_messages)
-        anthropic_system_message_list: Final = self.translate_system_message(messages=list(leading_system_run))
+        try:
+            anthropic_system_message_list: Final = self.translate_system_message(messages=list(leading_system_run))
+        except AttributeError as error:
+            system_field_error: Final = non_string_message_field_error(messages, error)
+            if system_field_error is None:
+                raise
+            raise system_field_error from error
         # Handling anthropic API Prompt Caching
         if len(anthropic_system_message_list) > 0:
             optional_params["system"] = anthropic_system_message_list

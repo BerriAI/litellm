@@ -391,6 +391,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
                 # List content (e.g., multimodal with text and images)
                 for content_idx, content_item in enumerate(content):
+                    if isinstance(content_item, str):
+                        texts_to_check.append(content_item)
+                        text_task_mappings.append((msg_idx, int(content_idx)))
+                        continue
+
                     # Extract text
                     text_str = content_item.get("text", None)
                     if text_str is not None:
@@ -447,8 +452,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             elif isinstance(content, list) and content_idx_optional is not None:
-                # Replace specific text item in list content
-                content[content_idx_optional]["text"] = guardrail_response
+                if isinstance(content[content_idx_optional], str):
+                    content[content_idx_optional] = guardrail_response
+                else:
+                    content[content_idx_optional]["text"] = guardrail_response
 
     async def _apply_guardrail_responses_to_input_tool_calls(
         self,

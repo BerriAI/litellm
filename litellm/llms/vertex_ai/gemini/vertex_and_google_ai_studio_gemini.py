@@ -1793,6 +1793,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         merge_budget,
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
+                        schema_path=f"{declared_function_name(_openai_function_object) or 'function'}.parameters",
                     )
                     _openai_function_object["parameters"] = built_parameters
 

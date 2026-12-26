@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_no_callback_env_reference,
 )
 from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
+from litellm.litellm_core_utils.secret_redaction import strip_embedded_traceback
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -4360,7 +4361,7 @@ class ProxyException(Exception):
         provider_specific_fields: dict[str, object] | None = None,
         keep_status: bool = False,
     ):
-        self.message = str(message)
+        self.message = strip_embedded_traceback(str(message))
         super().__init__(self.message)
         self.type = type
         self.param = param
@@ -4375,7 +4376,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
+        self.code = self.code if keep_status else proxy_exception_status_code(str(message), self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""

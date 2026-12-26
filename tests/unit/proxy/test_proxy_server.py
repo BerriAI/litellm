@@ -4,6 +4,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
 
@@ -757,6 +758,534 @@ def test_chat_completion_malformed_messages_returns_400(client_no_auth):
     except Exception as e:
         pytest.fail(f"LiteLLM Proxy test failed. Exception - {str(e)}")
 
+
+_LEAKED_INTERNALS: Final = ("Traceback", 'File "', "/litellm/")
+_USER_HI: Final = ({"role": "user", "content": "hi"},)
+_USER_CONFIG_DEPLOYMENT: Final = {
+    "model_name": "test_openai_models",
+    "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+}
+
+
+@pytest.fixture
+def operator_misconfigured_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "misconfigured-gemini",
+                "litellm_params": {
+                    "model": "gemini/gemini-3.8-flash",
+                    "api_key": "fake-gemini-key",
+                    "extra_body": ["x"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI), "stream": True}, id="chat-stream"),
+        pytest.param("/v1/responses", {"input": "hi"}, id="responses"),
+        pytest.param("/v1/messages", {"messages": list(_USER_HI), "max_tokens": 16}, id="messages"),
+    ],
+)
+def test_server_side_attribute_error_is_a_500_without_the_traceback(
+    operator_misconfigured_client: TestClient, route: str, body: Mapping[str, object]
+) -> None:
+    response: Final = operator_misconfigured_client.post(route, json={"model": "misconfigured-gemini", **body})
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["type"] != "invalid_request_error", response.text
+    assert "object has no attribute" in response.json()["error"]["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+
+
+def test_server_side_error_hides_the_traceback_when_secret_redaction_is_off(
+    operator_misconfigured_client: TestClient,
+) -> None:
+    with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):
+        response: Final = operator_misconfigured_client.post(
+            "/v1/chat/completions", json={"model": "misconfigured-gemini", "messages": list(_USER_HI)}
+        )
+
+    assert response.status_code == 500, response.text
+    assert "object has no attribute" in response.json()["error"]["message"], response.text
+    assert "Traceback" not in response.text, response.text
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI), "stream": True}, id="chat-stream"),
+        pytest.param("/v1/responses", {"input": "hi"}, id="responses"),
+    ],
+)
+def test_server_side_attribute_error_tells_sdks_not_to_retry(
+    operator_misconfigured_client: TestClient, route: str, body: Mapping[str, object]
+) -> None:
+    response: Final = operator_misconfigured_client.post(route, json={"model": "misconfigured-gemini", **body})
+
+    assert response.status_code == 500, response.text
+    assert response.headers.get("x-should-retry") == "false", response.headers
+
+
+def test_server_side_attribute_error_on_messages_leaves_anthropic_sdk_retries_on(
+    operator_misconfigured_client: TestClient,
+) -> None:
+    response: Final = operator_misconfigured_client.post(
+        "/v1/messages", json={"model": "misconfigured-gemini", "messages": list(_USER_HI), "max_tokens": 16}
+    )
+
+    assert response.status_code == 500, response.text
+    assert "x-should-retry" not in response.headers, response.headers
+
+
+class _ConnectionRefusedProvider(litellm.CustomLLM):
+    async def acompletion(self, *args: object, **kwargs: object) -> NoReturn:
+        raise litellm.APIConnectionError(message="Connection refused", llm_provider="unreachable", model="m")
+
+
+def test_unreachable_provider_500_leaves_sdk_retries_on(
+    client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "unreachable", "custom_handler": _ConnectionRefusedProvider()}]
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "unreachable", "litellm_params": {"model": "unreachable/m"}}], num_retries=0
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    response: Final = client_no_auth.post(
+        "/v1/chat/completions", json={"model": "unreachable", "messages": list(_USER_HI)}
+    )
+
+    assert response.status_code == 500, response.text
+    assert "x-should-retry" not in response.headers, response.headers
+
+
+class _AttributeErrorThenRateLimitProvider(litellm.CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final = iter(
+            (
+                AttributeError("'NoneType' object has no attribute 'get'"),
+                litellm.RateLimitError(message="slow down", model="m", llm_provider="flaky"),
+            )
+        )
+
+    async def acompletion(self, *args: object, **kwargs: object) -> NoReturn:
+        raise next(self.failures)
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/messages", {"messages": list(_USER_HI), "max_tokens": 16}, id="messages"),
+    ],
+)
+def test_rate_limit_on_a_retry_after_an_attribute_error_leaves_sdk_retries_on(
+    client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch, route: str, body: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "flaky", "custom_handler": _AttributeErrorThenRateLimitProvider()}]
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "flaky", "litellm_params": {"model": "flaky/m"}}], num_retries=1, retry_after=0
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    response: Final = client_no_auth.post(route, json={"model": "flaky", **body})
+
+    assert response.status_code == 429, response.text
+    assert "x-should-retry" not in response.headers, response.headers
+
+
+@pytest.fixture
+def bedrock_rerank_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bedrock-rerank",
+                "litellm_params": {
+                    "model": "bedrock/amazon.rerank-v1:0",
+                    "aws_region_name": "us-west-2",
+                    "aws_access_key_id": "fake-access-key",
+                    "aws_secret_access_key": "fake-secret-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+@pytest.fixture
+def real_provider_routes_client(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "openai-model", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "<API_KEY>"}},
+            {
+                "model_name": "claude-model",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            },
+            {"model_name": "gemini-model", "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "<API_KEY>"}},
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "named"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "model": "openai-model",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "file", "file": "not-a-file"}]}
+                ],
+            },
+            "messages[0].content[1].file",
+            id="openai-string-file",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "model": "claude-model",
+                "messages": list(_USER_HI),
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": "not-a-schema"}},
+            },
+            "response_format.json_schema.schema",
+            id="claude-string-schema",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"model": "gemini-model", "messages": list(_USER_HI), "thinking": "high"},
+            "thinking",
+            id="gemini-string-thinking",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"model": "gemini-model", "input": "hi", "thinking": "high"},
+            "thinking",
+            id="responses-gemini-string-thinking",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"model": "claude-model", "input": "hi", "tools": [{"type": "web_search_preview", "user_location": "Paris"}]},
+            "tools[0].user_location",
+            id="responses-claude-string-user-location",
+        ),
+    ],
+)
+def test_a_string_where_a_provider_needs_an_object_is_a_400_naming_the_field(
+    real_provider_routes_client: TestClient, route: str, body: Mapping[str, object], named: str
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*").mock(return_value=httpx.Response(200, json={}))
+        response: Final = real_provider_routes_client.post(route, json=body)
+
+    assert response.status_code == 400, response.text
+    assert f"Invalid type for '{named}': expected an object, got str" in response.json()["error"]["message"]
+    assert "x-should-retry" not in response.headers
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+def test_rerank_error_raised_inside_litellm_answers_without_the_traceback(
+    bedrock_rerank_client: TestClient,
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*bedrock.*").mock(return_value=httpx.Response(200, json={}))
+        response: Final = bedrock_rerank_client.post(
+            "/v1/rerank", json={"model": "bedrock-rerank", "query": "x", "documents": [5]}
+        )
+
+    assert response.status_code >= 400, response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+_OPENAI_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-3.5-turbo",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_OPENAI_RESPONSE: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-3.5-turbo",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.fixture
+def client_side_credentials_client(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "allow_client_side_credentials", True)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "named"),
+    [
+        pytest.param(
+            "/v1/chat/completions", {"messages": ["hi"]}, "Invalid type for 'messages[0]'", id="chat-string-message"
+        ),
+        pytest.param(
+            "/v1/chat/completions", {"messages": [None]}, "Invalid type for 'messages[0]'", id="chat-null-message"
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": [None]}]},
+            "Invalid type for 'messages[0].content[0]'",
+            id="chat-null-content-part",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"messages": ["hi"], "max_tokens": 16},
+            "Invalid type for 'messages[0]'",
+            id="anthropic-string-message",
+        ),
+        pytest.param("/v1/responses", {"input": ["hi"]}, "Invalid type for 'input[0]'", id="responses-string-item"),
+        pytest.param(
+            "/v1/responses",
+            {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}, 42]}]},
+            "Invalid type for 'input[0].content[1]'",
+            id="responses-number-content-part",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"messages": [{"role": "user", "content": [["hi"]]}], "max_tokens": 16},
+            "Invalid type for 'messages[0].content[0]'",
+            id="anthropic-array-content-part",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "messages": list(_USER_HI),
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+                "tool_choice": {"type": "function", "function": "f"},
+            },
+            "Invalid tool choice",
+            id="chat-tool-choice-function",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": ""},
+            "Invalid type for 'user_config'",
+            id="user-config",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": {"model_list": ["test_openai_models"]}},
+            "Invalid type for 'user_config.model_list[0]'",
+            id="chat-user-config-string-deployment",
+        ),
+        pytest.param(
+            "/v1/embeddings",
+            {"input": "hi", "user_config": {"model_list": [_USER_CONFIG_DEPLOYMENT, None]}},
+            "Invalid type for 'user_config.model_list[1]'",
+            id="embeddings-user-config-null-deployment",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"input": "hi", "user_config": {"model_list": "test_openai_models"}},
+            "Invalid type for 'user_config.model_list'",
+            id="responses-user-config-string-model-list",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "extra_body": ["x"]},
+            "Invalid type for 'extra_body'",
+            id="extra-body",
+        ),
+    ],
+)
+def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_call(
+    client_side_credentials_client: TestClient, route: str, body: Mapping[str, object], named: str
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses|messages)$").mock(
+            return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+        )
+        response: Final = client_side_credentials_client.post(route, json={"model": "test_openai_models", **body})
+
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert error["type"] == "invalid_request_error", response.text
+    assert named in error["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "upstream_json"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": None, "extra_body": {}},
+            _OPENAI_CHAT_COMPLETION,
+            id="chat-object-messages-null-user-config",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": {"model_list": [_USER_CONFIG_DEPLOYMENT]}},
+            _OPENAI_CHAT_COMPLETION,
+            id="chat-user-config-object-deployment",
+        ),
+        pytest.param("/v1/responses", {"input": "hi"}, _OPENAI_RESPONSE, id="responses-string-input"),
+        pytest.param("/v1/responses", {"input": _USER_HI[0]}, _OPENAI_RESPONSE, id="responses-single-input-object"),
+        pytest.param(
+            "/v1/responses",
+            {"input": [{"role": "user", "content": ["hi"]}]},
+            _OPENAI_RESPONSE,
+            id="responses-string-content-part",
+        ),
+    ],
+)
+def test_well_shaped_caller_input_reaches_the_provider(
+    client_side_credentials_client: TestClient,
+    route: str,
+    body: Mapping[str, object],
+    upstream_json: Mapping[str, object],
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=upstream_json)
+        )
+        response: Final = client_side_credentials_client.post(route, json={"model": "test_openai_models", **body})
+
+    assert response.status_code == 200, response.text
+    assert upstream.called
+
+
+_GOOD_TOOLS_BY_ROUTE: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}},
+        "/v1/responses": {"type": "function", "name": "f", "parameters": {"type": "object"}},
+    }
+)
+_PROMPT_BY_ROUTE: Final = MappingProxyType(
+    {"/v1/chat/completions": {"messages": list(_USER_HI)}, "/v1/responses": {"input": "hi"}}
+)
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_mistyped_tool_is_a_400_naming_it_when_drop_params_is_off(
+    client_side_credentials_client: TestClient, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+        )
+        response: Final = client_side_credentials_client.post(
+            route,
+            json={
+                "model": "test_openai_models",
+                **_PROMPT_BY_ROUTE[route],
+                "tools": [_GOOD_TOOLS_BY_ROUTE[route], {"type": None, "name": "g"}],
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    assert "tools.1.type: Input should be a valid string" in response.json()["error"]["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    ("route", "upstream_json"),
+    [("/v1/chat/completions", _OPENAI_CHAT_COMPLETION), ("/v1/responses", _OPENAI_RESPONSE)],
+)
+def test_mistyped_tool_is_dropped_under_drop_params_while_the_rest_reach_the_provider(
+    client_side_credentials_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    upstream_json: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=upstream_json)
+        )
+        response: Final = client_side_credentials_client.post(
+            route,
+            json={
+                "model": "test_openai_models",
+                **_PROMPT_BY_ROUTE[route],
+                "tools": [_GOOD_TOOLS_BY_ROUTE[route], {"type": None, "name": "g"}],
+                "drop_params": True,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls.last.request.content)["tools"] == [_GOOD_TOOLS_BY_ROUTE[route]]
+
+
+
+def test_container_file_upload_accepts_extra_body_sent_as_a_form_field(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    monkeypatch.setitem(
+        litellm.proxy.proxy_server.app.dependency_overrides,
+        litellm.proxy.proxy_server.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/containers/cntr_1/files$").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "cfile_1",
+                    "object": "container.file",
+                    "container_id": "cntr_1",
+                    "bytes": 3,
+                    "created_at": 1,
+                    "path": "/mnt/data/a.txt",
+                    "source": "user",
+                },
+            )
+        )
+        response: Final = client_no_auth.post(
+            "/v1/containers/cntr_1/files",
+            files={"file": ("a.txt", b"abc", "text/plain")},
+            data={"extra_body": '{"purpose": "assistants"}'},
+        )
+
+    assert response.status_code == 200, response.text
+    assert upstream.called
 
 def test_get_settings_request_timeout(client_no_auth):
     """

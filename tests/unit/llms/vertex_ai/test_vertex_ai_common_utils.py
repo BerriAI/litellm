@@ -18,6 +18,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.prompt_templates.common_utils import SubschemaNotAnObjectError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
@@ -603,6 +604,59 @@ def test_vertex_schema_folds_every_null_branch_into_nullable(field: JsonValue, e
     schema: Final = build_vertex_schema({"type": "object", "properties": {"value": field}})
 
     assert schema["properties"]["value"] == expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "path"),
+    [
+        ({"type": "object", "properties": {"city": "string"}}, "response_schema.properties.city"),
+        ({"type": "object", "properties": ["city"]}, "response_schema.properties"),
+        ({"type": "array", "items": "string"}, "response_schema.items"),
+        (
+            {"type": "object", "properties": {"a": {"type": "object", "properties": {"b": None}}}},
+            "response_schema.properties.a.properties.b",
+        ),
+        (
+            {"type": "object", "properties": {"a": {"anyOf": [{"type": "null"}, {"properties": {"b": 5}}]}}},
+            "response_schema.properties.a.anyOf[1].properties.b",
+        ),
+        (
+            {"type": "object", "properties": {"a": {"allOf": [{"type": "object", "properties": {"b": "x"}}]}}},
+            "response_schema.properties.a.allOf[0].properties.b",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/A"}},
+                "$defs": {"A": {"type": "object", "properties": {"b": "x"}}},
+            },
+            "response_schema.properties.a.properties.b",
+        ),
+    ],
+    ids=["property", "properties", "items", "nested-property", "anyof-branch", "allof-branch", "ref-target"],
+)
+def test_vertex_schema_names_a_subschema_that_is_not_an_object(schema: JsonValue, path: str):
+    with pytest.raises(SubschemaNotAnObjectError) as raised:
+        build_vertex_schema(copy.deepcopy(schema))
+
+    assert str(raised.value).startswith(f"Invalid type for '{path}': expected an object, got ")
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"anyOf": [{"type": "null"}, 5]},
+        {"anyOf": "string"},
+        {"type": "object", "properties": None},
+        {"type": "array", "items": None},
+        {"type": "object", "additionalProperties": "x"},
+    ],
+    ids=["non-object-anyof-branch", "non-list-anyof", "null-properties", "null-items", "additional-properties"],
+)
+def test_vertex_schema_leaves_shapes_the_provider_judges_to_the_provider(field: JsonValue):
+    schema: Final = build_vertex_schema({"type": "object", "properties": {"value": copy.deepcopy(field)}})
+
+    assert "value" in schema["properties"]
 
 
 def test_anyof_with_excessive_nesting():
