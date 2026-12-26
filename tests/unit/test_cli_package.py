@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import importlib.util
 import io
+import os
 import runpy
 import shutil
 import sys
@@ -171,3 +172,60 @@ def test_console_scripts_import_from_unmapped_maturin_packages_without_initializ
             module, _, attribute = target.partition(":")
             assert callable(getattr(importlib.import_module(module), attribute))
         assert "litellm" not in sys.modules
+
+
+def test_cargo_loads_every_configuration_file_the_sdist_ships() -> None:
+    maturin: Final = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["maturin"]
+    shipped: Final = {
+        entry["path"]
+        for entry in maturin["include"]
+        if isinstance(entry, dict) and entry["path"].endswith(".cargo/config.toml")
+    }
+    assert shipped, "The source distribution ships no Cargo configuration"
+    assert shipped == set(maturin.get("config", ())), "Cargo only reads a nested configuration file passed to it"
+    assert all((ROOT / path).is_file() for path in shipped)
+
+
+def _maturin(files: dict[str, bytes]) -> ModuleType:
+    def build(wheel_directory: str, config_settings: object = None, metadata_directory: object = None) -> str:
+        (Path(wheel_directory) / "toolchain").write_text(os.environ.get("RUSTUP_TOOLCHAIN", ""))
+        return _wheel(Path(wheel_directory), files).name
+
+    module: Final = ModuleType("maturin")
+    for hook in (
+        "build_sdist",
+        "get_requires_for_build_editable",
+        "get_requires_for_build_sdist",
+        "get_requires_for_build_wheel",
+        "prepare_metadata_for_build_editable",
+        "prepare_metadata_for_build_wheel",
+        "build_wheel",
+        "build_editable",
+    ):
+        setattr(module, hook, build)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("hook", "files"),
+    (
+        ("build_wheel", {"litellm/cli/__init__.py": b"", "litellm-1.0.dist-info/RECORD": b""}),
+        ("build_editable", {"litellm-1.0.dist-info/RECORD": b""}),
+    ),
+)
+@pytest.mark.parametrize("requested", (None, "nightly"))
+def test_native_build_runs_on_the_pinned_toolchain_unless_one_is_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str, files: dict[str, bytes], requested: str | None
+) -> None:
+    pinned: Final = tomllib.loads((ROOT / "litellm/rust/rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", requested or "")
+    if requested is None:
+        monkeypatch.delenv("RUSTUP_TOOLCHAIN")
+    monkeypatch.setitem(sys.modules, "maturin", _maturin(files))
+    monkeypatch.setitem(sys.modules, "cli_package", _mapper())
+    spec: Final = importlib.util.spec_from_file_location("build_backend", ROOT / ".github/packaging/build_backend.py")
+    assert spec is not None and spec.loader is not None
+    backend: Final = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backend)
+    getattr(backend, hook)(str(tmp_path))
+    assert (tmp_path / "toolchain").read_text() == (requested or pinned)

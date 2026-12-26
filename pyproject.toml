@@ -359,6 +359,7 @@ bindings = "pyo3"
 features = ["extension-module"]
 profile = "release"
 editable-profile = "dev"
+config = ["litellm/rust/.cargo/config.toml"]
 include = [
     { path = ".github/packaging/*.py", format = "sdist" },
     { path = ".github/packaging/data/**/*", format = "sdist" },
