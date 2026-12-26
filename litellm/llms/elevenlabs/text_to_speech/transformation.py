@@ -51,9 +51,9 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         "august": "D38z5RcWu1voky8WS1ja",  # Fin
         "blue": "2EiwWnXFnvU5JabPnv8n",  # Clyde
         "coral": "9BWtsMINqrJLrRacOk9x",  # Aria
-        "lily": "EXAVITQu4vr4xnSDxMaL",  # Sarah
+        "lily": "OZ0L6eISlOejga3XjDFt",  # Talia
         "onyx": "29vD33N1CtxCmqQRPOHJ",  # Drew
-        "sage": "CwhRBWXzGAHq8TQ4Fs17",  # Roger
+        "sage": "gOupLcAkjEnguROwi4oS",  # Darian
         "verse": "CYw3kZ02Hs0563khs1Fj",  # Dave
     }
 
