@@ -33,6 +33,15 @@ def _router() -> litellm.Router:
                 "litellm_params": {"model": "openai/gpt-5.5-mini", "api_key": "openai-test-key"},
                 "model_info": {"id": "openai-deployment"},
             },
+            {
+                "model_name": "next-proxy-batch",
+                "litellm_params": {
+                    "model": "litellm_proxy/gemini-batch",
+                    "api_key": "next-proxy-key",
+                    "api_base": "https://next-proxy.example",
+                },
+                "model_info": {"id": "next-proxy-deployment"},
+            },
         ]
     )
 
@@ -43,6 +52,7 @@ def _router() -> litellm.Router:
         ("batch", ("gemini-deployment",), "gemini-3.8-flash"),
         ("batch", ("second-gemini-deployment", "gemini-deployment"), "gemini-3.7-flash"),
         ("batch", ("openai-deployment",), None),
+        ("batch", ("next-proxy-deployment",), "gemini-batch"),
         ("batch", ("gemini-deployment", "openai-deployment"), None),
         ("batch", ("no-such-deployment",), None),
         ("batch", (), None),
@@ -52,6 +62,7 @@ def _router() -> litellm.Router:
         "gemini",
         "first of two gemini copies",
         "openai serves its copy back",
+        "another LiteLLM proxy",
         "an openai copy can be read",
         "unknown deployment",
         "no upload",

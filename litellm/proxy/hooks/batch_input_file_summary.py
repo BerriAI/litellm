@@ -168,6 +168,13 @@ def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> Bat
 
 
 def provider_serves_uploaded_file_content(custom_llm_provider: str | None) -> bool:
+    """Whether the batch limiter can read an uploaded file back from this provider.
+
+    Another LiteLLM proxy may hold the file with a provider that never serves it back, so its files are counted at
+    upload like that provider's.
+    """
+    if custom_llm_provider == LlmProviders.LITELLM_PROXY.value:
+        return False
     provider: Final = LlmProviders(custom_llm_provider) if custom_llm_provider in LlmProvidersSet else None
     files_config: Final = (
         ProviderConfigManager.get_provider_files_config(model="", provider=provider) if provider is not None else None

@@ -239,26 +239,36 @@ def _provider_status(error: Exception) -> int | None:
     )
 
 
-def _refusal_status(error: Exception) -> int:
-    provider_status: Final = _provider_status(error)
-    return 400 if provider_status is not None and 400 <= provider_status < 500 and provider_status != 429 else 503
+_REUPLOAD_ADVICE: Final = (
+    "A provider that never serves back an uploaded file, such as Gemini, can only be checked when the file is "
+    "uploaded through LiteLLM, so upload it through LiteLLM again and create the batch again."
+)
+_CHECK_FILE_ADVICE: Final = "Check that the file still exists at the provider and that this key can use it."
+_PROVIDER_BACK_ADVICE: Final = "Create the batch again once the provider serves the file."
+_RETRY_ADVICE: Final = "Create the batch again, and check the proxy logs if it keeps failing."
 
 
-def _unreadable_batch_input_file(file_id: str, status_code: int, reupload: bool) -> HTTPException:
-    advice: Final = (
-        "A provider that never serves back an uploaded file, such as Gemini, can only be checked when the file is "
-        "uploaded through LiteLLM, so upload it through LiteLLM again and create the batch again."
-        if reupload
-        else "Check that the file still exists at the provider and that this key can use it."
-        if status_code < 500
-        else "Create the batch again once the provider serves the file."
-    )
+def _unreadable_batch_input_file(
+    file_id: str, status_code: int, advice: str, provider_status: int | None = None
+) -> HTTPException:
+    provider_answer: Final = f" The provider answered {provider_status}." if provider_status is not None else ""
     return HTTPException(
         status_code=status_code,
         detail=(
             f"LiteLLM could not read batch input file {file_id} to check it against the batch limits and model "
-            f"access rules that apply to this request, so it did not create the batch. {advice}"
+            f"access rules that apply to this request, so it did not create the batch.{provider_answer} {advice}"
         ),
+    )
+
+
+def _provider_read_refusal(file_id: str, error: Exception, reupload: bool) -> HTTPException:
+    provider_status: Final = _provider_status(error)
+    refused_by_provider: Final = provider_status is not None and 400 <= provider_status < 500 and provider_status != 429
+    return _unreadable_batch_input_file(
+        file_id,
+        400 if refused_by_provider else 503,
+        (_REUPLOAD_ADVICE if reupload else _CHECK_FILE_ADVICE) if refused_by_provider else _PROVIDER_BACK_ADVICE,
+        provider_status,
     )
 
 
@@ -268,7 +278,7 @@ def _recorded_size(row: LiteLLM_ManagedFileTable | None) -> int:
 
 def _size_estimate(file_id: str, size_bytes: int, routing_model: str | None) -> BatchInputFileSummary:
     if not size_bytes:
-        raise _unreadable_batch_input_file(file_id, 400, reupload=True)
+        raise _unreadable_batch_input_file(file_id, 400, _REUPLOAD_ADVICE)
     return size_estimate_summary(size_bytes, routing_model)
 
 
@@ -278,8 +288,7 @@ async def _provider_file_size(file_id: str, provider_file_id: str, fetch_kwargs:
             file_id=provider_file_id, **_FileContentFetchKwargs(**fetch_kwargs)
         )
     except Exception as e:  # noqa: BLE001  # any failed lookup refuses the batch, with the provider's status kind
-        status_code: Final = _refusal_status(e)
-        raise _unreadable_batch_input_file(file_id, status_code, reupload=status_code < 500) from e
+        raise _provider_read_refusal(file_id, e, reupload=True) from e
     return file_object.bytes or 0
 
 
@@ -662,7 +671,10 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         self._warn_if_unsupported_model_skip_configured(general_settings)
 
         if self._key_requires_batch_model_access_check(user_api_key_dict):
-            return False, None
+            return (
+                await self._only_the_managed_file_target_check_applies(data, user_api_key_dict, has_enqueued_scopes),
+                None,
+            )
 
         if general_settings.get("disable_batch_input_file_rate_limiting") is True:
             self._warn_once_that_an_opt_out_skips_pools("disable_batch_input_file_rate_limiting")
@@ -689,6 +701,44 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             return True, None
 
         return False, descriptors
+
+    async def _only_the_managed_file_target_check_applies(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, has_enqueued_scopes: bool
+    ) -> bool:
+        """
+        Check a managed batch file's allowed models without reading it, when a model list is the key's only batch rule.
+
+        A managed file's allowed models come from its id, never from its rows, so with no limit to charge the file
+        never needs reading, and a provider that cannot serve it back never blocks the batch.
+        """
+        from litellm.llms.base_llm.files.transformation import BaseFileEndpoints
+        from litellm.proxy.openai_files_endpoints.common_utils import (
+            get_models_from_unified_file_id,
+            is_base64_encoded_unified_file_id,
+        )
+        from litellm.proxy.proxy_server import proxy_logging_obj
+
+        input_file_id: Final = data.get("input_file_id")
+        decoded_file_id: Final = (
+            is_base64_encoded_unified_file_id(input_file_id) if isinstance(input_file_id, str) else False
+        )
+        target_model_names: Final = get_models_from_unified_file_id(decoded_file_id) if decoded_file_id else []
+        managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files") if proxy_logging_obj else None
+        if not isinstance(input_file_id, str) or not target_model_names:
+            return False
+        if not isinstance(managed_files_obj, BaseFileEndpoints):
+            return False
+        if has_enqueued_scopes or self._project_has_any_io_token_limits(user_api_key_dict):
+            return False
+        if self._has_applicable_batch_rate_limits(
+            await self._create_batch_rate_limit_descriptors(user_api_key_dict=user_api_key_dict, data=data)
+        ):
+            return False
+        await self._check_managed_file_ownership(managed_files_obj, input_file_id, user_api_key_dict)
+        await self._enforce_batch_file_model_access(
+            user_api_key_dict=user_api_key_dict, target_model_names=target_model_names
+        )
+        return True
 
     def _warn_once_that_an_opt_out_skips_pools(self, setting: str) -> None:
         if self._warned_opt_out_skips_pools or not self._model_batch_enqueued_token_pools():
@@ -1276,7 +1326,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             raise
         except Exception as e:
             verbose_proxy_logger.error("Error counting input file usage for %s: %s", file_id, e)
-            raise _unreadable_batch_input_file(file_id, 503, reupload=False) from e
+            raise _unreadable_batch_input_file(file_id, 503, _RETRY_ADVICE) from e
         else:
             return usage
 
@@ -1318,7 +1368,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 **_FileContentFetchKwargs(**fetch_kwargs),
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
-            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=False) from e
+            raise _provider_read_refusal(file_id, e, reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
     async def _enforce_batch_file_model_access(
@@ -1498,7 +1548,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 llm_router=llm_router,
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
-            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=False) from e
+            raise _provider_read_refusal(file_id, e, reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
     @with_service_target(RATE_LIMITS_TARGET)

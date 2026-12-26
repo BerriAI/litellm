@@ -1279,11 +1279,47 @@ async def test_a_batch_whose_input_file_cannot_be_read_is_refused_under_a_limit(
 
     assert refused.value.status_code == refusal_status
     assert refused.value.detail.startswith("LiteLLM could not read batch input file file-unreadable")
+    assert f"The provider answered {provider_status}." in refused.value.detail
     assert refused.value.detail.endswith(
         "Check that the file still exists at the provider and that this key can use it."
         if refusal_status == 400
         else "Create the batch again once the provider serves the file."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allowed_model", "admitted"), [(_BATCH_MODEL, True), ("some-other-model", False)])
+async def test_a_model_list_alone_checks_a_managed_file_against_its_targets_without_reading_it(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, allowed_model: str, admitted: bool
+):
+    file_id: Final = base64.urlsafe_b64encode(
+        f"litellm_proxy:application/jsonl;unified_id,model-list-only;target_model_names,{_BATCH_MODEL}".encode()
+    ).decode()
+    provider_route, _ = await _install_managed_file_hook(
+        openai_files, monkeypatch, _batch_rows(("Hello",)), file_id=file_id
+    )
+    provider_route.mock(return_value=httpx.Response(503, json={"error": {"message": "files are down"}}))
+    _, _, batch_limiter = _make_limiters()
+    data: Final = {"input_file_id": file_id}
+    hook: Final = batch_limiter.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="test-key-regression",
+            user_id="test-user-regression",
+            team_id="team-owner",
+            models=[allowed_model],
+        ),
+        cache=DualCache(),
+        data=data,
+        call_type="acreate_batch",
+    )
+
+    if admitted:
+        assert await hook is data
+    else:
+        with pytest.raises(HTTPException) as denied:
+            await hook
+        assert denied.value.status_code == 403
+    assert not provider_route.called
 
 
 @pytest.mark.asyncio
