@@ -41,6 +41,7 @@ _PROVIDER_BOUND_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {
     "litellm_credential_name",
 }
 _MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) | {"base_model"}
+_PROMPT_SELECTORS: Final = ("prompt_id", "prompt_variables", "prompt_version", "prompt_label")
 _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_model_fallbacks_off", default=False)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -160,10 +161,10 @@ def _inherited_kwargs(
 
 
 def _renders_its_own_prompt(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
-    names_another_prompt: Final = "prompt_id" in overrides and overrides["prompt_id"] != plan.base_kwargs.get(
-        "prompt_id"
+    picks_another_prompt: Final = any(
+        key in overrides and overrides[key] != plan.base_kwargs.get(key) for key in _PROMPT_SELECTORS
     )
-    return names_another_prompt or routes_through_a_prompt_manager(model)
+    return picks_another_prompt or routes_through_a_prompt_manager(model)
 
 
 def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
