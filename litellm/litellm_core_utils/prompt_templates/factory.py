@@ -2373,7 +2373,9 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
-def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[object]) -> int | None:
+def _tool_calls_written_before(
+    server_tool_call: object, tool_calls: Sequence[object], *, index_is_shared: bool
+) -> int | None:
     """How many of the reply's tool calls Claude wrote before this server call. A streamed reply
     records the count on the server call, and an unstreamed one gives every call its ``index``."""
     streamed_count: Final = message_field(server_tool_call, "tool_calls_before")
@@ -2381,7 +2383,7 @@ def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[ob
         return streamed_count
     written_at: Final = message_field(server_tool_call, "index")
     indexes: Final = tuple(message_field(tool_call, "index") for tool_call in tool_calls)
-    if not isinstance(written_at, int) or not all(isinstance(index, int) for index in indexes):
+    if not index_is_shared or not isinstance(written_at, int) or not all(isinstance(index, int) for index in indexes):
         return None
     return sum(1 for index in indexes if isinstance(index, int) and index < written_at)
 
@@ -2389,12 +2391,18 @@ def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[ob
 def _tool_calls_written_before_by_server_tool_call_id(
     server_tool_calls: Sequence[object], tool_calls: Sequence[object]
 ) -> Mapping[object, int | None]:
+    """A streamed reply counts its server calls and its regular tool calls from 0 separately, so an
+    ``index`` found in both says nothing about the order Claude wrote them in."""
     server_tool_call_ids: Final = frozenset(message_field(call, "id") for call in server_tool_calls)
     regular_tool_calls: Final = tuple(
         call for call in tool_calls if message_field(call, "id") not in server_tool_call_ids
     )
+    index_is_shared: Final = frozenset(message_field(call, "index") for call in server_tool_calls).isdisjoint(
+        message_field(call, "index") for call in regular_tool_calls
+    )
     return {
-        message_field(call, "id"): _tool_calls_written_before(call, regular_tool_calls) for call in server_tool_calls
+        message_field(call, "id"): _tool_calls_written_before(call, regular_tool_calls, index_is_shared=index_is_shared)
+        for call in server_tool_calls
     }
 
 

@@ -12103,6 +12103,62 @@ def test_anthropic_messages_pt_keeps_an_unrun_server_call_before_the_tool_call_c
     ]
 
 
+def _server_tool_call(call_id: str, index: int) -> dict[str, object]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "current Python version"}'},
+        "index": index,
+    }
+
+
+@pytest.mark.parametrize(
+    ("server_tool_calls", "tool_results"),
+    [
+        pytest.param([_server_tool_call("srvtoolu_01Unrun", 0)], [], id="only_search"),
+        pytest.param(
+            [_server_tool_call("srvtoolu_01Ran", 0), _server_tool_call("srvtoolu_01Unrun", 1)],
+            [{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01Ran", "content": []}],
+            id="after_a_search_that_ran",
+        ),
+    ],
+)
+def test_unrun_search_of_an_older_streamed_reply_stays_after_its_tool_calls(
+    server_tool_calls: list[dict[str, object]], tool_results: list[dict[str, object]]
+) -> None:
+    """Replies streamed before ``tool_calls_before`` existed count server calls and tool calls from 0
+    separately. Their chats already went to Claude with the unrun search last, which binds the signed
+    thinking of later turns to that order."""
+    messages: Final = [
+        {"role": "user", "content": "Save two notes, and search for the current Python version."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "index": index,
+                }
+                for index, call_id in enumerate(("toolu_01One", "toolu_02Two"))
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "All at once.", "signature": "signed"}],
+            "provider_specific_fields": {"server_tool_calls": server_tool_calls, "web_search_results": tool_results},
+        },
+        {"role": "tool", "tool_call_id": "toolu_01One", "content": "saved"},
+        {"role": "tool", "tool_call_id": "toolu_02Two", "content": "saved"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert [block["id"] for block in replayed[1]["content"] if "id" in block][-3:] == [
+        "toolu_01One",
+        "toolu_02Two",
+        "srvtoolu_01Unrun",
+    ]
+
+
 def test_blank_text_between_thinking_blocks_is_not_sent_as_its_own_text_block() -> None:
     turn: Final = {**TURN, "content": "\n\nDone.", "thinking_blocks": [FIRST, {**SECOND, "text_offset": 2}]}
     replayed: Final = anthropic_messages_pt([MESSAGES[0], turn, MESSAGES[2]], "claude-opus-5-6", "anthropic")
