@@ -2269,24 +2269,30 @@ async def async_pre_call_deployment_hook(
         )
     modified_kwargs = dict(resolved)
     callbacks: Final = litellm.callbacks
-    if (
-        include_v2
-        and Hook.pre_deployment_call in CustomLoggerV2.declared_hooks
-        and (subscribers := hook_subscribers(Hook.pre_deployment_call, callbacks, admit=Admit.every_logger)).has_v2
-    ):
-        modified_kwargs = kwargs_after(  # rebind-ok: whatever the last hook returned
-            await run_subscribers(
-                subscribers,
-                KwargsFields(modified_kwargs, PROXY_REQUEST_KEYS),
-                partial(_start_pre_deployment, typed_call_type),
+    try:
+        if (
+            include_v2
+            and Hook.pre_deployment_call in CustomLoggerV2.declared_hooks
+            and (subscribers := hook_subscribers(Hook.pre_deployment_call, callbacks, admit=Admit.every_logger)).has_v2
+        ):
+            modified_kwargs = kwargs_after(  # rebind-ok: whatever the last hook returned
+                await run_subscribers(
+                    subscribers,
+                    KwargsFields(modified_kwargs, PROXY_REQUEST_KEYS),
+                    partial(_start_pre_deployment, typed_call_type),
+                )
             )
-        )
-    else:
-        for callback in callbacks:
-            if isinstance(callback, CustomLogger):
-                result = await callback.async_pre_call_deployment_hook(modified_kwargs, typed_call_type)
-                if result is not None:
-                    modified_kwargs = result
+        else:
+            for callback in callbacks:
+                if isinstance(callback, CustomLogger):
+                    result = await callback.async_pre_call_deployment_hook(modified_kwargs, typed_call_type)
+                    if result is not None:
+                        modified_kwargs = result
+    except Exception as refused:
+        from litellm.router_utils.cooldown_handlers import mark_pre_dispatch_refusal
+
+        mark_pre_dispatch_refusal(refused)
+        raise
 
     return _unstreamed_when_post_call_guardrails_apply(modified_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
 

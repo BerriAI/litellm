@@ -293,7 +293,11 @@ from litellm.router_strategy.least_busy import (
     picks_reserve,
     release_started_attempt,
 )
-from litellm.router_utils.cooldown_handlers import get_cooldown_deployment_info, mark_deployment_selection_failure
+from litellm.router_utils.cooldown_handlers import (
+    get_cooldown_deployment_info,
+    is_pre_dispatch_refusal,
+    mark_deployment_selection_failure,
+)
 from litellm.router_utils.dynamic_queue import Succeeded
 from litellm.router_utils.dynamic_queue_router import (
     Admission,
@@ -596,8 +600,10 @@ def _raised_before_provider(error: BaseException) -> bool:
     from litellm.exceptions import UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    return isinstance(error, UnsupportedParamsError) or (
-        not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority"
+    return (
+        isinstance(error, UnsupportedParamsError)
+        or is_pre_dispatch_refusal(error)
+        or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )
 
 
