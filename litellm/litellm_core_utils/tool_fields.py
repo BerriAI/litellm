@@ -80,6 +80,18 @@ class _ToolEntry(TypedDict, total=False):
 
 _TOOL_ENTRY: Final = TypeAdapter(_ToolEntry)
 _WEB_SEARCH_OPTIONS: Final = TypeAdapter(dict[str, object] | None, config=ConfigDict(strict=True))
+_DROP_PARAM_NAMES: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(
+    Sequence[str] | None, config=ConfigDict(strict=True)
+)
+_DROP_PARAM_ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(
+    Sequence[object], config=ConfigDict(strict=True)
+)
+_MALFORMED_DROP_PARAM_NAMES_MESSAGE: Final = (
+    'additional_drop_params must be a list of parameter names, such as ["temperature"].'
+)
+_IGNORED_DROP_PARAMS_WARNING: Final = (
+    "Ignoring %s in the additional_drop_params configured for model=%s, which takes a list of parameter names."
+)
 
 
 def declared_function_name(tool: object) -> str | None:
@@ -339,10 +351,29 @@ def _malformed_web_search_options(data: Mapping[str, object]) -> MalformedField 
     return None
 
 
-def resolve_tool_fields(
-    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+def _without_additional_drop_params(data: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in data.items() if name != "additional_drop_params"}
+
+
+def _malformed_additional_drop_params(data: Mapping[str, object]) -> MalformedField | None:
+    try:
+        _DROP_PARAM_NAMES.validate_python(data.get("additional_drop_params"))
+    except ValidationError:
+        return MalformedField(
+            "additional_drop_params", _MALFORMED_DROP_PARAM_NAMES_MESSAGE, _without_additional_drop_params
+        )
+    return None
+
+
+def _malformed_tool_fields(data: Mapping[str, object]) -> tuple[MalformedField | None, ...]:
+    return (_malformed_tools(data), _malformed_web_search_options(data))
+
+
+def _resolve_malformed_fields(
+    data: Mapping[str, object],
+    checked: tuple[MalformedField | None, ...],
+    candidates: Callable[[], tuple[DropPolicy, ...]],
 ) -> Mapping[str, object] | MalformedField:
-    checked: Final = (_malformed_tools(data), _malformed_web_search_options(data))
     malformed: Final = tuple(field for field in checked if field is not None)
     if not malformed:
         return data
@@ -359,12 +390,52 @@ def resolve_tool_fields(
     )
 
 
-def resolve_deployment_tool_fields(
+def resolve_tool_fields(
+    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+) -> Mapping[str, object] | MalformedField:
+    return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
+
+
+def _sent_by_the_client(kwargs: Mapping[str, object], field: str) -> bool:
+    proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or {}
+    return field in (as_str_mapping(proxy_request.get("body")) or {})
+
+
+def _drop_param_entries(value: object) -> tuple[object, ...] | None:
+    try:
+        return tuple(_DROP_PARAM_ENTRIES.validate_python(value))
+    except ValidationError:
+        return None
+
+
+def _with_a_configured_drop_list_read_as_names(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if _malformed_additional_drop_params(kwargs) is None or _sent_by_the_client(kwargs, "additional_drop_params"):
+        return kwargs
+    configured: Final = kwargs.get("additional_drop_params")
+    entries: Final = _drop_param_entries(configured)
+    ignored: Final = (
+        (configured,) if entries is None else tuple(entry for entry in entries if not isinstance(entry, str))
+    )
+    verbose_logger.warning(
+        _IGNORED_DROP_PARAMS_WARNING,
+        _one_log_line(", ".join(map(repr, ignored))),
+        _one_log_line(str(kwargs.get("model"))),
+    )
+    if entries is None:
+        return _without_additional_drop_params(kwargs)
+    return {**kwargs, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
+
+
+def resolve_deployment_request_fields(
     kwargs: Mapping[str, object], route: object
 ) -> Mapping[str, object] | MalformedField:
-    if "proxy_server_request" not in kwargs or route not in ROUTES_WITH_TOOLS:
+    if "proxy_server_request" not in kwargs:
         return kwargs
-    return resolve_tool_fields(kwargs, lambda: (drop_policy(kwargs),))
+    request: Final = _with_a_configured_drop_list_read_as_names(kwargs)
+    tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
+    return _resolve_malformed_fields(
+        request, (_malformed_additional_drop_params(request), *tool_fields), lambda: (drop_policy(request),)
+    )
 
 
 _ToolT = TypeVar("_ToolT")
