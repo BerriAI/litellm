@@ -17178,8 +17178,8 @@ class CountRoute:
         usable: Final = self.usable_deployment()
         if usable is not None and keep(usable):
             return usable
-        allowed: Final = await _caller_allowed_deployments(
-            self.served, self.select_request, tuple(filter(keep, self.routable))
+        allowed: Final = tuple(
+            filter(keep, await _caller_allowed_deployments(self.served, self.select_request, self.routable))
         )
         if not allowed:
             return None

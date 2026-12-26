@@ -1973,6 +1973,8 @@ def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> b
 
 
 def bedrock_count_tokens_path_model(endpoint: str) -> str | None:
+    if "model" not in endpoint.split("/"):
+        return None
     try:
         model: Final = extract_model_from_bedrock_endpoint(endpoint)
     except ValueError:

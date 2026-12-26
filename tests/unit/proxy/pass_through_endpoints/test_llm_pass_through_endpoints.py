@@ -9660,6 +9660,34 @@ async def test_bedrock_native_count_tokens_moves_off_a_cooling_down_bedrock_depl
 
 
 @pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_keeps_a_proxy_admin_off_a_teams_bedrock_deployment_when_the_router_serves_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(200, json={"inputTokens": 12}),
+            Response(),
+            request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+            model_list=(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+                ),
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "team-a-deployment", "team_id": "team-a"}
+                ),
+            ),
+            caller=UserAPIKeyAuth(api_key="sk-admin-caller", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_keeps_the_deployment_order_when_the_router_serves_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
@@ -9730,7 +9758,7 @@ async def test_bedrock_native_count_tokens_answers_an_aws_sdk_request_with_bedro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ("count-tokens", "model/count-tokens"))
+@pytest.mark.parametrize("endpoint", ("count-tokens", "model/count-tokens", "v1/messages/count_tokens"))
 async def test_bedrock_native_count_tokens_answers_400_for_an_aws_sdk_request_with_no_model_in_its_path(
     respx_mock: respx.MockRouter, endpoint: str
 ) -> None:
