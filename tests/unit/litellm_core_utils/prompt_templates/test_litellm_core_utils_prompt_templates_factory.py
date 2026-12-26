@@ -1090,6 +1090,143 @@ async def test_bedrock_converse_keeps_dropping_redacted_thinking_for_non_claude_
     assert assistant_content == [{"text": "hello"}]
 
 
+_UNSIGNED_REASONING: Final = ({"type": "thinking", "thinking": "7 times 4 is 28."},)
+_UNSIGNED_REASONING_BLOCK: Final = {"reasoningContent": {"reasoningText": {"text": _UNSIGNED_REASONING[0]["thinking"]}}}
+_WEATHER_TOOL_TURN: Final = (
+    {"role": "user", "content": "What's the weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": "Checking.",
+        "thinking_blocks": list(_UNSIGNED_REASONING),
+        "tool_calls": [
+            {
+                "id": "tooluse_weather_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "tooluse_weather_1", "content": "18C, sunny"},
+)
+
+
+async def _converse_assistant_content(
+    messages: Sequence[Mapping[str, object]], model: str, use_async: bool
+) -> Sequence[Mapping[str, object]]:
+    result: Final = (
+        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+            messages=list(messages), model=model, llm_provider="bedrock"
+        )
+        if use_async
+        else _bedrock_converse_messages_pt(messages=list(messages), model=model, llm_provider="bedrock")
+    )
+    return next(m["content"] for m in result if m["role"] == "assistant")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@REASONING_PLACEMENTS
+@pytest.mark.parametrize(
+    "model",
+    [
+        "global.moonshotai.kimi-k3.1",
+        "us.moonshotai.kimi-k3",
+        "moonshotai.kimi-k3",
+        "bedrock/us-east-2/us.moonshotai.kimi-k3.1",
+        "in.moonshotai.kimi-k3",
+        "arn:aws:bedrock:us-east-2:123456789012:inference-profile/us.moonshotai.kimi-k3.1",
+    ],
+)
+async def test_bedrock_converse_replays_unsigned_reasoning_as_reasoning_to_models_that_take_it_back(
+    use_async: bool, placement: str, model: str
+):
+    """Replayed as text, the model gets its earlier reasoning back as part of the answer it gave."""
+    messages: Final = [
+        {"role": "user", "content": "What is 7 times 4?"},
+        _assistant_with_reasoning(placement, _UNSIGNED_REASONING, "28"),
+        {"role": "user", "content": "And 6 times 9?"},
+    ]
+
+    assert await _converse_assistant_content(messages, model, use_async) == [_UNSIGNED_REASONING_BLOCK, {"text": "28"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_replays_unsigned_reasoning_ahead_of_a_tool_call(use_async: bool):
+    assert await _converse_assistant_content(_WEATHER_TOOL_TURN, "global.moonshotai.kimi-k3.1", use_async) == [
+        _UNSIGNED_REASONING_BLOCK,
+        {"text": "Checking."},
+        {"toolUse": {"toolUseId": "tooluse_weather_1", "name": "get_weather", "input": {"city": "Paris"}}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us.amazon.nova-pro-v1:0",
+        "moonshot.kimi-k2-thinking",
+        "us.deepseek.r1-v1:0",
+        "us.meta.llama4-maverick-17b-instruct-v1:0",
+        "us.anthropic.claude-sonnet-4-6",
+        "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+    ],
+)
+async def test_bedrock_converse_keeps_replaying_unsigned_reasoning_as_text_to_models_that_reject_it(
+    use_async: bool, model: str
+):
+    """Bedrock answers 400 to most of these when they get unsigned reasoning back, and Kimi K2 Thinking more often
+    ends the turn after a tool result with no answer."""
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": list(_UNSIGNED_REASONING)},
+        {"role": "user", "content": "again"},
+    ]
+
+    assert await _converse_assistant_content(messages, model, use_async) == [
+        {"text": _UNSIGNED_REASONING[0]["thinking"]},
+        {"text": "hello"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "replays", "expected_reasoning"),
+    [
+        pytest.param("us.moonshotai.kimi-k3", False, {"text": _UNSIGNED_REASONING[0]["thinking"]}, id="mapped_off"),
+        pytest.param("us.amazon.nova-pro-v1:0", True, _UNSIGNED_REASONING_BLOCK, id="mapped_on"),
+    ],
+)
+async def test_bedrock_converse_cost_map_flag_decides_unsigned_reasoning_replay_ahead_of_the_model_name(
+    use_async: bool,
+    model: str,
+    replays: bool,
+    expected_reasoning: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            **litellm.model_cost[model],
+            "bedrock_provider_config": {
+                **litellm.model_cost[model].get("bedrock_provider_config", {}),
+                "supports_converse_unsigned_reasoning_replay": replays,
+            },
+        },
+    )
+    publish(litellm.model_cost)
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": list(_UNSIGNED_REASONING)},
+        {"role": "user", "content": "again"},
+    ]
+
+    assert await _converse_assistant_content(messages, model, use_async) == [expected_reasoning, {"text": "hello"}]
+
+
 CONVERSE_EMPTY_USER_MESSAGES: Final = pytest.mark.parametrize(
     "empty_user_message",
     [
