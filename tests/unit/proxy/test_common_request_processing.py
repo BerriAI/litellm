@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.bug_report import (
 )
 from litellm.litellm_core_utils.core_helpers import FinishEvidence, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
+from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -16750,6 +16751,10 @@ class TestResolveLitellmCallId:
         resolved: Final = resolve_litellm_call_id(client_call_id)
         assert resolved != client_call_id
         assert uuid.UUID(resolved).version == 4
+
+    def test_client_call_id_shaped_like_a_background_response_cost_row_id_is_kept(self):
+        cost_row_id: Final = f"resp_abc{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
+        assert resolve_litellm_call_id(cost_row_id) == cost_row_id
 
 
 _EMPTY_OUTPUT_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}

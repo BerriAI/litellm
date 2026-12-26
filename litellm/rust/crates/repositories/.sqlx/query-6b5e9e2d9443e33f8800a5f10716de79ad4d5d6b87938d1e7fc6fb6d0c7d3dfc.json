@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT request_id, call_type FROM \"LiteLLM_SpendLogs\" WHERE request_id = ANY($1::text[])\nAND status = 'success' AND spend > 0\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_SpendLogs\"",
+            "name": "request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "call_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_SpendLogs\"",
+            "name": "call_type"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6b5e9e2d9443e33f8800a5f10716de79ad4d5d6b87938d1e7fc6fb6d0c7d3dfc"
+}

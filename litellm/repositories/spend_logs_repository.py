@@ -46,7 +46,10 @@ _ACCOUNTING_ONLY_FIELDS: Final = frozenset({"accounting_payload", "accounting_lo
 
 
 def _settles_once(row: Mapping[str, object]) -> bool:
-    """A batch or video cost row: update_database gives every other ledger row its own delivery id."""
+    """A batch, video, or background response cost row.
+
+    update_database gives every other ledger row its own delivery id.
+    """
     return "accounting_delivery_id" not in row
 
 
@@ -152,15 +155,22 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
 
     @staticmethod
     async def _jobs_charged_by_legacy(transaction: LedgerTransaction, cost_row_ids: Sequence[str]) -> frozenset[str]:
-        """Batches and videos a pre-ledger poll already charged through their SpendLogs cost row."""
+        """Settle-once jobs a pre-ledger poll already charged through their SpendLogs cost row.
+
+        A charged row of another call type under the same id is not the job's cost row, so it charged nothing for it.
+        """
+        from litellm.proxy.db.db_spend_update_writer import (
+            _is_settle_once_cost_row,  # pyright: ignore[reportPrivateUsage]  # the legacy writer's settlement policy
+        )
+
         if not cost_row_ids:
             return frozenset()
         rows: Final = await transaction.query_raw(
-            'SELECT DISTINCT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1::text[]) '
-            "AND status = 'success' AND spend > 0",
+            'SELECT DISTINCT request_id, call_type, status FROM "LiteLLM_SpendLogs" '
+            "WHERE request_id = ANY($1::text[]) AND status = 'success' AND spend > 0",
             list(cost_row_ids),
         )
-        return frozenset(str(row["request_id"]) for row in rows)
+        return frozenset(str(row["request_id"]) for row in rows if _is_settle_once_cost_row(row))
 
     async def has_delivery(self, delivery_id: str) -> bool:
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db

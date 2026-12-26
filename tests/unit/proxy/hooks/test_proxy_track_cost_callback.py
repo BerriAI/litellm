@@ -18,7 +18,10 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.batch_utils import POLLED_BATCH_COST_IS_FINAL_KWARG, POLLED_BATCH_ID_KWARG
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
-from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.internal_call_metadata import (
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    MODEL_ACCESS_GROUP_METADATA_KEY,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -328,6 +331,63 @@ async def test_attempt_rows_add_spend_but_not_requests_to_daily_spend():
     model_usage = [build_model_usage_transaction(payload) for payload in payloads]
     assert all(usage is not None for usage in model_usage), "attempt spend must still reach daily model usage"
     assert [usage.spend for usage in model_usage if usage is not None] == [7.2e-05, 7.2e-05, 4.8e-05]
+
+
+_CLIENT_CALL_ID_LIKE_A_COST_ROW: Final = f"resp_abc{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
+
+
+@pytest.mark.parametrize(
+    ("request_data", "exception"),
+    [
+        pytest.param(
+            {
+                "model": 123,
+                "messages": [{"role": "user", "content": "Say ok"}],
+                "litellm_call_id": _CLIENT_CALL_ID_LIKE_A_COST_ROW,
+            },
+            ProxyException(
+                message="'model' must be a string.",
+                type=ProxyErrorTypes.bad_request_error,
+                param="model",
+                code=400,
+            ),
+            id="body-call-id-rejected-before-setup",
+        ),
+        pytest.param(
+            {
+                "model": "gpt-5.4-mini",
+                "messages": [{"role": "user", "content": "Say ok"}],
+                "litellm_call_id": _CLIENT_CALL_ID_LIKE_A_COST_ROW,
+                "standard_logging_object": {"id": _CLIENT_CALL_ID_LIKE_A_COST_ROW},
+            },
+            litellm.BadRequestError("Invalid 'max_completion_tokens'", model="gpt-5.4-mini", llm_provider="openai"),
+            id="kept-header-call-id-rejected-by-the-provider",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_failure_row_never_takes_a_client_call_id_named_like_a_background_cost_row(
+    request_data: dict[str, object], exception: Exception
+):
+    with patch(
+        "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database",
+        new_callable=AsyncMock,
+    ) as mock_update_database:
+        await ProxyDBLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=exception,
+            user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", user_id="u1"),
+        )
+
+    row_ids: Final = tuple(
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"], response_obj=exception, start_time=_TIMED_OUT_AT, end_time=_TIMED_OUT_AT
+        )["request_id"]
+        for call in mock_update_database.call_args_list
+    )
+    assert len(row_ids) == 1
+    assert row_ids[0].startswith(_CLIENT_CALL_ID_LIKE_A_COST_ROW)
+    assert not row_ids[0].endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
 
 
 @pytest.mark.asyncio

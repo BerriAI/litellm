@@ -36,6 +36,7 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
 )
+from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
@@ -6347,6 +6348,42 @@ def test_a_background_response_billing_event_writes_a_row_apart_from_the_read_th
     )
 
     assert request_ids == ("resp_shared", "resp_shared_background_cost")
+
+
+def test_a_pass_through_upstream_id_carrying_the_background_cost_suffix_never_names_a_settlement_row():
+    upstream_response: Final = {"id": f"resp_echo{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"}
+    row_ids: Final = tuple(
+        get_spend_logs_id("pass_through_endpoint", upstream_response, {"litellm_call_id": call_id})
+        for call_id in ("call-one", "call-two")
+    )
+    settlement_id: Final = get_spend_logs_id(
+        "pass_through_endpoint",
+        {"id": "resp_echo"},
+        {"litellm_call_id": "call-bill", SETTLES_BACKGROUND_RESPONSE_KWARG: BackgroundResponseSettlement.SETTLES},
+    )
+
+    assert row_ids == ("call-one", "call-two")
+    assert settlement_id == f"resp_echo{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
+
+
+@pytest.mark.parametrize(
+    "call_type", ["acompletion", "aembedding", "aimage_generation", "pass_through_endpoint", "aget_responses"]
+)
+def test_a_client_call_id_ending_in_the_background_cost_suffix_never_names_a_settlement_row(call_type: str):
+    client_call_id: Final = f"resp_abc{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
+    kwargs: Final = {"litellm_call_id": client_call_id, "standard_logging_object": {"id": client_call_id}}
+    row_ids: Final = tuple(get_spend_logs_id(call_type, {}, kwargs) for _ in range(2))
+    answered_row_id: Final = get_spend_logs_id(call_type, {"id": "chatcmpl-own"}, kwargs)
+    settlement_id: Final = get_spend_logs_id(
+        "pass_through_endpoint",
+        {"id": "resp_abc"},
+        {"litellm_call_id": "call-bill", SETTLES_BACKGROUND_RESPONSE_KWARG: BackgroundResponseSettlement.SETTLES},
+    )
+
+    assert row_ids[0] == row_ids[1]
+    assert isinstance(row_ids[0], str) and not row_ids[0].endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
+    assert answered_row_id == "chatcmpl-own"
+    assert settlement_id == client_call_id
 
 
 @pytest.mark.parametrize("call_type", ["aget_responses", "acancel_responses"])
