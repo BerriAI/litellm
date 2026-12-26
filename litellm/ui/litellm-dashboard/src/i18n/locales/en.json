@@ -8878,7 +8878,15 @@
         "noMatchTitle": "No matching models",
         "noMatchBody": "Adjust the search or filters to see more models.",
         "emptyTitle": "No models available",
-        "emptyBody": "Models made public by the proxy admin will appear here.",
+        "emptyBody": "No models have been published to the public AI Hub yet. Sign in to view models assigned to your teams, or ask your proxy admin to publish models here.",
+        "embeddedEmptyTitle": "No public models published yet",
+        "embeddedEmptyBody": "Models assigned to your teams and virtual keys are still ready to use. Visit Home, Virtual Keys, or Teams to see what you can access, or ask your proxy admin to publish models here.",
+        "emptyActions": {
+          "goHome": "Go to Home",
+          "viewKeys": "View Virtual Keys",
+          "viewTeams": "View Teams",
+          "openPlayground": "Try Playground"
+        },
         "openRowLabel": "Open model {{name}}"
       },
       "agents": {
@@ -10245,6 +10253,42 @@
       "leaderboard": {
         "title": "Leaderboard",
         "subtitle": "Share of tokens over the last {{days}} days, with the change between the first and second half of the period"
+      }
+    },
+    "workspace": {
+      "sectionAria": "Your workspace",
+      "models": {
+        "title": "Your Models",
+        "browseHub": "AI Hub",
+        "failed": "Failed to load available models",
+        "copy": "Copy",
+        "copied": "Copied",
+        "copyModelAria": "Copy model name {{model}}",
+        "moreCount": "+{{count}} more models available",
+        "readyHint": "Use any model name with your virtual key",
+        "tryPlayground": "Try in Playground",
+        "emptyTitle": "No models assigned yet",
+        "emptyBody": "Ask your team or proxy admin for model access, or check your team memberships.",
+        "viewTeams": "View Teams"
+      },
+      "keys": {
+        "title": "Your Virtual Keys",
+        "viewAll": "View all",
+        "failed": "Failed to load virtual keys",
+        "useHint": "Authenticate API requests with a virtual key",
+        "createKey": "Create Virtual Key",
+        "emptyTitle": "No virtual keys yet",
+        "emptyBody": "Create a virtual key to start calling your available models.",
+        "emptyBodyViewer": "No virtual keys are assigned to your account yet."
+      },
+      "teams": {
+        "title": "Your Teams",
+        "viewAll": "View all",
+        "roleAdmin": "Team Admin",
+        "roleMember": "Member",
+        "allProxyModels": "All proxy models",
+        "modelCount_one": "{{count}} model",
+        "modelCount_other": "{{count}} models"
       }
     },
     "updatesFeed": {

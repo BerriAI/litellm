@@ -8580,7 +8580,15 @@
         "noMatchTitle": "没有匹配的模型",
         "noMatchBody": "请调整搜索或筛选条件以查看更多模型。",
         "emptyTitle": "暂无可用模型",
-        "emptyBody": "代理管理员公开的模型将显示在这里。"
+        "emptyBody": "目前尚未向公开 AI Hub 发布任何模型。请登录查看分配给您团队的模型，或请代理管理员在此发布模型。",
+        "embeddedEmptyTitle": "尚未发布公开模型",
+        "embeddedEmptyBody": "分配给您团队和虚拟密钥的模型仍可正常使用。请前往首页、虚拟密钥或团队查看可用资源，或请代理管理员在此发布模型。",
+        "emptyActions": {
+          "goHome": "前往首页",
+          "viewKeys": "查看虚拟密钥",
+          "viewTeams": "查看团队",
+          "openPlayground": "打开 Playground"
+        }
       },
       "agents": {
         "title": "可用智能体",
@@ -9943,6 +9951,42 @@
       "leaderboard": {
         "title": "排行榜",
         "subtitle": "最近 {{days}} 天的 Token 占比，以及前后半段时间的变化"
+      }
+    },
+    "workspace": {
+      "sectionAria": "我的工作区",
+      "models": {
+        "title": "可用模型",
+        "browseHub": "AI Hub",
+        "failed": "可用模型加载失败",
+        "copy": "复制",
+        "copied": "已复制",
+        "copyModelAria": "复制模型名称 {{model}}",
+        "moreCount": "还有 {{count}} 个可用模型",
+        "readyHint": "可配合您的虚拟密钥调用以上任意模型",
+        "tryPlayground": "在 Playground 中试用",
+        "emptyTitle": "尚未分配模型",
+        "emptyBody": "请联系团队或代理管理员获取模型权限，或查看您的团队成员资格。",
+        "viewTeams": "查看团队"
+      },
+      "keys": {
+        "title": "虚拟密钥",
+        "viewAll": "查看全部",
+        "failed": "虚拟密钥加载失败",
+        "useHint": "使用虚拟密钥对 API 请求进行身份验证",
+        "createKey": "创建虚拟密钥",
+        "emptyTitle": "暂无虚拟密钥",
+        "emptyBody": "创建一个虚拟密钥即可开始调用可用模型。",
+        "emptyBodyViewer": "您的账户尚未分配任何虚拟密钥。"
+      },
+      "teams": {
+        "title": "所属团队",
+        "viewAll": "查看全部",
+        "roleAdmin": "团队管理员",
+        "roleMember": "成员",
+        "allProxyModels": "全部代理模型",
+        "modelCount_one": "{{count}} 个模型",
+        "modelCount_other": "{{count}} 个模型"
       }
     },
     "updatesFeed": {

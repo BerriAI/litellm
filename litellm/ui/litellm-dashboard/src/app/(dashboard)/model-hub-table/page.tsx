@@ -9,7 +9,7 @@ import { isAdminRole } from "@/utils/roles";
 export default function ModelHubTablePage() {
   const { accessToken, userRole, userId: userID, premiumUser, isViewOnly } = useAuthorized();
   if (!isAdminRole(userRole)) {
-    return <PublicModelHub accessToken={accessToken} isEmbedded={true} />;
+    return <PublicModelHub accessToken={accessToken} isEmbedded={true} canOpenPlayground={!isViewOnly} />;
   }
   const canAddModels = canCreateModels(
     { userRole, userID, isViewOnly },
