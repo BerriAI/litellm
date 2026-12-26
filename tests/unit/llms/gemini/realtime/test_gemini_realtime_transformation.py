@@ -2047,7 +2047,8 @@ def test_gemini_interruption_closes_item_incomplete_and_reports_one_cancelled_re
     response_id: Final = opened[0]["response"]["id"]
     item_id: Final = opened[1]["item"]["id"]
 
-    audio_done, part_done, item_done = interrupted
+    speech_started, audio_done, part_done, item_done = interrupted
+    assert (speech_started["type"], speech_started["item_id"]) == ("input_audio_buffer.speech_started", item_id)
     assert [
         (audio_done["type"], audio_done["response_id"], audio_done["item_id"]),
         (part_done["type"], part_done["response_id"], part_done["item_id"]),
@@ -2083,13 +2084,14 @@ def test_gemini_interruption_and_turn_complete_in_one_frame_reports_cancelled() 
     )
 
     assert [event["type"] for event in closing] == [
+        "input_audio_buffer.speech_started",
         "response.output_audio.done",
         "response.content_part.done",
         "response.output_item.done",
         "response.done",
     ], closing
-    assert closing[2]["item"]["status"] == "incomplete"
-    done: Final = closing[3]["response"]
+    assert closing[3]["item"]["status"] == "incomplete"
+    done: Final = closing[4]["response"]
     assert (done["id"], done["status"], done["status_details"], done["usage"]["total_tokens"]) == (
         opened[0]["response"]["id"],
         "cancelled",
@@ -2110,7 +2112,8 @@ def test_gemini_interruption_after_generation_complete_does_not_close_the_item_t
     )
 
     assert generation_complete[-1]["item"]["status"] == "completed", generation_complete
-    assert interrupted == []
+    # the client may still be playing the generated audio: it gets the barge-in signal, the item stays closed
+    assert [event["type"] for event in interrupted] == ["input_audio_buffer.speech_started"], interrupted
     statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
     assert statuses == [("response.done", "cancelled")], turn_complete
 
@@ -2141,6 +2144,7 @@ def test_gemini_repeated_interruption_closes_the_item_once() -> None:
     )
 
     assert [event["type"] for event in first] == [
+        "input_audio_buffer.speech_started",
         "response.output_audio.done",
         "response.content_part.done",
         "response.output_item.done",
@@ -2166,11 +2170,12 @@ def test_gemini_interruption_before_audio_closes_a_transcript_first_item() -> No
 
     closes: Final = [(event["type"], event.get("item_id") or event["item"]["id"]) for event in interrupted]
     assert closes == [
+        ("input_audio_buffer.speech_started", item_id),
         ("response.output_audio.done", item_id),
         ("response.content_part.done", item_id),
         ("response.output_item.done", item_id),
     ], interrupted
-    assert interrupted[2]["item"]["status"] == "incomplete", interrupted[2]
+    assert interrupted[3]["item"]["status"] == "incomplete", interrupted[3]
     statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
     assert statuses == [("response.done", "cancelled")], turn_complete
 
@@ -3098,6 +3103,31 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert "response.output_audio.done" in types and "response.output_item.done" in types, types
     item_done: Final = next(e for e in done["response"] if e["type"] == "response.output_item.done")
     assert item_done["item"]["id"] == first["current_output_item_id"]
+
+
+def test_gemini_interrupted_emits_speech_started_before_response_done():
+    """serverContent.interrupted is the user talking over the model: the client
+    needs input_audio_buffer.speech_started to flush its playback, before the
+    events that close the interrupted item."""
+    config = GeminiRealtimeConfig()
+    result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"interrupted": True}}),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": "item_1",
+            "current_response_id": "resp_1",
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": "audio",
+        },
+    )
+    types = [e["type"] for e in result["response"]]
+    assert types[0] == "input_audio_buffer.speech_started", types
+    speech_started = next(e for e in result["response"] if e["type"] == "input_audio_buffer.speech_started")
+    assert speech_started["item_id"] == "item_1"
 
 
 _THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
