@@ -452,7 +452,7 @@ async def chat_completion_pass_through_endpoint(
         )
 
         # override with user settings, these are params passed via cli
-        if user_temperature:
+        if user_temperature is not None:
             data["temperature"] = user_temperature
         if user_request_timeout:
             data["request_timeout"] = user_request_timeout

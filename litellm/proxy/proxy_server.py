@@ -11556,7 +11556,7 @@ async def initialize(
         os.environ["AZURE_API_VERSION"] = api_version  # set this for azure - litellm can read this from the env
     if max_tokens:  # model-specific param
         dynamic_config[user_model]["max_tokens"] = max_tokens
-    if temperature:  # model-specific param
+    if temperature is not None:  # model-specific param
         user_temperature = temperature
         dynamic_config[user_model]["temperature"] = temperature
     if request_timeout:
@@ -21863,7 +21863,7 @@ async def async_queue_request(
 
         global user_temperature, user_request_timeout, user_max_tokens, user_api_base
         # override with user settings, these are params passed via cli
-        if user_temperature:
+        if user_temperature is not None:
             data["temperature"] = user_temperature
         if user_request_timeout:
             data["request_timeout"] = user_request_timeout
