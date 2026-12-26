@@ -1133,8 +1133,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if aws_session_tags:
             verbose_logger.warning(
                 "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
-                "parameter, so these credentials carry none of them. Put the tags in the web identity token's "
-                "https://aws.amazon.com/tags claim instead.",
+                "parameter, so these credentials carry none of them. On this login AWS reads session tags only from "
+                "the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to set and "
+                "the role's trust policy has to allow with sts:TagSession.",
                 [tag["Key"] for tag in aws_session_tags],
                 aws_role_name,
             )

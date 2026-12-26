@@ -2663,15 +2663,19 @@ def test_web_identity_login_warns_that_session_tags_are_not_sent(
     }
 
     with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
-        credentials = BaseAWSLLM().get_credentials(
-            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
-            aws_role_name=_TAGGED_ROLE_ARN,
-            aws_session_name="web-identity-session",
-            aws_region_name="us-east-1",
-            aws_session_tags=aws_session_tags,
+        credentials = tuple(
+            BaseAWSLLM().get_credentials(
+                aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+                aws_role_name=_TAGGED_ROLE_ARN,
+                aws_session_name="web-identity-session",
+                aws_region_name="us-east-1",
+                aws_session_tags=aws_session_tags,
+            )
+            for _ in range(2)
         )
 
-    assert credentials.access_key == "ASIAWEBIDENTITY"
+    assert tuple(item.access_key for item in credentials) == ("ASIAWEBIDENTITY", "ASIAWEBIDENTITY")
+    assert sts.assume_role_with_web_identity.call_count == 1
     assert "Tags" not in sts.assume_role_with_web_identity.call_args.kwargs
     unapplied = [
         record.getMessage()
@@ -2720,6 +2724,37 @@ def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
     ]
     assert len(unapplied) == expected_warnings
     assert all(role in message and "user_api_key_team_id" in message for message in unapplied)
+
+
+def test_assume_role_login_sends_tags_without_the_web_identity_warnings(caplog, monkeypatch):
+    """AssumeRole carries static and caller tags to STS, so none of the web identity warnings fire for it."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
+    sts = MagicMock()
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMED",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+        }
+    }
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        credentials = BaseAWSLLM().get_credentials(
+            aws_role_name=_TAGGED_ROLE_ARN,
+            aws_session_name="assume-role-session",
+            aws_region_name="us-east-1",
+            aws_session_tags=list(_SESSION_TAGS),
+            litellm_params={"metadata": {"user_api_key_team_id": "team-growth"}},
+        )
+
+    assert credentials.access_key == "ASIAASSUMED"
+    assert {tag["Key"] for tag in sts.assume_role.call_args.kwargs["Tags"]} == {"env", "team", "user_api_key_team_id"}
+    assert [record.getMessage() for record in caplog.records if "are not applied to role" in record.getMessage()] == []
 
 
 def test_get_credentials_canonicalizes_session_tag_order_for_the_cache():

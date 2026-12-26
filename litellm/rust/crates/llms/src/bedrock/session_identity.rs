@@ -44,10 +44,17 @@ fn identity<'a>(params: &'a SessionIdentity, field: &str) -> Option<&'a str> {
 static UNAPPLIED_TAG_FIELDS_WARNED: LazyLock<Mutex<HashSet<(String, Vec<String>)>>> =
     LazyLock::new(Mutex::default);
 
+const UNAPPLIED_TAG_FIELDS_WARNED_CAP: usize = 1024;
+
 fn warn_identity_tags_not_applied(role: &str, fields: &[String]) {
     let first = UNAPPLIED_TAG_FIELDS_WARNED
         .lock()
-        .map(|mut warned| warned.insert((role.to_owned(), fields.to_vec())))
+        .map(|mut warned| {
+            if warned.len() >= UNAPPLIED_TAG_FIELDS_WARNED_CAP {
+                warned.clear();
+            }
+            warned.insert((role.to_owned(), fields.to_vec()))
+        })
         .unwrap_or(true);
     if first {
         tracing::warn!(

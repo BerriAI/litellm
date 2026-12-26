@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from collections.abc import Mapping
-from functools import cache
+from functools import lru_cache
 from typing import Final
 
 import litellm
@@ -60,7 +60,7 @@ def warn_identity_tags_not_applied(role: str) -> None:
         _warn_identity_tags_not_applied(role, fields)
 
 
-@cache
+@lru_cache(maxsize=1024)
 def _warn_identity_tags_not_applied(role: str, fields: tuple[str, ...]) -> None:
     verbose_logger.warning(
         "bedrock_session_tag_fields %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
