@@ -1375,6 +1375,7 @@ openai_compatible_providers: Final[list[str]] = [
     "wally",
     "huawei_maas",
     "lyceum",
+    "maple",
     "coreweave",
 ]
 
