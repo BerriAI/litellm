@@ -3267,3 +3267,63 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+async def _common_checks_for_customer(customer: LiteLLM_EndUserTable) -> bool:
+    return await common_checks(
+        request_body={"model": "gpt-4o", "user": customer.user_id},
+        team_object=None,
+        user_object=None,
+        end_user_object=customer,
+        global_proxy_spend=None,
+        general_settings={},
+        route="/chat/completions",
+        llm_router=None,
+        proxy_logging_obj=AsyncMock(),
+        valid_token=UserAPIKeyAuth(token="test-token"),
+        request=MagicMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_blocked_customer_is_refused():
+    with pytest.raises(ProxyException) as refusal:
+        await _common_checks_for_customer(LiteLLM_EndUserTable(user_id="blocked-customer", blocked=True))
+
+    assert (refusal.value.code, refusal.value.type, refusal.value.message) == (
+        "403",
+        ProxyErrorTypes.auth_error,
+        "Customer=blocked-customer is blocked. Update via `/customer/unblock` if you're an admin.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unblocked_customer_is_served():
+    assert await _common_checks_for_customer(LiteLLM_EndUserTable(user_id="active-customer", blocked=False)) is True
+
+
+@pytest.mark.asyncio
+async def test_customer_whose_only_restriction_is_blocked_is_loaded_and_refused(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.end_user.rows = {
+        "blocked-only-customer": {"user_id": "blocked-only-customer", "blocked": True, "spend": 0.0},
+        "plain-customer": {"user_id": "plain-customer", "blocked": False, "spend": 0.0},
+    }
+    cache: Final = UserApiKeyCache()
+
+    blocked_customer: Final = await get_end_user_object(
+        end_user_id="blocked-only-customer", prisma_client=MagicMock(), user_api_key_cache=cache
+    )
+    plain_customer: Final = await get_end_user_object(
+        end_user_id="plain-customer", prisma_client=MagicMock(), user_api_key_cache=cache
+    )
+
+    assert plain_customer is None
+    assert blocked_customer is not None
+    with pytest.raises(ProxyException) as refusal:
+        await _common_checks_for_customer(blocked_customer)
+    assert (refusal.value.code, refusal.value.message) == (
+        "403",
+        "Customer=blocked-only-customer is blocked. Update via `/customer/unblock` if you're an admin.",
+    )

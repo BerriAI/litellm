@@ -1355,6 +1355,7 @@ async def common_checks(
     Common checks across jwt + key-based auth.
 
     1. If team is blocked
+    1.0.1. If end_user (customer) is blocked
     1.1. If project is blocked
     2. If team can call model
     2.2 If project can call model
@@ -1494,6 +1495,14 @@ async def common_checks(
     # 1. If team is blocked
     if team_object is not None and team_object.blocked is True:
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
+
+    if end_user_object is not None and end_user_object.blocked is True:
+        raise ProxyException(
+            message=f"Customer={end_user_object.user_id} is blocked. Update via `/customer/unblock` if you're an admin.",
+            type=ProxyErrorTypes.auth_error,
+            param="user",
+            code=status.HTTP_403_FORBIDDEN,
+        )
 
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:
