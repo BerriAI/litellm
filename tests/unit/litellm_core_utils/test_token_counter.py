@@ -1005,11 +1005,12 @@ def test_token_counter_counts_function_tools_like_chat_completions_tools_for_cha
     ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(function)])
 
 
-def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters():
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters(schema_key: str):
     json_schema_function: Final = {
         "name": _WEATHER_FUNCTION["name"],
         "description": _WEATHER_FUNCTION["description"],
-        "parametersJsonSchema": _WEATHER_FUNCTION["parameters"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
     }
 
     assert token_counter_new(
