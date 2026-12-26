@@ -734,7 +734,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -1102,7 +1103,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "amazon.nova-2-sonic-v1:0": {
         "input_cost_per_audio_token": 3e-06,
@@ -5296,7 +5298,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "apac.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -5348,7 +5351,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "apac.anthropic.claude-haiku-4-5-20251001-v1:0": {
         "cache_creation_input_token_cost": 1.375e-06,
@@ -19378,7 +19382,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "bedrock/us-gov-east-1/amazon.titan-embed-text-v1": {
         "input_cost_per_token": 1e-07,
@@ -19547,7 +19552,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "bedrock/us-gov-west-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -19597,7 +19603,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "bedrock/us-gov-west-1/amazon.titan-embed-text-v1": {
         "input_cost_per_token": 1e-07,
@@ -32785,13 +32792,14 @@
         "supports_embedding_image_input": true
     },
     "embed-multilingual-light-v3.0": {
-        "input_cost_per_token": 0.0001,
+        "input_cost_per_token": 1e-07,
         "litellm_provider": "cohere",
         "max_input_tokens": 512,
         "mode": "embedding",
         "output_cost_per_token": 0.0,
         "output_vector_size": 384,
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "source": "https://web.archive.org/web/20241101/https://cohere.com/pricing"
     },
     "eu.amazon.nova-lite-v1:0": {
         "cache_creation_input_token_cost": 0.0,
@@ -32815,7 +32823,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -32868,7 +32877,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "eu.anthropic.claude-3-5-haiku-20241022-v1:0": {
         "input_cost_per_token": 8e-07,
@@ -33326,7 +33336,8 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
         "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "fal_ai/bria/text-to-image/3.2": {
         "litellm_provider": "fal_ai",
@@ -54099,7 +54110,8 @@
             "code"
         ],
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "meta.llama4-scout-17b-instruct-v1:0": {
         "deprecation_date": "2027-03-30",
@@ -54122,7 +54134,8 @@
             "code"
         ],
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "meta/muse-ember-1.0": {
             "cache_read_input_token_cost": 4e-09,
@@ -60855,7 +60868,8 @@
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_read_input_token_cost": 5e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 6.25e-06
     },
     "perplexity/anthropic/claude-opus-4-7": {
         "supports_adaptive_thinking": true,
@@ -60868,7 +60882,8 @@
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_read_input_token_cost": 5e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 6.25e-06
     },
     "perplexity/anthropic/claude-opus-4-5": {
         "litellm_provider": "perplexity",
@@ -60880,7 +60895,8 @@
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_read_input_token_cost": 5e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 6.25e-06
     },
     "perplexity/anthropic/claude-sonnet-4-5": {
         "litellm_provider": "perplexity",
@@ -60891,7 +60907,8 @@
         "input_cost_per_token": 3e-06,
         "output_cost_per_token": 1.5e-05,
         "cache_read_input_token_cost": 3e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 3.75e-06
     },
     "perplexity/anthropic/claude-haiku-4-5": {
         "litellm_provider": "perplexity",
@@ -60902,7 +60919,8 @@
         "input_cost_per_token": 1e-06,
         "output_cost_per_token": 5e-06,
         "cache_read_input_token_cost": 1e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 1.25e-06
     },
     "perplexity/google/gemini-3-pro-preview": {
         "litellm_provider": "perplexity",
@@ -64703,7 +64721,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "us.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -64753,7 +64772,8 @@
         "supports_tool_choice": true,
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
-        }
+        },
+        "supports_video_input": true
     },
     "us.anthropic.claude-3-5-haiku-20241022-v1:0": {
         "cache_creation_input_token_cost": 1e-06,
@@ -66171,7 +66191,8 @@
             "code"
         ],
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "us.meta.llama4-scout-17b-instruct-v1:0": {
         "deprecation_date": "2027-03-30",
@@ -66194,7 +66215,8 @@
             "code"
         ],
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "us.mistral.pixtral-large-2502-v1:0": {
         "bedrock_invoke_takes_openai_chat_body": false,
@@ -66214,7 +66236,8 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
         "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "v0/v0-1.0-md": {
         "input_cost_per_token": 3e-06,
@@ -91714,7 +91737,8 @@
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_read_input_token_cost": 5e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 6.25e-06
     },
     "perplexity/anthropic/claude-opus-4-8": {
         "litellm_provider": "perplexity",
@@ -91725,7 +91749,8 @@
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_read_input_token_cost": 5e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 6.25e-06
     },
     "perplexity/anthropic/claude-sonnet-5": {
         "litellm_provider": "perplexity",
@@ -91736,7 +91761,8 @@
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
         "cache_read_input_token_cost": 2e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 2.5e-06
     },
     "perplexity/anthropic/claude-sonnet-4-6": {
         "litellm_provider": "perplexity",
@@ -91746,7 +91772,8 @@
         "input_cost_per_token": 3e-06,
         "output_cost_per_token": 1.5e-05,
         "cache_read_input_token_cost": 3e-07,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 3.75e-06
     },
     "perplexity/openai/gpt-5.6-sol": {
         "cache_creation_input_token_cost": 6.25e-06,
@@ -92064,6 +92091,18 @@
         "input_cost_per_token": 1.5e-07,
         "output_cost_per_token": 5e-07,
         "cache_read_input_token_cost": 3e-08,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+    },
+    "perplexity/perplexity/hydra-1-flash": {
+        "supports_web_search": true,
+        "supports_function_calling": true,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 5e-07,
+        "cache_read_input_token_cost": 3e-08,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/perplexity/nemotron-3.5-lightning-30b-a3b": {
@@ -97927,7 +97966,8 @@
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
-        "supports_tool_choice": false
+        "supports_tool_choice": false,
+        "supports_vision": true
     },
     "azure_ai/MAI-Cyber-1-Flash": {
         "cache_read_input_token_cost": 6e-08,
@@ -98537,6 +98577,20 @@
         "cache_read_input_token_cost": 1e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
+    "perplexity/anthropic/claude-sonnet-5-6": {
+        "supports_reasoning": true,
+        "supports_adaptive_thinking": true,
+        "thinking_always_on": true,
+        "supports_web_search": true,
+        "supports_function_calling": true,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 1e-05,
+        "cache_read_input_token_cost": 1e-07,
+        "cache_creation_input_token_cost": 2.5e-06,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+    },
     "perplexity/anthropic/claude-fable-5-2": {
         "supports_web_search": true,
         "cache_creation_input_token_cost": 1e-05,
@@ -98569,6 +98623,18 @@
         "cache_read_input_token_cost": 2e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
+    "perplexity/anthropic/claude-opus-5-6": {
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "supports_function_calling": true,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
+        "cache_creation_input_token_cost": 5e-06,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+    },
     "perplexity/openai/gpt-6.1-terra": {
         "supports_web_search": true,
         "litellm_provider": "perplexity",
@@ -98597,6 +98663,22 @@
         "output_cost_per_token_above_272k_tokens": 0.00006,
         "cache_read_input_token_cost_above_272k_tokens": 8e-7,
         "cache_creation_input_token_cost_above_272k_tokens": 0.00002,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+    },
+    "perplexity/openai/gpt-6.3-astra": {
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "supports_function_calling": true,
+        "input_cost_per_token": 8e-06,
+        "output_cost_per_token": 4e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "cache_creation_input_token_cost": 1e-05,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.2-sol": {
@@ -98697,6 +98779,17 @@
         "supported_endpoints": [
             "/v1/responses"
         ]
+    },
+    "perplexity/google/gemini-helium": {
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "supports_function_calling": true,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "cache_read_input_token_cost": 7.5e-08,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/xai/grok-4.7": {
         "supports_web_search": true,
@@ -130802,7 +130895,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -130856,7 +130950,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -130881,7 +130976,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -130912,7 +131008,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-1/deepseek.v3-v1:0": {
         "successor_model": "bedrock/ap-south-1/deepseek.v3.2",
@@ -131644,7 +131741,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -131698,7 +131796,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-2/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -131723,7 +131822,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-2/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -131754,7 +131854,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-northeast-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -131814,7 +131915,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-south-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -131868,7 +131970,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-south-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -131893,7 +131996,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-south-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -131924,7 +132028,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-south-1/deepseek.v3-v1:0": {
         "successor_model": "bedrock/ap-south-1/deepseek.v3.2",
@@ -132762,7 +132867,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -132816,7 +132922,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -132841,7 +132948,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -132872,7 +132980,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -132932,7 +133041,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -132986,7 +133096,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-2/deepseek.v3.2": {
         "input_cost_per_token": 6.4e-07,
@@ -133673,7 +133784,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-4/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -133704,7 +133816,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-4/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -133735,7 +133848,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-4/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -133795,7 +133909,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-5/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -133890,7 +134005,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ap-southeast-7/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -133988,7 +134104,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/ca-central-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -134222,7 +134339,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -134276,7 +134394,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-central-1/deepseek.v3.2": {
         "input_cost_per_token": 7.4e-07,
@@ -134737,7 +134856,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-north-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -134791,7 +134911,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-north-1/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -134854,7 +134975,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-north-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -134908,7 +135030,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-north-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -135170,7 +135293,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -135224,7 +135348,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-1/deepseek.v3.2": {
         "input_cost_per_token": 7.4e-07,
@@ -135310,7 +135435,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -135364,7 +135490,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -136111,7 +136238,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -136165,7 +136293,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-2/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -136228,7 +136357,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-2/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -136282,7 +136412,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-south-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -136380,7 +136511,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -136434,7 +136566,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-1/deepseek.v3.2": {
         "input_cost_per_token": 7.4e-07,
@@ -136520,7 +136653,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -136574,7 +136708,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-1/eu.meta.llama3-2-1b-instruct-v1:0": {
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
@@ -137393,7 +137528,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -137443,7 +137579,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-2/deepseek.v3-v1:0": {
         "successor_model": "bedrock/eu-west-2/deepseek.v3.2",
@@ -138256,7 +138393,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-3/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -138310,7 +138448,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-3/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -138373,7 +138512,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-3/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -138427,7 +138567,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/eu-west-3/eu.meta.llama3-2-3b-instruct-v1:0": {
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
@@ -138538,7 +138679,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/il-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -138592,7 +138734,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/il-central-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -138617,7 +138760,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/il-central-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -138648,7 +138792,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/il-central-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -138708,7 +138853,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/me-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -138762,7 +138908,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/me-central-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -138793,7 +138940,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/sa-east-1/google.gemma-3-12b-it": {
         "successor_model": "bedrock_mantle/google.gemma-4-26b-a4b",
@@ -139568,7 +139716,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-east-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -139622,7 +139771,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-east-2/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -139685,7 +139835,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-east-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -139739,7 +139890,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -139801,7 +139953,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -139829,7 +139982,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
@@ -139926,7 +140080,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-1/us.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
@@ -139954,7 +140109,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-2/amazon.nova-2-5-sonic": {
         "input_cost_per_audio_token": 3.1832e-06,
@@ -140052,7 +140208,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "bedrock/us-west-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
@@ -140106,7 +140263,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "ca.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
@@ -140131,7 +140289,8 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_video_input": true
     },
     "ca.anthropic.claude-haiku-5-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -150101,6 +150260,17 @@
         "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/decisions"
+    },
+    "perplexity/guardian-1-decider": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "perplexity",
+        "max_input_tokens": 262144,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://docs.perplexity.ai/docs/decisions/guardian"
+    },
+    "perplexity/guardian-decider-latest": {
+        "alias_of": "perplexity/guardian-1-decider"
     },
     "perplexity/pplx-decider-flash-v1.3": {
         "input_cost_per_token": 1e-08,
