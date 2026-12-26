@@ -74,6 +74,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/llms/openai/common_utils.py",
         "litellm/llms/openai_like/model_info.py",
         "litellm/llms/vertex_ai/vertex_ai_non_gemini.py",
+        "litellm/llms/vertex_ai/vertex_ai_partner_models/count_tokens/handler.py",
         "litellm/llms/watsonx/common_utils.py",
         "litellm/proxy/mcp_server/byok_credential_cache.py",
         "litellm/proxy/mcp_server/catalog.py",

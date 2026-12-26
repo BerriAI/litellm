@@ -116,7 +116,7 @@ _HeaderValue = TypeVar("_HeaderValue")
 _KEY_FILE_VERSION_SEPARATOR: Final = "\0"
 
 
-def _credential_cache_identity(credentials: VERTEX_CREDENTIALS_TYPES | None) -> str | None:
+def credential_cache_identity(credentials: VERTEX_CREDENTIALS_TYPES | None) -> str | None:
     if isinstance(credentials, dict):
         return json.dumps(credentials)
     key_file: Final = credentials if credentials is not None else os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
@@ -1127,7 +1127,7 @@ class VertexBase:
             Tuple of (access_token, project_id)
         """
 
-        cache_credentials: Final = _credential_cache_identity(credentials)
+        cache_credentials: Final = credential_cache_identity(credentials)
         credential_cache_key: Final = (cache_credentials, project_id)
         verbose_logger.debug("Checking cached credentials for project_id: %s", project_id)
         if _retry_reauth:
@@ -1229,7 +1229,7 @@ class VertexBase:
         """
         from google.auth.credentials import TokenState
 
-        cache_credentials: Final = _credential_cache_identity(credentials)
+        cache_credentials: Final = credential_cache_identity(credentials)
         credential_cache_key: Final = (cache_credentials, project_id)
 
         # === FAST PATH (no lock) ===

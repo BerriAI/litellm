@@ -2438,12 +2438,9 @@ class VertexAITokenCounter(BaseTokenCounter):
                 "vertex_ai_project"
             )
 
-            vertex_location = partner_litellm_params.get("vertex_location") or partner_litellm_params.get(
+            vertex_location: Final = partner_litellm_params.get("vertex_location") or partner_litellm_params.get(
                 "vertex_ai_location"
             )
-
-            # Count tokens not available on global location: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/count-tokens
-            vertex_location = partner_litellm_params.get("vertex_count_tokens_location") or vertex_location
 
             vertex_credentials: Final = partner_litellm_params.get("vertex_credentials") or partner_litellm_params.get(
                 "vertex_ai_credentials"

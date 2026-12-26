@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 import threading
 import time
 import tracemalloc
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import responses
 import respx
 from pydantic import JsonValue, TypeAdapter
 
@@ -2785,49 +2787,57 @@ async def test_vertex_ai_token_counter_returns_partner_provider_error_as_value(
 
 
 @pytest.mark.asyncio
-async def test_vertex_ai_token_counter_uses_count_tokens_location():
-    """
-    Test that VertexAITokenCounter uses vertex_count_tokens_location to override
-    vertex_location when counting tokens for partner models.
+async def test_vertex_claude_web_search_count_uses_the_count_region_and_probes_the_inference_region() -> None:
+    from uuid import uuid4
 
-    Count tokens API is not available on global location for partner models:
-    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/count-tokens
-    """
-    from unittest.mock import patch
+    from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens import handler
 
-    from litellm.llms.vertex_ai.common_utils import VertexAITokenCounter
+    class RecordingVertex:
+        urls: tuple[str, ...] = ()
 
-    token_counter = VertexAITokenCounter()
+        async def post(
+            self, url: str, headers: dict[str, str], json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            self.urls = (*self.urls, url)
+            request: Final = httpx.Request("POST", url)
+            if url.endswith("/count-tokens:rawPredict"):
+                return httpx.Response(200, json={"input_tokens": 10}, request=request)
+            return httpx.Response(200, json={"usage": {"input_tokens": 2500}}, request=request)
 
-    # Mock the partner models handler
-    with patch(
-        "litellm.llms.vertex_ai.vertex_ai_partner_models.main.VertexAIPartnerModels.count_tokens"
-    ) as mock_partner_count_tokens:
-        mock_partner_count_tokens.return_value = {
-            "input_tokens": 42,
-            "tokenizer_used": "vertex_ai_partner_models",
-        }
-
-        # Test with vertex_count_tokens_location overriding vertex_location
-        await token_counter.count_tokens(
-            model_to_use="claude-3-5-sonnet-20241022",
+    project: Final = f"count-region-{uuid4().hex}"
+    vertex: Final = RecordingVertex()
+    with patch.object(handler, "get_async_httpx_client", return_value=vertex), responses.RequestsMock() as google:
+        google.post(re.compile(r".+"), json={"access_token": "fake-token", "expires_in": 3600, "token_type": "Bearer"})
+        result: Final = await VertexAITokenCounter().count_tokens(
+            model_to_use="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
             contents=None,
             deployment={
                 "litellm_params": {
-                    "vertex_project": "test-project",
-                    "vertex_location": "global",  # Original location (not supported for count_tokens)
-                    "vertex_count_tokens_location": "us-east5",  # Override for count_tokens
+                    "vertex_project": project,
+                    "vertex_location": "global",
+                    "vertex_count_tokens_location": "us-east5",
+                    "vertex_credentials": json.dumps(
+                        {
+                            "type": "authorized_user",
+                            "client_id": "count-region-client",
+                            "client_secret": "count-region-secret",
+                            "refresh_token": project,
+                        }
+                    ),
                 }
             },
-            request_model="vertex_ai/claude-3-5-sonnet-20241022",
+            request_model="vertex_ai/claude-opus-5-5",
+            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            messages_format="anthropic",
         )
 
-        # Verify the partner models handler was called with the overridden location
-        assert mock_partner_count_tokens.called
-        call_kwargs = mock_partner_count_tokens.call_args.kwargs
-        assert call_kwargs["vertex_location"] == "us-east5"
-        assert call_kwargs["vertex_project"] == "test-project"
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 2500)
+    assert {(url.endswith("/count-tokens:rawPredict"), url.split("/locations/")[1].split("/")[0]) for url in vertex.urls} == {
+        (True, "us-east5"),
+        (False, "global"),
+    }
 
 
 @pytest.mark.asyncio
