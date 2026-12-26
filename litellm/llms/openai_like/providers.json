@@ -156,6 +156,13 @@
       "starts_background_runs": true
     }
   },
+  "tensorx": {
+    "base_url": "https://api.tensorx.ai/v1",
+    "api_key_env": "TENSORX_API_KEY",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
+  },
   "tensormesh": {
     "base_url": "https://serverless.tensormesh.ai/v1",
     "api_key_env": "TENSORMESH_INFERENCE_API_KEY",
