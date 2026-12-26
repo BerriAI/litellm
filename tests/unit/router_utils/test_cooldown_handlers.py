@@ -3649,6 +3649,18 @@ _UNNAMED_REJECTION: Final = litellm.AuthenticationError(message="401 unauthorize
             {"extra_headers": {"OpenAI-Organization": "org-caller"}}, _KEY_REJECTED, False, id="org_header_key_rejection"
         ),
         pytest.param({"extra_headers": {"OpenAI-Organization": "org-caller"}}, None, False, id="org_header_no_exception"),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}},
+            _ORGANIZATION_REJECTED,
+            False,
+            id="project_header_when_the_organization_was_rejected",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}},
+            _PROJECT_REJECTED_IN_MESSAGE,
+            False,
+            id="org_header_when_the_project_was_rejected",
+        ),
     ],
 )
 def test_a_caller_organization_is_blamed_by_what_the_provider_rejected(
@@ -3676,3 +3688,61 @@ def test_a_native_messages_entry_does_not_count_on_the_openai_messages_bridge() 
     details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is False
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "handler_flag", "caller_failure"),
+    [
+        pytest.param({"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}, None, True, id="caller_key_sent"),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", "api_key": "configured-key", "oauth_client_credentials": True},
+            None,
+            False,
+            id="oauth_client_credentials_deployment",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}, "true", False, id="experimental_http_handler"
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", "openai_identity_token_file": "/var/run/token"},
+            None,
+            False,
+            id="openai_workload_identity_deployment",
+        ),
+    ],
+)
+def test_a_caller_authorization_counts_only_when_the_deployment_does_not_send_its_own(
+    litellm_params: Mapping[str, object],
+    handler_flag: str | None,
+    caller_failure: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if handler_flag is not None:
+        monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", handler_flag)
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={**litellm_params})
+    sent: Final = {"extra_headers": {"Authorization": "caller-token"}}
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "caller_failure"),
+    [
+        pytest.param({"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"}, True, id="static_key"),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "anthropic_identity_token_file": "/var/run/token"},
+            False,
+            id="workload_identity_deployment",
+        ),
+    ],
+)
+def test_a_caller_x_api_key_on_messages_counts_only_when_the_deployment_does_not_mint_its_own(
+    litellm_params: Mapping[str, object], caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={**litellm_params})
+    sent: Final = {"extra_headers": {"x-api-key": "caller-key"}}
+    details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+

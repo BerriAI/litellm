@@ -51,6 +51,7 @@ from litellm.types.utils import (
     InternalCallOrigin,
 )
 from litellm.types.videos.utils import VIDEO_ID_CALL_TYPES
+from litellm.types.workload_identity import WIF_SECRET_BEARING_KEYS
 
 from .router_callbacks.track_deployment_metrics import (
     get_deployment_failures_for_current_minute,
@@ -125,7 +126,12 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
 )
 _ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
 _OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
-_ACCOUNT_REJECTION_CODES: Final = frozenset({"mismatched_organization", "invalid_project"})
+_ACCOUNT_REJECTION_CODE_BY_HEADER: Final[Mapping[str, str]] = MappingProxyType(
+    {"openai-organization": "mismatched_organization", "openai-project": "invalid_project"}
+)
+_OWN_AUTHORIZATION_HANDLER_FLAG: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
+_KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
+_OPENAI_PROVIDERS: Final = frozenset({"openai", "text-completion-openai"})
 _KEY_REJECTION_CODE: Final = "invalid_api_key"
 _KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
 _NATIVE_MESSAGES_PROVIDERS: Final = frozenset({"anthropic"})
@@ -1057,16 +1063,18 @@ def is_caller_credential_failure(
         and call_params.get(field.name)
         and not (field.selects_account and key_rejected)
     )
-    account_rejected: Final = _rejected_the_account(exception)
+    rejected_accounts: Final = _rejected_account_headers(exception)
     call_type: Final = model_call_details.get("call_type")
     sent_headers: Final = tuple(
         header
         for header in (
-            _caller_credential_headers(call_params, provider or "", call_type)
+            _caller_credential_headers(
+                call_params, provider or "", call_type, _sends_its_own_credential(deployment, provider or "")
+            )
             if _blamed(_AUTH_REJECTED, status)
             else ()
         )
-        if account_rejected or header[0] not in _ACCOUNT_HEADERS
+        if header[0] not in _ACCOUNT_HEADERS or header[0] in rejected_accounts
     )
     if not sent and not sent_headers:
         return False
@@ -1077,14 +1085,16 @@ def is_caller_credential_failure(
 
 
 def _caller_credential_headers(
-    call_params: Mapping[str, object], provider: str, call_type: object
+    call_params: Mapping[str, object], provider: str, call_type: object, sends_own_credential: bool
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
     caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
     read_by_provider: Final = (
-        caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
+        caller_headers.names - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
+        if caller_headers is not None and call_type in caller_headers.call_types
+        else _NO_HEADERS
     )
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
@@ -1164,12 +1174,28 @@ def _rejected_the_key(exception: object) -> bool:
     return getattr(exception, "code", None) == _KEY_REJECTION_CODE or _KEY_REJECTION_MESSAGE in str(exception)
 
 
-def _rejected_the_account(exception: object) -> bool:
-    """The provider named the organization or project as what it rejected, so the account the caller picked caused
-    it: OpenAI's error ``code``, or the error body litellm kept in the message on routes that drop the code."""
+def _rejected_account_headers(exception: object) -> frozenset[str]:
+    """The account headers the provider named as what it rejected: OpenAI's error ``code``, or the error body litellm
+    kept in the message on routes that drop the code."""
     code: Final = getattr(exception, "code", None)
-    return (isinstance(code, str) and code in _ACCOUNT_REJECTION_CODES) or any(
-        rejected in str(exception) for rejected in _ACCOUNT_REJECTION_CODES
+    message: Final = str(exception)
+    return frozenset(
+        header
+        for header, rejected in _ACCOUNT_REJECTION_CODE_BY_HEADER.items()
+        if code == rejected or rejected in message
+    )
+
+
+def _sends_its_own_credential(deployment: Deployment, provider: str) -> bool:
+    """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
+    client-credentials or workload identity deployment, or OpenAI's experimental HTTP handler."""
+    from litellm.secret_managers.main import get_secret_bool
+
+    params: Final = deployment.litellm_params
+    return (
+        params.oauth_client_credentials is True
+        or not WIF_SECRET_BEARING_KEYS.isdisjoint(params.model_dump(exclude_none=True))
+        or (provider in _OPENAI_PROVIDERS and get_secret_bool(_OWN_AUTHORIZATION_HANDLER_FLAG) is True)
     )
 
 

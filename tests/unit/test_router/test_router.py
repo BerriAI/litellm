@@ -16690,7 +16690,7 @@ _AZURE_DEPLOYMENT: Final = MappingProxyType(
 _OPENAI_DEPLOYMENT: Final = MappingProxyType({"api_key": "configured-key", "organization": "org-configured"})
 _CALLER_BEARER: Final = " ".join(("Bearer", "caller-token"))
 _CONFIGURED_BEARER: Final = " ".join(("Bearer", "configured-key"))
-_ACCOUNT_REJECTED: Final = "OpenAIException - the caller's organization was refused: mismatched_organization"
+_ACCOUNT_REJECTED: Final = "OpenAIException - caller account refused: mismatched_organization, invalid_project"
 _CALLER_ORGANIZATION_HEADER: Final = MappingProxyType({"OpenAI-Organization": "org-caller"})
 
 _CallerFailure: TypeAlias = type[litellm.AuthenticationError | litellm.NotFoundError | litellm.RateLimitError]
