@@ -378,6 +378,14 @@ def _dashboard_saml_relay_state(return_to: str | None) -> str | None:
     return return_to
 
 
+def _saml_return_to(request: Request, relay_state: str | None) -> str | None:
+    if relay_state is None:
+        return None
+    if _is_same_origin_return_path(relay_state):
+        return relay_state if SAMLAuthHandler.login_started_in_this_browser(request) else None
+    return relay_state if SSOAuthenticationHandler.validate_return_to(relay_state) else None
+
+
 def _cli_sso_start_response_body(
     *,
     login_id: str,
@@ -2820,12 +2828,7 @@ async def saml_callback(request: Request):
         )
 
     ui_access_mode: Final = general_settings.get("ui_access_mode", None)
-    relay_state: Final = post_data.get("RelayState")
-    cp_return_to: Final[str | None] = (
-        relay_state
-        if isinstance(relay_state, str) and SSOAuthenticationHandler.validate_return_to(relay_state)
-        else None
-    )
+    cp_return_to: Final = _saml_return_to(request, post_data.get("RelayState"))
 
     return await SSOAuthenticationHandler.get_redirect_response_from_openid(
         result=user,

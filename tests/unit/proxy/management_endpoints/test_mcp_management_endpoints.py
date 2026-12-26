@@ -3148,35 +3148,29 @@ class TestTemporaryMCPSessionEndpoints:
         ids=["api_client", "form_post", "unusable_session_cookie"],
     )
     async def test_mcp_oauth_user_api_key_auth_keeps_key_auth_for_other_keyless_callers(
-        self, method: str, accept: str, cookie: str | None
+        self, monkeypatch: pytest.MonkeyPatch, method: str, accept: str, cookie: str | None
     ) -> None:
         """API clients keep the 401, and a browser that already holds a session cookie is never looped to login."""
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import ProxyException
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
             _mcp_oauth_user_api_key_auth,
         )
 
-        expected_auth: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
-        fake_proxy_server: Final = types.SimpleNamespace(master_key="mk", prisma_client=None, general_settings={})
+        monkeypatch.setattr(proxy_server, "master_key", "mk")
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "general_settings", {})
 
         with (
-            patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}),
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
                 self._interactive_oauth_manager(),
             ),
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_auth_builder",
-                AsyncMock(return_value=expected_auth),
-            ) as auth_builder_mock,
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.read_request_body",
-                AsyncMock(return_value={}),
-            ),
+            pytest.raises(ProxyException) as exc_info,
         ):
-            result: Final = await _mcp_oauth_user_api_key_auth(self._authorize_request(method, accept, cookie))
+            await _mcp_oauth_user_api_key_auth(self._authorize_request(method, accept, cookie))
 
-        assert result is expected_auth
-        assert auth_builder_mock.call_args.kwargs["api_key"] == ""
+        assert exc_info.value.code == "401"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
