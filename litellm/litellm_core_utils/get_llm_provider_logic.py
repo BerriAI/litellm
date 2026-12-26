@@ -85,7 +85,6 @@ def _litellm_proxy_credentials(
     api_base: str | None,
     litellm_params: GenericLiteLLMParams | None,
 ) -> tuple[str | None, str | None]:
-    """A params base is taken only with a non-empty params key, so the env proxy key never reaches a params base."""
     passed_explicitly: Final = custom_llm_provider is not None or api_key is not None or api_base is not None
     if passed_explicitly or litellm_params is None or not litellm_params.api_key:
         return api_key, api_base
