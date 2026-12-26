@@ -252,6 +252,13 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
         ("Find the dent in:\nlitellm_image_2\n", "Find the dent in:\n{second}\n"),
         ("the caf\u00e9 dent \u2014 litellm_image_2", "the caf\u00e9 dent \u2014 {second}"),
         ("(litellm_image_2)", "({second})"),
+        ("litellm_image_2のへこみ", "{second}のへこみ"),
+        ("litellm_image_2中的凹痕", "{second}中的凹痕"),
+        ("litellm_image_2에서 찌그러진 곳", "{second}에서 찌그러진 곳"),
+        ("litellm_image_2มีรอยบุบตรงไหน", "{second}มีรอยบุบตรงไหน"),
+        ("写真litellm_image_2のへこみ", "写真{second}のへこみ"),
+        ("litellm_image_2.次の写真は無視", "{second}.次の写真は無視"),
+        ("litellm_image_2_最終版はログにあるか", "litellm_image_2_最終版はログにあるか"),
     ],
     ids=(
         "text",
@@ -272,6 +279,13 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
         "after-newline",
         "non-ascii-text",
         "in-brackets",
+        "japanese-text-right-after",
+        "chinese-text-right-after",
+        "korean-text-right-after",
+        "thai-text-right-after",
+        "japanese-text-on-both-sides",
+        "sentence-end-before-japanese-text",
+        "file-name-with-japanese-suffix",
     ),
 )
 @pytest.mark.asyncio
