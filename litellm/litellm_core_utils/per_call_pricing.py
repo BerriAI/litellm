@@ -1,9 +1,10 @@
 """The price entry for a single call that sets its own custom pricing, built without writing ``litellm.model_cost``."""
 
+import math
 from collections.abc import Mapping
 from typing import Final, Literal
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields
@@ -12,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, LlmProvidersSet, ModelInfo
 
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
+_RATE: Final = TypeAdapter(float)
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
 _NOT_A_RATE: Final = frozenset(
@@ -33,9 +35,41 @@ def model_info_with_request_prices(
 ) -> Mapping[str, object]:
     """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs. Only the
     request decides the mark, so one stored in the deployment's own ``model_info`` never counts."""
-    sets_prices: Final = any(request.get(field) is not None for field in _RATE_FIELDS)
+    sets_prices: Final = any(is_billable_price(request.get(field)) for field in _RATE_FIELDS)
     deployment_model_info: Final = _without_mark(model_info)
     return {**deployment_model_info, _REQUEST_SET_PRICES: True} if sets_prices else deployment_model_info
+
+
+def is_billable_price(price: object) -> bool:
+    """A price table (tiers, clip sizes) or a finite number of 0 or more, given as a number or as text."""
+    if isinstance(price, (Mapping, list, tuple)):
+        return True
+    if isinstance(price, bool) or not isinstance(price, (int, float, str)):
+        return False
+    try:
+        rate: Final = _RATE.validate_python(price)
+    except ValidationError:
+        return False
+    return math.isfinite(rate) and rate >= 0
+
+
+def request_price_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The custom pricing fields the request itself sent: a Router call's kwargs also carry its deployment's own
+    prices, and those equal the entry registered under the deployment's id."""
+    return _custom_fields(kwargs, _registered_entry(kwargs))
+
+
+def _registered_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    deployment: Final = _router_deployment_model_info(kwargs)
+    return _cost_map_entry(str(deployment["id"])) if deployment is not None else None
+
+
+def _custom_fields(kwargs: Mapping[str, object], registered: Mapping[str, object] | None) -> Mapping[str, object]:
+    return {
+        field: kwargs[field]
+        for field in CustomPricingLiteLLMParams.model_fields
+        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
+    }
 
 
 def request_set_prices(kwargs: Mapping[str, object]) -> bool:
@@ -86,13 +120,8 @@ def per_call_model_info(
     the custom pricing fields the request itself set, so a Router call pays request overrides over deployment prices.
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
-    deployment: Final = _router_deployment_model_info(kwargs)
-    registered: Final = _cost_map_entry(str(deployment["id"])) if deployment is not None else None
-    custom: Final = {
-        field: kwargs[field]
-        for field in CustomPricingLiteLLMParams.model_fields
-        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
-    }
+    registered: Final = _registered_entry(kwargs)
+    custom: Final = _custom_fields(kwargs, registered)
     if not custom:
         return None
     unmapped: Final[Mapping[str, object]] = {

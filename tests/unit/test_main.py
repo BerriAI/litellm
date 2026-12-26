@@ -16499,6 +16499,34 @@ def test_a_flat_per_call_price_bills_a_long_prompt_at_that_price(
     assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.001 + 10 * 0.002)
 
 
+
+def test_a_router_litellm_proxy_chat_whose_malformed_price_drop_params_dropped_bills_the_proxy_cost(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json=_cached_luna_chat_answer().json(), headers={"x-litellm-response-cost": "0.00058"}
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chained",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                },
+            }
+        ]
+    )
+
+    response: Final = router.completion(
+        model="chained", messages=[{"role": "user", "content": "hi"}], input_cost_per_token="abc", drop_params=True
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00058)
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

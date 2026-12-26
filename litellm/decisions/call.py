@@ -1,5 +1,4 @@
 import json
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -20,7 +19,12 @@ from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsC
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
+from litellm.litellm_core_utils.per_call_pricing import (
+    is_billable_price,
+    per_call_model_info,
+    request_price_fields,
+    request_set_prices,
+)
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     async_convert_urls_to_base64,
@@ -91,7 +95,6 @@ from litellm.types.decisions import (
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
-    CustomPricingLiteLLMParams,
     LlmProviders,
     ModelInfo,
     ProviderSpecificHeader,
@@ -1181,9 +1184,7 @@ def prepare_call(
 
 
 def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) -> Mapping[str, object]:
-    invalid: Final = _price_problems(
-        {field: kwargs[field] for field in CustomPricingLiteLLMParams.model_fields if kwargs.get(field) is not None}
-    )
+    invalid: Final = _price_problems(request_price_fields(kwargs))
     if not invalid:
         return kwargs
     if _drops_params(kwargs):
@@ -1201,23 +1202,11 @@ def _price_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
         validate_litellm_params_strictly(GenericLiteLLMParams, prices)
     except ValidationError as error:
         return {str(detail["loc"][0]): detail["msg"] for detail in error.errors() if detail["loc"]}
-    return {field: _UNBILLABLE_PRICE for field, value in prices.items() if _is_unbillable(value)}
-
-
-_UNBILLABLE_PRICE: Final = "Input should be a finite number of 0 or more"
-_RATE: Final = TypeAdapter(float)
-
-
-def _is_unbillable(price: object) -> bool:
-    if isinstance(price, bool):
-        return True
-    if not isinstance(price, (int, float, str)):
-        return False
-    try:
-        rate: Final = _RATE.validate_python(price)
-    except ValidationError:
-        return False
-    return not (math.isfinite(rate) and rate >= 0)
+    return {
+        field: "Input should be a finite number of 0 or more"
+        for field, price in prices.items()
+        if not is_billable_price(price)
+    }
 
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:

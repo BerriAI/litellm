@@ -955,6 +955,54 @@ async def test_a_litellm_proxy_call_whose_malformed_price_drop_params_dropped_bi
 
 
 @pytest.mark.asyncio
+async def test_a_router_litellm_proxy_call_whose_malformed_price_drop_params_dropped_bills_the_proxy_cost(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_UNCACHED_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chained",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(
+        model="chained", **_PROXY_COST_REQUEST, input_cost_per_token="abc", drop_params=True
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_with_its_own_negative_price_still_answers_decisions(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "credited",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": "https://openai.example/v1",
+                    "api_key": "caller-key",
+                    "input_cost_per_token": -0.0001,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="credited", **_PROXY_COST_REQUEST)
+
+    assert response.answers[0].model_dump() == {"type": "predicate", "name": "is_defect", "probability": 0.9}
+
+@pytest.mark.asyncio
 async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_answered(
     respx_mock: respx.MockRouter,
 ) -> None:
