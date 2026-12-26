@@ -42940,6 +42940,28 @@
   "mcp_discoverable": {
     "components": {
       "schemas": {
+        "AssignedHolders": {
+          "description": "The first holders still assigned to a removed account, and how many there are.",
+          "properties": {
+            "holders": {
+              "items": {
+                "$ref": "#/components/schemas/Holder"
+              },
+              "title": "Holders",
+              "type": "array"
+            },
+            "total": {
+              "title": "Total",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "holders",
+            "total"
+          ],
+          "title": "AssignedHolders",
+          "type": "object"
+        },
         "Body_authorize_complete_authorize_complete_post": {
           "properties": {
             "decision": {
@@ -43318,10 +43340,51 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "Holder": {
+          "properties": {
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "key",
+                "team",
+                "agent"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "title": "Holder",
+          "type": "object"
+        },
         "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/ProfileView"
+                  },
+                  "type": "array"
+                },
+                {
+                  "const": "unreadable",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43416,6 +43479,16 @@
               "default": true,
               "title": "Available On Public Internet",
               "type": "boolean"
+            },
+            "broken_assignments": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AssignedHolders"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "byok_api_key_help_url": {
               "anyOf": [
@@ -44006,6 +44079,24 @@
           ],
           "title": "LiteLLM_MCPServerTable",
           "type": "object"
+        },
+        "MCPAuth": {
+          "enum": [
+            "none",
+            "api_key",
+            "bearer_token",
+            "basic",
+            "authorization",
+            "oauth2",
+            "aws_sigv4",
+            "token",
+            "oauth2_token_exchange",
+            "oauth2_id_jag",
+            "true_passthrough",
+            "oauth_delegate"
+          ],
+          "title": "MCPAuth",
+          "type": "string"
         },
         "MCPCredentials": {
           "properties": {
@@ -45021,6 +45112,76 @@
             }
           },
           "title": "PinnedMCPTool",
+          "type": "object"
+        },
+        "ProfileView": {
+          "description": "A named account as answers show it: never a secret or a client id.",
+          "properties": {
+            "auth_type": {
+              "$ref": "#/components/schemas/MCPAuth"
+            },
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "oauth2_flow": {
+              "anyOf": [
+                {
+                  "const": "client_credentials",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Oauth2 Flow"
+            },
+            "scopes": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes"
+            },
+            "token_endpoint_auth_method": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "client_secret_basic",
+                    "client_secret_post"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Endpoint Auth Method"
+            },
+            "token_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Url"
+            }
+          },
+          "required": [
+            "id",
+            "auth_type"
+          ],
+          "title": "ProfileView",
           "type": "object"
         },
         "RegisterGuardrailRequest": {
@@ -47224,6 +47385,28 @@
           "title": "AdminNewMCPServerRequest",
           "type": "object"
         },
+        "AssignedHolders": {
+          "description": "The first holders still assigned to a removed account, and how many there are.",
+          "properties": {
+            "holders": {
+              "items": {
+                "$ref": "#/components/schemas/Holder"
+              },
+              "title": "Holders",
+              "type": "array"
+            },
+            "total": {
+              "title": "Total",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "holders",
+            "total"
+          ],
+          "title": "AssignedHolders",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -47237,10 +47420,51 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "Holder": {
+          "properties": {
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "key",
+                "team",
+                "agent"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "title": "Holder",
+          "type": "object"
+        },
         "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/ProfileView"
+                  },
+                  "type": "array"
+                },
+                {
+                  "const": "unreadable",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -47335,6 +47559,16 @@
               "default": true,
               "title": "Available On Public Internet",
               "type": "boolean"
+            },
+            "broken_assignments": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AssignedHolders"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "byok_api_key_help_url": {
               "anyOf": [
@@ -47925,6 +48159,24 @@
           ],
           "title": "LiteLLM_MCPServerTable",
           "type": "object"
+        },
+        "MCPAuth": {
+          "enum": [
+            "none",
+            "api_key",
+            "bearer_token",
+            "basic",
+            "authorization",
+            "oauth2",
+            "aws_sigv4",
+            "token",
+            "oauth2_token_exchange",
+            "oauth2_id_jag",
+            "true_passthrough",
+            "oauth_delegate"
+          ],
+          "title": "MCPAuth",
+          "type": "string"
         },
         "MCPCatalogInstallRequest": {
           "additionalProperties": false,
@@ -49848,6 +50100,76 @@
             }
           },
           "title": "PinnedMCPTool",
+          "type": "object"
+        },
+        "ProfileView": {
+          "description": "A named account as answers show it: never a secret or a client id.",
+          "properties": {
+            "auth_type": {
+              "$ref": "#/components/schemas/MCPAuth"
+            },
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "oauth2_flow": {
+              "anyOf": [
+                {
+                  "const": "client_credentials",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Oauth2 Flow"
+            },
+            "scopes": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scopes"
+            },
+            "token_endpoint_auth_method": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "client_secret_basic",
+                    "client_secret_post"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Endpoint Auth Method"
+            },
+            "token_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Url"
+            }
+          },
+          "required": [
+            "id",
+            "auth_type"
+          ],
+          "title": "ProfileView",
           "type": "object"
         },
         "RejectMCPServerRequest": {

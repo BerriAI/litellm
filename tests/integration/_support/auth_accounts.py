@@ -10,7 +10,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final
 
 import psycopg
 import pytest
@@ -22,6 +22,8 @@ from integration._support.mcp import McpPeer, call_tool, mcp_peer, register_mcp,
 from integration._support.process import CONFIGURATION, owned_proxy, private_state
 from psycopg import sql
 from pydantic import JsonValue, TypeAdapter
+
+from litellm.models.mcp_server import Holder, HolderKind
 
 # Pods reload stored servers every two seconds, so a test waits for a fact instead of the default half minute.
 CLUSTER_ENVIRONMENT: Final = MappingProxyType(
@@ -36,15 +38,6 @@ LICENSE_REASON: Final = "needs an enterprise license: set LITELLM_LICENSE"
 LICENSE: Final = os.environ.get("LITELLM_LICENSE")
 LICENSED: Final = pytest.mark.skipif(not LICENSE, reason=LICENSE_REASON)
 _DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
-
-HolderKind: TypeAlias = Literal["key", "team", "agent"]
-
-
-@dataclass(frozen=True, slots=True)
-class Holder:
-    kind: HolderKind
-    id: str  # a key is named by its hash
-
 
 _HOLDER_TABLE: Final[Mapping[HolderKind, tuple[str, str]]] = MappingProxyType(
     {

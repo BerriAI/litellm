@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    ManagementEndpointLoggingPayload,
     Member,
     UserAPIKeyAuth,
 )
@@ -205,6 +206,44 @@ async def test_management_otel_span_drops_keys_nested_in_a_bulk_generate_respons
         "failed_members": [],
         "members_remaining": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_management_otel_span_drops_account_fields_from_servers_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_MCPServerTable
+    from litellm.proxy.management_helpers import utils as mgmt_utils
+
+    captured: Final[list[dict[str, object] | None]] = []
+
+    class _FakeOtelLogger:
+        async def async_management_endpoint_success_hook(
+            self, logging_payload: ManagementEndpointLoggingPayload, parent_otel_span: object
+        ) -> None:
+            captured.append(logging_payload.response)
+
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
+    monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
+
+    server: Final = LiteLLM_MCPServerTable(server_id="srv-1", transport="http")
+    named: Final = {"additional_auth": "mine", "broken_assignments": 3}
+    moment: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for result in ({"metadata": named, "items": [server], **named}, server):
+        await mgmt_utils._emit_management_endpoint_otel_span(
+            func=lambda: None,
+            kwargs={},
+            parent_otel_span=object(),
+            start_time=moment,
+            end_time=moment,
+            result=result,
+        )
+
+    own, of_server = captured
+    assert own is not None and of_server is not None
+    assert own["metadata"] == named
+    assert {name: own[name] for name in named} == named
+    assert "server_id" in of_server and not named.keys() & of_server.keys()
+    assert own["items"] == [of_server]
 
 
 @pytest.mark.asyncio
