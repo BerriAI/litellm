@@ -4,6 +4,7 @@ mod location;
 mod probe;
 mod query;
 mod settings;
+mod tls;
 
 use litellm_config::GeneralSettings;
 use litellm_db::ConnectOptions;
@@ -100,7 +101,6 @@ async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let tls_offered = !endpoint::needs_tls_probe(location)
-        || probe::server_offers_tls(&location.host, location.port).await;
-    endpoint::endpoint(location, overlay, tls_offered)
+    let tls = probe::settle(location.tls.clone().settling(location.server())).await;
+    endpoint::endpoint(location, overlay, tls)
 }
