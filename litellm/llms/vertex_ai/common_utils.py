@@ -2373,6 +2373,7 @@ class VertexAITokenCounter(BaseTokenCounter):
 
         from litellm.litellm_core_utils.core_helpers import decoded_json_object
         from litellm.llms.anthropic.common_utils import context_management_with_edits
+        from litellm.llms.vertex_ai.responses.transformation import serves_vertex_responses
         from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import count_tokens_publisher
         from litellm.llms.vertex_ai.vertex_ai_partner_models.main import (
             VertexAIError as PartnerVertexAIError,
@@ -2383,13 +2384,18 @@ class VertexAITokenCounter(BaseTokenCounter):
 
         resolved_deployment: Final = deployment or {}
         raw_litellm_params: Final = copy.deepcopy(resolved_deployment.get("litellm_params", {}))
+        serves_only_responses: Final = serves_vertex_responses(model_to_use)
 
-        if not VertexAIPartnerModels.is_vertex_partner_model(model_to_use) and not uses_vertex_gemini_api(
-            model_to_use, decoded_json_object(raw_litellm_params) if raw_litellm_params else None
+        if (
+            not serves_only_responses
+            and not VertexAIPartnerModels.is_vertex_partner_model(model_to_use)
+            and not uses_vertex_gemini_api(
+                model_to_use, decoded_json_object(raw_litellm_params) if raw_litellm_params else None
+            )
         ):
             return None
 
-        without_count_route: Final = (
+        without_count_route: Final = serves_only_responses or (
             VertexAIPartnerModels.is_vertex_partner_model(model_to_use) and count_tokens_publisher(model_to_use) is None
         )
         model_info: Final[object] = resolved_deployment.get("model_info") or {}

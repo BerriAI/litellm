@@ -1126,7 +1126,9 @@ def _without_orphaned_clock(params: Mapping[str, object], requested: object, kep
     return {**params, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
 
 
-_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
+_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset(
+    {litellm.LlmProviders.BEDROCK_MANTLE.value, litellm.LlmProviders.VERTEX_AI.value}
+)
 _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
     {litellm.LlmProviders.BEDROCK.value, litellm.LlmProviders.BEDROCK_MANTLE.value}
 )
@@ -1154,8 +1156,20 @@ def _stored_response_provider_config(
         model=model.removeprefix(f"{provider}/"), provider=provider, api_base=api_base
     )
     if provider in _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL:
-        return model_config
+        return model_config if model_config is None or _continues_stored_responses(model_config, model) else None
     return provider_config if model_config is not None else None
+
+
+def _continues_stored_responses(provider_config: BaseResponsesAPIConfig, model: str) -> bool:
+    return "previous_response_id" in provider_config.get_supported_openai_params(model)
+
+
+def _vertex_location_for_cost(kwargs: Mapping[str, object]) -> Mapping[str, str]:
+    from litellm.llms.vertex_ai.responses.transformation import api_base_vertex_location
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    location: Final = api_base_vertex_location(kwargs.get("api_base")) or VertexBase.explicit_vertex_ai_location(kwargs)
+    return {} if location is None else {"vertex_location": location}
 
 
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
@@ -2366,6 +2380,7 @@ def responses(
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
                 "metadata": (kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata")),
                 "provider_affinity_header": litellm_params.provider_affinity_header,
+                **_vertex_location_for_cost(kwargs),
             },
             custom_llm_provider=custom_llm_provider,
         )
@@ -3369,6 +3384,7 @@ def compact_responses(
                 "custom_llm_provider": custom_llm_provider,
                 "litellm_call_id": litellm_call_id,
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                **_vertex_location_for_cost(kwargs),
             },
             custom_llm_provider=custom_llm_provider,
         )

@@ -1,19 +1,27 @@
 import json
 import re
 from collections.abc import Mapping
-from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
 import httpx
-from openai.types.responses import ResponseFunctionToolCall
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter
 
-from litellm.exceptions import UnsupportedParamsError
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
-from litellm.llms.openai.chat.gpt_reasoning_transformation import unsupported_reasoning_effort_message
-from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, drops_params
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
+from litellm.llms.vertex_ai.responses.muse import (
+    MUSE_PUBLISHER,
+    NO_NAMESPACES,
+    is_vertex_muse_model,
+    namespaced_call,
+    namespaced_event,
+    sent_namespaces,
+)
+from litellm.llms.vertex_ai.responses.openai_models import OPENAI_PUBLISHER, is_vertex_openai_responses_model
+from litellm.llms.vertex_ai.responses.publisher import FIELDS, OBJECTS, VertexResponsesPublisher
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase, graft_default_vertex_path
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIResponse, ResponsesAPIStreamingResponse
 from litellm.types.router import GenericLiteLLMParams
@@ -22,206 +30,54 @@ from litellm.types.utils import LlmProviders
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
-_FIELDS: Final = TypeAdapter(dict[str, object])
 _PARAM_NAMES: Final = TypeAdapter(tuple[str, ...])
-_OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _CREDENTIALS: Final[TypeAdapter[str | Mapping[str, JsonValue] | None]] = TypeAdapter(
     str | Mapping[str, JsonValue] | None
 )
 _AUTH: Final = VertexBase()
-_MUSE_PREFIX: Final = "meta/muse-"
-_STORED_RESPONSE_PARAMS: Final = frozenset({"background", "conversation", "previous_response_id"})
-_MUSE_TOOL_TYPES: Final = frozenset({"function", "namespace"})
-_NO_NAMESPACES: Final[Mapping[str, frozenset[str]]] = MappingProxyType({})
-_MUSE_PUBLISHER_PATH: Final = "/publishers/meta/v1"
-_MUSE_RESPONSES_PATH: Final = f"{_MUSE_PUBLISHER_PATH}/responses"
 _VERTEX_LOCATION_PATH: Final = re.compile(r".*/projects/[^/]+/locations/[^/]+")
-MUSE_CHAT_PARAMS: Final = (
-    "max_tokens",
-    "max_completion_tokens",
-    "stream",
-    "stream_options",
-    "temperature",
-    "top_p",
-    "tools",
-    "tool_choice",
-    "parallel_tool_calls",
-    "response_format",
-    "reasoning_effort",
-    "user",
-    "store",
-    "service_tier",
-    "safety_identifier",
-    "prompt_cache_key",
-    "prompt_cache_retention",
-    "extra_headers",
-)
+_API_BASE_LOCATION: Final = re.compile(r"/projects/[^/]+/locations/([^/]+)")
 
 
-class _SentMember(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    name: str | None = None
+def vertex_responses_publisher(model: str | None) -> VertexResponsesPublisher | None:
+    if is_vertex_muse_model(model):
+        return MUSE_PUBLISHER
+    if is_vertex_openai_responses_model(model):
+        return OPENAI_PUBLISHER
+    return None
 
 
-class _SentTool(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    type: str | None = None
-    name: str | None = None
-    tools: tuple[_SentMember, ...] = ()
+def serves_vertex_responses(model: str | None) -> bool:
+    return vertex_responses_publisher(model) is not None
 
 
-class _SentRequest(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    tools: tuple[_SentTool, ...] = ()
-
-
-class _SentArgs(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    complete_input_dict: _SentRequest = _SentRequest()
-
-
-class _LoggedCall(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    additional_args: _SentArgs = _SentArgs()
-
-
-def is_vertex_muse_model(model: str | None) -> bool:
-    return (model or "").removeprefix("vertex_ai/").startswith(_MUSE_PREFIX)
-
-
-def _reasoning_fields(reasoning: object) -> Mapping[str, object]:
-    return _FIELDS.validate_python(reasoning) if isinstance(reasoning, Mapping) else {}
-
-
-def _namespace_members(namespace: Mapping[str, object]) -> tuple[object, ...]:
-    members: Final = namespace.get("tools")
-    return _OBJECTS.validate_python(members) if isinstance(members, list | tuple) else ()
-
-
-def _refused_member_type(member: object) -> str | None:
-    if not isinstance(member, Mapping):
+def api_base_vertex_location(api_base: object) -> str | None:
+    if not isinstance(api_base, str):
         return None
-    member_type: Final = _FIELDS.validate_python(member).get("type")
-    return None if member_type == "function" else str(member_type)
+    location_path: Final = _API_BASE_LOCATION.search(urlparse(api_base).path)
+    return None if location_path is None else location_path.group(1)
 
 
-def _refused_tool_types(tool: object) -> tuple[str, ...]:
-    if not isinstance(tool, Mapping):
-        return ()
-    fields: Final = _FIELDS.validate_python(tool)
-    tool_type: Final = fields.get("type")
-    if tool_type == "namespace":
-        return tuple(filter(None, map(_refused_member_type, _namespace_members(fields))))
-    return () if tool_type in _MUSE_TOOL_TYPES else (str(tool_type),)
+def served_vertex_responses_location(model: str | None, requested_location: str | None) -> str | None:
+    publisher: Final = vertex_responses_publisher(model)
+    return None if publisher is None else publisher.served_location(requested_location)
 
 
-def _muse_tool(tool: object) -> object | None:
-    if not _refused_tool_types(tool):
-        return tool
-    fields: Final = _FIELDS.validate_python(tool)
-    if fields.get("type") != "namespace":
-        return None
-    members: Final = tuple(member for member in _namespace_members(fields) if _refused_member_type(member) is None)
-    return {**fields, "tools": members} if members else None
+def _with_path_suffix(url: str, suffix: str) -> str:
+    parsed_url: Final = httpx.URL(url)
+    return str(parsed_url.copy_with(path=parsed_url.path.rstrip("/") + suffix))
 
 
-def _muse_tools(tools: object) -> tuple[object, ...] | None:
-    if not isinstance(tools, list | tuple):
-        return None
-    return tuple(kept for kept in map(_muse_tool, _OBJECTS.validate_python(tools)) if kept is not None)
-
-
-def _unsupported_muse_tool_types(tools: object) -> tuple[str, ...]:
-    if not isinstance(tools, list | tuple):
-        return ()
-    return tuple(sorted(frozenset(chain.from_iterable(map(_refused_tool_types, _OBJECTS.validate_python(tools))))))
-
-
-def _refused_reasoning_effort(model: str, reasoning: Mapping[str, object]) -> str | None:
-    from litellm.utils import is_explicitly_disabled_factory
-
-    effort: Final = reasoning.get("effort")
-    if not isinstance(effort, str):
-        return None
-    disabled: Final = is_explicitly_disabled_factory(
-        model=f"vertex_ai/{model.removeprefix('vertex_ai/')}",
-        custom_llm_provider=None,
-        key=f"supports_{effort}_reasoning_effort",
-    )
-    return effort if disabled else None
-
-
-def _sent_namespaces(logging_obj: "Logging") -> Mapping[str, frozenset[str]]:
-    try:
-        tools: Final = _LoggedCall.model_validate(
-            logging_obj.model_call_details
-        ).additional_args.complete_input_dict.tools
-    except ValidationError:
-        return _NO_NAMESPACES
-    return {
-        tool.name: frozenset(member.name for member in tool.tools if member.name)
-        for tool in tools
-        if tool.type == "namespace" and tool.name
-    }
-
-
-def _split_member_name(name: str, namespaces: Mapping[str, frozenset[str]]) -> tuple[str, str] | None:
-    return next(
-        (
-            (namespace, name.removeprefix(f"{namespace}."))
-            for namespace, members in namespaces.items()
-            if name.startswith(f"{namespace}.") and name.removeprefix(f"{namespace}.") in members
-        ),
-        None,
-    )
-
-
-def _namespaced_call(item: object, namespaces: Mapping[str, frozenset[str]]) -> object:
-    if isinstance(item, ResponseFunctionToolCall):
-        typed_split: Final = None if item.namespace else _split_member_name(item.name, namespaces)
-        return (
-            item
-            if typed_split is None
-            else item.model_copy(update={"namespace": typed_split[0], "name": typed_split[1]})
-        )
-    if not isinstance(item, Mapping):
-        return item
-    fields: Final = _FIELDS.validate_python(item)
-    name: Final = fields.get("name")
-    split: Final = (
-        _split_member_name(name, namespaces)
-        if fields.get("type") == "function_call" and not fields.get("namespace") and isinstance(name, str)
-        else None
-    )
-    return fields if split is None else {**fields, "namespace": split[0], "name": split[1]}
-
-
-def _namespaced_output(response: object, namespaces: Mapping[str, frozenset[str]]) -> object:
-    if not isinstance(response, Mapping):
-        return response
-    fields: Final = _FIELDS.validate_python(response)
-    output: Final = fields.get("output")
-    if not isinstance(output, list | tuple):
-        return fields
-    return {**fields, "output": tuple(_namespaced_call(item, namespaces) for item in _OBJECTS.validate_python(output))}
-
-
-def _namespaced_event(chunk: Mapping[str, object], namespaces: Mapping[str, frozenset[str]]) -> Mapping[str, object]:
-    return {
-        **chunk,
-        **({"item": _namespaced_call(chunk["item"], namespaces)} if "item" in chunk else {}),
-        **({"response": _namespaced_output(chunk["response"], namespaces)} if "response" in chunk else {}),
-    }
-
-
-class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
-    def __init__(self, vertex_auth: VertexBase | None = None) -> None:
+class VertexAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
+    def __init__(self, publisher: VertexResponsesPublisher, vertex_auth: VertexBase | None = None) -> None:
         super().__init__()
-        self._vertex_auth = vertex_auth or _AUTH
+        self._publisher: Final = publisher
+        self._vertex_auth: Final = vertex_auth or _AUTH
 
     @classmethod
-    def for_model(cls, model: str | None) -> "VertexAIMuseResponsesAPIConfig | None":
-        return cls() if is_vertex_muse_model(model) else None
+    def for_model(cls, model: str | None) -> "VertexAIResponsesAPIConfig | None":
+        publisher: Final = vertex_responses_publisher(model)
+        return None if publisher is None else cls(publisher)
 
     @property
     def custom_llm_provider(self) -> LlmProviders:
@@ -239,7 +95,7 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
                 model
             )
         )
-        return [name for name in names if name not in _STORED_RESPONSE_PARAMS]
+        return [name for name in names if name not in self._publisher.unsupported_params]
 
     def _access_token(self, params: Mapping[str, object]) -> tuple[str, str]:
         fields: Final = dict(params)
@@ -260,7 +116,7 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
         self, headers: Mapping[str, str], model: str, litellm_params: GenericLiteLLMParams | None
     ) -> dict[str, str]:  # mutable-ok: Responses handler mutates the returned headers
         params: Final = litellm_params or GenericLiteLLMParams()
-        token, _ = self._access_token(_FIELDS.validate_python(params.model_dump()))
+        token, _ = self._access_token(FIELDS.validate_python(params.model_dump()))
         return {**headers, "Content-Type": "application/json", "Authorization": f"Bearer {token}"}
 
     def get_complete_url(self, api_base: str | None, litellm_params: Mapping[str, object]) -> str:
@@ -270,21 +126,40 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
             )
             or self._access_token(litellm_params)[1]
         )
+        explicit_location: Final = VertexBase.explicit_vertex_ai_location(litellm_params)
+        location: Final = self._publisher.served_location(explicit_location)
+        env_location: Final = (
+            None if explicit_location is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
+        )
+        names_its_location: Final = api_base_vertex_location(api_base) is not None
+        if (
+            env_location is not None
+            and not names_its_location
+            and self._publisher.serving_location(env_location) is None
+        ):
+            verbose_logger.warning(
+                "Vertex AI serves %s publisher models from %s only, so VERTEXAI_LOCATION=%s is served from %s",
+                self._publisher.name,
+                " and ".join(self._publisher.locations),
+                env_location,
+                location,
+            )
+        responses_path: Final = f"{self._publisher.path}/responses"
         default_url: Final = (
-            f"https://aiplatform.googleapis.com/v1/projects/{encode_url_path_segment(project)}"
-            "/locations/global/publishers/meta/v1/responses"
+            f"{get_vertex_base_url(location)}/v1/projects/{encode_url_path_segment(project)}"
+            f"/locations/{location}{responses_path}"
         )
         if not api_base:
             return default_url
         parsed_api_base: Final = urlparse(api_base)
         api_base_path: Final = parsed_api_base.path.rstrip("/")
-        if api_base_path.endswith(_MUSE_RESPONSES_PATH):
+        if api_base_path.endswith(responses_path):
             return api_base
-        if api_base_path.endswith(_MUSE_PUBLISHER_PATH):
+        if api_base_path.endswith(self._publisher.path):
             return parsed_api_base._replace(path=api_base_path + "/responses").geturl()
         location_path: Final = _VERTEX_LOCATION_PATH.match(api_base_path)
         if location_path is not None:
-            return parsed_api_base._replace(path=location_path.group() + _MUSE_RESPONSES_PATH).geturl()
+            return parsed_api_base._replace(path=location_path.group() + responses_path).geturl()
         if api_base_path.endswith(("/v1", "/v1beta1")):
             return graft_default_vertex_path(api_base, default_url)
         return parsed_api_base._replace(path=api_base_path + urlparse(default_url).path).geturl()
@@ -307,80 +182,54 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
     ) -> dict[str, object]:  # mutable-ok: Responses handler mutates the returned request
-        drops_unsupported: Final = drops_params(litellm_params)
-        if response_api_optional_request_params.get("store") is True and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message="Vertex Muse supports stateless Responses requests only. Set store=False or drop_params=True.",
-            )
-        location: Final = VertexBase.explicit_vertex_ai_location(_FIELDS.validate_python(litellm_params.model_dump()))
-        if location not in (None, "global") and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message="Vertex Muse is served from the global location only. Set vertex_location to global "
-                "or drop_params=True.",
-            )
-        truncates: Final = response_api_optional_request_params.get("truncation") not in (None, "disabled")
-        if truncates and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message="Vertex Muse supports only truncation='disabled'. Set drop_params=True to omit it.",
-            )
-        tool_choice: Final = response_api_optional_request_params.get("tool_choice")
-        if tool_choice is not None and tool_choice != "auto" and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message=(
-                    "Vertex Muse supports only tool_choice='auto'. "
-                    "Set drop_params=True to normalize unsupported choices."
-                ),
-            )
-        reasoning: Final = _reasoning_fields(response_api_optional_request_params.get("reasoning"))
-        refused_effort: Final = _refused_reasoning_effort(model, reasoning)
-        if refused_effort is not None and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message=unsupported_reasoning_effort_message("reasoning.effort", refused_effort, model),
-            )
-        unsupported_tool_types: Final = _unsupported_muse_tool_types(response_api_optional_request_params.get("tools"))
-        if unsupported_tool_types and not drops_unsupported:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message=(
-                    "Vertex Muse supports only function and namespace tools, got "
-                    + ", ".join(unsupported_tool_types)
-                    + ". Set drop_params=True to omit them."
-                ),
-            )
-        kept_reasoning: Final = {key: value for key, value in reasoning.items() if key != "effort"}
-        kept_tools: Final = (
-            _muse_tools(response_api_optional_request_params.get("tools")) if drops_unsupported else None
+        checked_params: Final = self._publisher.checked_params(
+            model, response_api_optional_request_params, litellm_params
         )
-        dropped_params: Final = (
-            (_STORED_RESPONSE_PARAMS if drops_unsupported else frozenset[str]())
-            | ({"tools"} if tool_choice == "none" or kept_tools == () else frozenset[str]())
-            | ({"truncation"} if truncates else frozenset[str]())
-            | ({"reasoning"} if refused_effort is not None else frozenset[str]())
-        )
-        tool_params: Final = {
-            key: value for key, value in response_api_optional_request_params.items() if key not in dropped_params
-        }
-        normalized_params: Final = {
-            **tool_params,
-            **({"tools": kept_tools} if kept_tools and "tools" in tool_params else {}),
-            **({"tool_choice": "auto"} if tool_choice is not None else {}),
-            **({"reasoning": kept_reasoning} if refused_effort is not None and kept_reasoning else {}),
-        }
-        request: Final = _FIELDS.validate_python(
+        request: Final = FIELDS.validate_python(
             super().transform_responses_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
-                model, input, normalized_params, litellm_params, dict(headers)
+                model, input, dict(checked_params), litellm_params, dict(headers)
             )
         )
-        return {
-            **request,
-            "model": model.removeprefix("vertex_ai/").removeprefix("meta/"),
-            "store": False,
-        }
+        return {**request, "model": self._publisher.bare_model(model), **self._publisher.fixed_fields}
+
+    def transform_compact_response_api_request(
+        self,
+        model: str,
+        input: str | ResponseInputParam,
+        response_api_optional_request_params: dict[str, object],  # mutable-ok: base API passes a dict
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: base API passes a dict
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: base API returns a dict body
+        if not self._publisher.serves_compaction:
+            return super().transform_compact_response_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
+                model, input, response_api_optional_request_params, api_base, litellm_params, headers
+            )
+        checked_params: Final = self._publisher.checked_params(
+            model, response_api_optional_request_params, litellm_params
+        )
+        url, data = super().transform_compact_response_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
+            model, input, dict(checked_params), api_base, litellm_params, headers
+        )
+        return url, {**data, "model": self._publisher.bare_model(model)}
+
+    def transform_get_response_api_request(
+        self,
+        response_id: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: base API passes a dict
+    ) -> tuple[str, dict[str, str]]:  # mutable-ok: base API returns a dict body
+        return _with_path_suffix(api_base, f"/{encode_url_path_segment(response_id, field_name='response_id')}"), {}
+
+    def transform_delete_response_api_request(
+        self,
+        response_id: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: base API passes a dict
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: base API returns a dict body
+        return _with_path_suffix(api_base, f"/{encode_url_path_segment(response_id, field_name='response_id')}"), {}
 
     def transform_response_api_response(
         self,
@@ -388,14 +237,12 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
         raw_response: httpx.Response,
         logging_obj: "Logging",
     ) -> ResponsesAPIResponse:
-        namespaces: Final = _sent_namespaces(logging_obj)
+        namespaces: Final = sent_namespaces(logging_obj) if self._publisher.splits_namespaced_calls else NO_NAMESPACES
         response: Final = super().transform_response_api_response(model, raw_response, logging_obj)
         if not namespaces:
             return response
         return response.model_copy(
-            update={
-                "output": [_namespaced_call(item, namespaces) for item in _OBJECTS.validate_python(response.output)]
-            }
+            update={"output": [namespaced_call(item, namespaces) for item in OBJECTS.validate_python(response.output)]}
         )
 
     def transform_streaming_response(
@@ -404,9 +251,11 @@ class VertexAIMuseResponsesAPIConfig(OpenAIResponsesAPIConfig):
         parsed_chunk: Mapping[str, object],
         logging_obj: "Logging",
     ) -> ResponsesAPIStreamingResponse:
-        carries_items: Final = "item" in parsed_chunk or "response" in parsed_chunk
-        namespaces: Final = _sent_namespaces(logging_obj) if carries_items else _NO_NAMESPACES
-        chunk: Final = dict(_namespaced_event(parsed_chunk, namespaces) if namespaces else parsed_chunk)
+        carries_items: Final = self._publisher.splits_namespaced_calls and (
+            "item" in parsed_chunk or "response" in parsed_chunk
+        )
+        namespaces: Final = sent_namespaces(logging_obj) if carries_items else NO_NAMESPACES
+        chunk: Final = dict(namespaced_event(parsed_chunk, namespaces) if namespaces else parsed_chunk)
         return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # untyped dict
             model, chunk, logging_obj
         )

@@ -78,7 +78,7 @@ from litellm.llms.base_llm.bridges.completion_transformation import (
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
-from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
+from litellm.llms.vertex_ai.responses.transformation import serves_vertex_responses
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.litellm_completion_transformation.tool_search import is_anthropic_tool_search_chat_tool
@@ -308,7 +308,7 @@ def _first_non_empty(params: Mapping[str, object], names: tuple[str, ...]) -> ob
 def _vertex_credential_params(
     model: str, custom_llm_provider: str | None, optional_params: Mapping[str, object]
 ) -> Mapping[str, object]:
-    if custom_llm_provider != LlmProviders.VERTEX_AI.value or not is_vertex_muse_model(model):
+    if custom_llm_provider != LlmProviders.VERTEX_AI.value or not serves_vertex_responses(model):
         return {}
     found: Final = {
         name: _first_non_empty(optional_params, aliases) for name, aliases in _VERTEX_CREDENTIAL_PARAMS.items()
