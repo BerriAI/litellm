@@ -93,8 +93,21 @@ impl BetaHeadersConfig {
     }
 
     /// `None` when the provider's header columns do not list `beta`, `Some(None)` when they mark
-    /// it unsupported.
+    /// it unsupported. An unlisted dangerous-tool-use beta follows the default's cell, unrenamed.
     fn cell(&self, beta: &AnthropicBeta, provider: BetaProvider) -> Option<Option<AnthropicBeta>> {
+        self.listed(beta, provider).or_else(|| {
+            let default = beta
+                .is_dangerous_tool_use()
+                .then_some(&AnthropicBeta::DangerousToolUse20260903)?;
+            Some(self.listed(default, provider)?.map(|_| beta.clone()))
+        })
+    }
+
+    fn listed(
+        &self,
+        beta: &AnthropicBeta,
+        provider: BetaProvider,
+    ) -> Option<Option<AnthropicBeta>> {
         let canonical = self
             .column("provider_aliases")
             .and_then(|aliases| aliases.get(provider.as_ref()).cloned().flatten())
@@ -314,6 +327,26 @@ mod tests {
         Some(Some("web-search-2025-03-05"))
     )]
     #[case::aliased_column("web-search-2025-03-05", BetaProvider::Databricks, Some(None))]
+    #[case::newer_dangerous_tool_use_follows_a_renaming_default_cell(
+        "dangerous-tool-use-2099-01-01",
+        BetaProvider::AzureAi,
+        Some(Some("dangerous-tool-use-2099-01-01"))
+    )]
+    #[case::newer_dangerous_tool_use_follows_a_null_default_cell(
+        "dangerous-tool-use-2099-01-01",
+        BetaProvider::VertexAi,
+        Some(None)
+    )]
+    #[case::newer_dangerous_tool_use_is_unlisted_with_the_default(
+        "dangerous-tool-use-2099-01-01",
+        BetaProvider::Bedrock,
+        None
+    )]
+    #[case::listed_newer_dangerous_tool_use_keeps_its_own_cell(
+        "dangerous-tool-use-2099-01-01",
+        BetaProvider::BedrockMantle,
+        Some(None)
+    )]
     fn loaded_config_cell_follows_python_column_lookup(
         #[case] beta: &str,
         #[case] provider: BetaProvider,
@@ -325,9 +358,17 @@ mod tests {
             "azure_ai": {
                 "advanced-tool-use-2025-11-20": "tool-search-tool-2025-10-19",
                 "web-search-2025-03-05": null,
+                "dangerous-tool-use-2026-09-03": "renamed-dangerous-tool-use",
             },
             "vertex_ai": {"web-search-2025-03-05": null},
-            "vertex_ai_header_only": {"web-search-2025-03-05": "web-search-2025-03-05"},
+            "vertex_ai_header_only": {
+                "web-search-2025-03-05": "web-search-2025-03-05",
+                "dangerous-tool-use-2026-09-03": null,
+            },
+            "bedrock_mantle": {
+                "dangerous-tool-use-2026-09-03": "dangerous-tool-use-2026-09-03",
+                "dangerous-tool-use-2099-01-01": null,
+            },
         }))
         .unwrap();
         let beta: AnthropicBeta = beta.parse().unwrap_or_else(|never| match never {});

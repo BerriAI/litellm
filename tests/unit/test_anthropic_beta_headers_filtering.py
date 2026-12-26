@@ -20,6 +20,7 @@ from anthropic.types.anthropic_beta_param import AnthropicBetaParam
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.anthropic_beta_headers_manager import (
+    BetaPlacement,
     GetAnthropicBetaHeadersConfig,
     filter_and_transform_beta_headers,
     get_beta_headers_config,
@@ -838,3 +839,88 @@ def test_each_row_forwards_exactly_its_verified_preserved_thinking_cells(bundled
         headers={"anthropic-beta": ",".join(PRESERVED_THINKING_BETAS)}, provider=provider
     )
     assert sorted(result["anthropic-beta"].split(",")) == sorted(forwarded), (provider, result)
+
+
+NEWER_DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2099-01-01"
+
+
+@pytest.mark.parametrize(
+    ("provider", "placement", "expected"),
+    [
+        ("anthropic", "header", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("azure_ai", "header", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("bedrock", "body", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("bedrock_mantle", "header", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("vertex_ai", "header", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("databricks", "header", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("bedrock_converse", "header", []),
+        ("bedrock_converse", "body", []),
+    ],
+)
+def test_a_newer_dangerous_tool_use_beta_follows_the_default_cell_unchanged(
+    bundled_config: None, provider: str, placement: BetaPlacement, expected: list[str]
+) -> None:
+    assert (
+        filter_and_transform_beta_headers(
+            beta_headers=[NEWER_DANGEROUS_TOOL_USE_BETA], provider=provider, placement=placement
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [
+        ("vertex_ai", [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        ("bedrock", []),
+        ("azure_ai", []),
+        ("bedrock_mantle", []),
+    ],
+)
+def test_a_newer_dangerous_tool_use_beta_follows_the_loaded_default_cell(
+    monkeypatch: pytest.MonkeyPatch, provider: str, expected: list[str]
+) -> None:
+    monkeypatch.setattr(
+        anthropic_beta_headers_manager,
+        "_BETA_HEADERS_CONFIG",
+        {
+            "vertex_ai": {"dangerous-tool-use-2026-09-03": "renamed-dangerous-tool-use"},
+            "bedrock": {"dangerous-tool-use-2026-09-03": None},
+            "azure_ai": {"context-1m-2025-08-07": "context-1m-2025-08-07"},
+            "bedrock_mantle": {
+                "dangerous-tool-use-2026-09-03": "dangerous-tool-use-2026-09-03",
+                NEWER_DANGEROUS_TOOL_USE_BETA: None,
+            },
+        },
+    )
+    assert filter_and_transform_beta_headers(beta_headers=[NEWER_DANGEROUS_TOOL_USE_BETA], provider=provider) == expected
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "bedrock_mantle", "vertex_ai"])
+def test_the_header_filter_forwards_every_dangerous_tool_use_beta_the_caller_sent(
+    bundled_config: None, provider: str
+) -> None:
+    result: Final[dict[str, str]] = update_headers_with_filtered_beta(
+        headers={"anthropic-beta": f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"},
+        provider=provider,
+    )
+    assert sorted(result["anthropic-beta"].split(",")) == [
+        "context-1m-2025-08-07",
+        "dangerous-tool-use-2026-09-03",
+        NEWER_DANGEROUS_TOOL_USE_BETA,
+    ]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
+def test_a_route_without_safeguard_results_drops_only_the_unlisted_dangerous_tool_use_beta(
+    bundled_config: None, provider: str
+) -> None:
+    sent: Final = f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+    headers, body = update_request_with_filtered_beta(
+        headers={"anthropic-beta": sent},
+        request_data={"anthropic_beta": sent.split(",")},
+        provider=provider,
+        returns_safeguard_results=False,
+    )
+    assert sorted(headers["anthropic-beta"].split(",")) == ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]
+    assert NEWER_DANGEROUS_TOOL_USE_BETA not in body.get("anthropic_beta", ())

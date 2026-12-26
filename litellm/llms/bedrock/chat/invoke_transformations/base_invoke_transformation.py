@@ -3,7 +3,7 @@ import json
 import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
@@ -11,6 +11,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_headers_manager import is_dangerous_tool_use_beta
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
@@ -25,7 +26,11 @@ from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
-from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIER_HEADER, BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_SERVICE_TIER_HEADER,
+    BedrockError,
+    get_anthropic_beta_from_headers,
+)
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
@@ -36,6 +41,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
 )
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import GuardrailConfigBlock
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -138,7 +144,24 @@ def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str,
     return {name: value for name, value in candidate_headers.items() if value is not None}
 
 
+def _is_dangerous_tool_use_beta_other_than_the_default(beta: str) -> bool:
+    return beta != ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value and is_dangerous_tool_use_beta(beta)
+
+
+def _without_dangerous_tool_use_betas_other_than_the_default(headers: Mapping[str, object]) -> Mapping[str, object]:
+    betas: Final = get_anthropic_beta_from_headers(headers)
+    if not any(_is_dangerous_tool_use_beta_other_than_the_default(beta) for beta in betas):
+        return headers
+    kept: Final = ",".join(
+        beta for beta in betas if beta and not _is_dangerous_tool_use_beta_other_than_the_default(beta)
+    )
+    others: Final = {name: value for name, value in headers.items() if name != "anthropic-beta"}
+    return {**others, "anthropic-beta": kept} if kept else others
+
+
 class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
+    KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER: ClassVar[bool] = True
+
     def __init__(self, **kwargs):
         BaseConfig.__init__(self, **kwargs)
         BaseAWSLLM.__init__(self, **kwargs)
@@ -209,7 +232,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         self,
         headers: dict[str, object],
         optional_params: dict[str, object],
-        request_data: dict,
+        request_data: dict[str, object],
         api_base: str,
         api_key: str | None = None,
         model: str | None = None,
@@ -218,7 +241,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
     ) -> tuple[dict, bytes | None]:
         return self._sign_request(
             service_name="bedrock",
-            headers=headers,
+            headers=headers
+            if self.KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER
+            else dict(_without_dangerous_tool_use_betas_other_than_the_default(headers)),
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,

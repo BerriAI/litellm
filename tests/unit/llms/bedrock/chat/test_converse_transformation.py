@@ -4233,6 +4233,59 @@ async def _acompletion_captured_request_body(tools: list, messages: list) -> dic
     return json.loads(mock_post.call_args.kwargs["data"])
 
 
+_CONVERSE_SAFEGUARDS_MODEL: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_beta", "forwarded_betas"),
+    [
+        ("dangerous-tool-use-2099-01-01", []),
+        ("dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07", ["context-1m-2025-08-07"]),
+    ],
+    ids=["newer_alone", "both_beside_another_beta"],
+)
+@pytest.mark.parametrize("route", ["chat_completions", "messages"])
+async def test_bedrock_converse_never_sends_a_dangerous_tool_use_beta(
+    local_beta_headers_config: None, route: str, client_beta: str, forwarded_betas: list[str]
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    client: Final = AsyncHTTPHandler()
+    call: Final = (
+        litellm.acompletion(
+            model=_CONVERSE_SAFEGUARDS_MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            extra_headers={"anthropic-beta": client_beta},
+            aws_access_key_id="fake-access-key",
+            aws_secret_access_key="fake-secret-key",
+            aws_region_name="us-west-2",
+            client=client,
+        )
+        if route == "chat_completions"
+        else litellm.anthropic.messages.acreate(
+            model=_CONVERSE_SAFEGUARDS_MODEL,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            safeguards=[{"type": "dangerous_tool_use"}],
+            extra_headers={"anthropic-beta": client_beta},
+            aws_access_key_id="fake-access-key",
+            aws_secret_access_key="fake-secret-key",
+            aws_region_name="us-west-2",
+            client=client,
+        )
+    )
+    with patch.object(client, "post", return_value=_mock_converse_response()) as mock_post:
+        await call
+
+    mock_post.assert_called_once()
+    body: Final = json.loads(mock_post.call_args.kwargs["data"])
+    assert body.get("additionalModelRequestFields", {}).get("anthropic_beta", []) == forwarded_betas
+    assert "safeguards" not in body
+    assert "safeguards" not in body.get("additionalModelRequestFields", {})
+    assert mock_post.call_args.kwargs["headers"].get("anthropic-beta", "") == ",".join(forwarded_betas)
+
+
 @pytest.mark.asyncio
 async def test_bedrock_bash_tool_acompletion():
     """Bash tool rides acompletion into the converse request body without any network call."""

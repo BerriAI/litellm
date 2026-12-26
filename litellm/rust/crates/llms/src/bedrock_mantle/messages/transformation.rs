@@ -1578,6 +1578,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::with_safeguards(json!({"safeguards": [{"type": "dangerous_tool_use"}]}))]
+    #[case::without_safeguards(json!({}))]
+    fn mantle_forwards_a_newer_dangerous_tool_use_beta_alone(#[case] fields: Value) {
+        let (_, headers) = sent(
+            &BEDROCK_MANTLE_MESSAGES_CONFIG,
+            request("claude-test", fields),
+            headers(&[("anthropic-beta", "dangerous-tool-use-2099-01-01")]),
+        )
+        .unwrap();
+        assert_eq!(
+            header(&headers, "anthropic-beta"),
+            vec!["dangerous-tool-use-2099-01-01"]
+        );
+    }
+
+    #[rstest]
     #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
     #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
     fn null_safeguards_add_no_dangerous_tool_use_beta(#[case] config: &dyn BaseMessagesConfig) {

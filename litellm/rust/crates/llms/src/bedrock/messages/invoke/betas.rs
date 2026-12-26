@@ -43,6 +43,12 @@ const COMPUTER_TOOL_BETAS: [(&str, &str); 3] = [
 ];
 const OPUS_4_5_EFFORT_PATTERNS: [&str; 2] = ["opus-4-5", "opus_4_5"];
 
+fn is_dangerous_tool_use(beta: &str) -> bool {
+    beta.parse::<AnthropicBeta>()
+        .unwrap_or_else(|never| match never {})
+        .is_dangerous_tool_use()
+}
+
 fn on_provider(beta: &str, provider: BetaProvider) -> Option<String> {
     on_loaded_config(
         &beta
@@ -96,6 +102,30 @@ fn user_betas(headers: &Headers) -> BTreeSet<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+        .collect()
+}
+
+fn is_dangerous_tool_use_other_than_the_default(beta: &str) -> bool {
+    beta != DANGEROUS_TOOL_USE && is_dangerous_tool_use(beta)
+}
+
+pub(super) fn without_dangerous_tool_use_betas_other_than_the_default(headers: Headers) -> Headers {
+    headers
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if !name.eq_ignore_ascii_case(BETA_HEADER) {
+                return Some((name, value));
+            }
+            let kept = value
+                .split(',')
+                .map(str::trim)
+                .filter(|beta| {
+                    !beta.is_empty() && !is_dangerous_tool_use_other_than_the_default(beta)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (!kept.is_empty()).then_some((name, kept))
+        })
         .collect()
 }
 
@@ -380,13 +410,13 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     if eager_input_streaming_used(&outgoing_tools)? {
         betas.insert("fine-grained-tool-streaming-2025-05-14".into());
     }
-    if params
+    let carries_safeguards = params
         .get("safeguards")
-        .is_some_and(|safeguards| !safeguards.is_null())
-    {
+        .is_some_and(|safeguards| !safeguards.is_null());
+    if carries_safeguards && !user.iter().any(|beta| is_dangerous_tool_use(beta)) {
         betas.insert(DANGEROUS_TOOL_USE.into());
-    } else if settings.drops_dangerous_tool_use_beta_without_safeguards {
-        betas.remove(DANGEROUS_TOOL_USE);
+    } else if !carries_safeguards && settings.drops_dangerous_tool_use_beta_without_safeguards {
+        betas.retain(|beta| !is_dangerous_tool_use(beta));
     }
     filter_context_management_for_bedrock_invoke(
         body,
@@ -472,10 +502,10 @@ mod tests {
         bedrock::messages::invoke::transformation::BedrockInvokeMessagesConfig,
     };
 
-    fn sent(
+    fn sent_with_headers(
         params: Value,
         capabilities: MessagesModelCapabilities,
-        header: Option<&str>,
+        headers: Headers,
         drop_params: bool,
     ) -> (Value, Headers) {
         let mut request = json!({
@@ -492,13 +522,26 @@ mod tests {
             drops_unsupported_params: drop_params,
             ..MessagesTransformContext::new(capabilities, drop_params)
         };
-        let headers = header
-            .map(|value| vec![("anthropic-beta".to_string(), value.to_string())])
-            .unwrap_or_default();
         let (request, headers) = BedrockInvokeMessagesConfig
             .finalize_request(request, headers, &context)
             .unwrap();
         (serde_json::to_value(request).unwrap(), headers)
+    }
+
+    fn sent(
+        params: Value,
+        capabilities: MessagesModelCapabilities,
+        header: Option<&str>,
+        drop_params: bool,
+    ) -> (Value, Headers) {
+        let headers = header
+            .map(|value| vec![("anthropic-beta".to_string(), value.to_string())])
+            .unwrap_or_default();
+        sent_with_headers(params, capabilities, headers, drop_params)
+    }
+
+    fn beta_header(headers: &Headers) -> Option<&str> {
+        header_value(headers, BETA_HEADER)
     }
 
     fn betas(
@@ -527,6 +570,14 @@ mod tests {
     #[case::dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
         json!(["interleaved-thinking-2025-05-14"])
+    )]
+    #[case::newer_dangerous_tool_use_dropped_without_safeguards(
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07"])
+    )]
+    #[case::every_dangerous_tool_use_dropped_without_safeguards(
+        "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+        Value::Null
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -576,22 +627,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::client_sends_beta("dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14")]
-    #[case::client_omits_beta("interleaved-thinking-2025-05-14")]
-    fn safeguards_carry_the_dangerous_tool_use_beta(#[case] header: &str) {
+    #[case::client_sends_beta(
+        "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
+        json!(["dangerous-tool-use-2026-09-03", "interleaved-thinking-2025-05-14"])
+    )]
+    #[case::client_omits_beta(
+        "interleaved-thinking-2025-05-14",
+        json!(["dangerous-tool-use-2026-09-03", "interleaved-thinking-2025-05-14"])
+    )]
+    #[case::client_sends_a_newer_beta(
+        "dangerous-tool-use-2099-01-01",
+        json!(["dangerous-tool-use-2099-01-01"])
+    )]
+    #[case::client_sends_a_newer_beta_beside_another(
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+    )]
+    #[case::client_sends_both_betas(
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03",
+        json!(["dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"])
+    )]
+    fn safeguards_carry_the_dangerous_tool_use_beta(#[case] header: &str, #[case] expected: Value) {
         let (body, _) = sent(
             json!({"safeguards": {"mode": "block"}}),
             MessagesModelCapabilities::default(),
             Some(header),
             false,
         );
-        assert_eq!(
-            body["anthropic_beta"],
-            json!([
-                "dangerous-tool-use-2026-09-03",
-                "interleaved-thinking-2025-05-14"
-            ])
-        );
+        assert_eq!(body["anthropic_beta"], expected);
         assert_eq!(body["safeguards"], json!({"mode": "block"}));
     }
 
@@ -650,13 +713,95 @@ mod tests {
             body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
             expected
         );
-        assert_eq!(
-            headers
-                .iter()
-                .find(|(name, _)| name == "anthropic-beta")
-                .map(|(_, value)| value.as_str()),
-            header
+        assert_eq!(beta_header(&headers), header);
+    }
+
+    #[rstest]
+    #[case::default_beside_another_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
+    )]
+    #[case::newer_beside_another_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07")
+    )]
+    #[case::only_a_newer_one_with_safeguards(
+        json!({"safeguards": []}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01",
+        json!(["dangerous-tool-use-2099-01-01"]),
+        None
+    )]
+    #[case::none_sent_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        "context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]),
+        Some("context-1m-2025-08-07")
+    )]
+    #[case::both_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
+    )]
+    #[case::only_the_default_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03",
+        Value::Null,
+        Some("dangerous-tool-use-2026-09-03")
+    )]
+    #[case::newer_beside_another_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07"]),
+        Some("context-1m-2025-08-07")
+    )]
+    #[case::only_a_newer_one_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01",
+        Value::Null,
+        None
+    )]
+    #[case::default_and_newer_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+        Value::Null,
+        Some("dangerous-tool-use-2026-09-03")
+    )]
+    #[case::capitalized_header(
+        json!({}),
+        "Anthropic-Beta",
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
+    )]
+    fn only_the_default_dangerous_tool_use_beta_stays_in_the_header(
+        #[case] params: Value,
+        #[case] name: &str,
+        #[case] sent: &str,
+        #[case] expected_body: Value,
+        #[case] expected_header: Option<&str>,
+    ) {
+        let (body, headers) = sent_with_headers(
+            params,
+            MessagesModelCapabilities::default(),
+            vec![(name.to_string(), sent.to_string())],
+            false,
         );
+        assert_eq!(body["anthropic_beta"], expected_body);
+        assert_eq!(beta_header(&headers), expected_header);
     }
 
     #[rstest]

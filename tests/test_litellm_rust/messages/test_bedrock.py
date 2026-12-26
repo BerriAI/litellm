@@ -1706,3 +1706,114 @@ async def test_claude_platform_signs_over_a_forwarded_authorization(server: Reco
     [sent] = server.requests
     assert _platform_wire(sent) == _PLATFORM_WIRE["auth_sigv4_params"]
     assert_served_natively(server)
+
+
+_NEWER_DANGEROUS_TOOL_USE: Final = "dangerous-tool-use-2099-01-01"
+
+
+async def _invoke_sent_betas(server: RecordingServer, **kwargs: object) -> object:
+    await _rust(server, **kwargs)
+    [sent] = server.requests
+    return _OBJECT.validate_python(sent.body).get("anthropic_beta")
+
+
+async def _mantle_sent_betas(server: RecordingServer, **kwargs: object) -> object:
+    await _mantle(_RUST_ENTRY, server, **kwargs)
+    [sent] = server.requests
+    return _betas(sent)
+
+
+async def _platform_sent_betas(server: RecordingServer, **kwargs: object) -> object:
+    await _platform(server, **_KEY, **kwargs)
+    [sent] = server.requests
+    return _betas(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers", "no_platform_env")
+@pytest.mark.parametrize(
+    "sent_betas",
+    (_invoke_sent_betas, _mantle_sent_betas, _platform_sent_betas),
+    ids=("invoke", "mantle", "claude-platform"),
+)
+@pytest.mark.parametrize(
+    ("client_beta", "betas"),
+    (
+        pytest.param(_NEWER_DANGEROUS_TOOL_USE, [_NEWER_DANGEROUS_TOOL_USE], id="newer"),
+        pytest.param(
+            f"{_NEWER_DANGEROUS_TOOL_USE},context-1m-2025-08-07",
+            ["context-1m-2025-08-07", _NEWER_DANGEROUS_TOOL_USE],
+            id="newer-beside-another-beta",
+        ),
+        pytest.param(
+            f"{_NEWER_DANGEROUS_TOOL_USE},dangerous-tool-use-2026-09-03",
+            ["dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
+            id="both",
+        ),
+    ),
+)
+async def test_bedrock_safeguards_forward_the_callers_dangerous_tool_use_betas_unchanged(
+    server: RecordingServer,
+    sent_betas: Callable[..., Awaitable[object]],
+    client_beta: str,
+    betas: list[str],
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    assert await sent_betas(server, safeguards=_SAFEGUARDS, extra_headers={"anthropic-beta": client_beta}) == betas
+    assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers")
+@pytest.mark.parametrize(
+    ("sent_betas", "betas"),
+    (
+        pytest.param(_invoke_sent_betas, ["context-1m-2025-08-07"], id="invoke-drops-them"),
+        pytest.param(
+            _mantle_sent_betas,
+            ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
+            id="mantle-keeps-them",
+        ),
+    ),
+)
+@pytest.mark.parametrize("safeguards", ({}, {"safeguards": None}), ids=("absent", "null"))
+async def test_bedrock_without_safeguards_drops_the_callers_dangerous_tool_use_betas_only_on_invoke(
+    server: RecordingServer,
+    sent_betas: Callable[..., Awaitable[object]],
+    betas: list[str],
+    safeguards: Mapping[str, object],
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    client_beta: Final = f"{_NEWER_DANGEROUS_TOOL_USE},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+
+    assert await sent_betas(server, extra_headers={"anthropic-beta": client_beta}, **safeguards) == betas
+    assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers")
+@pytest.mark.parametrize(
+    ("safeguards", "betas"),
+    (
+        pytest.param(
+            {"safeguards": _SAFEGUARDS},
+            ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
+            id="with-safeguards",
+        ),
+        pytest.param({}, ["context-1m-2025-08-07"], id="without-safeguards"),
+    ),
+)
+@pytest.mark.parametrize("header_name", ("anthropic-beta", "Anthropic-Beta"))
+async def test_bedrock_invoke_header_keeps_only_the_default_dangerous_tool_use_beta(
+    server: RecordingServer, safeguards: Mapping[str, object], betas: list[str], header_name: str
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    client_beta: Final = f"{_NEWER_DANGEROUS_TOOL_USE},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+
+    await _rust(server, extra_headers={header_name: client_beta}, **safeguards)
+
+    [sent] = server.requests
+    assert _betas(sent) == ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]
+    assert _OBJECT.validate_python(sent.body)["anthropic_beta"] == betas
+    assert_served_natively(server)

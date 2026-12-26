@@ -102,6 +102,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     """
 
     anthropic_version: str = "bedrock-2023-05-31"
+    KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER = False
 
     def __init__(
         self,

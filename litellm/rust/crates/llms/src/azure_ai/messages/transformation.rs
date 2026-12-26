@@ -1361,6 +1361,21 @@ mod tests {
         &[("x-api-key", "k"), ("anthropic-beta", "claude-code-20250219,dangerous-tool-use-2026-09-03")]
     )]
     #[case::null_safeguards_need_no_beta(json!({"safeguards": null}), &[], &[("x-api-key", "k")])]
+    #[case::safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
+        &[("x-api-key", "k"), ("anthropic-beta", "dangerous-tool-use-2099-01-01")]
+    )]
+    #[case::safeguards_forward_both_dangerous_tool_use_betas_the_caller_sent(
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01,context-1m-2025-08-07,dangerous-tool-use-2026-09-03")],
+        &[("x-api-key", "k"), ("anthropic-beta", "context-1m-2025-08-07,dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01")]
+    )]
+    #[case::a_newer_dangerous_tool_use_beta_passes_the_filter_without_safeguards(
+        json!({}),
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
+        &[("x-api-key", "k"), ("anthropic-beta", "dangerous-tool-use-2099-01-01")]
+    )]
     #[case::unknown_and_unsupported_caller_betas_are_dropped(
         json!({}),
         &[("anthropic-beta", " web-search-2025-03-05 ,bash_20250124,unlisted-2030-01-01,,context-1m-2025-08-07")],
