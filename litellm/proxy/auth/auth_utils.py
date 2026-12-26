@@ -65,6 +65,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.proxy.route_metadata import PROVIDER_PASS_THROUGH_MARKER
 from litellm.secret_managers.main import (
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
@@ -3103,6 +3104,14 @@ def _format_model_candidates(
     return candidates
 
 
+def _dispatched_endpoint_carries(marker: str, request: Request | None) -> bool:
+    scope: Final = getattr(request, "scope", None)
+    # Identity check against True (not truthiness): the marker is set to the literal
+    # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
+    # child mocks) from being misread as a pass-through dispatch.
+    return isinstance(scope, dict) and getattr(scope.get("endpoint"), marker, False) is True
+
+
 def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool:
     """Whether FastAPI resolved this request to a user-defined pass-through handler.
 
@@ -3114,21 +3123,16 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     configured route shadowed by such a catch-all is dispatched ahead of it unless
     ``LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST`` is set.
     """
-    if request is None:
-        return False
-    scope: Final = getattr(request, "scope", None)
-    if not isinstance(scope, dict):
-        return False
-    endpoint: Final = scope.get("endpoint")
-    # Identity check against True (not truthiness): the marker is set to the literal
-    # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
-    # child mocks) from being misread as a pass-through dispatch.
-    return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+    return _dispatched_endpoint_carries(LITELLM_PASS_THROUGH_ENDPOINT_MARKER, request)
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:
     """Built-in provider pass-through handlers (``/anthropic/{endpoint:path}``, ...) bind ``endpoint``."""
     return "endpoint" in request.path_params
+
+
+def request_dispatched_to_builtin_pass_through(request: Request | None) -> bool:
+    return _dispatched_endpoint_carries(PROVIDER_PASS_THROUGH_MARKER, request)
 
 
 def get_model_from_request(

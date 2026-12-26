@@ -433,6 +433,7 @@ mod tests {
             model: Model::Unread,
             forwarded_routes: ForwardedRoutes::default(),
             auth_enforced_pass_through: false,
+            open_pass_through_routes: ForwardedRoutes::default(),
         };
 
         assert_eq!(
@@ -474,6 +475,7 @@ mod tests {
             model: Model::Named(None),
             forwarded_routes: ForwardedRoutes::default(),
             auth_enforced_pass_through,
+            open_pass_through_routes: ForwardedRoutes::default(),
         };
         assert_eq!(
             RoutePolicy::new(&key, &jwt)

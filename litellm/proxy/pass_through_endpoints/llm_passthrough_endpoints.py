@@ -206,6 +206,7 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     retargeted_request,
     set_passthrough_fallback_plan,
 )
+from litellm.proxy.route_metadata import mark_provider_pass_through
 from litellm.proxy.utils import ProxyLogging as ProxyLoggingType
 from litellm.proxy.utils import hash_token, is_known_model, normalize_route_for_root_path
 from litellm.proxy.vector_store_endpoints.endpoints import build_request_data_from_managed_vector_store
@@ -2002,6 +2003,11 @@ async def _bedrock_count_tokens(
 
         verbose_proxy_logger.debug("Count tokens litellm_params: %s", litellm_params)
         verbose_proxy_logger.debug("Resolved model: %s", resolved_model)
+        RouteChecks.refuse_denied_upstream_route(
+            upstream_route=f"/bedrock/model/{BedrockCountTokensHandler.count_tokens_model_id(resolved_model)}/count-tokens",
+            route=get_request_route(request),
+            valid_token=user_api_key_dict,
+        )
 
         mantle_count: Final = (
             is_bedrock_mantle_model(resolved_model)
@@ -4008,6 +4014,14 @@ async def _relay_vertex_call(
     )
 
     verbose_proxy_logger.debug("updated url %s", updated_url)
+    vertex_section: Final = (
+        "/discovery" if isinstance(get_vertex_pass_through_handler, VertexAIDiscoveryPassThroughHandler) else ""
+    )
+    RouteChecks.refuse_denied_upstream_route(
+        upstream_route=f"/vertex_ai{vertex_section}{updated_url.path}",
+        route=get_request_route(request),
+        valid_token=user_api_key_dict,
+    )
 
     ## check for streaming
     target = str(updated_url)
@@ -5751,3 +5765,6 @@ async def watsonx_proxy_route(
         fastapi_response,
         user_api_key_dict,
     )
+
+
+mark_provider_pass_through(router)

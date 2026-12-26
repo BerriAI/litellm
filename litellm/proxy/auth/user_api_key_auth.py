@@ -1527,6 +1527,7 @@ def _auth_request(
         headers=headers,
         model=model if isinstance(model, str) else None,
         end_user_id=get_end_user_id_from_request_body(request_data, headers),
+        open_pass_through_routes=RouteChecks.open_pass_through_routes(route=route, request=request),
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
     )
@@ -1674,7 +1675,7 @@ async def user_api_key_auth_websocket_for_model(
         "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
-    for key in ("root_path", "app_root_path", "scheme", "server", "client"):
+    for key in ("root_path", "app_root_path", "scheme", "server", "client", "endpoint"):
         if key in ws_scope:
             synthetic_scope[key] = ws_scope[key]
     request: Final = Request(scope=synthetic_scope)
