@@ -42,7 +42,7 @@ from litellm.proxy._types import (
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
-from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
+from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
 
@@ -9025,6 +9025,190 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
     assert snapshot == {"add": PinnedMCPTool(description="Upstream wording", input_schema={"type": "object"})}
     assert server.server_id not in manager._listed_tools_by_server_id
     assert manager.get_listed_tool(server, "add", ListedToolsCaller(user_api_key_auth=admin)) is None
+
+
+def test_listed_tools_cache_expires_after_ttl_and_sweeps_idle_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "30")
+    now = [100.0]
+    manager = MCPServerManager(discovery_clock=lambda: now[0])
+    server_a = MCPServer(
+        server_id="ttl-srv-a",
+        name="ttl_srv_a",
+        transport=MCPTransport.http,
+        url="https://up-a.example.com/mcp",
+        extra_headers=["x-interaction-uid"],
+    )
+    server_b = MCPServer(
+        server_id="ttl-srv-b",
+        name="ttl_srv_b",
+        transport=MCPTransport.http,
+        url="https://up-b.example.com/mcp",
+        extra_headers=["x-interaction-uid"],
+    )
+    caller_a = ListedToolsCaller(raw_headers={"x-interaction-uid": "req-a"})
+    caller_b = ListedToolsCaller(raw_headers={"x-interaction-uid": "req-b"})
+    tool_a = MCPTool(name="alpha", description="Alpha tool", inputSchema={"type": "object"})
+    tool_b = MCPTool(name="beta", description="Beta tool", inputSchema={"type": "object"})
+
+    manager.record_listed_tools(server_a, [tool_a], caller_a)
+    manager.record_listed_tools(server_b, [tool_b], caller_b)
+
+    now[0] = 129.9
+    assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
+    # Active hit refreshes server_a's sliding TTL to 159.9; server_b is untouched and expires at 130.0.
+    now[0] = 130.0
+    assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
+    assert server_b.server_id not in manager._listed_tools_by_server_id
+
+    now[0] = 160.0
+    assert manager.get_listed_tool(server_a, "alpha", caller_a) is None
+    assert server_a.server_id not in manager._listed_tools_by_server_id
+
+
+def test_listed_tools_cache_deduplicates_identical_catalogs_across_rotating_headers() -> None:
+    manager = MCPServerManager(discovery_clock=lambda: 100.0)
+    server = MCPServer(
+        server_id="dedup-srv",
+        name="dedup_srv",
+        transport=MCPTransport.http,
+        url="https://up.example.com/mcp",
+        extra_headers=["x-interaction-uid"],
+    )
+    callers = [ListedToolsCaller(raw_headers={"x-interaction-uid": f"uid-{index}"}) for index in range(10)]
+    for caller in callers:
+        manager.record_listed_tools(
+            server,
+            [
+                MCPTool(name="search", description="Search items", inputSchema={"type": "object"}),
+                MCPTool(name="fetch", description="Fetch item", inputSchema={"type": "object"}),
+            ],
+            caller,
+        )
+
+    different_caller = ListedToolsCaller(raw_headers={"x-interaction-uid": "uid-custom"})
+    manager.record_listed_tools(
+        server,
+        [MCPTool(name="search", description="Custom tenant search", inputSchema={"type": "object"})],
+        different_caller,
+    )
+
+    first_tool = manager.get_listed_tool(server, "search", callers[0])
+    last_tool = manager.get_listed_tool(server, "search", callers[-1])
+    custom_tool = manager.get_listed_tool(server, "search", different_caller)
+    assert first_tool is not None and last_tool is not None and custom_tool is not None
+    assert first_tool is last_tool
+    assert custom_tool is not first_tool
+    assert custom_tool.description == "Custom tenant search"
+
+
+def test_listed_tools_cache_env_limits_disable_evict_and_validate(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = MCPServer(
+        server_id="env-srv",
+        name="env_srv",
+        transport=MCPTransport.http,
+        url="https://up.example.com/mcp",
+        extra_headers=["x-tenant"],
+    )
+    callers = [ListedToolsCaller(raw_headers={"x-tenant": f"t-{index}"}) for index in range(3)]
+
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "0")
+    disabled_by_ttl = MCPServerManager(discovery_clock=lambda: 100.0)
+    disabled_by_ttl.record_listed_tools(
+        server, [MCPTool(name="op", description="d0", inputSchema={"type": "object"})], callers[0]
+    )
+    assert server.server_id not in disabled_by_ttl._listed_tools_by_server_id
+    assert disabled_by_ttl.get_listed_tool(server, "op", callers[0]) is None
+
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "60")
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "0")
+    disabled_by_cap = MCPServerManager(discovery_clock=lambda: 100.0)
+    disabled_by_cap.record_listed_tools(
+        server, [MCPTool(name="op", description="d0", inputSchema={"type": "object"})], callers[0]
+    )
+    assert server.server_id not in disabled_by_cap._listed_tools_by_server_id
+    assert disabled_by_cap.get_listed_tool(server, "op", callers[0]) is None
+
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "2")
+    capped = MCPServerManager(discovery_clock=lambda: 100.0)
+    shared_tool = MCPTool(name="op", description="shared", inputSchema={"type": "object"})
+    capped.record_listed_tools(server, [shared_tool], None)
+    for index, caller in enumerate(callers):
+        capped.record_listed_tools(
+            server, [MCPTool(name="op", description=f"d{index}", inputSchema={"type": "object"})], caller
+        )
+    assert capped.get_listed_tool(server, "op", None) == shared_tool
+    assert capped.get_listed_tool(server, "op", callers[0]) is None
+    assert capped.get_listed_tool(server, "op", callers[1]) == MCPTool(
+        name="op", description="d1", inputSchema={"type": "object"}
+    )
+    assert capped.get_listed_tool(server, "op", callers[2]) == MCPTool(
+        name="op", description="d2", inputSchema={"type": "object"}
+    )
+
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "-5")
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "not-an-int")
+    fallback = MCPServerManager(discovery_clock=lambda: 100.0)
+    assert fallback._listed_tools_ttl == 600.0
+    assert fallback._listed_tools_max_callers_per_server == 256
+
+
+def test_listed_tools_cache_continuation_merges_pages_and_refreshes_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "20")
+    now = [100.0]
+    manager = MCPServerManager(discovery_clock=lambda: now[0])
+    server = MCPServer(
+        server_id="page-srv",
+        name="page_srv",
+        transport=MCPTransport.http,
+        url="https://up.example.com/mcp",
+        extra_headers=["x-tenant"],
+    )
+    caller = ListedToolsCaller(raw_headers={"x-tenant": "t-1"})
+    tool_1 = MCPTool(name="first", description="First page", inputSchema={"type": "object"})
+    tool_2 = MCPTool(name="second", description="Second page", inputSchema={"type": "object"})
+
+    manager.record_listed_tools(server, [tool_1], caller)
+    now[0] = 110.0
+    manager.record_listed_tools(server, [tool_2], caller, continuation=True)
+
+    now[0] = 125.0
+    assert manager.get_listed_tool(server, "first", caller) == tool_1
+    assert manager.get_listed_tool(server, "second", caller) == tool_2
+
+    now[0] = 145.0
+    assert manager.get_listed_tool(server, "first", caller) is None
+    assert manager.get_listed_tool(server, "second", caller) is None
+
+
+def test_listed_tools_cache_sliding_ttl_keeps_active_session_warm_and_covers_600s_cursor() -> None:
+    now = [100.0]
+    manager = MCPServerManager(discovery_clock=lambda: now[0])
+    server = MCPServer(
+        server_id="long-srv",
+        name="long_srv",
+        transport=MCPTransport.http,
+        url="https://up.example.com/mcp",
+        extra_headers=["x-tenant"],
+    )
+    caller = ListedToolsCaller(raw_headers={"x-tenant": "active-tenant"})
+    page_1 = MCPTool(name="page1", description="Page 1 tool", inputSchema={"type": "object"})
+    page_2 = MCPTool(name="page2", description="Page 2 tool", inputSchema={"type": "object"})
+
+    manager.record_listed_tools(server, [page_1], caller)
+    # Continuation arriving at 550s (< 600s cursor lifetime) merges page 1 + page 2.
+    now[0] = 650.0
+    manager.record_listed_tools(server, [page_2], caller, continuation=True)
+    assert manager.get_listed_tool(server, "page1", caller) == page_1
+    assert manager.get_listed_tool(server, "page2", caller) == page_2
+
+    # Repeated tool calls every 500s keep the active session warm past 1,500s total.
+    for step in (1150.0, 1650.0):
+        now[0] = step
+        assert manager.get_listed_tool(server, "page1", caller) == page_1
+
+    # Once idle for >= 600s, the session expires.
+    now[0] = 2250.0
+    assert manager.get_listed_tool(server, "page1", caller) is None
 
 
 @pytest.mark.asyncio

@@ -341,8 +341,17 @@ _user_env_vars_cache: Final[dict[tuple[str, str], tuple[dict[str, str], float]]]
 _USER_ENV_VARS_CACHE_TTL: Final = 60  # seconds
 _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
-_ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
+
+@dataclass(frozen=True, slots=True)
+class _ListedToolsEntry:
+    tools: Mapping[str, MCPTool]
+    digest: str
+    expires_at: float
+
+
+_ListedToolsByCaller: TypeAlias = Mapping[str | None, _ListedToolsEntry]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_LISTED_TOOLS_CACHE_TTL_SECONDS: Final = 600.0
 _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
 _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM: Final = frozenset({"timeout", "unreachable", "upstream_error"})
 _UNTYPED_VALUE: Final = TypeAdapter(object)
@@ -2244,6 +2253,51 @@ def _mcp_discovery_cache_ttl() -> float:
     return ttl
 
 
+def _mcp_listed_tools_cache_ttl() -> float:
+    raw: Final = os.environ.get("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", str(int(_LISTED_TOOLS_CACHE_TTL_SECONDS)))
+    try:
+        ttl: Final = float(raw)
+    except ValueError:
+        verbose_logger.warning(
+            "Invalid LITELLM_MCP_LISTED_TOOLS_CACHE_TTL; using %d seconds", int(_LISTED_TOOLS_CACHE_TTL_SECONDS)
+        )
+        return _LISTED_TOOLS_CACHE_TTL_SECONDS
+    if not math.isfinite(ttl) or ttl < 0:
+        verbose_logger.warning(
+            "Invalid LITELLM_MCP_LISTED_TOOLS_CACHE_TTL; using %d seconds", int(_LISTED_TOOLS_CACHE_TTL_SECONDS)
+        )
+        return _LISTED_TOOLS_CACHE_TTL_SECONDS
+    return ttl
+
+
+def _mcp_listed_tools_max_callers_per_server() -> int:
+    raw: Final = os.environ.get(
+        "LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", str(_LISTED_TOOLS_CALLERS_PER_SERVER)
+    )
+    try:
+        limit: Final = int(raw)
+    except ValueError:
+        verbose_logger.warning(
+            "Invalid LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER; using %d", _LISTED_TOOLS_CALLERS_PER_SERVER
+        )
+        return _LISTED_TOOLS_CALLERS_PER_SERVER
+    if limit < 0:
+        verbose_logger.warning(
+            "Invalid LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER; using %d", _LISTED_TOOLS_CALLERS_PER_SERVER
+        )
+        return _LISTED_TOOLS_CALLERS_PER_SERVER
+    return limit
+
+
+def _listed_tools_digest(tools: Mapping[str, MCPTool]) -> str:
+    payload: Final = json.dumps(
+        [(name, tools[name].model_dump(mode="json", by_alias=True)) for name in sorted(tools)],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 _TOOL_LIST_ENTRY_LIMIT_KB: Final = 1024
 
 
@@ -2391,6 +2445,11 @@ class MCPServerManager:
         """
         return auth_type == MCPAuth.oauth2_token_exchange and not (token_exchange_endpoint or token_url)
 
+    _listed_tools_clock: Callable[[], float] = staticmethod(time.monotonic)
+    _listed_tools_ttl: float = _LISTED_TOOLS_CACHE_TTL_SECONDS
+    _listed_tools_max_callers_per_server: int = _LISTED_TOOLS_CALLERS_PER_SERVER
+    _listed_tools_next_sweep_at: float = 0.0
+
     def __init__(
         self,
         cred_provider: UpstreamCredentialProvider | None = None,
@@ -2468,6 +2527,10 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._listed_tools_clock = discovery_clock
+        self._listed_tools_ttl = _mcp_listed_tools_cache_ttl()
+        self._listed_tools_max_callers_per_server = _mcp_listed_tools_max_callers_per_server()
+        self._listed_tools_next_sweep_at = 0.0
         self._known_tool_prefixes_of: tuple[Mapping[str, MCPServer], frozenset[str]] | None = None
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
@@ -5661,6 +5724,27 @@ class MCPServerManager:
     def listed_tools_generation(self, server_id: str) -> int:
         return self._listed_tools_generations.get(server_id, 0)
 
+    def _prune_server_listed_tools(self, server_id: str, now: float) -> None:
+        existing: Final = self._listed_tools_by_server_id.get(server_id)
+        if not existing:
+            return
+        if all(entry.expires_at > now for entry in existing.values()):
+            return
+        live: Final = {key: entry for key, entry in existing.items() if entry.expires_at > now}
+        if live:
+            self._listed_tools_by_server_id[server_id] = MappingProxyType(live)
+        else:
+            self._listed_tools_by_server_id.pop(server_id, None)
+
+    def _prune_expired_listed_tools(self, now: float, server_id: str | None = None) -> None:
+        if now >= self._listed_tools_next_sweep_at:
+            self._listed_tools_next_sweep_at = now + min(self._listed_tools_ttl, 60.0)
+            for sid in tuple(self._listed_tools_by_server_id):
+                self._prune_server_listed_tools(sid, now)
+            return
+        if server_id is not None:
+            self._prune_server_listed_tools(server_id, now)
+
     def record_listed_tools(
         self,
         server: MCPServer,
@@ -5675,19 +5759,28 @@ class MCPServerManager:
         read before the listing's upstream fetch; the record is skipped when it no longer matches."""
         if not record_listing:
             return
+        if self._listed_tools_ttl <= 0 or self._listed_tools_max_callers_per_server <= 0:
+            return
         if generation is not None and generation != self._listed_tools_generations.get(server.server_id, 0):
             return
+        now: Final = self._listed_tools_clock()
+        self._prune_expired_listed_tools(now, server.server_id)
         identity: Final = self._listed_tools_identity(server, caller)
         existing: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
-        prior: Final = existing.get(identity, {}) if continuation else {}
-        listing: Final = MappingProxyType({**prior, **{tool.name: tool for tool in tools}})
+        prior_entry: Final = existing.get(identity) if continuation else None
+        prior: Final = prior_entry.tools if prior_entry is not None else {}
+        merged: Final = {**prior, **{tool.name: tool for tool in tools}}
+        digest: Final = _listed_tools_digest(merged)
+        reused: Final = next((entry.tools for entry in existing.values() if entry.digest == digest), None)
+        listing: Final = reused if reused is not None else MappingProxyType(merged)
+        entry: Final = _ListedToolsEntry(tools=listing, digest=digest, expires_at=now + self._listed_tools_ttl)
         shared: Final = existing.get(None)
         callers: Final = tuple((key, value) for key, value in existing.items() if key not in (None, identity))
-        evicted: Final = 0 if identity is None else max(len(callers) + 1 - _LISTED_TOOLS_CALLERS_PER_SERVER, 0)
+        evicted: Final = 0 if identity is None else max(len(callers) + 1 - self._listed_tools_max_callers_per_server, 0)
         entries: Final = (
-            *(() if shared is None else ((None, shared),)),
+            *(() if shared is None or identity is None else ((None, shared),)),
             *callers[evicted:],
-            (identity, listing),
+            (identity, entry),
         )
         self._listed_tools_by_server_id[server.server_id] = MappingProxyType(dict(entries))
 
@@ -6892,11 +6985,31 @@ class MCPServerManager:
                 self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
-        identity: Final = self._listed_tools_identity(server, caller)
-        listed: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({})).get(identity)
-        if not listed:
+        if self._listed_tools_ttl <= 0 or self._listed_tools_max_callers_per_server <= 0:
             return None
-        return listed.get(name)
+        now: Final = self._listed_tools_clock()
+        self._prune_expired_listed_tools(now, server.server_id)
+        identity: Final = self._listed_tools_identity(server, caller)
+        existing: Final = self._listed_tools_by_server_id.get(server.server_id)
+        if not existing:
+            return None
+        entry: Final = existing.get(identity)
+        if entry is None:
+            return None
+        tool: Final = entry.tools.get(name)
+        if tool is None:
+            return None
+        refreshed: Final = _ListedToolsEntry(
+            tools=entry.tools,
+            digest=entry.digest,
+            expires_at=now + self._listed_tools_ttl,
+        )
+        updated: Final = {
+            **{key: value for key, value in existing.items() if key != identity},
+            identity: refreshed,
+        }
+        self._listed_tools_by_server_id[server.server_id] = MappingProxyType(updated)
+        return tool
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
