@@ -98,7 +98,7 @@ function WorkspaceSwitcherTrigger({
         <ChevronDown aria-hidden className={compactLens ? undefined : "size-4 text-muted-foreground"} />
       ) : (
         <>
-          <span data-slot="workspace-label" className="truncate">
+          <span data-slot="workspace-label" className="min-w-0 truncate">
             {activeLabel}
           </span>
           <ChevronsUpDown data-slot="workspace-chevron" className="size-3.5 flex-none text-muted-foreground" />
