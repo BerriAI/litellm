@@ -2293,7 +2293,7 @@ def _bulk_user_audit_change(
     prior: "prisma_models.LiteLLM_UserTable", written: Mapping[str, object]
 ) -> UserAuditChange | None:
     before_row: Final = LiteLLM_UserTable.model_validate(prior.model_dump(exclude_none=True)).model_dump(
-        exclude_none=True
+        exclude_none=True, exclude={"updated_at"}
     )
     before: Final = _audit_document(before_row)
     after: Final = _audit_document({**before_row, **written})

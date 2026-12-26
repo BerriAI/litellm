@@ -3457,7 +3457,12 @@ async def test_bulk_all_users_update_writes_one_audit_row_per_changed_user_with_
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
     saved_users: Final = (
-        LiteLLM_UserTable(user_id="user-spruce", metadata={"team": "infra"}, max_budget=5.0),
+        LiteLLM_UserTable(
+            user_id="user-spruce",
+            metadata={"team": "infra"},
+            max_budget=5.0,
+            updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ),
         LiteLLM_UserTable(user_id="user-fir"),
         LiteLLM_UserTable(user_id="user-pine", metadata={"team": "ml", "note": "ab", "on": 1, "n": 10}, max_budget=42.0),
         LiteLLM_UserTable(user_id="user-oak", metadata={"team": "ml", "note": "ab", "on": True, "n": 10.0}, max_budget=42.0),
@@ -3504,6 +3509,7 @@ async def test_bulk_all_users_update_writes_one_audit_row_per_changed_user_with_
             "user-pine",
         ),
     }
+    assert audits["user-spruce"][1].get("updated_at") is None
 
 
 @pytest.mark.asyncio
