@@ -15,9 +15,11 @@ Covers:
 
 from importlib import import_module
 import asyncio
+import json
 import copy
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
-from typing import Final, List, cast
+from typing import Final, List, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -29,13 +31,17 @@ import litellm
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
 )
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.llms.openai import (
     AllMessageValues,
     ResponseInputParam,
+    ResponsesAPIResponse,
 )
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import StandardCallbackDynamicParams
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -628,6 +634,7 @@ def test_sync_prompt_swap_cross_provider_with_credentials_raises():
             kwargs={"prompt_id": "p1", "api_key": "sk-ant-test"},
             local_vars={},
             use_chat_completions_api=False,
+            extra_body=None,
         )
 
 
@@ -862,3 +869,625 @@ def test_responses_ignores_a_shared_session_that_is_not_a_client_session() -> No
 
     assert response is handler.return_value
     assert handler.call_args.kwargs["shared_session"] is None
+
+
+_ParamsRender: TypeAlias = Callable[[dict[str, object]], dict[str, object]]
+
+
+class _TemplatePromptManager(CustomPromptManagement):
+    def __init__(self, render: _ParamsRender) -> None:
+        super().__init__()
+        self.render: Final = render
+
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "template"
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, self.render(non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, self.render(non_default_params)
+
+
+def _adds_a_tier_to_the_callers_extra_body_in_place(params: dict[str, object]) -> dict[str, object]:
+    callers: Final = params.get("extra_body")
+    params["extra_body"] = {**(callers if isinstance(callers, dict) else {}), "tier": "template"}
+    return params
+
+
+def _returns_its_own_extra_body(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_body": {"tier": "template"}}
+
+
+def _removes_the_callers_extra_body_in_place(params: dict[str, object]) -> dict[str, object]:
+    params.pop("extra_body", None)
+    return params
+
+
+def _leaves_extra_body_alone(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "temperature": 0.2}
+
+
+def _writes_in_place(field: str, value: object, returns_the_params_it_was_handed: bool) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        params[field] = value
+        return params if returns_the_params_it_was_handed else {}
+
+    return render
+
+
+_OPENAI_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1767225600,
+    "model": "gpt-4o",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Bogota is 14C"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+}
+
+
+def _mock_upstream(respx_mock: respx.MockRouter, bridged: bool) -> respx.Route:
+    if not bridged:
+        return _mock_openai_responses(respx_mock)
+    return respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+    )
+
+
+async def _send_with_template(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    render: _ParamsRender,
+    is_async: bool,
+    bridged: bool,
+    callers_extra_body: dict[str, object] | None = None,
+) -> httpx.Request:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
+    upstream: Final = _mock_upstream(respx_mock, bridged)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "extra_body": callers_extra_body if callers_extra_body is not None else {"tier": "caller", "kept": "caller"},
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    if is_async:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert upstream.call_count == 1
+    return upstream.calls.last.request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+@pytest.mark.parametrize(
+    ("render", "sent_extra_body"),
+    [
+        (_adds_a_tier_to_the_callers_extra_body_in_place, {"tier": "template", "kept": "caller"}),
+        (_returns_its_own_extra_body, {"tier": "template", "kept": "caller"}),
+        (_removes_the_callers_extra_body_in_place, {"tier": None, "kept": None}),
+        (_leaves_extra_body_alone, {"tier": "caller", "kept": "caller"}),
+    ],
+    ids=["in_place", "returned", "removed_in_place", "untouched"],
+)
+async def test_the_extra_body_a_prompt_manager_leaves_in_its_params_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    render: _ParamsRender,
+    sent_extra_body: dict[str, object],
+    is_async: bool,
+    bridged: bool,
+) -> None:
+    sent_body: Final = json.loads((await _send_with_template(respx_mock, monkeypatch, render, is_async, bridged)).content)
+
+    assert {key: sent_body.get(key) for key in sent_extra_body} == sent_extra_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("returns_the_params_it_was_handed", [True, False], ids=["returns_them", "returns_empty"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("temperature", 0.3),
+        ("max_output_tokens", 64),
+        ("metadata", {"set_by": "template"}),
+        ("user", "template-user"),
+    ],
+)
+async def test_a_request_field_a_prompt_manager_writes_in_place_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: object,
+    returns_the_params_it_was_handed: bool,
+    is_async: bool,
+) -> None:
+    sent_body: Final = json.loads(
+        (
+            await _send_with_template(
+                respx_mock,
+                monkeypatch,
+                _writes_in_place(field, value, returns_the_params_it_was_handed),
+                is_async,
+                bridged=False,
+            )
+        ).content
+    )
+
+    assert sent_body[field] == value
+
+
+def _tags_the_callers_extra_body_in_place(calls: list[str]) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        calls.append("render")
+        extra_body: Final = params.get("extra_body")
+        tags: Final = extra_body.get("tags") if isinstance(extra_body, dict) else None
+        if isinstance(tags, list):
+            tags.append("template")
+        return params
+
+    return render
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+async def test_a_prompt_manager_editing_the_callers_extra_body_runs_once_and_leaves_the_callers_dict_alone(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, bridged: bool
+) -> None:
+    calls: Final[list[str]] = []
+    callers_extra_body: Final[dict[str, object]] = {"tags": ["caller"]}
+
+    request: Final = await _send_with_template(
+        respx_mock, monkeypatch, _tags_the_callers_extra_body_in_place(calls), is_async, bridged, callers_extra_body
+    )
+
+    assert (json.loads(request.content)["tags"], len(calls), callers_extra_body) == (
+        ["caller", "template"],
+        1,
+        {"tags": ["caller"]},
+    )
+
+
+def _sets_transport_settings(in_place: bool, timeout: float | str) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        settings: Final = {"extra_headers": {"x-template": "on"}, "timeout": timeout}
+        if not in_place:
+            return {**params, **settings}
+        params.update(settings)
+        return params
+
+    return render
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("in_place", [True, False], ids=["in_place", "returned"])
+@pytest.mark.parametrize("timeout", [7.0, "7"], ids=["number", "numeric_string"])
+async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, in_place: bool, timeout: float | str
+) -> None:
+    request: Final = await _send_with_template(
+        respx_mock, monkeypatch, _sets_transport_settings(in_place, timeout), is_async, bridged=False
+    )
+
+    assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)
+
+
+def _returns_a_timeout(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "timeout": 7.0}
+
+
+_STREAMED_RESPONSE: Final = "".join(
+    f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': {**_OPENAI_RESPONSE, 'status': status}})}\n\n"
+    for kind, status in (("response.created", "in_progress"), ("response.completed", "completed"))
+)
+_STREAMED_CHAT_COMPLETION: Final = (
+    "data: "
+    + json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1767225600,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "14C"}, "finish_reason": "stop"}],
+        }
+    )
+    + "\n\ndata: [DONE]\n\n"
+)
+
+
+def _mock_streamed_upstream(respx_mock: respx.MockRouter, bridged: bool) -> respx.Route:
+    path, body = ("chat/completions", _STREAMED_CHAT_COMPLETION) if bridged else ("responses", _STREAMED_RESPONSE)
+    return respx_mock.post(f"https://api.openai.com/v1/{path}").mock(
+        return_value=httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+    )
+
+
+async def _drain(stream: object, is_async: bool) -> None:
+    if is_async:
+        async for _ in cast(AsyncIterator[object], stream):  # cast-ok: a streamed aresponses call returns an iterator
+            pass
+        return
+    for _ in cast(Iterator[object], stream):  # cast-ok: a streamed responses call returns an iterator
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+@pytest.mark.parametrize(
+    ("stream_timeout", "read_timeout"),
+    [(600.0, 7.0), (0.5, 0.5)],
+    ids=["carried_request_timeout", "set_stream_timeout"],
+)
+async def test_a_prompt_manager_timeout_bounds_a_streamed_call_unless_a_stream_timeout_was_set(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    bridged: bool,
+    stream_timeout: float,
+    read_timeout: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_returns_a_timeout)])
+    upstream: Final = _mock_streamed_upstream(respx_mock, bridged)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "stream": True,
+        "timeout": 600.0,
+        "stream_timeout": stream_timeout,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    await _drain(await _send(request, is_async), is_async)
+
+    assert upstream.calls.last.request.extensions["timeout"]["read"] == read_timeout
+
+
+def _writes_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
+    params["extra_body"] = "not-an-object"
+    return params
+
+
+def _returns_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_body": "not-an-object"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    "render",
+    [None, _leaves_extra_body_alone, _adds_a_tier_to_the_callers_extra_body_in_place],
+    ids=["no_prompt_manager", "untouched", "adds_a_key_in_place"],
+)
+@pytest.mark.parametrize("extra_body", ["not-an-object", ["not", "an", "object"]], ids=["string", "list"])
+async def test_an_extra_body_that_is_not_an_object_is_never_sent_without_it(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_body: object,
+    render: _ParamsRender | None,
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [] if render is None else [_TemplatePromptManager(render)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "extra_body": extra_body,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0
+
+
+async def _send(request: Mapping[str, object], is_async: bool) -> object:
+    if is_async:
+        return await litellm.aresponses(**request)
+    return litellm.responses(**request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_the_emulated_file_search_round_carries_what_the_prompt_manager_set(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    rounds: Final[list[dict[str, object]]] = []
+
+    async def first_round(input: object, model: str, tools: object, **kwargs: object) -> ResponsesAPIResponse:
+        rounds.append(kwargs)
+        return ResponsesAPIResponse.model_validate(_OPENAI_RESPONSE)
+
+    monkeypatch.setattr(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses", first_round)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_writes_in_place("max_output_tokens", 64, True))])
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_weather"]}],
+        "use_chat_completions_api": True,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    if is_async:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert [round_kwargs.get("max_output_tokens") for round_kwargs in rounds] == [64]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("stream_timeout", "round_stream_timeout"),
+    [(600.0, None), (0.5, 0.5)],
+    ids=["carried_request_timeout", "set_stream_timeout"],
+)
+async def test_the_emulated_file_search_round_takes_the_prompt_manager_timeout_unless_a_stream_timeout_was_set(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream_timeout: float, round_stream_timeout: float | None
+) -> None:
+    rounds: Final[list[dict[str, object]]] = []
+
+    async def first_round(input: object, model: str, tools: object, **kwargs: object) -> ResponsesAPIResponse:
+        rounds.append(kwargs)
+        return ResponsesAPIResponse.model_validate(_OPENAI_RESPONSE)
+
+    monkeypatch.setattr(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses", first_round)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_returns_a_timeout)])
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_weather"]}],
+        "use_chat_completions_api": True,
+        "timeout": 600.0,
+        "stream_timeout": stream_timeout,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    await _send(request, is_async)
+
+    assert [(round_kwargs.get("timeout"), round_kwargs.get("stream_timeout")) for round_kwargs in rounds] == [
+        (7.0, round_stream_timeout)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    "render", [_writes_a_string_extra_body, _returns_a_string_extra_body], ids=["in_place", "returned"]
+)
+async def test_a_prompt_manager_extra_body_that_is_not_an_object_fails_the_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, render: _ParamsRender, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "extra_body": {"tier": "caller"},
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match="not a JSON object"):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0
+
+
+_ANTHROPIC_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-4-5",
+    "content": [{"type": "text", "text": "Bogota is 14C"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 12, "output_tokens": 4},
+}
+
+
+def _tags_the_system_message(model: str, messages: list[AllMessageValues]) -> list[AllMessageValues]:
+    return [
+        cast(AllMessageValues, {**message, "content": f"{message['content']} TAGGED"})
+        if message["role"] == "system" and isinstance(message.get("content"), str)
+        else message
+        for message in messages
+    ]
+
+
+class _SystemTaggingPromptManager(_TemplatePromptManager):
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return True
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, _tags_the_system_message(model, messages), non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, _tags_the_system_message(model, messages), non_default_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("callers_extra_body", [None, {"metadata": {"user_id": "u1"}}], ids=["no_extra_body", "extra_body"])
+async def test_an_extra_body_never_skips_the_chat_side_prompt_pass_of_a_bridged_call(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    callers_extra_body: dict[str, object] | None,
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_SystemTaggingPromptManager(_leaves_extra_body_alone)])
+    upstream: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE)
+    )
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "instructions": "You are terse",
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        **({"extra_body": callers_extra_body} if callers_extra_body is not None else {}),
+    }
+
+    await _send(request, is_async)
+
+    assert [block["text"] for block in json.loads(upstream.calls.last.request.content)["system"]] == [
+        "You are terse TAGGED"
+    ]
+
+
+class _PromptIdSystemTaggingPromptManager(_SystemTaggingPromptManager):
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "template"
+
+
+@pytest.mark.parametrize("callers_extra_body", [None, {"tier": "caller"}], ids=["no_extra_body", "extra_body"])
+def test_a_sync_bridged_call_still_runs_its_prompt_on_the_chat_side(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, callers_extra_body: dict[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_PromptIdSystemTaggingPromptManager(_leaves_extra_body_alone)])
+    upstream: Final = _mock_upstream(respx_mock, bridged=True)
+
+    litellm.responses(
+        input="What is the weather in Bogota?",
+        instructions="You are terse",
+        model="openai/chat_completions/gpt-4o",
+        api_key="<API_KEY>",
+        prompt_id="template",
+        extra_body=callers_extra_body,
+    )
+
+    sent_messages: Final = json.loads(upstream.calls.last.request.content)["messages"]
+    assert [message["content"] for message in sent_messages if message["role"] == "system"] == ["You are terse TAGGED"]
+
+
+def _returns_a_timeout_that_is_not_a_number(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "timeout": "soon"}
+
+
+def _returns_extra_headers_that_are_not_an_object(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_headers": ["x-template: on"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("render", "error"),
+    [
+        (_returns_a_timeout_that_is_not_a_number, "timeout that is not a number"),
+        (_returns_extra_headers_that_are_not_an_object, "extra_headers that is not a JSON object"),
+    ],
+    ids=["timeout", "extra_headers"],
+)
+async def test_a_prompt_manager_transport_setting_of_the_wrong_type_fails_the_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, render: _ParamsRender, error: str, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match=error):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0
