@@ -526,3 +526,12 @@ async def test_index_info_uses_valkey_ft_info():
 
     assert result == {"num_docs": 3}
     async_client.ft.assert_called_once_with("test_index")
+
+
+def test_self_built_clients_identify_as_litellm_via_lib_name():
+    # from_url builds a pool without connecting, so the kwargs redis-py will send
+    # on CLIENT SETINFO LIB-NAME can be read straight off the real clients.
+    cache = ValkeySemanticCache(similarity_threshold=0.8, redis_url="redis://valkey-host:6379")
+
+    assert cache.sync_client.connection_pool.connection_kwargs["lib_name"] == "redis-py(litellm)"
+    assert cache.async_client.connection_pool.connection_kwargs["lib_name"] == "redis-py(litellm)"
