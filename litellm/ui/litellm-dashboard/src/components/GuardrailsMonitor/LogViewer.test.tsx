@@ -1,11 +1,12 @@
 import userEvent from "@testing-library/user-event";
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
 import type { LogEntry as SpendLogEntry } from "@/components/logs/types";
 import { LogViewer } from "./LogViewer";
 import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
@@ -98,40 +99,42 @@ describe("GuardrailsMonitor LogViewer drawer", () => {
 });
 
 describe("GuardrailsMonitor LogViewer failed lookups", () => {
+  const defaults = testQueryClient.getDefaultOptions();
   beforeEach(() => {
     vi.mocked(uiSpendLogsCall).mockReset();
     testQueryClient.clear();
+    testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
+  });
+  afterEach(() => {
+    testQueryClient.setDefaultOptions(defaults);
   });
 
-  it("tells the user why a clicked log could not load instead of opening nothing", async () => {
+  it("asks once for a clicked log that timed out and tells the user why it could not load", async () => {
     const fromError = vi.spyOn(toast, "fromError");
-    const failure = new Error("Spend log lookup by litellm_call_id took longer than 30s");
-    vi.mocked(uiSpendLogsCall).mockRejectedValue(failure);
+    const timedOut = new ApiError("Spend log lookup by request_id took longer than 30s. Try again", 503, {});
+    vi.mocked(uiSpendLogsCall).mockRejectedValue(timedOut);
 
     renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
     await userEvent.click(screen.getByText("victim prompt"));
 
     await waitFor(() => {
-      expect(fromError).toHaveBeenCalledWith(failure);
+      expect(fromError).toHaveBeenCalledWith(timedOut);
     });
+    expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(1);
   });
 
-  it("asks for a clicked log that failed only once, since each retry repeats a slow read", async () => {
-    const defaults = testQueryClient.getDefaultOptions();
-    testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
-    const fromError = vi.spyOn(toast, "fromError");
-    vi.mocked(uiSpendLogsCall).mockRejectedValue(new Error("Spend logs took longer than 30s"));
-    try {
-      renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
-      await userEvent.click(screen.getByText("victim prompt"));
+  it("asks again for a clicked log a one-off network error broke and opens it", async () => {
+    vi.mocked(uiSpendLogsCall)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue({ data: [spendLog({ request_id: "provider-victim" })], total: 1 });
 
-      await waitFor(() => {
-        expect(fromError).toHaveBeenCalled();
-      });
-      expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(1);
-    } finally {
-      testQueryClient.setDefaultOptions(defaults);
-    }
+    renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
+    await userEvent.click(screen.getByText("victim prompt"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("log-details-drawer")).toHaveAttribute("data-log-id", "provider-victim");
+    });
+    expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(2);
   });
 });
 

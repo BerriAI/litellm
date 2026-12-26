@@ -2074,7 +2074,7 @@ export const uiSpendLogsCall = async ({
       const errorData = await response.json();
       const errorMessage = deriveErrorMessage(errorData);
       handleError(errorMessage);
-      throw new Error(errorMessage);
+      throw new ApiError(errorMessage, response.status, errorData);
     }
 
     const data = await response.json();

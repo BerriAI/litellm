@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { uiSpendLogsCall } from "@/components/networking";
 import { toast } from "@/lib/toast";
+import { shouldRetryUnlessUnavailable } from "@/contexts/ReactQueryProvider";
 import { LogDetailsDrawer } from "@/components/logs/detail";
 import type { LogEntry as ViewLogsLogEntry } from "@/components/logs/types";
 import type { LogEntry } from "./mockData";
@@ -111,7 +112,7 @@ export function LogViewer({
       return res as { data: ViewLogsLogEntry[]; total: number };
     },
     enabled: Boolean(accessToken && selectedRequestId && drawerOpen),
-    retry: false,
+    retry: shouldRetryUnlessUnavailable,
   };
 
   const { data: fullLogResponse, error: fullLogError } = useQuery(fullLogQueryOptions);

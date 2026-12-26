@@ -4,13 +4,14 @@ import userEvent from "@testing-library/user-event";
 import moment from "moment";
 import { parseAsString, useQueryStates } from "nuqs";
 import { NuqsTestingAdapter, type UrlUpdateEvent } from "nuqs/adapters/testing";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { render, renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import type { LogEntry } from "../types";
 import RequestLogsPanel from "./RequestLogsPanel";
 import { downloadCsv } from "@/app/(dashboard)/usage/_components/components/EntityUsage/teamUserSpend";
 import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 
 vi.mock("@/app/(dashboard)/usage/_components/components/EntityUsage/teamUserSpend", () => ({
   downloadCsv: vi.fn(),
@@ -738,32 +739,40 @@ describe("RequestLogsPanel", () => {
       expect(drawer()).toHaveAttribute("data-log-id", "victim-req");
     });
 
-    it("tells the user why a ?log_id= lookup failed instead of opening nothing", async () => {
+    it("tells the user why a ?log_id= lookup timed out instead of opening nothing", async () => {
       const fromError = vi.spyOn(toast, "fromError");
-      const failure = new Error(
+      const timedOut = new ApiError(
         "Spend log lookup by litellm_call_id took longer than 30s. Ask an admin to check that the LiteLLM_SpendLogs_litellm_call_id_idx index exists and is valid",
+        503,
+        {},
       );
       vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
-        if (params?.request_id === "call-old") throw failure;
+        if (params?.request_id === "call-old") throw timedOut;
         return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
       });
       renderPanel("?log_id=call-old");
 
       await waitFor(() => {
-        expect(fromError).toHaveBeenCalledWith(failure);
+        expect(fromError).toHaveBeenCalledWith(timedOut);
       });
       expect(drawer()).toHaveTextContent("closed");
     });
 
-    it("asks for a ?log_id= lookup that failed only once, since each retry repeats a slow read", async () => {
+    describe("with the app's default retries", () => {
       const defaults = testQueryClient.getDefaultOptions();
-      testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
-      vi.spyOn(toast, "fromError");
-      vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
-        if (params?.request_id === "call-old") throw new Error("Spend logs took longer than 30s");
-        return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+      beforeEach(() => {
+        testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
       });
-      try {
+      afterEach(() => {
+        testQueryClient.setDefaultOptions(defaults);
+      });
+
+      it("asks for a ?log_id= lookup that timed out only once, since each retry repeats the slow read", async () => {
+        vi.spyOn(toast, "fromError");
+        vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
+          if (params?.request_id === "call-old") throw new ApiError("Spend logs took longer than 30s", 503, {});
+          return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+        });
         renderPanel("?log_id=call-old");
 
         await waitFor(() => {
@@ -773,9 +782,24 @@ describe("RequestLogsPanel", () => {
           .mocked(uiSpendLogsCall)
           .mock.calls.filter(([options]) => options.params?.request_id === "call-old");
         expect(byIdCalls).toHaveLength(1);
-      } finally {
-        testQueryClient.setDefaultOptions(defaults);
-      }
+      });
+
+      it("asks again for a ?log_id= lookup a one-off network error broke and opens the log", async () => {
+        let attempts = 0;
+        vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
+          if (params?.request_id !== "req-old") return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+          attempts += 1;
+          if (attempts === 1) throw new TypeError("Failed to fetch");
+          return { data: [logEntry({ request_id: "req-old" })], total: 1, page: 1, page_size: 1, total_pages: 1 };
+        });
+        renderPanel("?log_id=req-old");
+
+        await waitFor(() => {
+          expect(drawer()).toHaveTextContent("open");
+        });
+        expect(drawer()).toHaveAttribute("data-log-id", "req-old");
+        expect(attempts).toBe(2);
+      });
     });
 
     it("closing the drawer removes ?log_id= from the URL and closes the drawer", async () => {
