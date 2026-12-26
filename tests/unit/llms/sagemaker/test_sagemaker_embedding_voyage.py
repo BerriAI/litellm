@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 
+import litellm
 from litellm import embedding
 from litellm.llms.sagemaker.embedding.cohere_transformation import (
     SagemakerCohereEmbeddingConfig,
@@ -741,3 +742,129 @@ def test_cohere_endpoint_keeps_the_image_input_type_over_an_extra_body_text_inpu
 
     assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["input_type"] == "image"
     assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+def test_cohere_endpoint_sends_the_extra_body_input_type_for_a_mixed_image_and_text_list() -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            extra_body={"input_type": "search_query"},
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "inputs": [
+            {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+            {"content": [{"type": "text", "text": "a caption"}]},
+        ],
+        "input_type": "search_query",
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize("endpoint", ["cohere-embed-endpoint-v2", "cohere-embed-endpoint-v3"])
+def test_cohere_endpoint_named_with_a_version_suffix_embeds_a_mixed_image_and_text_list(endpoint: str) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model=f"sagemaker/{endpoint}",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["inputs"] == [
+        {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+        {"content": [{"type": "text", "text": "a caption"}]},
+    ]
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+def test_cohere_endpoint_the_cost_map_marks_without_mixed_input_answers_400_without_calling_sagemaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "sagemaker/cohere-embed-endpoint",
+        {"litellm_provider": "sagemaker", "mode": "embedding", "supports_embedding_mixed_input": False},
+    )
+    session = MagicMock()
+
+    with patch("boto3.Session", return_value=session), pytest.raises(litellm.UnsupportedParamsError) as exc_info:
+        embedding(
+            model="sagemaker/cohere-embed-endpoint",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "cohere-embed-endpoint does not support image and text input in the same request" in str(exc_info.value)
+    assert not session.client.return_value.invoke_endpoint.called
+
+
+def test_cohere_endpoint_the_cost_map_marks_with_mixed_input_embeds_it_despite_a_v3_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "sagemaker/cohere-embed-english-v3-prod",
+        {"litellm_provider": "sagemaker", "mode": "embedding", "supports_embedding_mixed_input": True},
+    )
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-english-v3-prod",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["inputs"] == [
+        {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+        {"content": [{"type": "text", "text": "a caption"}]},
+    ]
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]

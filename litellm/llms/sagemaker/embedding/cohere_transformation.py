@@ -27,10 +27,10 @@ from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.llms.bedrock.embed.cohere_transformation import (
     BedrockCohereEmbeddingConfig,
 )
+from litellm.llms.cohere.embed.transformation import is_cohere_embedding_image
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import EmbeddingResponse
-from litellm.utils import is_base64_encoded
 
 from ..common_utils import SagemakerError
 
@@ -52,9 +52,8 @@ def cohere_extra_body_params(
     explicit argument still wins. Image input keeps the ``image`` type the transform sets."""
     if not isinstance(config, SagemakerCohereEmbeddingConfig) or "input_type" not in extra_body:
         return {}
-    if any(
-        isinstance(item, str) and is_base64_encoded(item) for item in ([input] if isinstance(input, str) else input)
-    ):
+    items: Final = (input,) if isinstance(input, str) else input
+    if items and all(map(is_cohere_embedding_image, items)):
         return {}
     return {"input_type": extra_body["input_type"]}
 
@@ -112,6 +111,7 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
                 model=model,
                 input=input_list,
                 inference_params=optional_params,
+                custom_llm_provider="sagemaker",
             )
         )
 

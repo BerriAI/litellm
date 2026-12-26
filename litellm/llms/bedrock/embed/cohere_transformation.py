@@ -32,9 +32,11 @@ class BedrockCohereEmbeddingConfig:
         return "3" in model
 
     def _transform_request(
-        self, model: str, input: list[str], inference_params: dict[str, object]
+        self, model: str, input: list[str], inference_params: dict[str, object], custom_llm_provider: str
     ) -> CohereEmbeddingRequest:
-        transformed_request: Final = CohereEmbeddingConfig()._transform_request(model, input, inference_params)
+        transformed_request: Final = CohereEmbeddingConfig()._transform_request(
+            model, input, inference_params, custom_llm_provider
+        )
 
         new_transformed_request: Final = CohereEmbeddingRequest(
             input_type=transformed_request["input_type"],
@@ -50,5 +52,6 @@ class BedrockCohereEmbeddingConfig:
         model: str,
         input: list[str],  # mutable-ok: mirrors override contract
         inference_params: dict[str, object],  # mutable-ok: mirrors override contract
+        custom_llm_provider: str = "bedrock",
     ) -> CohereEmbeddingRequest:
-        return self._transform_request(model, input, inference_params)
+        return self._transform_request(model, input, inference_params, custom_llm_provider)

@@ -2801,6 +2801,73 @@ def test_bedrock_cohere_image_embedding_keeps_its_input_type_over_extra_body(res
     assert sent_body(extra_body={"input_type": "search_query"}) == default_body
 
 
+def test_bedrock_cohere_mixed_image_and_text_embedding_sends_inputs_with_the_extra_body_input_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_id: Final = "cohere.embed-v4:0"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json=cohere_embedding_response)
+    )
+
+    litellm.embedding(
+        model=f"bedrock/{model_id}",
+        input=["a caption", img_base_64],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+        extra_body={"input_type": "search_query"},
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "inputs": [
+            {"content": [{"type": "text", "text": "a caption"}]},
+            {"content": [{"type": "image_url", "image_url": {"url": img_base_64}}]},
+        ],
+        "input_type": "search_query",
+    }
+
+
+@pytest.mark.parametrize("token_input", [[1, 2, 3], [[1, 2, 3]]])
+def test_bedrock_cohere_token_id_input_gets_bedrocks_own_400(
+    respx_mock: respx.MockRouter, token_input: list[int] | list[list[int]]
+) -> None:
+    model_id: Final = "cohere.embed-v4:0"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(400, json={"message": "Malformed input request"})
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.embedding(
+            model=f"bedrock/{model_id}",
+            input=token_input,
+            api_key="test-bearer-token",
+            aws_region_name="us-east-1",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert json.loads(route.calls.last.request.read())["texts"] == token_input
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("image", [img_base_64, "data:image/png,%89PNG%0D%0A"])
+def test_bedrock_cohere_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_bedrock(
+    respx_mock: respx.MockRouter, image: str
+) -> None:
+    model_id: Final = "cohere.embed-english-v3"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke")
+
+    with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
+        litellm.embedding(
+            model=f"bedrock/{model_id}",
+            input=[image, "a caption"],
+            api_key="test-bearer-token",
+            aws_region_name="us-east-1",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert f"{model_id} does not support image and text input in the same request" in str(exc_info.value)
+    assert not route.called
+
+
 def test_bedrock_titan_multimodal_extra_body_settings_join_the_generated_embedding_config(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -2982,3 +3049,12 @@ def test_bedrock_embedding_signs_the_body_it_sends(
     assert sent.headers["x-amz-date"] == "20260102T030405Z"
     assert json.loads(sent.content)["dimensions"] == 256
     assert replay.headers["Authorization"] == sent.headers["authorization"]
+
+
+def test_bedrock_cohere_transform_request_keeps_its_three_argument_call() -> None:
+    config: Final = litellm.BedrockCohereEmbeddingConfig()
+
+    request: Final = config.transform_request("cohere.embed-english-v3", ["hello"], {})
+
+    assert request == config.transform_request("cohere.embed-english-v3", ["hello"], {}, "bedrock")
+    assert request["texts"] == ["hello"]

@@ -6,6 +6,8 @@ import pytest
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
+IMAGE = "data:image/png;base64," + "iVBORw0KGgo" * 400
+
 
 class TestCohereEmbeddingV1Transform:
     def setup_method(self):
@@ -174,6 +176,34 @@ class TestCohereEmbeddingV1Transform:
         assert result.usage.prompt_tokens_details.text_tokens == 5
         assert result.usage.prompt_tokens_details.image_tokens == 100
 
+    def test_transform_response_counts_the_billed_image_tokens_of_a_mixed_list(self):
+        mock_response = MagicMock()
+        mock_response.json = MagicMock(
+            return_value={
+                "embeddings": [[0.1, 0.2], [0.3, 0.4]],
+                "meta": {"billed_units": {"input_tokens": 9, "image_tokens": 27}},
+            }
+        )
+        mock_response.headers = httpx.Headers()
+        input_data = ["data:image/png;base64,aGVsbG8=", "a caption"]
+
+        result = self.config.transform_response(
+            response=mock_response,
+            api_key="test-api-key",
+            logging_obj=self.logging_obj,
+            data={"inputs": [], "input_type": "search_document"},
+            model_response=EmbeddingResponse(),
+            model=self.model,
+            encoding=self.encoding,
+            input=input_data,
+        )
+
+        assert result.usage is not None
+        assert (result.usage.prompt_tokens, result.usage.total_tokens) == (36, 36)
+        assert result.usage.prompt_tokens_details is not None
+        assert result.usage.prompt_tokens_details.text_tokens == 9
+        assert result.usage.prompt_tokens_details.image_tokens == 27
+
     def test_transform_response_fallback_token_counting(self):
         """Test that token counting falls back to encoding when billed_units not present"""
         # Mock httpx.Response
@@ -213,15 +243,20 @@ class TestCohereEmbeddingV1Transform:
         self.encoding.encode.assert_called()
 
     @pytest.mark.parametrize(
-        ("body_key", "item", "expected_tokens"),
-        [("images", "data:image/png;base64," + "iVBORw0KGgo" * 400, 2047), ("texts", "a short sentence", 5)],
+        ("input", "expected_tokens"),
+        [
+            ([IMAGE], 2047),
+            (["a short sentence"], 5),
+            ([IMAGE, "a short sentence"], 2047),
+            (["a short sentence", IMAGE], 2047),
+        ],
     )
-    def test_transform_response_counts_bedrock_billed_tokens_only_for_images(
-        self, body_key: str, item: str, expected_tokens: int
+    def test_transform_response_counts_bedrock_billed_tokens_when_the_request_has_an_image(
+        self, input: list[str], expected_tokens: int
     ):
         response = httpx.Response(
             200,
-            json={"id": "e1", body_key: [{}], "embeddings": [[0.1, 0.2]], "response_type": "embeddings_floats"},
+            json={"id": "e1", "embeddings": [[0.1, 0.2]] * len(input), "response_type": "embeddings_floats"},
             headers={"x-amzn-bedrock-input-token-count": "2047"},
         )
 
@@ -229,11 +264,11 @@ class TestCohereEmbeddingV1Transform:
             response=response,
             api_key=None,
             logging_obj=self.logging_obj,
-            data={body_key: [item], "input_type": "image" if body_key == "images" else "search_document"},
+            data=self.config.transform_request(model="cohere.embed-v4:0", input=input, inference_params={}),
             model_response=EmbeddingResponse(),
             model="cohere.embed-v4:0",
             encoding=self.encoding,
-            input=[item],
+            input=input,
         )
 
         assert result.usage is not None

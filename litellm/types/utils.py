@@ -238,6 +238,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     gemini_supports_global_media_resolution: ReadOnly[bool | None]
@@ -591,6 +592,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_tool_cache_point: ReadOnly[bool | None]
     supports_continuous_language_detection: ReadOnly[bool | None]
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_fast_mode: ReadOnly[bool | None]
     supports_forced_tool_use: ReadOnly[bool | None]
     supports_image_input: ReadOnly[bool | None]

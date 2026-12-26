@@ -21809,7 +21809,8 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1024,
         "source": "https://aws.amazon.com/bedrock/pricing/",
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false
     },
     "cohere.embed-multilingual-v3": {
         "input_cost_per_token": 1e-07,
@@ -21822,7 +21823,8 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1024,
         "source": "https://aws.amazon.com/bedrock/pricing/",
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false
     },
     "cohere.embed-v4:0": {
         "input_cost_per_token": 1.2e-07,
@@ -21835,7 +21837,8 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1536,
         "source": "https://aws.amazon.com/bedrock/pricing/",
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true
     },
     "eu.cohere.embed-v4:0": {
         "input_cost_per_token": 1.2e-07,
@@ -21848,6 +21851,7 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1536,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "us.cohere.embed-v4:0": {
@@ -21861,6 +21865,7 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1536,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "global.cohere.embed-v4:0": {
@@ -21874,6 +21879,7 @@
         "output_cost_per_token_batches": 0.0,
         "output_vector_size": 1536,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "cohere/embed-v4.0": {
@@ -21884,6 +21890,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 1536,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "input_cost_per_image_token": 4.7e-07,
         "source": "https://cohere.com/pricing"
     },
@@ -21895,6 +21902,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 2048,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://cohere.com/pricing",
         "input_cost_per_image_token": 4e-07
     },
@@ -21906,6 +21914,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 2048,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://cohere.com/pricing",
         "input_cost_per_image_token": 4e-07
     },
@@ -32759,7 +32768,8 @@
         "mode": "embedding",
         "output_cost_per_token": 0.0,
         "output_vector_size": 384,
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false
     },
     "embed-english-v3.0": {
         "input_cost_per_image": 0.0001,
@@ -32773,6 +32783,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false,
         "supports_image_input": true
     },
     "embed-multilingual-v3.0": {
@@ -32782,7 +32793,8 @@
         "mode": "embedding",
         "output_cost_per_token": 0.0,
         "output_vector_size": 1024,
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false
     },
     "embed-multilingual-light-v3.0": {
         "input_cost_per_token": 0.0001,
@@ -32791,7 +32803,8 @@
         "mode": "embedding",
         "output_cost_per_token": 0.0,
         "output_vector_size": 384,
-        "supports_embedding_image_input": true
+        "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": false
     },
     "eu.amazon.nova-lite-v1:0": {
         "cache_creation_input_token_cost": 0.0,
