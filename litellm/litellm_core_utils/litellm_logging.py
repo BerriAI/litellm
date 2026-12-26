@@ -1765,6 +1765,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._provider_reported_cost: float | None = None
         self._route_priced_cost: float | None = None
         self._route_prices: bool = False
+        self._route_usage: Mapping[str, object] | None = None
 
         # Init Caching related details
         self.caching_details: CachingDetails | None = None
@@ -3509,6 +3510,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self._route_prices = True
         self._route_priced_cost = cost
         self.model_call_details["response_cost"] = cost
+
+    def record_route_usage(self, usage: Mapping[str, object]) -> None:
+        """The usage the Rust route folded a stream's events into and priced, which the logged response reports."""
+        self._route_usage = usage
+
+    @property
+    def route_usage(self) -> Mapping[str, object] | None:
+        return self._route_usage
 
     def record_route_metering(self) -> None:
         """The Rust route prices this stream once its usage is final and injects the cost of each event it prices."""

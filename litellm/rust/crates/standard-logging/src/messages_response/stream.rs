@@ -111,7 +111,6 @@ pub struct StreamedMessage {
     provider_fields: Map<String, Value>,
     refusal: String,
     finish_reason: Option<&'static str>,
-    cumulative_usage: Map<String, Value>,
     usage_chunks: Vec<UsageChunk>,
     /// The model of the stream's first chunk, which `stream_chunk_builder` estimates an
     /// unreported output count with: the `message_start` model when the stream opens with one.
@@ -154,12 +153,23 @@ fn non_empty_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a s
 }
 
 impl StreamedMessage {
-    /// Reads one event's `data`. Data that is not a Messages event adds nothing, as Python
-    /// skips a frame it cannot decode.
-    pub fn see(&mut self, data: &str) {
-        let Ok(event) = serde_json::from_str::<Event>(data) else {
-            return;
-        };
+    /// Reads one event's `data`. `so_far` is handed the usage the event reports and returns what the
+    /// stream's usage adds up to with it, which the stream logs, so it logs the usage its feeder
+    /// priced it on. Data that is not a Messages event adds nothing, as Python skips a frame it
+    /// cannot decode.
+    pub fn see(
+        &mut self,
+        data: &str,
+        so_far: impl FnOnce(Map<String, Value>) -> Option<Map<String, Value>>,
+    ) {
+        if let Some(usage) = self.read(data).and_then(so_far) {
+            self.count(usage);
+        }
+    }
+
+    /// The usage one event's `data` reports, once the stream holds everything else the event adds.
+    fn read(&mut self, data: &str) -> Option<Map<String, Value>> {
+        let event = serde_json::from_str::<Event>(data).ok()?;
         if self.first_model.is_none() {
             self.first_model = Some(match &event {
                 Event::MessageStart { message } => message
@@ -173,26 +183,32 @@ impl StreamedMessage {
         match event {
             Event::MessageStart { message } => {
                 self.ended_on_message_delta = false;
-                self.start(message);
+                self.start(message)
             }
-            Event::ContentBlockStart { content_block } => self.start_block(&content_block),
+            Event::ContentBlockStart { content_block } => {
+                self.start_block(&content_block);
+                None
+            }
             Event::ContentBlockDelta { delta } => {
                 self.ended_on_message_delta = false;
                 self.delta(&delta);
+                None
             }
             Event::ContentBlockStop {} => {
                 self.ended_on_message_delta = false;
                 self.stop_block();
+                None
             }
             Event::MessageDelta { delta, usage } => {
                 self.ended_on_message_delta = true;
-                self.message_delta(&delta, usage);
+                self.message_delta(&delta);
+                usage
             }
-            Event::Other => {}
+            Event::Other => None,
         }
     }
 
-    fn start(&mut self, message: StartMessage) {
+    fn start(&mut self, message: StartMessage) -> Option<Map<String, Value>> {
         if self.id.is_none() {
             self.id = message
                 .id
@@ -205,9 +221,7 @@ impl StreamedMessage {
         {
             self.provider_field("input_transformations", input_transformations);
         }
-        if let Some(usage) = message.usage {
-            self.count(usage);
-        }
+        message.usage
     }
 
     fn start_block(&mut self, block: &Map<String, Value>) {
@@ -482,16 +496,13 @@ impl StreamedMessage {
         }
     }
 
-    fn message_delta(&mut self, delta: &Map<String, Value>, usage: Option<Map<String, Value>>) {
+    fn message_delta(&mut self, delta: &Map<String, Value>) {
         let stop_reason = delta.get(STOP_REASON);
         self.finish_reason = Some(finish_reason(
             stop_reason
                 .and_then(Value::as_str)
                 .filter(|reason| !reason.is_empty()),
         ));
-        if let Some(usage) = usage {
-            self.count(usage);
-        }
         let stop_details = delta.get(STOP_DETAILS);
         for (key, value) in stop_reason_fields(stop_reason, stop_details) {
             self.provider_fields.insert(key, value);
@@ -523,12 +534,10 @@ impl StreamedMessage {
         self.provider_fields.insert(key.to_owned(), value);
     }
 
-    /// `_handle_usage`: a chunk's usage over the ones before it, as Anthropic may leave out of
-    /// `message_delta` what `message_start` reported.
+    /// Keeps `usage`, what the stream's usage adds up to so far, as a usage-bearing chunk's.
     fn count(&mut self, usage: Map<String, Value>) {
-        self.cumulative_usage.extend(usage);
         self.usage_chunks.push(UsageChunk {
-            usage: self.cumulative_usage.clone(),
+            usage,
             reasoning_len: (!self.reasoning.is_empty()).then_some(self.reasoning.len()),
         });
     }
@@ -702,13 +711,24 @@ mod tests {
     use super::super::tests::{CREATED, context, counter, fixture};
     use super::*;
 
+    /// The stream `events` add up to, each usage laid over the ones before it key by key, as the
+    /// `_handle_usage` the fixtures were recorded with does.
+    fn seen<'a>(events: impl IntoIterator<Item = &'a str>) -> StreamedMessage {
+        let mut message = StreamedMessage::default();
+        let mut usage = Map::new();
+        for event in events {
+            message.see(event, |reported| {
+                usage.extend(reported);
+                Some(usage.clone())
+            });
+        }
+        message
+    }
+
     fn streamed(name: &str) -> (StreamedMessage, super::super::tests::Fixture) {
         let fixture = fixture(name);
-        let mut message = StreamedMessage::default();
-        for event in &fixture.events {
-            message.see(&event.to_string());
-        }
-        (message, fixture)
+        let events: Vec<String> = fixture.events.iter().map(Value::to_string).collect();
+        (seen(events.iter().map(String::as_str)), fixture)
     }
 
     #[rstest]
@@ -783,10 +803,9 @@ mod tests {
 
     #[rstest]
     fn a_stream_without_an_id_logs_the_call_id() {
-        let mut message = StreamedMessage::default();
-        message.see(
+        let message = seen([
             r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
-        );
+        ]);
         let fixture = fixture("text");
         let count_tokens = counter(&fixture);
         let logged = message
@@ -802,10 +821,7 @@ mod tests {
     #[case::no_events(None)]
     #[case::undecodable(Some("not json"))]
     fn a_stream_python_assembles_nothing_from_is_refused(#[case] event: Option<&str>) {
-        let mut message = StreamedMessage::default();
-        if let Some(event) = event {
-            message.see(event);
-        }
+        let message = seen(event);
         let fixture = fixture("text");
         let count_tokens = counter(&fixture);
         assert!(matches!(
@@ -816,14 +832,11 @@ mod tests {
 
     #[rstest]
     fn a_placeholder_output_count_is_estimated_with_the_message_start_model() {
-        let mut message = StreamedMessage::default();
-        for event in [
+        let message = seen([
             r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-start","usage":{"input_tokens":10,"output_tokens":1}}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a long answer"}}"#,
-        ] {
-            message.see(event);
-        }
+        ]);
         let fixture = fixture("text");
         let count_tokens = |model: Option<&str>, _: &str| match model {
             Some("claude-start") => 30,

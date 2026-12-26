@@ -121,6 +121,10 @@ fn record_route_cost(
             priced.and_then(|priced| priced.service_tier.as_deref()),
             priced.and_then(|priced| priced.data_residency.as_deref()),
             priced.and_then(|priced| priced.receipt.basis.vertex_location.as_deref()),
+            priced
+                .and_then(|priced| priced.usage.as_ref())
+                .map(|usage| to_py(py, usage))
+                .transpose()?,
         ),
     )?;
     Ok(())
@@ -802,6 +806,7 @@ impl LegacyLogging {
         if let Some(logger) = &self.logger {
             logger.object(py).setattr("_route_priced_cost", py.None())?;
             logger.object(py).setattr("_route_prices", false)?;
+            logger.object(py).setattr("_route_usage", py.None())?;
         }
         self.stream_starts_on_first_read = self.operation == LoggingOperation::Messages;
         self.cache_key = match &facts.source {
@@ -1688,6 +1693,7 @@ logger.optional_params = {}
 logger.model_call_details = {}
 logger._provider_reported_cost = None
 logger._route_priced_cost = 0.75
+logger._route_usage = {'input_tokens': 1}
 ";
 
     fn route_priced(total: f64) -> litellm_host::interceptors::PricedCost {
@@ -1703,6 +1709,7 @@ logger._route_priced_cost = 0.75
             service_tier: Some("priority".into()),
             data_residency: Some("EU".into()),
             output_tokens: None,
+            usage: None,
         }
     }
 
@@ -1747,8 +1754,9 @@ logger._route_priced_cost = 0.75
                 &locals,
                 c"
 handed = [value for name, value in logger.calls if name == 'record_route_cost']
-assert handed == ([(0.25, 0.25, 'priority', 'EU', 'us-east5')] if priced else []), logger.calls
+assert handed == ([(0.25, 0.25, 'priority', 'EU', 'us-east5', None)] if priced else []), logger.calls
 assert logger._route_priced_cost is None, logger._route_priced_cost
+assert logger._route_usage is None, 'result_ready clears an earlier hop'
 ",
             );
         });
@@ -1774,7 +1782,13 @@ assert logger._route_priced_cost is None, logger._route_priced_cost
                 .result_ready(py, &provider_facts(Cost::Metered(meter.clone())))
                 .unwrap();
             if settled {
-                meter.settle(route_priced(0.5));
+                meter.settle(litellm_host::interceptors::PricedCost {
+                    usage:
+                        serde_json::json!({"input_tokens": 621, "cache_read_input_tokens": 7000})
+                            .as_object()
+                            .cloned(),
+                    ..route_priced(0.5)
+                });
             }
             let first: Py<PyAny> = pyo3::types::PyString::new(py, "first").into_any().unbind();
             let delivered = super::DeliveredStream {
@@ -1791,7 +1805,8 @@ assert logger._route_priced_cost is None, logger._route_priced_cost
                 &locals,
                 c"
 handed = [value for name, value in logger.calls if name in ('record_route_cost', 'stream_success')]
-priced = [(0.5, 0.5, 'priority', 'EU', 'us-east5')] if settled else []
+usage = {'input_tokens': 621, 'cache_read_input_tokens': 7000}
+priced = [(0.5, 0.5, 'priority', 'EU', 'us-east5', usage)] if settled else []
 assert handed == [None, *priced, []], logger.calls
 assert logger._route_prices is False, 'result_ready clears an earlier hop'
 ",

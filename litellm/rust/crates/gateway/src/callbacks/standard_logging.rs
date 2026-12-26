@@ -501,9 +501,7 @@ mod tests {
         record::{self, CallRecord, RequestFacts},
     };
     use litellm_router_core::DeploymentSpec;
-    use litellm_standard_logging::{
-        ExceptionClass, LoggedException, RateLimitCategory, messages_response::StreamedMessage,
-    };
+    use litellm_standard_logging::{ExceptionClass, LoggedException, RateLimitCategory};
     use rstest::rstest;
     use serde_json::json;
 
@@ -644,6 +642,7 @@ mod tests {
             service_tier: None,
             data_residency: None,
             output_tokens: None,
+            usage: None,
         }
     }
 
@@ -921,15 +920,11 @@ mod tests {
 
     fn streamed(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, true);
-        let mut stream = StreamedMessage::default();
+        let mut stream = None;
         for event in [STREAM_START, STREAM_TEXT, STREAM_END] {
-            stream.see(event);
+            ServedMessage::see(&mut stream, event);
         }
-        served(
-            entries,
-            deployment,
-            ServedMessage::Streamed(Box::new(stream)),
-        );
+        served(entries, deployment, stream.expect("a stream"));
     }
 
     const INFERENCE_PROFILE: &str =

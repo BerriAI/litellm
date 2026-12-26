@@ -348,9 +348,10 @@ def record_route_cost(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    usage: Mapping[str, object] | None,
 ) -> None:
-    """Stores the price the Rust route settled, with its breakdown, so the call's logging bills it unrepriced. No
-    receipt yet means a stream the route prices once its usage is final."""
+    """Stores the price the Rust route settled, with its breakdown and a stream's priced usage, so the call's logging
+    bills and reports it unrepriced. No receipt yet means a stream the route prices once its usage is final."""
     if receipt is None:
         logger.record_route_metering()
         return
@@ -358,6 +359,8 @@ def record_route_cost(
 
     store_receipt_breakdown(logger, receipt, service_tier, data_residency, vertex_location)
     logger.record_route_cost(receipt.total)
+    if usage is not None:
+        logger.record_route_usage(usage)
 
 
 class _ThinkingSignatureRetry(TypedDict):
