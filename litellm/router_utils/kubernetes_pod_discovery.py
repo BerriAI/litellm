@@ -24,8 +24,11 @@ from typing import (
 )
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_router_logger
+from litellm.caching.redis_batch import Batch
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS,
@@ -41,6 +44,7 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import Deplo
 
 if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
+    from litellm.redis.stores.router_cooldowns import ActiveCooldowns, RouterCooldowns
 
 _SocketAddress: TypeAlias = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
 _AddressInfo: TypeAlias = tuple[socket.AddressFamily, socket.SocketKind, int, str, _SocketAddress]
@@ -77,6 +81,32 @@ class KubernetesPodLookup:
     error: str | None
 
 
+class _CallParams(TypedDict, total=False):
+    api_base: ReadOnly[object]
+
+
+_CALL_PARAMS_ADAPTER: Final = TypeAdapter(_CallParams)
+_FAILURES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+class PodScope(TypedDict, total=False):
+    pod: ReadOnly[str]
+    pod_siblings: ReadOnly[tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class KubernetesPod:
+    deployment_id: str
+    service_host: str
+    port: int | None
+    ip: str
+
+    @property
+    def counter_id(self) -> str:
+        return f"kubernetes_pod:{self.deployment_id}:{self.service_host}:{self.port}:{self.ip}"
+
+
 def _retry_count_from_metadata(metadata: object) -> int | None:
     if not isinstance(metadata, Mapping):
         return None
@@ -87,6 +117,16 @@ def _retry_count_from_metadata(metadata: object) -> int | None:
     if type(retry_count) is int and retry_count >= 0:
         return retry_count
     return None
+
+
+def _last_failed_deployment_id(metadata: Mapping[str, object]) -> str | None:
+    try:
+        failures: Final = _FAILURES_ADAPTER.validate_python(metadata.get("previous_models", ()))
+    except ValidationError:
+        return None
+    last: Final = as_str_mapping(failures[-1]) if failures else None
+    deployment_id: Final = None if last is None else last.get("deployment_id")
+    return deployment_id if isinstance(deployment_id, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +157,7 @@ class KubernetesPodDiscovery:
         clock: Callable[[], float] = time.monotonic,
         dns_timeout_seconds: float = KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS,
         dns_executor: concurrent.futures.Executor | None = None,
+        cooldowns: "RouterCooldowns | None" = None,
     ) -> None:
         self.refresh_interval_seconds = refresh_interval_seconds
         self.idle_eviction_seconds = idle_eviction_seconds
@@ -126,6 +167,7 @@ class KubernetesPodDiscovery:
         )
         self.proxy_environment = proxy_environment
         self.clock = clock
+        self._cooldowns: RouterCooldowns | None = cooldowns
         self._cache: Mapping[_CacheKey, _PodSet] = MappingProxyType({})
         self._refreshing: frozenset[_CacheKey] = frozenset()
         self._timed_out: frozenset[_CacheKey] = frozenset()
@@ -133,6 +175,10 @@ class KubernetesPodDiscovery:
         self._proxy_warning_hosts: frozenset[str] = frozenset()
         self._lock = threading.Lock()
         self.pod_sessions: Final = RouterPodSessionStore(clock)
+
+    def bind_cooldowns(self, cooldowns: "RouterCooldowns") -> None:
+        if self._cooldowns is None:
+            self._cooldowns = cooldowns
 
     def _begin_refresh(self, key: _CacheKey, now: float) -> tuple[_PodSet | None, bool]:
         with self._lock:
@@ -166,30 +212,29 @@ class KubernetesPodDiscovery:
         session_id: Final = self._session_id(request_kwargs)
         retry_count: Final = self._request_retry_count(request_kwargs)
         cached, should_refresh = self._begin_refresh(key, now)
-        if cached is not None:
-            return self._deployment_with_cached_ip(
-                deployment, deployment_mapping, key, url, now, session_id, retry_count
-            )
-        if not should_refresh:
+        if cached is None and not should_refresh:
             return deployment
-
-        lookup: Final = self._dns_executor.submit(
-            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG
-        )
-        lookup.add_done_callback(lambda done: self._finish_refresh(key, done))
-        try:
-            return self._apply_lookup(
-                deployment,
-                deployment_mapping,
-                key,
-                url,
-                self._await_lookup(key, host, lookup),
-                now,
-                session_id,
-                retry_count,
+        if cached is None:
+            lookup: Final = self._dns_executor.submit(
+                socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG
             )
-        finally:
-            self._end_refresh(key)
+            lookup.add_done_callback(lambda done: self._finish_refresh(key, done))
+            try:
+                picks_pod: Final = self._record_lookup(key, self._await_lookup(key, host, lookup))
+            finally:
+                self._end_refresh(key)
+            if not picks_pod:
+                return deployment
+        return self._deployment_with_cached_ip(
+            deployment,
+            deployment_mapping,
+            key,
+            url,
+            now,
+            session_id,
+            retry_count,
+            self._cooled_ips_sync(key, _deployment_id(deployment_mapping)),
+        )
 
     async def async_resolve_deployment(
         self,
@@ -205,22 +250,29 @@ class KubernetesPodDiscovery:
         session_id: Final = self._session_id(request_kwargs)
         retry_count: Final = self._request_retry_count(request_kwargs)
         cached, should_refresh = self._begin_refresh(key, now)
-        if cached is not None:
-            return self._deployment_with_cached_ip(
-                deployment, deployment_mapping, key, url, now, session_id, retry_count
-            )
-        if not should_refresh:
+        if cached is None and not should_refresh:
             return deployment
-
-        lookup: Final = asyncio.ensure_future(
-            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG)
+        if cached is None:
+            lookup: Final = asyncio.ensure_future(
+                asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG)
+            )
+            lookup.add_done_callback(lambda done: self._finish_refresh(key, done))
+            try:
+                picks_pod: Final = self._record_lookup(key, await self._await_async_lookup(key, host, lookup))
+            finally:
+                self._end_refresh(key)
+            if not picks_pod:
+                return deployment
+        return self._deployment_with_cached_ip(
+            deployment,
+            deployment_mapping,
+            key,
+            url,
+            now,
+            session_id,
+            retry_count,
+            await self._async_cooled_ips(key, _deployment_id(deployment_mapping)),
         )
-        lookup.add_done_callback(lambda done: self._finish_refresh(key, done))
-        try:
-            result: Final = await self._await_async_lookup(key, host, lookup)
-            return self._apply_lookup(deployment, deployment_mapping, key, url, result, now, session_id, retry_count)
-        finally:
-            self._end_refresh(key)
 
     async def async_lookup_pods(self, deployment: object) -> KubernetesPodLookup | None:
         eligible: Final = self._eligible(deployment)
@@ -233,6 +285,52 @@ class KubernetesPodDiscovery:
                 return KubernetesPodLookup(service_host=host, port=port, pod_ips=(), error=None)
             return KubernetesPodLookup(service_host=host, port=port, pod_ips=(), error=str(result))
         return KubernetesPodLookup(service_host=host, port=port, pod_ips=self._pod_ips(result), error=None)
+
+    def pod_for_call(self, deployment: object, call_litellm_params: object) -> KubernetesPod | None:
+        eligible: Final = self._eligible(deployment)
+        if self._cooldowns is None or eligible is None or not isinstance(call_litellm_params, Mapping):
+            return None
+        call_api_base: Final = _CALL_PARAMS_ADAPTER.validate_python(call_litellm_params).get("api_base")
+        if not isinstance(call_api_base, str):
+            return None
+        _, (host, port), mapping = eligible
+        deployment_id: Final = _deployment_id(mapping)
+        try:
+            pod_ip: Final = httpx.URL(call_api_base).host
+        except httpx.InvalidURL:
+            return None
+        if deployment_id is None or not self._is_ip_literal(pod_ip):
+            return None
+        return KubernetesPod(deployment_id=deployment_id, service_host=host, port=port, ip=pod_ip)
+
+    def pod_scope(self, pod: KubernetesPod) -> PodScope:
+        key: Final = (pod.service_host, pod.port)
+        with self._lock:
+            cached: Final = self._cache.get(key)
+        sibling_ips: Final = () if cached is None else tuple(ip for ip in cached.ips if ip != pod.ip)
+        reachable: Final = tuple(ip for ip in sibling_ips if not self._proxy_bypasses_only_service_host(key, ip))
+        return {"pod": pod.counter_id, "pod_siblings": tuple(replace(pod, ip=ip).counter_id for ip in reachable)}
+
+    def _cached_pods(self, key: _CacheKey, deployment_id: str | None) -> Mapping[str, str]:
+        if deployment_id is None:
+            return MappingProxyType({})
+        with self._lock:
+            cached: Final = self._cache.get(key)
+        ips: Final = () if cached is None else cached.ips
+        host, port = key
+        return MappingProxyType({KubernetesPod(deployment_id, host, port, ip).counter_id: ip for ip in ips})
+
+    def _cooled_ips_sync(self, key: _CacheKey, deployment_id: str | None) -> frozenset[str]:
+        pods: Final = self._cached_pods(key, deployment_id)
+        if self._cooldowns is None or not pods:
+            return frozenset()
+        return _cooled_ips(pods, self._cooldowns.active_sync(tuple(pods)))
+
+    async def _async_cooled_ips(self, key: _CacheKey, deployment_id: str | None) -> frozenset[str]:
+        pods: Final = self._cached_pods(key, deployment_id)
+        if self._cooldowns is None or not pods:
+            return frozenset()
+        return _cooled_ips(pods, await self._cooldowns.active(tuple(pods), batch=Batch.NONE))
 
     def _attempt_candidates(
         self, deployment: object, resolved: object, request: Mapping[str, object]
@@ -255,14 +353,21 @@ class KubernetesPodDiscovery:
             cached: Final = self._cache.get(key)
         if cached is None:
             return None
-        ips: Final = tuple(
+        reachable_ips: Final = tuple(
             address for address in cached.ips if not self._proxy_bypasses_only_service_host(key, address)
         )
-        if not ips:
+        if not reachable_ips:
             return None
         caller: Final = DeploymentAffinityCheck.get_user_key_from_request_kwargs(request)
         scoped_session: Final = f"{len(caller or '')}:{caller or ''}{session}"
-        return url, key, mapping, scoped_session, _rank_ips(ips, session), self._request_retry_count(request)
+        return (
+            url,
+            key,
+            mapping,
+            scoped_session,
+            _rank_ips(reachable_ips, session),
+            self._session_retry_count(request, _deployment_id(mapping)),
+        )
 
     def resolve_attempt(
         self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
@@ -271,7 +376,10 @@ class KubernetesPodDiscovery:
         candidates: Final = self._attempt_candidates(deployment, resolved, request)
         if candidates is None:
             return resolved, None
-        url, key, mapping, session, ips, retry = candidates
+        url, key, mapping, session, ranked, retry = candidates
+        ips: Final = (
+            ranked if session is None else _live_ips(ranked, self._cooled_ips_sync(key, _deployment_id(mapping)))
+        )
         try:
             reservation: Final = self.pod_sessions.reserve(str(key), session, ips, retry, attempt, redis)
         except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
@@ -283,7 +391,9 @@ class KubernetesPodDiscovery:
         return (
             resolved
             if session is None
-            else self._with_pod(resolved, mapping, key, url, reservation.ip, len(ips), _selection_kind(session, retry)),
+            else self._with_pod(
+                resolved, mapping, key, url, reservation.ip, len(ranked), _selection_kind(session, retry)
+            ),
             reservation,
         )
 
@@ -294,7 +404,10 @@ class KubernetesPodDiscovery:
         candidates: Final = self._attempt_candidates(deployment, resolved, request)
         if candidates is None:
             return resolved, None
-        url, key, mapping, session, ips, retry = candidates
+        url, key, mapping, session, ranked, retry = candidates
+        ips: Final = (
+            ranked if session is None else _live_ips(ranked, await self._async_cooled_ips(key, _deployment_id(mapping)))
+        )
         pending: Final = (
             asyncio.create_task(self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt, redis))
             if redis is not None
@@ -319,7 +432,9 @@ class KubernetesPodDiscovery:
         return (
             resolved
             if session is None
-            else self._with_pod(resolved, mapping, key, url, reservation.ip, len(ips), _selection_kind(session, retry)),
+            else self._with_pod(
+                resolved, mapping, key, url, reservation.ip, len(ranked), _selection_kind(session, retry)
+            ),
             reservation,
         )
 
@@ -366,14 +481,27 @@ class KubernetesPodDiscovery:
         return None
 
     @staticmethod
-    def _request_retry_count(request_kwargs: Mapping[str, object] | None) -> int:
-        if request_kwargs is None:
-            return 0
-        retry_counts: Final = tuple(
-            _retry_count_from_metadata(request_kwargs.get(metadata_key))
-            for metadata_key in ("litellm_metadata", "metadata")
+    def _retry_metadata(request_kwargs: Mapping[str, object] | None) -> tuple[int, Mapping[str, object]]:
+        buckets: Final = (
+            ()
+            if request_kwargs is None
+            else tuple(
+                as_str_mapping(request_kwargs.get(key)) or _NO_METADATA for key in ("litellm_metadata", "metadata")
+            )
         )
-        return next((retry_count for retry_count in retry_counts if retry_count is not None), 0)
+        return next(
+            ((count, bucket) for bucket in buckets if (count := _retry_count_from_metadata(bucket)) is not None),
+            (0, _NO_METADATA),
+        )
+
+    @classmethod
+    def _request_retry_count(cls, request_kwargs: Mapping[str, object] | None) -> int:
+        return cls._retry_metadata(request_kwargs)[0]
+
+    @classmethod
+    def _session_retry_count(cls, request_kwargs: Mapping[str, object] | None, deployment_id: str | None) -> int:
+        count, metadata = cls._retry_metadata(request_kwargs)
+        return count if deployment_id is not None and _last_failed_deployment_id(metadata) == deployment_id else 0
 
     def _eligible(self, deployment: object) -> tuple[httpx.URL, _CacheKey, Mapping[str, object]] | None:
         if not isinstance(deployment, Mapping):
@@ -479,31 +607,17 @@ class KubernetesPodDiscovery:
         elif isinstance(late_result, socket.gaierror) and self._is_authoritative_no_pods(late_result):
             self._store(key, (), self.clock())
 
-    def _apply_lookup(
-        self,
-        deployment: _DeploymentT,
-        deployment_mapping: Mapping[str, object],
-        key: _CacheKey,
-        url: httpx.URL,
-        result: Sequence[_AddressInfo] | OSError,
-        now: float,
-        session_id: str | None,
-        retry_count: int,
-    ) -> _DeploymentT:
+    def _record_lookup(self, key: _CacheKey, result: Sequence[_AddressInfo] | OSError) -> bool:
         if isinstance(result, OSError):
             if isinstance(result, socket.gaierror) and self._is_authoritative_no_pods(result):
                 self._store(key, (), self.clock())
-                return deployment
+                return False
             self._stamp_failed_refresh(key, self.clock())
             verbose_router_logger.debug("Kubernetes pod discovery DNS refresh failed for %s: %s", key[0], result)
-            return self._deployment_with_cached_ip(
-                deployment, deployment_mapping, key, url, now, session_id, retry_count
-            )
+            return True
         ips: Final = self._pod_ips(result)
         self._store(key, ips, self.clock())
-        if not ips:
-            return deployment
-        return self._deployment_with_cached_ip(deployment, deployment_mapping, key, url, now, session_id, retry_count)
+        return bool(ips)
 
     @staticmethod
     def _is_ip_literal(host: str) -> bool:
@@ -555,15 +669,19 @@ class KubernetesPodDiscovery:
         now: float,
         session_id: str | None,
         retry_count: int,
+        cooled: frozenset[str],
     ) -> _PodSelection | None:
         with self._lock:
             cached: Final = self._cache.get(key)
             if cached is None or not cached.ips:
                 return None
             pod_count: Final = len(cached.ips)
-            ranked_ips: Final = _rank_ips(cached.ips, session_id) if session_id is not None else ()
-            ip: Final = cached.ips[cached.cursor] if session_id is None else ranked_ips[retry_count % pod_count]
-            next_cursor: Final = (cached.cursor + 1) % len(cached.ips) if session_id is None else cached.cursor
+            ip: Final = (
+                _first_live_ip(cached.ips, cached.cursor, cooled)
+                if session_id is None
+                else _first_live_ip(_rank_ips(cached.ips, session_id), retry_count, cooled)
+            )
+            next_cursor: Final = (cached.ips.index(ip) + 1) % pod_count if session_id is None else cached.cursor
             self._cache = MappingProxyType(
                 {
                     **self._cache,
@@ -581,8 +699,9 @@ class KubernetesPodDiscovery:
         now: float,
         session_id: str | None,
         retry_count: int,
+        cooled: frozenset[str],
     ) -> _DeploymentT:
-        selection: Final = self._next_ip(key, now, session_id, retry_count)
+        selection: Final = self._next_ip(key, now, session_id, retry_count, cooled)
         if selection is None:
             return deployment
         ip, pod_count, selection_kind = selection
@@ -675,6 +794,26 @@ def _rank_ips(ips: tuple[str, ...], session: str) -> tuple[str, ...]:
         return -int.from_bytes(candidate.digest(), "big"), address
 
     return tuple(sorted(ips, key=rank))
+
+
+def _first_live_ip(ips: tuple[str, ...], position: int, cooled: frozenset[str]) -> str:
+    start: Final = position % len(ips)
+    rotated: Final = ips[start:] + ips[:start]
+    return next((ip for ip in rotated if ip not in cooled), rotated[0])
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    deployment_id: Final = None if model_info is None else model_info.get("id")
+    return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _live_ips(ips: tuple[str, ...], cooled: frozenset[str]) -> tuple[str, ...]:
+    return tuple(ip for ip in ips if ip not in cooled) or ips
+
+
+def _cooled_ips(pods: Mapping[str, str], active: "ActiveCooldowns") -> frozenset[str]:
+    return frozenset(pods[pod_id] for pod_id, _ in active if pod_id in pods)
 
 
 def _selection_kind(session: str | None, retry: int) -> _PodSelectionKind:

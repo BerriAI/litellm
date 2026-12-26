@@ -300,7 +300,14 @@ class StreamAttempt:
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
         retried: Final = await self.core.retry_stream(
-            self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            self.op,
+            self.request,
+            self.origin(),
+            trigger,
+            pod_scope=self.core.pod_scope(
+                self.core.called_pod(self.deployment_id, self.kwargs, sync=False), sync=False
+            ),
+            caller_key_origin=self.caller_key_origin,
         )
         if len(retried) == 3:
             return retried

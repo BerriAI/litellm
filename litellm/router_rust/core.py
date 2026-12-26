@@ -36,7 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    DEFAULT_COOLDOWN_TIME_SECONDS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    KUBERNETES_POD_ROUTING_KEY,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -306,7 +311,9 @@ from litellm.router_utils.dynamic_queue_router import (
 )
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call, selected_endpoint
 from litellm.router_utils.kubernetes_pod_discovery import (
+    KubernetesPod,
     KubernetesPodDiscovery,
+    PodScope,
     async_resolve_pods_after_bound,
     resolve_pods_after_bound,
 )
@@ -1666,7 +1673,7 @@ class RustCore(
         self._port: Final = _EndpointPort(self)
         self._endpoints: Final = RustEndpoints(self._port, config)
         # The resolver every picked deployment with `kubernetes_pod_discovery` goes through.
-        self._pod_discovery: KubernetesPodDiscovery = KubernetesPodDiscovery()
+        self._pod_discovery: KubernetesPodDiscovery = KubernetesPodDiscovery(cooldowns=self._cooldowns.cooldown_store)
         general: Final = config.get("router_general_settings", _DEFAULT_GENERAL_SETTINGS)
         self._general_settings: object = general or RouterGeneralSettings()
         self._registry_view: RouterRegistry | None = None
@@ -2438,6 +2445,8 @@ class RustCore(
             elif name == "router_general_settings":
                 self._general_settings = value
             elif name == "kubernetes_pod_discovery":
+                if isinstance(value, KubernetesPodDiscovery):
+                    value.bind_cooldowns(self._cooldowns.cooldown_store)
                 self._pod_discovery = value  # pyright: ignore[reportAttributeAccessIssue]  # stored as given, as the Python core stores it
             else:
                 self._endpoints.assign_setting(name, value)
@@ -3380,6 +3389,7 @@ class RustCore(
         request: Mapping[str, object],
         origin: Mapping[str, object],
         failure: BaseException,
+        pod_scope: PodScope,
     ) -> "RouterCall[_CallSteps]":
         start: Final = self._handle.retry_stream if recovery == "retry" else self._handle.fallback_stream
         plan: Final = generic_plan(op)
@@ -3393,7 +3403,7 @@ class RustCore(
                 **self._outcome_fields(plan, request),
             }
         )
-        return start(op, routing, _document(origin), attempt_failure(failure))
+        return start(op, routing, _document(origin), {**attempt_failure(failure), **pod_scope})
 
     def stream_policy(
         self, request: Mapping[str, object], origin: Mapping[str, object], trigger: BaseException | None
@@ -3422,7 +3432,7 @@ class RustCore(
         """The fallback walk for a stream that failed before content: the fallback's response with the
         router's headers, or the error the walk ended on. ``caller_key_origin`` is where the failed stream's
         walk first sent the caller's key."""
-        call: Final = self._recovery_call(recovery, op, request, origin, failure)
+        call: Final = self._recovery_call(recovery, op, request, origin, failure, {})
         driver, step = await self._run(
             plan_for(op),
             call,
@@ -3445,7 +3455,7 @@ class RustCore(
         *,
         caller_key_origin: str | None = None,
     ) -> object:
-        call: Final = self._recovery_call(recovery, op, request, origin, failure)
+        call: Final = self._recovery_call(recovery, op, request, origin, failure, {})
         driver, step = self._run_sync(
             plan_for(op),
             call,
@@ -3465,12 +3475,13 @@ class RustCore(
         origin: Mapping[str, object],
         failure: BaseException,
         *,
+        pod_scope: PodScope,
         caller_key_origin: str | None = None,
     ) -> "tuple[object, int, int] | tuple[BaseException, tuple[str, ...]]":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
         when no retry ran) with the deployments its fallback's weighted failover leaves out."""
-        call: Final = self._recovery_call("retry", op, request, origin, failure)
+        call: Final = self._recovery_call("retry", op, request, origin, failure, pod_scope)
         driver, step = await self._run(
             plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
         )
@@ -5399,6 +5410,14 @@ class _Driver:
             if event.get("kind") == "cooldown_set":
                 self._cooldown_set(event)
                 continue
+            if event.get("kind") == "pod_cooldown_set":
+                self._core.pod_cooled_down(
+                    event.get("deployment_id"),
+                    event.get("pod"),
+                    event.get("cooldown_time"),
+                    raised_status(self._last_error),
+                )
+                continue
             if event.get("kind") == "selected":
                 self._selected(event)
                 self.close_route_phase(self._route_model)
@@ -5737,6 +5756,7 @@ class _Driver:
             "detail": detail,
             "create_may_exist": self._create_may_exist(error, str(step.get("model"))),
             **exits,
+            **self._core.pod_scope(self._called_pod(deployment), sync=self._plan.sync),
             **({"outside_deployment": True} if outside_deployment else {}),
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
             "uncounted_request": self._plan.sync
@@ -5744,6 +5764,29 @@ class _Driver:
             or _raised_before_provider(error),
             "billed_response_tokens": self._billed_response_tokens(call, error),
         }
+
+    def _called_pod(self, deployment: Mapping[str, object]) -> KubernetesPod | None:
+        if KUBERNETES_POD_ROUTING_KEY not in deployment:
+            return None
+        return self._core.called_pod(
+            (as_str_mapping(deployment.get("model_info")) or {}).get("id"),
+            deployment.get("litellm_params"),
+            sync=self._plan.sync,
+        )
+
+    async def _count_pod_success(
+        self, served: Mapping[str, object], deployment: Mapping[str, object], call: AttemptCall
+    ) -> None:
+        pod: Final = None if served.get("deferred") else self._called_pod(deployment)
+        if pod is not None:
+            await self._core.count_pod_success(pod, self._core.outcome_callbacks(call.kwargs, sync=False))
+
+    def _count_pod_success_sync(
+        self, served: Mapping[str, object], deployment: Mapping[str, object], call: AttemptCall
+    ) -> None:
+        pod: Final = None if served.get("deferred") else self._called_pod(deployment)
+        if pod is not None:
+            self._core.count_pod_success_sync(pod, self._core.outcome_callbacks(call.kwargs, sync=True))
 
     def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
@@ -5874,13 +5917,21 @@ class _Driver:
         return {**self._failed(step, deployment, call, error), "recorded": True}
 
     def _pick_kwargs(self, step: Mapping[str, object]) -> Mapping[str, object]:
-        """The request kwargs the pick sees: the request with its level's retry count."""
+        """The request kwargs the pick sees: the request with its level's retry count and failures."""
         count: Final = self._walk.request_retry_count(step)
         if count is None:
             return self._request
         field: Final = self._plan.metadata_field
         metadata: Final = as_str_mapping(self._request.get(field)) or {}
-        return {**self._request, field: {**metadata, "request_retry_count": count}}
+        failures: Final = self._walk.previous_models(step)
+        return {
+            **self._request,
+            field: {
+                **metadata,
+                "request_retry_count": count,
+                **({} if failures is None else {"previous_models": failures}),
+            },
+        }
 
     def _with_deployment(self, step: Mapping[str, object], resolved: object) -> Mapping[str, object]:
         return step if resolved is step.get("deployment") else {**step, "deployment": resolved}
@@ -6203,6 +6254,7 @@ class _Driver:
             )
         await self._report_served(admission)
         served: Final = self._succeeded(call, response, call.host_op, stream)
+        await self._count_pod_success(served, deployment, call)
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
@@ -6301,7 +6353,9 @@ class _Driver:
                 "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
                 **({"outside_deployment": True} if cut_off else {}),
             }
-        return self._succeeded(call, response, "", stream)
+        served: Final = self._succeeded(call, response, "", stream)
+        self._count_pod_success_sync(served, deployment, call)
+        return served
 
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request

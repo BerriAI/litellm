@@ -1329,6 +1329,12 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_deployment_cooled_down"),
             )
 
+            self.litellm_deployment_pod_cooled_down = self._counter_factory(
+                "litellm_deployment_pod_cooled_down",
+                "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
+                labelnames=self.get_labels_for_metric("litellm_deployment_pod_cooled_down"),
+            )
+
             self.litellm_deployment_success_responses = self._counter_factory(
                 name="litellm_deployment_success_responses",
                 documentation="LLM Deployment Analytics - Total number of successful LLM API calls via litellm",
@@ -4848,6 +4854,26 @@ class PrometheusLogger(CustomLogger):
             ),
         )
         self.litellm_deployment_cooled_down.labels(**_labels).inc()
+
+    def increment_deployment_pod_cooled_down(
+        self,
+        litellm_model_name: str,
+        model_id: str,
+        api_base: str,
+        api_provider: str,
+        exception_status: str,
+    ) -> None:
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_pod_cooled_down"),
+            enum_values=UserAPIKeyLabelValues(
+                litellm_model_name=litellm_model_name,
+                model_id=model_id,
+                api_base=api_base,
+                api_provider=api_provider,
+                exception_status=exception_status,
+            ),
+        )
+        self.litellm_deployment_pod_cooled_down.labels(**labels).inc()
 
     def set_dynamic_limiter_share(
         self,

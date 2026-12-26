@@ -17,9 +17,9 @@ use litellm_error::Report;
 use litellm_host_python::{from_py_argument, json_loads, to_py};
 use litellm_router_core::lookup::{ListScope, Lookup, Row};
 use litellm_router_core::{
-    AttemptError, Blocked, BuildPath, Built, Deployment, DeploymentSpec, Error, FailureKind,
-    FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router, RouterEvent,
-    SecretAt, SuccessReport, UsageWindow,
+    AttemptError, Blocked, BuildPath, Built, Cooled, Deployment, DeploymentSpec, Error, FailedPod,
+    FailureKind, FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router,
+    RouterEvent, SecretAt, SuccessReport, UsageWindow,
     build::Install,
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
@@ -463,7 +463,7 @@ impl RouterCoreHandle {
             router
                 .report_failure(&PythonRouterCache, &id, &failure, report)
                 .await
-                .map(|cooldown| Finish::Reported { cooldown })
+                .map(|cooled| Finish::Reported { cooled })
         }))
     }
 
@@ -1391,7 +1391,8 @@ fn tokens_key(window: UsageWindow) -> String {
 /// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
 /// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
-/// "uncounted_request": bool, "billed_response_tokens": int}`.
+/// "uncounted_request": bool, "billed_response_tokens": int, "pod": str | None,
+/// "pod_siblings": list[str] | None}`.
 pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u64, AttemptError>> {
     fn item<'py, T: FromPyObjectOwned<'py>>(
         outcome: &Bound<'py, PyDict>,
@@ -1432,6 +1433,13 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
     failure.billed_response_tokens = item::<u32>(outcome, "billed_response_tokens")?.unwrap_or(0);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
+    let siblings = item::<Vec<String>>(outcome, "pod_siblings")?.unwrap_or_default();
+    failure.pod = item::<String>(outcome, "pod")?.map(|id| {
+        Arc::new(FailedPod {
+            id: id.into(),
+            siblings: siblings.into(),
+        })
+    });
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
         .into_iter()
@@ -1709,6 +1717,16 @@ fn events_list(py: Python<'_>, events: Vec<RouterEvent>) -> PyResult<Bound<'_, P
             } => {
                 dict.set_item("kind", "cooldown_set")?;
                 dict.set_item("deployment_id", deployment_id)?;
+                dict.set_item("cooldown_time", cooldown.as_secs_f64())?;
+            }
+            RouterEvent::PodCooldownSet {
+                deployment_id,
+                pod,
+                cooldown,
+            } => {
+                dict.set_item("kind", "pod_cooldown_set")?;
+                dict.set_item("deployment_id", deployment_id)?;
+                dict.set_item("pod", pod)?;
                 dict.set_item("cooldown_time", cooldown.as_secs_f64())?;
             }
             RouterEvent::PickStarted { model } => {
@@ -2001,8 +2019,14 @@ fn done_items(dict: &Bound<'_, PyDict>, finish: Finish) -> PyResult<()> {
             dict.set_item("model_group", model_group)?;
             dict.set_item("deployment", to_py(dict.py(), &deployment)?)
         }
-        Finish::Reported { cooldown } => {
-            dict.set_item("cooled", cooldown.is_some())?;
+        Finish::Reported { cooled } => {
+            let (deployment, pod, cooldown) = match cooled {
+                Some(Cooled::Deployment(cooldown)) => (true, None, Some(cooldown)),
+                Some(Cooled::Pod(pod, cooldown)) => (false, Some(pod), Some(cooldown)),
+                None => (false, None, None),
+            };
+            dict.set_item("cooled", deployment)?;
+            dict.set_item("cooled_pod", pod.as_deref())?;
             dict.set_item("cooldown_time", cooldown.map(|c| c.as_secs_f64()))
         }
         Finish::Built(built) => {
