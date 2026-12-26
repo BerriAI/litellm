@@ -19013,7 +19013,7 @@ def _enrich_model_info_with_litellm_data(
             ),
         }
     )
-    merged_model_info: Final = {
+    filled_model_info: Final = {
         **stamped_model_info,
         **{
             k: None if unpriced and k in ("input_cost_per_token", "output_cost_per_token") else v
@@ -19021,6 +19021,14 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    merged_model_info: Final = (
+        filled_model_info
+        if filled_model_info.get("max_tokens") is not None
+        else {
+            **filled_model_info,
+            "max_tokens": filled_model_info.get("max_output_tokens") or filled_model_info.get("max_input_tokens"),
+        }
+    )
     native_output_info: Final = {
         **merged_model_info,
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(

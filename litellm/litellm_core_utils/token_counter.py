@@ -106,6 +106,13 @@ def _own_token_limit(deployment_model_info: Mapping[str, object] | None, field: 
     return limit if isinstance(limit, int) and not isinstance(limit, bool) else None
 
 
+def _catalog_max_output_tokens(base_model: str) -> int | None:
+    try:
+        return litellm.get_max_tokens(model=base_model)
+    except Exception:  # noqa: BLE001  # an unmapped model has no catalog limit, so only the deployment's own one applies
+        return None
+
+
 def _catalog_max_input_tokens(model: str, api_base: str | None, api_key: str | None) -> int | None:
     from litellm.utils import get_model_info_for_call
 
@@ -133,23 +140,23 @@ def get_modified_max_tokens(
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
 
-    A limit the deployment's own ``model_info`` sets is read before the cost map's.
+    A limit the deployment's own ``model_info`` sets applies only where the cost map has none.
     """
     try:
         if user_max_tokens is None:
             return None
 
-        max_output_tokens: Final = _own_token_limit(
+        max_output_tokens: Final = _catalog_max_output_tokens(base_model) or _own_token_limit(
             deployment_model_info, "max_output_tokens"
-        ) or litellm.get_max_tokens(model=base_model)
+        )
 
         ## UNKNOWN MAX OUTPUT TOKENS - return user defined amount
         if max_output_tokens is None:
             return user_max_tokens
 
-        max_input_tokens: Final = _own_token_limit(
+        max_input_tokens: Final = _catalog_max_input_tokens(model, api_base, api_key) or _own_token_limit(
             deployment_model_info, "max_input_tokens"
-        ) or _catalog_max_input_tokens(model, api_base, api_key)
+        )
 
         input_tokens = litellm.token_counter(model=base_model, messages=messages)
 

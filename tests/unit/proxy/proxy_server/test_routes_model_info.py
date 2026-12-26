@@ -30,6 +30,8 @@ from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment
 from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
@@ -262,6 +264,46 @@ async def test_openrouter_catalog_limits_reach_every_model_info_route(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("team_model_added_later", [False, True], ids=["configured-together", "team-model-added-later"])
+def test_a_team_model_leaves_another_groups_limits_on_its_backend_model_alone(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+    team_model_added_later: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    backend: Final = {"model": "openai/gpt-6-astra-law", "api_key": "fake-key", "mock_response": "hi"}
+    admin_model: Final = {"model_name": "admin-astra", "litellm_params": backend, "model_info": {"id": "admin-astra-id"}}
+    team_model: Final = {
+        "model_name": "team-astra",
+        "litellm_params": backend,
+        "model_info": {"id": "team-astra-id", "team_id": "team-a", "tpm": 1234, "rpm": 56},
+    }
+    router: Final = litellm.Router(model_list=[admin_model] if team_model_added_later else [admin_model, team_model])
+    if team_model_added_later:
+        router.apply(ChangeSet(upsert=[Deployment(**team_model)]))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.get_model_list())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    def group_limits(model_group: str) -> tuple[object, object]:
+        response: Final = client.get("/model_group/info", params={"model_group": model_group})
+        assert response.status_code == 200, response.text
+        group: Final = response.json()["data"][0]
+        return group["tpm"], group["rpm"]
+
+    team_group: Final = router.registry().group("team-astra")
+    assert team_group is not None and (team_group.tpm, team_group.rpm) == (1234, 56)
+    with auth_as():
+        assert group_limits("admin-astra") == (None, None)
+        chat: Final = client.post(
+            "/v1/chat/completions", json={"model": "admin-astra", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    assert chat.status_code == 200, chat.text
+    assert {name for name in chat.headers if name.startswith("x-ratelimit-limit")} == set()
+    publish(litellm.model_cost)
+
+
 @pytest.fixture
 def empty_router(monkeypatch):
     router = route_entry_points_to_stubs(MagicMock())
@@ -471,6 +513,21 @@ def test_get_proxy_model_info_surfaces_supports_parallel_function_calling(local_
         }
     )
     assert enriched["model_info"]["supports_parallel_function_calling"] is True
+
+
+def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    deployment: Final = {
+        "model_name": "unmapped-limits",
+        "litellm_params": {"model": "hosted_vllm/unmapped-limits-model", "api_base": "https://vllm.test/v1"},
+        "model_info": {"id": "unmapped-limits-id", "max_input_tokens": 100, "max_output_tokens": 25},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert (enriched["max_tokens"], enriched["max_input_tokens"], enriched["max_output_tokens"]) == (25, 100, 25)
+    publish(litellm.model_cost)
 
 
 def _enriched_model_info(monkeypatch, litellm_params: dict, model_info: dict) -> dict:

@@ -4386,6 +4386,68 @@ def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
         litellm.get_model_info.cache_clear()
 
 
+@pytest.mark.parametrize(
+    "own_limit, own_value, requested, sent",
+    [
+        ("max_output_tokens", lambda limit: limit // 4, lambda limit: limit // 2, lambda limit: limit // 2),
+        ("max_output_tokens", lambda limit: limit * 2, lambda limit: limit + limit // 4, lambda limit: limit),
+        ("max_input_tokens", lambda limit: limit, lambda limit: limit - 1, lambda limit: limit - 1),
+    ],
+    ids=["own-output-below-catalog", "own-output-above-catalog", "own-input-equal-to-catalog-output"],
+)
+def test_modify_params_keeps_the_catalog_clamp_for_a_mapped_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limit: str,
+    own_value: Callable[[int], int],
+    requested: Callable[[int], int],
+    sent: Callable[[int], int],
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    backend_model: Final = "openai/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens(backend_model)
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-catalog-clamp",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "gpt-4.1-mini", "mapped-own-limit-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mapped-own-limit",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "mapped-own-limit-deployment", own_limit: own_value(catalog_max_output_tokens)},
+                }
+            ]
+        )
+
+        router.completion(
+            model="mapped-own-limit",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=requested(catalog_max_output_tokens),
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == sent(catalog_max_output_tokens)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 _SHARED_BACKEND: Final = "openai/gpt-6-astra-law"
 
 
@@ -5027,30 +5089,45 @@ def test_a_fine_tune_routes_the_same_whichever_deployment_registers_first(
     )
 
 
-def test_a_non_routing_mode_pin_probes_only_its_own_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A mode pin other than ``chat`` or ``responses``, such as a realtime model pinned to ``audio_transcription``,
-    probes and describes only its own deployment, so a sibling's health check and the SDK keep the row's mode."""
-    from litellm.proxy.health_check import resolve_health_check_mode
-
+def test_a_non_routing_mode_pin_still_reaches_the_shared_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only ``chat`` and ``responses`` pins are per-deployment routing. Other modes, such as a realtime
+    model pinned to ``audio_transcription``, are still read from the shared row by name."""
     _register_routing_test_row(monkeypatch, "chat")
-    transcriber: Final = {
-        "model_name": "transcriber",
-        "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
-        "model_info": {"id": "transcriber-id", "mode": "audio_transcription"},
-    }
-    plain: Final = {
-        "model_name": "plain",
-        "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
-        "model_info": {"id": "plain-id"},
-    }
-    Router(model_list=[transcriber, plain])
-    litellm.get_model_info.cache_clear()
 
-    assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == "chat"
-    assert resolve_health_check_mode(plain["model_info"], plain["litellm_params"]) == "chat"
-    assert resolve_health_check_mode(transcriber["model_info"], transcriber["litellm_params"]) == (
+    Router(
+        model_list=[
+            {
+                "model_name": "transcriber",
+                "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
+                "model_info": {"id": "transcriber-id", "mode": "audio_transcription"},
+            }
+        ]
+    )
+
+    assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == (
         "audio_transcription"
     )
+
+
+def test_a_responses_pin_still_opts_an_unmapped_bedrock_mantle_model_into_the_responses_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bedrock Mantle reads a model's Responses API support off its shared row by name, so a ``responses`` pin
+    on the only deployment of a Mantle model missing from the cost map still opts that model in."""
+    from litellm.llms.bedrock_mantle.common_utils import mantle_supports_responses
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    Router(
+        model_list=[
+            {
+                "model_name": "mantle-responses",
+                "litellm_params": {"model": "bedrock_mantle/openai.unmapped-routing-test-model", "api_key": "sk-test"},
+                "model_info": {"id": "mantle-responses-id", "mode": "responses"},
+            }
+        ]
+    )
+
+    assert mantle_supports_responses("openai.unmapped-routing-test-model", litellm.model_cost) is True
 
 
 def test_a_non_routing_mode_pin_leaves_a_responses_row_on_the_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:

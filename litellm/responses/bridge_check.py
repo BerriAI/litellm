@@ -45,6 +45,7 @@ _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
 RESPONSES_ONLY_PROVIDERS: Final = frozenset({"chatgpt", "github_copilot"})
+ROW_ROUTED_RESPONSES_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
 ROUTABLE_MODES: Final = frozenset({"chat", "responses"})
 
 
@@ -59,19 +60,33 @@ def deployment_routing_mode(deployment_model_info: Mapping[str, object] | None, 
 
 
 def keep_registered_mode(backend_key: str, shared_model_info: Mapping[str, object]) -> Mapping[str, object]:
-    """A deployment's ``mode`` routes, probes, and describes only that deployment, since those readers read its own
-    ``model_info`` first, so it never reaches the shared backend row the SDK and every sibling deployment read.
+    """A deployment's ``chat`` or ``responses`` pin routes only that deployment, so it never replaces the
+    routing mode registered for its shared backend row, which the SDK and every sibling deployment route by,
+    and no other mode replaces a registered ``responses`` mode either.
 
-    A ``chatgpt`` or ``github_copilot`` row is the exception: those providers read the row's mode by name to pick
-    their endpoint, so it takes a string mode until it is ``responses``."""
+    A ``responses`` pin marks a row with no routing mode only on Bedrock Mantle, which reads a model's Responses API
+    support off that row by name, so elsewhere an unpinned sibling of a model missing from the cost map stays on chat
+    completions. A mode the row inherits from the built-in entry its registration falls back to counts as registered.
+    A ``chatgpt`` or ``github_copilot`` row takes any mode until it is ``responses``, since those providers read it by
+    name to pick their endpoint. Other modes, such as ``audio_transcription``, still reach the row, since their readers
+    look the model up by name. A ``mode`` that is not a string names no mode, so it never reaches the row."""
     deployment_mode: Final = shared_model_info.get("mode")
     without_mode: Final = {key: value for key, value in shared_model_info.items() if key != "mode"}
-    if not isinstance(deployment_mode, str) or backend_key.split("/", 1)[0] not in RESPONSES_ONLY_PROVIDERS:
+    if not isinstance(deployment_mode, str):
         return without_mode
+    provider: Final = backend_key.split("/", 1)[0]
     registered_mode: Final = model_cost_registration_row(
         backend_key, shared_model_info.get("litellm_provider", "")
     ).get("mode")
-    return {**shared_model_info, "mode": "responses"} if registered_mode == "responses" else shared_model_info
+    if registered_mode != "responses" and (
+        deployment_mode not in ROUTABLE_MODES or provider in RESPONSES_ONLY_PROVIDERS
+    ):
+        return shared_model_info
+    if registered_mode is None and deployment_mode == "responses" and provider in ROW_ROUTED_RESPONSES_PROVIDERS:
+        return shared_model_info
+    if registered_mode is None:
+        return without_mode
+    return {**shared_model_info, "mode": registered_mode}
 
 
 _OPENAI_API_HOST: Final = "api.openai.com"
