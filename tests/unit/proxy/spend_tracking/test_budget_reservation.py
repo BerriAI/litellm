@@ -16,10 +16,12 @@ from unittest.mock import patch
 
 import jwt
 import pytest
+import respx
 from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.llms.chatgpt.common_utils import CHATGPT_API_BASE
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
@@ -871,7 +873,6 @@ def test_a_key_alias_into_a_key_router_alias_is_held_at_the_group_it_lands_on(ro
         (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/chat/completions", True),
         (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/openai/deployments/{model}/chat/completions", True),
         (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/v1beta/models/{model}:generateContent", True),
-        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/backend-api/codex/responses", True),
         (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/anthropic/v1/messages", False),
         (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice", "/v1/messages", True),
         (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice", "/chat/completions", True),
@@ -971,6 +972,62 @@ def test_the_handler_a_request_reached_decides_whether_its_name_is_held_as_sent(
 
     assert routed_hold is not None
     assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("catalog_status", "served_by_litellm"), [(200, True), (401, False)])
+async def test_a_codex_turn_is_held_at_the_team_price_only_when_litellm_serves_it_instead_of_chatgpt(
+    catalog_status: int,
+    served_by_litellm: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.internal_usage_cache, "dual_cache", DualCache())
+    respx_mock.get(f"{CHATGPT_API_BASE}/models").respond(catalog_status, json={"models": [{"slug": "gpt-5.5"}]})
+    route: Final = "/backend-api/codex/responses"
+    codex_headers: Final = {
+        "authorization": "Bearer test-chatgpt-login",
+        "x-litellm-api-key": "sk-test",
+        "chatgpt-account-id": "account-a",
+        "originator": "codex_cli_rs",
+        "user-agent": "codex_cli_rs/0.165.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+    }
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=TEAM_MODEL_BODY,
+        route=route,
+        llm_router=Router(model_list=[_priced_group("team-flash", 1e-03, team_id="team-a")]),
+        valid_token=_budgeted_token().model_copy(update={"team_id": "team-a"}),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        path_params={"endpoint": "responses"},
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": route,
+                "headers": [(name.encode(), value.encode()) for name, value in codex_headers.items()],
+            }
+        ),
+    )
+    team_price_hold: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=Router(model_list=[_priced_group("team-flash", 1e-03)])
+    )
+
+    assert team_price_hold is not None
+    assert (reservation["reserved_cost"] if reservation else None) == (
+        pytest.approx(team_price_hold) if served_by_litellm else None
+    )
 
 
 @pytest.mark.asyncio

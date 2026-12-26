@@ -368,11 +368,11 @@ async def _normalize_claude_model(
     rewrite_request_model(request_data, request, source)
 
 
-_CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"
+CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"
 
 
-def is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm.Router, team_id: str | None) -> bool:
-    if route != _CODEX_NATIVE_RESPONSES_ROUTE:
+def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm.Router, team_id: str | None) -> bool:
+    if route != CODEX_NATIVE_RESPONSES_ROUTE:
         return False
     from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import routes_to_litellm
 
@@ -483,7 +483,7 @@ async def _resolve_router_settings_model_group_alias(
     requested: Final = request_data.get("model")
     if request_dispatched_to_pass_through_endpoint(request) or (
         request_dispatched_to_provider_pass_through(request)
-        and not is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
+        and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
     rewritable: Final = requested if isinstance(requested, str) and await can_rewrite_request_model(request) else None
@@ -528,7 +528,7 @@ def _resolve_codex_native_chatgpt_model(
     route: str,
 ) -> None:
     requested: Final = request_data.get("model")
-    if route != _CODEX_NATIVE_RESPONSES_ROUTE or request is None or not isinstance(requested, str):
+    if route != CODEX_NATIVE_RESPONSES_ROUTE or request is None or not isinstance(requested, str):
         return
     from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_chatgpt_model
     from litellm.proxy.proxy_server import llm_router

@@ -323,6 +323,7 @@ async def reserve_budget_for_request(
         auth=valid_token,
         group_alias=None if model_named_as_served else await _router_settings_group_alias(valid_token, route, model),
         named_as_served=model_named_as_served,
+        serves_codex_turn=await _litellm_serves_codex_turn(request, model, route, llm_router, valid_token),
     )
     sent_bodies: Final = _sent_generate_content_bodies(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
@@ -387,11 +388,13 @@ def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str
 class HoldCaller:
     """Who sends a request and how request preparation renames its model: the key's and team's aliases, the global
     alias map, and the key's or team's router `group_alias`, unless `named_as_served` says the body already names the
-    model preparation serves."""
+    model preparation serves. `serves_codex_turn` says LiteLLM serves a Codex turn the handler would otherwise forward
+    to ChatGPT as sent."""
 
     auth: UserAPIKeyAuth
     group_alias: object = None
     named_as_served: bool = False
+    serves_codex_turn: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1518,7 +1521,7 @@ def _caller_groups(
     caller: HoldCaller | None,
     path_params: Mapping[str, object] | None,
 ) -> tuple[str, ...]:
-    if caller is None or _forwards_the_name_as_sent(route, model, llm_router, caller.auth.team_id, path_params):
+    if caller is None or _forwards_the_name_as_sent(route, path_params, caller.serves_codex_turn):
         return (model,)
     target: Final = _served_name(model, route, llm_router, caller)
     return _team_model_groups(target, llm_router, caller.auth) or (target,)
@@ -1545,17 +1548,16 @@ def _names_in_url(route: str, model: str) -> bool:
     return RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route)
 
 
-def _forwards_the_name_as_sent(
-    route: str, model: str, llm_router: Router | None, team_id: str | None, path_params: Mapping[str, object] | None
-) -> bool:
-    """Whether a provider pass-through forwards `model` to its provider as sent. When the request bound path params,
-    the handler that serves it says so, since a provider pass-through binds `endpoint`, even on a route the router
-    lists. Otherwise (no request, a route with no params, a WebSocket's stand-in request), the route decides."""
-    from litellm.proxy.auth.user_api_key_auth import is_codex_native_litellm_turn
+def _forwards_the_name_as_sent(route: str, path_params: Mapping[str, object] | None, serves_codex_turn: bool) -> bool:
+    """Whether a provider pass-through forwards the model to its provider as sent. A Codex turn is forwarded to ChatGPT
+    unless LiteLLM serves it. When the request bound path params, the handler that serves it says so, since a provider
+    pass-through binds `endpoint`, even on a route the router lists. Otherwise (no request or a route with no params),
+    the route decides."""
+    from litellm.proxy.auth.user_api_key_auth import CODEX_NATIVE_RESPONSES_ROUTE
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
-    if llm_router is not None and is_codex_native_litellm_turn(route, model, llm_router, team_id):
-        return False
+    if route == CODEX_NATIVE_RESPONSES_ROUTE:
+        return not serves_codex_turn
     if path_params:
         return "endpoint" in path_params
     if RouteChecks.is_router_llm_route(route=route):
@@ -1563,6 +1565,20 @@ def _forwards_the_name_as_sent(
     return RouteChecks.is_mapped_pass_through_route(
         route=route
     ) or InitPassThroughEndpointHelpers.is_registered_pass_through_route(route)
+
+
+async def _litellm_serves_codex_turn(
+    request: Request | None, model: object, route: str, llm_router: Router | None, valid_token: UserAPIKeyAuth
+) -> bool:
+    from litellm.proxy.auth.user_api_key_auth import CODEX_NATIVE_RESPONSES_ROUTE
+
+    if route != CODEX_NATIVE_RESPONSES_ROUTE or request is None:
+        return False
+    if llm_router is None or not isinstance(model, str):
+        return False
+    from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_turn_serves_through_litellm
+
+    return await native_turn_serves_through_litellm(model, llm_router, request, valid_token)
 
 
 async def _router_settings_group_alias(valid_token: UserAPIKeyAuth, route: str, model: object) -> object:
