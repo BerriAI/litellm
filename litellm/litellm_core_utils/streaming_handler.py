@@ -2207,7 +2207,7 @@ class CustomStreamWrapper:
             print_verbose(f"completion obj content: {completion_obj['content']}")
             if response_obj["is_finished"]:
                 self.received_finish_reason = response_obj["finish_reason"]
-            if "usage" in response_obj is not None:
+            if response_obj.get("usage") is not None:
                 _codestral_usage: Final = require_attributes(
                     _DECODED_JSON.validate_python(response_obj["usage"]),
                     _TokenTotalsLike,
