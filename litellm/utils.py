@@ -5777,6 +5777,7 @@ def get_optional_params_embeddings(
     drop_params: bool | None = None,
     additional_drop_params: list[str] | None = None,
     allowed_openai_params: list[str] | None = None,
+    api_base: str | None = None,
     *,
     best_effort: object = None,
     **kwargs,
@@ -5787,6 +5788,7 @@ def get_optional_params_embeddings(
     # retrieve all parameters passed to the function
     passed_params: Final = locals()
     passed_params.pop("custom_llm_provider", None)
+    passed_params.pop("api_base", None)
     passed_params.pop("best_effort")
     drop_params = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = {
@@ -5840,6 +5842,7 @@ def get_optional_params_embeddings(
         provider_config = ProviderConfigManager.get_provider_embedding_config(
             model=model,
             provider=LlmProviders(custom_llm_provider),
+            api_base=api_base,
         )
 
     if provider_config is not None:
@@ -11568,6 +11571,7 @@ class ProviderConfigManager:
     def get_provider_embedding_config(
         model: str,
         provider: LlmProviders,
+        api_base: str | None = None,
     ) -> BaseEmbeddingConfig | None:
         if (
             litellm.LlmProviders.VOYAGE == provider
@@ -11595,6 +11599,12 @@ class ProviderConfigManager:
             from litellm.llms.oci.embed.transformation import OCIEmbedConfig
 
             return OCIEmbedConfig()
+        elif litellm.LlmProviders.AZURE_AI == provider:
+            from litellm.llms.azure_ai.embed.cohere_transformation import AzureAICohereNativeEmbeddingConfig
+
+            if AzureAICohereNativeEmbeddingConfig.supports_model(model, api_base):
+                return AzureAICohereNativeEmbeddingConfig()
+            return None
         elif litellm.LlmProviders.COHERE == provider or litellm.LlmProviders.COHERE_CHAT == provider:
             from litellm.llms.cohere.embed.transformation import CohereEmbeddingConfig
 
