@@ -1868,7 +1868,8 @@ async def test_a_streamed_background_create_cut_off_unfinished_is_tracked_and_bi
 ):
     """A streamed background create a guardrail refuses before it finishes is stored as a pending job
     under its creator, so the cost poll or a read bills the finished response once even when the
-    caller never reads it back."""
+    caller never reads it back. A job a read already stored or billed counts as tracked, and with the
+    cost poll off the job is not stored, so the refusal keeps its partial bill."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -1908,6 +1909,10 @@ async def test_a_streamed_background_create_cut_off_unfinished_is_tracked_and_bi
             pass
         settle: Final = logging_obj.settle_unfinished_background_response
         assert settle is not None
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", False)
+        assert await settle(unfinished) is False
+        assert table.rows == ()
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", True)
         assert await settle(unfinished) is True
         assert [row.status for row in table.rows] == ["queued"]
         assert spend_events.payloads == ()
@@ -1920,6 +1925,8 @@ async def test_a_streamed_background_create_cut_off_unfinished_is_tracked_and_bi
                 read_settles_billing=True,
             )
         await _drain_spend_events()
+
+        assert await settle(unfinished) is True
 
     (billed,) = spend_events.payloads
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
