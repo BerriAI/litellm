@@ -9,7 +9,7 @@ describe("bareSavedToolNames", () => {
     { saved: ["ocean-search", "fetch"], listed: ["search", "fetch"], bare: ["search", "fetch"] },
     { saved: ["Blue_Ocean-search"], listed: ["search"], bare: ["search"] },
     { saved: ["ocean-1-search", "search"], listed: ["search"], bare: ["search"] },
-    { saved: ["ocean-search"], listed: ["ocean-search", "search"], bare: ["ocean-search"] },
+    { saved: ["ocean-search"], listed: ["ocean-search", "search"], bare: ["ocean-search", "search"] },
     { saved: ["ocean-gone", "river-search"], listed: ["search"], bare: ["ocean-gone", "river-search"] },
   ])("reads $saved as $bare when the server lists $listed", ({ saved, listed, bare }) => {
     expect(bareSavedToolNames(saved, listed, prefixes)).toEqual(bare);
@@ -31,6 +31,19 @@ describe("savedSpellingsOf", () => {
       saved: ["ocean-ocean-search"],
       listed: ["ocean-search", "search", "fetch"],
       sends: ["ocean-ocean-search", "fetch"],
+    },
+    { selected: ["search"], saved: ["ocean-search"], listed: ["ocean-search", "search"], sends: ["search"] },
+    {
+      selected: ["ocean-search"],
+      saved: ["ocean-search"],
+      listed: ["ocean-search", "search"],
+      sends: ["ocean-ocean-search"],
+    },
+    {
+      selected: ["ocean-search", "search"],
+      saved: ["ocean-search"],
+      listed: ["ocean-search", "search"],
+      sends: ["ocean-search"],
     },
     { selected: ["ocean-gone", "search"], saved: ["ocean-gone"], listed: ["search"], sends: ["ocean-gone", "search"] },
   ])("saves $sends when $selected is chosen over $saved", ({ selected, saved, listed, sends }) => {
