@@ -695,7 +695,7 @@ async def test_success_hook_preserves_requested_model_and_deployment_labels(
 
     payload: Final = {
         "id": "t",
-        "call_type": "completion",
+        "call_type": "acompletion",
         "response_cost": 0.001,
         "status": "success",
         "stream": stream,
@@ -769,6 +769,7 @@ async def test_success_hook_preserves_requested_model_and_deployment_labels(
             f"{[s.labels.get('api_provider') for s in samples]}"
         )
         assert all(sample.labels["requested_model"] == payload["model_group"] for sample in samples)
+        assert all(sample.labels["call_type"] == "completion" for sample in samples)
         spend_samples: Final = _collected_samples("litellm_spend_metric_total")
         assert len(spend_samples) == 1
         assert spend_samples[0].value == payload["response_cost"]
@@ -795,12 +796,17 @@ async def test_failure_hook_emits_api_provider_value_on_failed_requests_metric()
     try:
         logger = PrometheusLogger()
         await logger.async_post_call_failure_hook(
-            request_data={"model": "gpt-4o-mini", "metadata": {}},
+            request_data={
+                "model": "gpt-4o-mini",
+                "metadata": {},
+                "standard_logging_object": {"call_type": "acompletion"},
+            },
             original_exception=Exception("boom"),
             user_api_key_dict=UserAPIKeyAuth(token="tok"),
         )
         samples = _collected_samples("litellm_proxy_failed_requests_metric_total")
         assert samples, "expected litellm_proxy_failed_requests_metric to be emitted"
+        assert all(s.labels.get("call_type") == "completion" for s in samples)
         assert any(s.labels.get("api_provider") == "openai" for s in samples), (
             "collected failed-requests metric must carry api_provider=openai, got "
             f"{[s.labels.get('api_provider') for s in samples]}"
@@ -2453,3 +2459,242 @@ if __name__ == "__main__":
     test_prometheus_label_value_sanitization_none()
     test_prometheus_label_value_sanitization_non_string_types()
     print("\n✅ All prometheus label tests passed!")
+
+
+def test_call_type_in_request_lifecycle_metrics():
+    call_type_label = UserAPIKeyLabelNames.CALL_TYPE.value
+
+    metrics_with_call_type = [
+        "litellm_spend_metric",
+        "litellm_requests_metric",
+        "litellm_input_tokens_metric",
+        "litellm_output_tokens_metric",
+        "litellm_total_tokens_metric",
+        "litellm_llm_api_latency_metric",
+        "litellm_llm_api_time_to_first_token_metric",
+        "litellm_request_total_latency_metric",
+        "litellm_request_queue_time_seconds",
+        "litellm_overhead_latency_metric",
+        "litellm_overhead_with_guardrails_latency_metric",
+        "litellm_proxy_total_requests_metric",
+        "litellm_proxy_failed_requests_metric",
+        "litellm_deployment_latency_per_output_token",
+        "litellm_deployment_failure_responses",
+        "litellm_deployment_total_requests",
+        "litellm_deployment_success_responses",
+    ]
+
+    for metric_name in metrics_with_call_type:
+        labels = PrometheusMetricLabels.get_labels(metric_name)
+        assert call_type_label in labels, f"Metric {metric_name} should contain call_type"
+
+
+def test_call_type_absent_from_quota_and_deployment_gauges():
+    """Headroom belongs to a deployment; splitting it by call type would emit duplicate series for one limit."""
+    call_type_label = UserAPIKeyLabelNames.CALL_TYPE.value
+
+    for metric_name in [
+        "litellm_remaining_requests_metric",
+        "litellm_remaining_tokens_metric",
+        "litellm_deployment_tpm_limit",
+        "litellm_deployment_rpm_limit",
+        "litellm_deployment_state",
+        "litellm_deployment_cooled_down",
+    ]:
+        labels = PrometheusMetricLabels.get_labels(metric_name)
+        assert call_type_label not in labels, f"Metric {metric_name} should not carry call_type"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("acompletion", "completion"),
+        ("completion", "completion"),
+        ("aembedding", "embedding"),
+        ("aimage_generation", "image_generation"),
+        ("aanthropic_messages", "anthropic_messages"),
+        ("add_message", "add_message"),
+        ("anthropic_messages", "anthropic_messages"),
+        ("something_new", "something_new"),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_normalize_call_type(raw, expected):
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    assert PrometheusLogger._normalize_call_type(raw) == expected
+
+
+def test_async_call_type_aliases_cover_every_async_member():
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.types.utils import CallTypes
+
+    names = {member.name: member.value for member in CallTypes}
+    for name, value in names.items():
+        for prefix in ("a_", "a"):
+            twin = name[len(prefix) :] if name.startswith(prefix) else None
+            if twin and twin in names and twin != name:
+                assert PrometheusLogger._normalize_call_type(value) == names[twin]
+                break
+
+
+def test_call_type_reaches_rendered_metrics_output():
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    _clear_prometheus_registry()
+    logger = PrometheusLogger()
+
+    standard_logging_payload = {
+        "model_group": "gpt-4o-group",
+        "call_type": "acompletion",
+        "api_base": "https://example.invalid",
+        "model_id": "deployment-1",
+        "request_tags": [],
+        "metadata": {
+            "user_api_key_hash": "test-key",
+            "user_api_key_alias": None,
+            "user_api_key_team_id": None,
+            "user_api_key_team_alias": None,
+        },
+    }
+
+    logger.set_llm_deployment_failure_metrics(
+        {
+            "model": "gpt-4o",
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "standard_logging_object": standard_logging_payload,
+            "exception": Exception("boom"),
+        }
+    )
+
+    samples = _collected_samples("litellm_deployment_failure_responses_total")
+    assert samples, "expected litellm_deployment_failure_responses to be emitted"
+    assert samples[0].labels.get("call_type") == "completion"
+
+
+def _pass_through_request(body):
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_passthrough_failure_request_payload
+    from litellm.types.utils import CallTypes
+
+    return _build_passthrough_failure_request_payload(
+        parsed_body=body,
+        kwargs=None,
+        logging_obj=Logging(
+            model="unknown",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type=CallTypes.pass_through.value,
+            start_time=datetime.now(),
+            litellm_call_id="call-1",
+            function_id="1",
+        ),
+        custom_llm_provider=None,
+    )
+
+
+def _chat_request(body, original_function="acompletion"):
+    logging_obj, data = litellm.utils.function_setup(
+        original_function=original_function,
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        litellm_call_id="call-1",
+        **body,
+    )
+    return {**data, "litellm_logging_obj": logging_obj}
+
+
+def _vector_store_request(body):
+    return _chat_request(body, original_function="avector_store_retrieve")
+
+
+def _unparsed_request(body):
+    return {"model": "gpt-4o-mini", **body}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("build_request", "body", "route", "error", "error_type", "expected"),
+    (
+        pytest.param(
+            _pass_through_request, {}, "/my/route", "rate_limit", None, "pass_through_endpoint", id="pass-through 429"
+        ),
+        pytest.param(
+            _pass_through_request, {}, "/my/route", "budget", None, "pass_through_endpoint", id="pass-through budget"
+        ),
+        pytest.param(
+            _pass_through_request,
+            {"call_type": "completion"},
+            "/my/route",
+            "rate_limit",
+            None,
+            "pass_through_endpoint",
+            id="pass-through call type in body",
+        ),
+        pytest.param(_chat_request, {}, "/chat/completions", "rate_limit", None, "completion", id="chat 429"),
+        pytest.param(
+            _vector_store_request,
+            {},
+            "/v1/vector_stores/vs-1",
+            "rate_limit",
+            None,
+            "avector_store_retrieve",
+            id="vector store 429",
+        ),
+        pytest.param(_chat_request, {}, "/chat/completions", "budget", None, "completion", id="chat budget"),
+        pytest.param(_unparsed_request, {}, "/chat/completions", "auth", "auth_error", "completion", id="chat auth"),
+        pytest.param(
+            _unparsed_request, {}, "/openai/deployments/d-1/x", "auth", "auth_error", "None", id="unknown route auth"
+        ),
+        pytest.param(
+            _unparsed_request,
+            {"call_type": "made-up"},
+            "/key/generate",
+            "auth",
+            "auth_error",
+            "None",
+            id="unknown call type in body",
+        ),
+        pytest.param(
+            _unparsed_request,
+            {"call_type": ["a"]},
+            "/key/generate",
+            "auth",
+            "auth_error",
+            "None",
+            id="call type list in body",
+        ),
+    ),
+)
+async def test_call_type_of_requests_the_proxy_rejects(
+    monkeypatch, build_request, body, route, error, error_type, expected
+):
+    from fastapi import HTTPException
+
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    errors = {
+        "rate_limit": HTTPException(status_code=429, detail="rate limit"),
+        "budget": litellm.BudgetExceededError(current_cost=2, max_budget=1),
+        "auth": ProxyException(message="invalid key", type="auth_error", param=None, code=401),
+    }
+    _clear_prometheus_registry()
+    try:
+        monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+            request_data=build_request(body),
+            original_exception=errors[error],
+            user_api_key_dict=UserAPIKeyAuth(token="tok", request_route=route),
+            error_type=ProxyErrorTypes(error_type) if error_type else None,
+            route=route,
+        )
+        for metric in ("litellm_proxy_failed_requests_metric_total", "litellm_proxy_total_requests_metric_total"):
+            assert [sample.labels["call_type"] for sample in _collected_samples(metric)] == [expected]
+    finally:
+        _clear_prometheus_registry()

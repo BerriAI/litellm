@@ -231,6 +231,10 @@ impl Success<'_> {
         .with("model_id", model_id.clone())
         .with("api_base", api_base.clone())
         .with("api_provider", api_provider.clone())
+        .with(
+            "call_type",
+            facts.call_type.clone().map_or(Value::Null, Value::from),
+        )
         .with("route", py(identity.request_route.as_ref()))
         .with("client_ip", py(facts.request.client_ip.as_ref()))
         .with("user_agent", py(facts.request.user_agent.as_ref()))
