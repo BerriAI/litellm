@@ -37,19 +37,19 @@ class AbortedBody(Exception):
     """The client closed the connection before the body it announced was complete."""
 
 
-def exactly(stream: BinaryIO, size: int) -> bytes:
+def exactly(stream: BinaryIO | io.BufferedIOBase, size: int) -> bytes:
     data: Final = stream.read(size)
     if len(data) < size:
         raise AbortedBody
     return data
 
 
-def chunked_body(stream: BinaryIO) -> Iterator[bytes]:
+def chunked_body(stream: BinaryIO | io.BufferedIOBase) -> Iterator[bytes]:
     while True:
-        size_line: Final = stream.readline()
+        size_line = stream.readline()
         if not size_line:
             raise AbortedBody
-        size: Final = int(size_line.split(b";")[0].strip(), 16)
+        size = int(size_line.split(b";")[0].strip(), 16)
         if size == 0:
             while stream.readline().strip():
                 pass
@@ -58,7 +58,7 @@ def chunked_body(stream: BinaryIO) -> Iterator[bytes]:
         stream.readline()
 
 
-def read_body(headers: Mapping[str, str], stream: BinaryIO) -> bytes:
+def read_body(headers: Mapping[str, str], stream: BinaryIO | io.BufferedIOBase) -> bytes:
     if headers.get("transfer-encoding", "").lower() == "chunked":
         return b"".join(chunked_body(stream))
     return exactly(stream, int(headers.get("content-length", "0")))
@@ -177,7 +177,7 @@ class _Connection(io.BufferedIOBase):
         return decrypted or bool(self.selector.select(timeout))
 
     @contextmanager
-    def _blocking(self, writing: bool) -> Iterator[None]:
+    def _blocking(self, writing: bool) -> Generator[None]:
         self.blocked = _Blocked(time.monotonic(), writing)
         try:
             yield
@@ -193,7 +193,7 @@ def _close_unless_stalled(
     closer.start()
     while closer.is_alive():
         for connection in tuple(connections.get_nowait() for _ in range(connections.qsize())):
-            stalled: Final = connection.stalled(grace, teardown_started)
+            stalled = connection.stalled(grace, teardown_started)
             if stalled is None:
                 connections.put(connection)
                 continue
@@ -207,7 +207,7 @@ def _close_unless_stalled(
 def wire_server(
     respond: Callable[[Request], Reply],
     tls: ssl.SSLContext | None = None,
-    port: int = 0,
+    port: int | None = 0,
     keep_alive: bool = False,
     teardown_grace: float = 10,
 ) -> Generator[Wire, None, None]:
@@ -336,7 +336,7 @@ def wire_server(
             if tls is not None:
                 self.socket = tls.wrap_socket(self.socket, server_side=True)
 
-    with OwnedHTTPServer(("127.0.0.1", port or allocate_port()), Handler) as server:
+    with OwnedHTTPServer(("127.0.0.1", 0 if port is None else port or allocate_port()), Handler) as server:
         thread: Final = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": _POLL_SECONDS})
         thread.start()
         try:
