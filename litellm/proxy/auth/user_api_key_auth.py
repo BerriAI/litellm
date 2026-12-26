@@ -141,6 +141,7 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
+    query_only_fields,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
@@ -3066,6 +3067,7 @@ async def run_centralized_common_checks(
             route=route,
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            query_only_fields=query_only_fields(request),
         )
 
     # Public routes (e.g. /health/liveness) are exempt from

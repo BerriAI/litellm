@@ -28,6 +28,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
+    query_only_fields,
     _check_valid_ip,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
@@ -4572,6 +4573,58 @@ def test_a_fallback_target_that_sets_only_base_url_still_answers_for_the_inherit
     request: Final = {"api_key": "caller-key", "api_base": _CALLER_HOST}
     _assert_gpt_request({**request, "fallbacks": [{**target, "api_key": ""}]}, {}, router, _NEEDS_OWN_KEY)
     _assert_gpt_request({**request, "fallbacks": [{**target, "api_key": "caller-key"}]}, {}, router, None)
+
+
+@pytest.mark.parametrize(
+    ("later_target", "error"),
+    [
+        pytest.param({"model": "gpt-5.6-mini", "api_key": ""}, _NEEDS_OWN_KEY, id="blanks_the_chained_key"),
+        pytest.param({"model": "gpt-5.6-mini", "api_key": None}, _NEEDS_OWN_KEY, id="nulls_the_chained_key"),
+        pytest.param({"model": "gpt-5.6-mini"}, None, id="inherits_the_chained_key"),
+        pytest.param({"model": "gpt-5.6-mini", "api_key": "caller-key"}, None, id="sends_its_own_key"),
+    ],
+)
+def test_a_later_fallback_target_answers_for_an_earlier_targets_caller_api_base(
+    later_target: Mapping[str, object], error: str | None
+) -> None:
+    earlier_target: Final = {"model": "gpt-5.6-mini", "api_base": _CALLER_HOST, "api_key": "caller-key"}
+    _assert_gpt_request({"fallbacks": [earlier_target, later_target]}, _PROXY_WIDE, None, error)
+
+
+def _request_with(query_string: bytes, parsed_body: Mapping[str, object]) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [],
+            "query_string": query_string,
+            "parsed_body": (tuple(parsed_body), dict(parsed_body)),
+        }
+    )
+
+
+def test_an_api_key_sent_only_in_the_query_string_is_not_the_callers_own_key() -> None:
+    body: Final = {"api_base": _CALLER_HOST}
+    query_only: Final = query_only_fields(_request_with(b"api_key=caller-key", body))
+    assert query_only == frozenset({"api_key"})
+    with pytest.raises(ValueError, match=_NEEDS_OWN_KEY):
+        is_request_body_safe(
+            request_body={**body, "api_key": "caller-key"},
+            general_settings=_PROXY_WIDE,
+            llm_router=None,
+            model="gpt-5.6",
+            query_only_fields=query_only,
+        )
+    in_body: Final = {**body, "api_key": "caller-key"}
+    assert query_only_fields(_request_with(b"api_key=caller-key", in_body)) == frozenset()
+    assert is_request_body_safe(
+        request_body=in_body,
+        general_settings=_PROXY_WIDE,
+        llm_router=None,
+        model="gpt-5.6",
+        query_only_fields=query_only_fields(_request_with(b"", in_body)),
+    )
 
 
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:

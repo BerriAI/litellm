@@ -1035,7 +1035,8 @@ def _caller_endpoint_without_own_key_error(param: str) -> ValueError:
     return ValueError(
         f"Rejected Request: a request that sets {param} must also send its own api_key, so the model's own key is "
         f"never sent to an endpoint the request chose. Send api_key with {param}, or {as_api_base}ask the admin to "
-        f"pin the endpoint with {_PIN_EXAMPLE} in configurable_clientside_auth_params."
+        f"pin the endpoint with {_PIN_EXAMPLE} in configurable_clientside_auth_params on every model the request "
+        "can reach, fallbacks included."
     )
 
 
@@ -1065,35 +1066,45 @@ def _sets_caller_endpoint(params: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(params.get(param)) for param in _CALLER_ENDPOINT_PARAMS)
 
 
-def _fallback_attempt_level(
-    target: Mapping[str, object], root_body: Mapping[str, object], root_key: bool
-) -> tuple[Mapping[str, object], bool]:
-    endpoints: Final = MappingProxyType(
-        {param: target[param] if param in target else root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS}
+def _inherited_endpoint_levels(
+    target: Mapping[str, object], sources: tuple[Mapping[str, object], ...]
+) -> Iterator[Mapping[str, object]]:
+    yield MappingProxyType({param: target[param] for param in _CALLER_ENDPOINT_PARAMS if param in target})
+    yield from (
+        MappingProxyType({param: source.get(param) for param in _CALLER_ENDPOINT_PARAMS if param not in target})
+        for source in sources
     )
-    own_key: Final = _sends_caller_key(target)
-    if _sets_caller_endpoint(target):
-        return endpoints, own_key
-    return endpoints, own_key if "api_key" in target else root_key
+
+
+def _fallback_attempt_levels(
+    target: Mapping[str, object], sources: tuple[Mapping[str, object], ...]
+) -> Iterator[tuple[Mapping[str, object], bool]]:
+    if _sends_caller_key(target) or ("api_key" not in target and not _sets_caller_endpoint(target)):
+        return
+    yield from ((level, False) for level in _inherited_endpoint_levels(target, sources))
 
 
 def _caller_endpoint_levels(
-    request_body: Mapping[str, object], root_body: Mapping[str, object]
+    request_body: Mapping[str, object], root_body: Mapping[str, object], query_only_fields: frozenset[str]
 ) -> Iterator[tuple[Mapping[str, object], bool]]:
-    root_key: Final = _sends_caller_key(request_body)
+    root_key: Final = "api_key" not in query_only_fields and _sends_caller_key(request_body)
     yield root_body, root_key
     nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
     yield from ((level, root_key or _sends_caller_key(level)) for level in nested_levels if level is not None)
-    fallback_targets: Final = iter_request_fallback_targets(request_body)
-    yield from (
-        _fallback_attempt_level(target, root_body, root_key) for target in fallback_targets if isinstance(target, dict)
+    targets: Final = tuple(
+        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )
+    sources: Final = (root_body, *targets)
+    yield from chain.from_iterable(_fallback_attempt_levels(target, sources) for target in targets)
 
 
 def _unkeyed_caller_endpoints(
-    request_body: Mapping[str, object], root_body: Mapping[str, object], admin_chose: Callable[[str, object], bool]
+    request_body: Mapping[str, object],
+    root_body: Mapping[str, object],
+    admin_chose: Callable[[str, object], bool],
+    query_only_fields: frozenset[str],
 ) -> Iterator[str]:
-    for params, has_caller_key in _caller_endpoint_levels(request_body, root_body):
+    for params, has_caller_key in _caller_endpoint_levels(request_body, root_body, query_only_fields):
         if has_caller_key:
             continue
         yield from (
@@ -1109,10 +1120,11 @@ def _reject_caller_endpoints_without_own_key(
     *,
     admin_chose: Callable[[str, object], bool],
     defer_model_checks: bool,
+    query_only_fields: frozenset[str],
 ) -> None:
     if defer_model_checks:
         return
-    unkeyed: Final = next(_unkeyed_caller_endpoints(request_body, root_body, admin_chose), None)
+    unkeyed: Final = next(_unkeyed_caller_endpoints(request_body, root_body, admin_chose, query_only_fields), None)
     if unkeyed is not None:
         raise _caller_endpoint_without_own_key_error(unkeyed)
 
@@ -1336,6 +1348,7 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    query_only_fields: frozenset[str] = frozenset(),
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1476,6 +1489,7 @@ def is_request_body_safe(
         root_body,
         admin_chose=partial(_admin_chose_endpoint, llm_router=llm_router, opt_in_groups=opt_in_groups),
         defer_model_checks=defer_model_checks,
+        query_only_fields=query_only_fields,
     )
     return True
 
@@ -1608,6 +1622,18 @@ def enforce_team_s3_bucket_allowlist(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
 
 
+def _query_keys(request: Request) -> frozenset[str]:
+    try:
+        return frozenset(request.query_params)
+    except KeyError:
+        return frozenset()
+
+
+def query_only_fields(request: Request) -> frozenset[str]:
+    body: Final[Mapping[str, object] | None] = safe_get_request_parsed_body(request)
+    return frozenset(key for key in _query_keys(request) if body is None or key not in body)
+
+
 def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
     """A user-defined pass-through forwards its query string verbatim to the admin-set target, so query-only
     fields there are not client-side overrides. Without the parsed-body cache, provenance is unknown."""
@@ -1658,6 +1684,7 @@ async def pre_db_read_auth_checks(
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        query_only_fields=query_only_fields(request),
     )
 
     # Check 3. Check if IP address is allowed
