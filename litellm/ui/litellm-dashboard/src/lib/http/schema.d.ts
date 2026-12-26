@@ -41221,6 +41221,8 @@ export interface components {
             auto_router_default_model?: string | null;
             /** Auto Router Embedding Model */
             auto_router_embedding_model?: string | null;
+            /** Auto Router Input Truncation */
+            auto_router_input_truncation?: ("head" | "tail") | null;
             /** Auto Router Max Input Chars */
             auto_router_max_input_chars?: number | null;
             /** Auto Router Model Compression */
@@ -59670,6 +59672,8 @@ export interface components {
             auto_router_default_model?: string | null;
             /** Auto Router Embedding Model */
             auto_router_embedding_model?: string | null;
+            /** Auto Router Input Truncation */
+            auto_router_input_truncation?: ("head" | "tail") | null;
             /** Auto Router Max Input Chars */
             auto_router_max_input_chars?: number | null;
             /** Auto Router Model Compression */

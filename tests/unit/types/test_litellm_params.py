@@ -190,6 +190,7 @@ OPTION_NAMES: Final = (
     "auto_router_default_model",
     "auto_router_embedding_model",
     "auto_router_max_input_chars",
+    "auto_router_input_truncation",
     "auto_router_routing_compression",
     "auto_router_model_compression",
     "complexity_router_config",
@@ -639,6 +640,7 @@ INVALID_LITERAL_SAMPLES: Final[tuple[tuple[type, Mapping[str, object]], ...]] = 
     (litellm_params.RoutingOptions, {"retry_strategy": "linear"}),
     (litellm_params.RoutingOptions, {"routing_strategy": "random"}),
     (litellm_params.AgenticLoopState, {"api_surface": "batches"}),
+    (litellm_params.SpecializedRouterOptions, {"auto_router_input_truncation": "middle"}),
 )
 
 

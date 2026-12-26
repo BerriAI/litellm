@@ -10921,11 +10921,29 @@ class TestAutoRouterMaxInputCharsWiring:
         assert self._registered_auto_router(router).max_input_chars == 512
 
     def test_should_fall_back_to_the_shared_default_when_the_deployment_omits_it(self):
-        from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+        from litellm.constants import DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION, DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 
         router = self._router()
+        registered: Final = self._registered_auto_router(router)
 
-        assert self._registered_auto_router(router).max_input_chars == DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+        assert registered.max_input_chars == DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+        assert registered.input_truncation == DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION
+        assert registered.encoder.input_truncation == DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION
+
+    @pytest.mark.parametrize("truncation", ["head", "tail"])
+    def test_should_pass_the_configured_input_truncation_to_the_auto_router(self, truncation: str):
+        router: Final = self._router(auto_router_max_input_chars=512, auto_router_input_truncation=truncation)
+        registered: Final = self._registered_auto_router(router)
+
+        assert registered.max_input_chars == 512
+        assert registered.input_truncation == truncation
+        assert registered.encoder.input_truncation == truncation
+
+    def test_should_reject_invalid_input_truncation_on_deployment(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            self._router(auto_router_input_truncation="middle")
 
 
 class TestTaggedAutoRouterOnSharedModelName:

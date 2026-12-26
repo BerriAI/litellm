@@ -580,16 +580,20 @@ class TestAutoRouterAlwaysResolvesARoutableModel:
 
 
 class TestAutoRouterEmbeddingInputCap:
-    """The cap configured on the deployment is what the encoder enforces."""
+    """The cap and truncation mode configured on the deployment are what the encoder enforces."""
 
-    def test_should_default_the_cap_to_the_shared_constant(self):
-        from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+    def test_should_default_the_cap_and_truncation_to_the_shared_constants(self):
+        from litellm.constants import DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION, DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 
-        assert _auto_router(FixedRouteLayer(None)).max_input_chars == DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+        auto_router: Final = _auto_router(FixedRouteLayer(None))
+        assert auto_router.max_input_chars == DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+        assert auto_router.input_truncation == DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION
 
     @pytest.mark.asyncio
-    async def test_should_build_its_encoder_with_the_configured_cap(self):
-        auto_router: Final = _auto_router(None, router=StubEmbeddingRouter(), max_input_chars=777)
+    async def test_should_build_its_encoder_with_the_configured_cap_and_truncation(self):
+        auto_router: Final = _auto_router(
+            None, router=StubEmbeddingRouter(), max_input_chars=777, input_truncation="tail"
+        )
 
         await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -598,7 +602,55 @@ class TestAutoRouterEmbeddingInputCap:
         )
 
         assert auto_router.routelayer is not None
-        assert auto_router.routelayer.encoder.max_input_chars == 777
+        assert auto_router.routelayer.encoder is auto_router.encoder
+        assert auto_router.encoder.max_input_chars == 777
+        assert auto_router.encoder.input_truncation == "tail"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("truncation", "expected_embedded"),
+        [
+            (None, "prefix logs; " * 2 + "prefix"),
+            ("head", "prefix logs; " * 2 + "prefix"),
+            ("tail", "fix this stack trace tail prompt"),
+        ],
+    )
+    async def test_should_forward_truncated_slice_according_to_input_truncation(
+        self, truncation: object, expected_embedded: str
+    ) -> None:
+        from semantic_router.schema import RouteChoice
+
+        from litellm.types.litellm_params import AutoRouterInputTruncation
+
+        router: Final = StubEmbeddingRouter()
+        prompt: Final = ("prefix logs; " * 20) + "fix this stack trace tail prompt"
+        selected: Final[AutoRouterInputTruncation | None] = truncation if truncation in ("head", "tail") else None
+        auto_router: Final = (
+            _auto_router(
+                FixedRouteLayer(RouteChoice(name="code-model")),
+                router=router,
+                max_input_chars=32,
+                input_truncation=selected,
+            )
+            if selected is not None
+            else _auto_router(
+                FixedRouteLayer(RouteChoice(name="code-model")),
+                router=router,
+                max_input_chars=32,
+            )
+        )
+
+        await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        assert router.seen_text == expected_embedded
+
+    def test_should_reject_invalid_input_truncation(self) -> None:
+        with pytest.raises(ValueError, match="Unsupported auto_router_input_truncation"):
+            _auto_router(FixedRouteLayer(None), input_truncation="middle")
 
 
 class TestAutoRouterRoutesResponsesApiInput:

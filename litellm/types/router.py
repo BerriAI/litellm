@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
 from .completion import CompletionRequest
 from .embedding import EmbeddingRequest
-from .litellm_params import RoutingStrategyName
+from .litellm_params import AutoRouterInputTruncation, RoutingStrategyName
 from .llms.bedrock import AwsSessionTag
 from .search import SearchProvider
 from .utils import (
@@ -756,6 +756,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     auto_router_default_model: str | None = None
     auto_router_embedding_model: str | None = None
     auto_router_max_input_chars: int | None = None
+    auto_router_input_truncation: AutoRouterInputTruncation | None = None
     # Compression policy for the two hops of a routed request. Both unset means the
     # request's own compression guardrails apply to both, as they always have.
     auto_router_routing_compression: str | None = None

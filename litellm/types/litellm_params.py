@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 RetryStrategy: TypeAlias = Literal["constant_retry", "exponential_backoff_retry"]
 AgenticSurface: TypeAlias = Literal["chat_completions", "responses"]
+AutoRouterInputTruncation: TypeAlias = Literal["head", "tail"]
 RoutingStrategyName: TypeAlias = Literal[
     "simple-shuffle",
     "least-busy",
@@ -264,6 +265,7 @@ class SpecializedRouterOptions:
     auto_router_default_model: str | None = None
     auto_router_embedding_model: str | None = None
     auto_router_max_input_chars: int | None = None
+    auto_router_input_truncation: AutoRouterInputTruncation | None = None
     auto_router_routing_compression: str | None = None
     auto_router_model_compression: str | None = None
     complexity_router_config: Mapping[str, object] | None = None

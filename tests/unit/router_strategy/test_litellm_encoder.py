@@ -9,6 +9,7 @@ import pytest
 import litellm
 from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 from litellm.router_api import RoutingContext
+
 if sys.version_info >= (3, 14):
     pytest.skip("The semantic-router extra excludes Python 3.14", allow_module_level=True)
 
@@ -134,6 +135,65 @@ class TestEmbeddingInputCap:
         _encoder(router, max_input_chars=20).encode_queries(["route me please, then a huge pasted file"])
 
         assert router.embedded_inputs == [["route me please, the"]]
+
+    def test_should_keep_the_head_when_head_truncation_is_explicit(self):
+        router: Final = RecordingRouter()
+
+        _encoder(router, max_input_chars=20, input_truncation="head").encode_queries(
+            ["route me please, then a huge pasted file"]
+        )
+
+        assert router.embedded_inputs == [["route me please, the"]]
+
+    def test_should_keep_the_tail_when_tail_truncation_is_configured_sync(self):
+        router: Final = RecordingRouter()
+        prompt: Final = "pasted stack trace " * 100 + "explain this error"
+
+        _encoder(router, max_input_chars=18, input_truncation="tail").encode_queries([prompt])
+
+        assert router.embedded_inputs == [["explain this error"]]
+
+    @pytest.mark.asyncio
+    async def test_should_keep_the_tail_when_tail_truncation_is_configured_async(self):
+        router: Final = RecordingRouter()
+        prompt: Final = "pasted stack trace " * 100 + "explain this error"
+
+        await _encoder(router, max_input_chars=18, input_truncation="tail").aencode_queries([prompt])
+
+        assert router.embedded_inputs == [["explain this error"]]
+
+    def test_should_keep_the_tail_for_documents_and_mixed_length_batches(self):
+        router: Final = RecordingRouter()
+
+        _encoder(router, max_input_chars=10, input_truncation="tail").encode_documents(
+            ["short", "exact_10ch", "0123456789tail_chars"]
+        )
+
+        assert router.embedded_inputs == [["short", "exact_10ch", "tail_chars"]]
+
+    @pytest.mark.asyncio
+    async def test_should_keep_the_tail_for_documents_async(self):
+        router: Final = RecordingRouter()
+
+        await _encoder(router, max_input_chars=10, input_truncation="tail").aencode_documents(
+            ["prefix_ignored_tail_chars"]
+        )
+
+        assert router.embedded_inputs == [["tail_chars"]]
+
+    def test_should_send_long_doc_whole_when_cap_is_non_positive_even_with_tail_mode(self):
+        router: Final = RecordingRouter()
+        long_doc: Final = "x" * 50_000
+
+        _encoder(router, max_input_chars=0, input_truncation="tail").encode_queries([long_doc])
+
+        assert router.embedded_inputs == [[long_doc]]
+
+    def test_should_reject_invalid_input_truncation_mode(self):
+        router: Final = RecordingRouter()
+
+        with pytest.raises(ValueError, match="Unsupported auto_router_input_truncation"):
+            _encoder(router, max_input_chars=20, input_truncation="middle")
 
 
 @pytest.mark.parametrize(
