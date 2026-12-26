@@ -729,7 +729,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
 )
 
 
-def _is_proxy_owned_metadata_key(key: str) -> bool:
+def is_proxy_owned_metadata_key(key: str) -> bool:
     return key.startswith("user_api_key_") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS
 
 
@@ -3023,7 +3023,7 @@ class LiteLLMProxyRequestSetup:
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_proxy_owned_metadata_key(key)
+            if not is_proxy_owned_metadata_key(key)
         }
 
     @staticmethod
@@ -4052,7 +4052,7 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
+            for _k in [k for k in _user_meta if isinstance(k, str) and is_proxy_owned_metadata_key(k)]:
                 _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
@@ -5604,33 +5604,29 @@ def _extract_policy_id(s: str) -> str | None:
     return s[len(POLICY_VERSION_ID_PREFIX) :].strip() or None
 
 
-def _match_and_track_policies(
-    data: dict[str, object],
+def matched_policies(
     context: "PolicyMatchContext",
-    request_body_policies: Sequence[str],
-    policies_override: dict[str, "Policy"] | None = None,
+    request_body_policies: Sequence[str] = (),
+    policies_override: Mapping[str, "Policy"] | None = None,
     attachment_registry_override: "AttachmentRegistry | None" = None,
-) -> tuple[list[str], dict[str, str]]:
+) -> tuple[tuple[str, ...], Mapping[str, str]]:
     """
-    Match policies via attachments and request body, track them in metadata.
+    Match policies via attachments and request body.
 
     Returns:
         Tuple of (applied_policy_names, policy_reasons)
     """
     from litellm._logging import verbose_proxy_logger
-    from litellm.proxy.common_utils.callback_utils import (
-        add_policy_sources_to_metadata,
-        add_policy_to_applied_policies_header,
-    )
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
     from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 
+    policies: Final = dict(policies_override) if policies_override is not None else None
     # Get matching policies via attachments (with match reasons for attribution)
     attachment_registry: Final = (
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override)
+        context, PolicyMatcher.policy_applies(context, policies)
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5646,16 +5642,40 @@ def _match_and_track_policies(
         verbose_proxy_logger.debug("Policy engine: added dynamic policies from request body: %s", request_body_policies)
 
     if not all_policy_names:
-        return [], {}
+        return (), {}
 
     # Filter to only policies whose conditions match the context
     applied_policy_names: Final = PolicyMatcher.get_policies_with_matching_conditions(
         policy_names=list(all_policy_names),
         context=context,
-        policies=policies_override,
+        policies=policies,
     )
 
     verbose_proxy_logger.debug("Policy engine: applied policies (conditions matched): %s", applied_policy_names)
+    return tuple(applied_policy_names), policy_reasons
+
+
+def _match_and_track_policies(
+    data: dict[str, object],
+    context: "PolicyMatchContext",
+    request_body_policies: Sequence[str],
+    policies_override: dict[str, "Policy"] | None = None,
+    attachment_registry_override: "AttachmentRegistry | None" = None,
+) -> tuple[list[str], dict[str, str]]:
+    """
+    Match policies via attachments and request body, track them in metadata.
+
+    Returns:
+        Tuple of (applied_policy_names, policy_reasons)
+    """
+    from litellm.proxy.common_utils.callback_utils import (
+        add_policy_sources_to_metadata,
+        add_policy_to_applied_policies_header,
+    )
+
+    applied_policy_names, policy_reasons = matched_policies(
+        context, request_body_policies, policies_override, attachment_registry_override
+    )
 
     # Track applied policies in metadata for response headers
     for policy_name in applied_policy_names:
@@ -5665,7 +5685,7 @@ def _match_and_track_policies(
     applied_reasons: Final = {name: policy_reasons[name] for name in applied_policy_names if name in policy_reasons}
     add_policy_sources_to_metadata(request_data=data, policy_sources=applied_reasons)
 
-    return applied_policy_names, policy_reasons
+    return list(applied_policy_names), dict(policy_reasons)
 
 
 def _apply_resolved_guardrails_to_metadata(

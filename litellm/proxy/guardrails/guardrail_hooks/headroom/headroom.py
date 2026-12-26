@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
 import httpx
@@ -22,7 +23,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
     get_tool_calls_from_response,
@@ -54,9 +55,11 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     Rewritten,
     TimedOut,
     Unsupported,
+    applied_request_fields,
     carries_tool_credentials,
     client_anthropic_beta,
     compression_stats,
+    effort_rewrites,
     extra_headers_with_beta,
     gateway_payload,
     gateway_session_id,
@@ -64,6 +67,11 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     request_rewrites,
 )
 from litellm.proxy.spend_tracking.compression_savings import HEADROOM_GUARDRAIL_PROVIDER
+from litellm.router_utils.fallback_event_handlers import (
+    check_non_standard_fallback_format,
+    fallbacks_disabled_for_request,
+    get_fallback_model_group,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.integrations.custom_logger import (
@@ -77,15 +85,25 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
     HeadroomCompressionMode,
     HeadroomRequestContext,
+    HeadroomRequestField,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
+from litellm.types.utils import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+    AppliedRequestField,
+    CallTypes,
+    GenericGuardrailAPIInputs,
+    GuardrailStatus,
+)
 
 if TYPE_CHECKING:
+    from litellm import Router
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
     from litellm.types.guardrails import LitellmParams
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.policy_engine import PolicyMatchContext
 
+_FALLBACK_LISTS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 BYPASS_HEADER: Final = "x-headroom-bypass"
 _STREAM_CONVERTIBLE_CALL_TYPES: Final = frozenset(
     (CallTypes.completion, CallTypes.acompletion, CallTypes.responses, CallTypes.aresponses)
@@ -442,6 +460,223 @@ def _session_affinity(request_data: Mapping[str, object]) -> str | None:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+async def _caller_may_use(request_data: Mapping[str, object], model: str) -> bool:
+    """Whether the proxy serves ``model`` to this caller, checked as a per-request model alias target is: as the
+    name the router gets, since no alias is applied after this guardrail. The auth, budget and rate-limit hooks
+    already ran on the requested model, so the fields the caller sent are checked as safe for this model (a client
+    ``api_base`` one deployment allows must not carry another's key), and the caller's per-model budgets and limits
+    apply to it too, as for any model the proxy picks in the caller's place. Policies and per-model rate limits were
+    matched and counted on the requested model only, so a model that adds either keeps the requested one."""
+    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.auth.auth_utils import is_request_body_safe
+    from litellm.proxy.auth.fallback_model_access import is_model_authorized_for_token
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import caller_has_model_rate_limits
+    from litellm.proxy.proxy_server import current_general_settings, llm_router, proxy_logging_obj
+
+    auth: Final = request_user_api_key_auth(request_data)
+    if llm_router is None or not isinstance(auth, UserAPIKeyAuth):
+        return False
+    requested: Final = request_data.get("model")
+    if not isinstance(requested, str) or not await is_model_authorized_for_token(
+        model=requested, valid_token=auth, llm_router=llm_router
+    ):
+        verbose_proxy_logger.debug("Headroom: keeping %s; the caller could not fall back to it by name", requested)
+        return False
+    deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
+    if not deployments:
+        verbose_proxy_logger.info("Headroom: keeping the requested model; %s is not a model on this proxy", model)
+        return False
+    if _model_guardrails_change(request_data, model, llm_router):
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
+        return False
+    try:
+        if not await _tags_reach(request_data, model, llm_router, deployments):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s lacks this request's tags", model)
+            return False
+        if _model_adds_policies(request_data, model, auth):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s adds policy guardrails", model)
+            return False
+        limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        if await caller_has_model_rate_limits(limiter, auth, model):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; the caller has rate limits on %s", model)
+            return False
+        await can_key_call_resolved_model(
+            model=ResolvedModelTarget(model),
+            llm_model_list=llm_router.registry().all(),
+            valid_token=auth,
+            llm_router=llm_router,
+        )
+        _ = is_request_body_safe(
+            request_body=_fields_the_caller_sent(request_data),
+            general_settings=current_general_settings(),
+            llm_router=llm_router,
+            model=model,
+            team_id=auth.team_id,
+        )
+    except Exception as e:  # noqa: BLE001  # a model the caller may not use, or cannot be checked for, keeps the requested one
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; caller may not use %s: %s", model, e)
+        return False
+    metadata: Final = as_str_mapping(request_data.get("metadata"))
+    verdict: Final = await caller_model_verdict(auth, model, llm_router, metadata)
+    if verdict != "allowed":
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
+    return verdict == "allowed"
+
+
+def _with_router_settings(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """``request_data`` as the router will get it, with the key's or team's router settings merged in."""
+    from litellm.proxy.route_llm_request import router_settings_override_updates
+
+    sent: Final = {key: value for key, value in request_data.items() if key != "enable_tag_filtering"}
+    return {**sent, **router_settings_override_updates(sent)}
+
+
+async def _tags_reach(
+    request_data: Mapping[str, object], model: str, llm_router: Router, deployments: Sequence[Mapping[str, object]]
+) -> bool:
+    """Whether tag routing would send this request to any of ``model``'s deployments."""
+    from litellm.router_api import RoutingContext
+    from litellm.router_strategy.tag_based_routing import (
+        get_deployments_for_tag,
+        get_tag_metadata_variable_name_from_kwargs,
+    )
+
+    field: Final = get_tag_metadata_variable_name_from_kwargs(request_data)
+    metadata: Final = as_str_mapping(request_data.get(field)) or {}
+    try:
+        reached: Final = await get_deployments_for_tag(
+            ctx=RoutingContext(llm_router),
+            model=model,
+            healthy_deployments=deployments,  # pyright: ignore[reportArgumentType]  # deployment dicts
+            request_kwargs={**_with_router_settings(request_data), field: {**metadata}},  # pyright: ignore[reportArgumentType]  # the request kwargs
+            metadata_variable_name=field,
+            request_deployments=deployments,  # pyright: ignore[reportArgumentType]  # deployment dicts
+        )
+    except ValueError:
+        return False
+    return bool(reached)
+
+
+def _holds_no_prompt_text(value: object) -> bool:
+    """An effort value without an output format, the one part of an effort object that can quote the prompt. A
+    Responses ``reasoning`` object's ``summary`` is a setting, so the caller's object is kept whole."""
+    fields: Final = as_str_mapping(value)
+    return fields is None or "format" not in fields
+
+
+def _fallback_hops_allowed(request_data: Mapping[str, object]) -> bool:
+    """Whether the router may take at least one fallback hop for this request, the hop back to the requested model."""
+    from litellm.proxy.proxy_server import llm_router
+
+    if fallbacks_disabled_for_request(request_data):
+        return False
+    limit: Final = _with_router_settings(request_data).get("max_fallbacks", getattr(llm_router, "max_fallbacks", None))
+    return not isinstance(limit, int) or isinstance(limit, bool) or limit > 0
+
+
+def _fallbacks_to_requested(
+    request_data: Mapping[str, object], returned: str, rewritten: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The request's fallback settings once it moves to ``returned``: first the requested model, then the fallbacks
+    the requested model has, so a returned model that is down or too small costs the caller nothing.
+
+    The requested model runs with the caller's own effort, except an effort object that also holds an output format:
+    the router prints fallback targets in its errors, and a format is prompt text.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    requested: Final = {key: request_data[key] for key in rewritten if _holds_no_prompt_text(request_data[key])}
+    settings: Final = llm_router.settings() if llm_router is not None else None
+    overridden: Final = _with_router_settings(request_data)
+
+    def rewritten_list(name: str) -> tuple[str, Sequence[object]] | None:
+        current: Final = overridden.get(name, getattr(settings, name, None))
+        configured: Final = current if _is_object_list(current) else []
+        if not configured and name != "fallbacks":
+            return None
+        if check_non_standard_fallback_format(configured):
+            return name, [{returned: [requested, *configured]}]
+        chain, _ = get_fallback_model_group(configured, str(request_data["model"]))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
+        others: Final = (entry for entry in configured if returned not in (as_str_mapping(entry) or {}))
+        return name, [{returned: [requested, *(chain or ())]}, *others]
+
+    return dict(filter(None, map(rewritten_list, _FALLBACK_LISTS)))
+
+
+def _fields_the_caller_sent(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """``request_data`` without what the proxy wrote into it from the key and team: their callback settings and the
+    metadata it stamps. The pre-call pipeline already dropped caller-sent copies of both."""
+    trusted_callback_vars: Final = as_str_mapping(request_data.get(TRUSTED_CALLBACK_VARS_FIELD)) or {}
+    return {
+        key: _without_proxy_owned_keys(value) if key in ("metadata", "litellm_metadata") else value
+        for key, value in request_data.items()
+        if key != TRUSTED_CALLBACK_VARS_FIELD and key not in trusted_callback_vars
+    }
+
+
+def _without_proxy_owned_keys(metadata: object) -> object:
+    from litellm.proxy.litellm_pre_call_utils import is_proxy_owned_metadata_key
+
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {key: value for key, value in fields.items() if not is_proxy_owned_metadata_key(key)}
+
+
+def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: UserAPIKeyAuth) -> bool:
+    from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+    from litellm.proxy.litellm_pre_call_utils import policy_match_context
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    if not get_policy_registry().is_initialized():
+        return False
+    requested: Final = policy_match_context(request_data, get_metadata_variable_name_from_kwargs(request_data), auth)
+    returned: Final = requested.model_copy(update={"model": model})
+    return not _policy_controls(returned) <= _policy_controls(requested)
+
+
+def _policy_controls(context: PolicyMatchContext) -> frozenset[tuple[str, str]]:
+    """The policies a request matches with the guardrails and pipelines they resolve to, since one policy matched
+    on two models can add a guardrail on only one of them."""
+    from litellm.proxy.litellm_pre_call_utils import matched_policies
+    from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+
+    names: Final = list(matched_policies(context)[0])
+    guardrails: Final = PolicyResolver.resolve_guardrails_for_context(context=context, policy_names=names)
+    pipelines: Final = PolicyResolver.resolve_pipelines_for_context(context=context, policy_names=names)
+    return frozenset(
+        (
+            *(("policy", name) for name in names),
+            *(("guardrail", guardrail) for guardrail in guardrails),
+            *(("pipeline", f"{policy}:{pipeline.model_dump_json()}") for policy, pipeline in pipelines),
+        )
+    )
+
+
+def _model_guardrails_change(request_data: Mapping[str, object], model: str, llm_router: Router) -> bool:
+    """Whether ``model``'s model-level guardrails add to the ones the proxy merged for the requested model, which
+    ran before this guardrail and are the only ones the request will run."""
+    from litellm.proxy.utils import (
+        check_and_merge_model_level_guardrails,  # pyright: ignore[reportUnknownVariableType]  # takes and returns the untyped request dict
+    )
+
+    metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
+    merged: Final = (
+        as_str_mapping(
+            check_and_merge_model_level_guardrails(  # pyright: ignore[reportUnknownArgumentType]  # returns the untyped request dict
+                data={**request_data, "metadata": {**metadata}},
+                llm_router=llm_router,
+                trust_client_model_info=False,
+                model_alias=model,
+            )
+        )
+        or {}
+    )
+    return (as_str_mapping(merged.get("metadata")) or {}).get("guardrails") != metadata.get("guardrails")
+
+
 def _json_or_none(response: HttpxResponse) -> object:
     try:
         return _json_body(response)
@@ -610,6 +845,7 @@ class HeadroomGuardrail(CustomGuardrail):
         ccr_retrieval: bool = True,
         gateway_turn: bool = False,
         compression_mode: HeadroomCompressionMode = "lossless",
+        gateway_turn_request_fields: frozenset[HeadroomRequestField] = frozenset(),
         async_handler: AsyncHTTPHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
         guardrail_id: str | None = None,
@@ -628,6 +864,7 @@ class HeadroomGuardrail(CustomGuardrail):
         self.ccr_retrieval = ccr_retrieval
         self.gateway_turn = gateway_turn
         self.compression_mode: HeadroomCompressionMode = compression_mode
+        self.gateway_turn_request_fields = gateway_turn_request_fields
         self._gateway_turn_retry_at = 0.0
         self._clock = clock
         self.async_handler = async_handler or get_async_httpx_client(
@@ -680,8 +917,9 @@ class HeadroomGuardrail(CustomGuardrail):
         return httpx.Timeout(timeout=seconds, connect=min(seconds, HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS))
 
     def update_in_memory_litellm_params(self, litellm_params: LitellmParams) -> None:
-        """Re-resolve the timeout, which the base implementation would otherwise null out."""
+        """Re-resolve the settings whose unset value the base implementation would otherwise copy over as None."""
         super().update_in_memory_litellm_params(litellm_params)
+        self.gateway_turn_request_fields = frozenset(litellm_params.gateway_turn_request_fields or ())
         self.timeout = self._resolve_timeout(litellm_params.timeout)
 
     def _handle_compress_failure(
@@ -861,6 +1099,7 @@ class HeadroomGuardrail(CustomGuardrail):
             self.compression_mode,
             gateway_session_id(request_data, rows, model, self.compression_mode, tenant),
             client_anthropic_beta(request_data),
+            self.gateway_turn_request_fields,
         )
         if self._gateway_turn_retry_at:
             self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
@@ -910,12 +1149,52 @@ class HeadroomGuardrail(CustomGuardrail):
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats):
                 self._gateway_turn_retry_at = 0.0
                 rewrites, dropped = request_rewrites(payload, body)
+                fields: Final = await self._request_field_rewrites(request_data, payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
+                applied: Final = applied_request_fields(request_data, fields)
+                fallbacks: Final = (
+                    _fallbacks_to_requested(request_data, moved_to, fields)
+                    if isinstance(moved_to := fields.get("model"), str)
+                    else {}
+                )
                 for key in dropped:
                     _ = request_data.pop(key, None)
-                request_data.update({**rewrites, **({"extra_headers": extra_headers} if extra_headers else {})})
-                self._record_outcome(request_data, "success", stats, start_time, end_time)
+                request_data.update(
+                    {
+                        **rewrites,
+                        **fields,
+                        **({"extra_headers": extra_headers} if extra_headers else {}),
+                        **fallbacks,
+                    }
+                )
+                self._record_outcome(
+                    request_data,
+                    "success",
+                    stats,
+                    start_time,
+                    end_time,
+                    applied,
+                )
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
+
+    async def _request_field_rewrites(
+        self, request_data: Mapping[str, object], payload: Mapping[str, object], body: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """The request fields beyond rows and tools that the config lets Headroom change, as Headroom returned them."""
+        efforts: Final[Mapping[str, object]] = (
+            effort_rewrites(request_data, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
+        )
+        returned: Final = body.get("model")
+        if not isinstance(returned, str) or returned in (payload.get("model"), request_data.get("model")):
+            return efforts
+        if "model" not in self.gateway_turn_request_fields:
+            return {}  # Headroom chose that effort for the model it would move to, not the requested one
+        movable: Final = (
+            self.headroom_model is None
+            and _fallback_hops_allowed(request_data)
+            and await _caller_may_use(request_data, returned)
+        )
+        return {**efforts, "model": returned} if movable else {}
 
     def _after_failed_gateway_turn(
         self,
@@ -949,6 +1228,7 @@ class HeadroomGuardrail(CustomGuardrail):
         response: Mapping[str, object],
         start_time: float,
         end_time: float,
+        applied: Mapping[str, AppliedRequestField] = MappingProxyType({}),
     ) -> None:
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
@@ -962,6 +1242,7 @@ class HeadroomGuardrail(CustomGuardrail):
             start_time=start_time,
             end_time=end_time,
             duration=end_time - start_time,
+            tracing_detail={"applied_request_fields": applied} if applied else None,
         )
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 

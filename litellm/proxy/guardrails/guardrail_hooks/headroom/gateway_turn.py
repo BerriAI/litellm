@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, get_args, get_type_hints
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
@@ -13,11 +13,25 @@ from litellm.proxy.guardrails.guardrail_hooks.content_text import (
     content_to_text,
     is_all_text_parts,
 )
-from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode
+from litellm.types.llms.anthropic import AnthropicOutputConfig
+from litellm.types.llms.openai import REASONING_EFFORT
+from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode, HeadroomRequestField
+from litellm.types.utils import AppliedRequestField
 
 ROW_KEYS: Final = ("messages", "input")
 _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_choice")
 _SENT_KEYS: Final = (*_REWRITABLE_KEYS, "model", "max_tokens", "max_output_tokens", "stream")
+# Where each wire shape carries the effort level (Chat Completions, Responses, Anthropic Messages) and the
+# levels that shape takes.
+# Every level from lowest to highest; Anthropic's levels are a subset.
+_EFFORT_ORDER: Final[tuple[str, ...]] = get_args(REASONING_EFFORT)
+_OPENAI_EFFORTS: Final = frozenset(_EFFORT_ORDER)
+_EFFORT_LEVELS: Final = {
+    "reasoning_effort": _OPENAI_EFFORTS,
+    "reasoning": _OPENAI_EFFORTS,
+    "output_config": frozenset(get_args(get_type_hints(AnthropicOutputConfig)["effort"])),
+}
+_EFFORT_KEYS: Final = tuple(_EFFORT_LEVELS)
 _ANTHROPIC_BETA: Final = "anthropic-beta"
 _TOOL_CREDENTIAL_KEYS: Final = ("authorization", "headers")
 _STAT_KEYS: Final = (
@@ -128,15 +142,32 @@ def client_anthropic_beta(request: Mapping[str, object]) -> str | None:
     return next((value for value in values if isinstance(value, str)), None)
 
 
+def _effort_level(value: object) -> object | None:
+    """The effort level alone, since Headroom only needs the level and never the rest of the caller's object."""
+    if isinstance(value, str):
+        return value
+    fields: Final = as_str_mapping(value) or {}
+    return {"effort": fields["effort"]} if "effort" in fields else None
+
+
+def _sent_efforts(request: Mapping[str, object], fields: frozenset[HeadroomRequestField]) -> Mapping[str, object]:
+    levels: Final = (
+        (key, _effort_level(request.get(key))) for key in (_EFFORT_KEYS if "reasoning_effort" in fields else ())
+    )
+    return {key: level for key, level in levels if level is not None}
+
+
 def gateway_payload(
     request: Mapping[str, object],
     model: str | None,
     mode: HeadroomCompressionMode,
     session_id: str | None,
     client_beta: str | None,
+    fields: frozenset[HeadroomRequestField] = frozenset(),
 ) -> Mapping[str, object]:
     return {
         **{key: request[key] for key in _SENT_KEYS if key in request},
+        **_sent_efforts(request, fields),
         **({"model": model} if model else {}),
         "config": {"mode": mode, **({"session_id": session_id} if session_id else {})},
         "gateway": {
@@ -185,6 +216,61 @@ def request_rewrites(
     return {key: body[key] for key in sent if key in body}, tuple(
         key for key in sent if key == "tool_choice" and key not in body
     )
+
+
+def _known_level(levels: frozenset[str], value: object) -> str | None:
+    return value if isinstance(value, str) and value in levels else None
+
+
+def _lowers(sent_level: object, returned_level: str | None) -> bool:
+    """Whether ``returned_level`` is below the caller's level. Headroom may lower effort, never raise it, so it never
+    spends more than the caller asked for."""
+    return (
+        returned_level is not None
+        and isinstance(sent_level, str)
+        and sent_level in _EFFORT_ORDER
+        and _EFFORT_ORDER.index(returned_level) < _EFFORT_ORDER.index(sent_level)
+    )
+
+
+def _returned_effort(levels: frozenset[str], sent: object, returned: object) -> object | None:
+    """The sent effort value carrying the lower level Headroom returned, or None when there is no lower known level."""
+    if isinstance(sent, str):
+        level: Final = _known_level(levels, returned)
+        return level if _lowers(sent, level) else None
+    sent_fields: Final = as_str_mapping(sent) or {}
+    returned_level: Final = _known_level(levels, (as_str_mapping(returned) or {}).get("effort"))
+    return {**sent_fields, "effort": returned_level} if _lowers(sent_fields.get("effort"), returned_level) else None
+
+
+def effort_rewrites(request: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
+    """Headroom may lower the effort level the caller set, never add one, raise it or change the rest of its object."""
+    changed: Final = (
+        (key, _returned_effort(levels, request[key], body.get(key)))
+        for key, levels in _EFFORT_LEVELS.items()
+        if key in request
+    )
+    return {key: value for key, value in changed if value is not None}
+
+
+def _known_effort(key: str, value: object) -> str | None:
+    level: Final = value if isinstance(value, str) else (as_str_mapping(value) or {}).get("effort")
+    return _known_level(_EFFORT_LEVELS[key], level)
+
+
+def applied_request_fields(
+    request: Mapping[str, object], fields: Mapping[str, object]
+) -> Mapping[str, AppliedRequestField]:
+    """What a spend log keeps of the fields Headroom changed: model names and known effort levels, never the rest of
+    an effort object, whose output format can quote the caller's prompt."""
+    return {
+        "model" if key == "model" else "reasoning_effort": (
+            {"sent": str(request.get(key)), "applied": str(value)}
+            if key == "model"
+            else {"sent": _known_effort(key, request.get(key)), "applied": _known_effort(key, value)}
+        )
+        for key, value in fields.items()
+    }
 
 
 def extra_headers_with_beta(existing: object, beta: str | None) -> Mapping[str, object] | None:
