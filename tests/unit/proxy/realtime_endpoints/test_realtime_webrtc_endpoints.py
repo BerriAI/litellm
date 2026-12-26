@@ -28,7 +28,7 @@ from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -2750,6 +2750,37 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
         response = TestClient(proxy_app, raise_server_exceptions=False).post(route, **request_kwargs())
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 429
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials_on_realtime_calls(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    proxy_logging = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=ProxyException(
+            message="busy",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+        )
+    )
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
+    try:
+        response = TestClient(proxy_app, raise_server_exceptions=False).post(
+            "/v1/realtime/calls", **_realtime_calls_request()
+        )
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 

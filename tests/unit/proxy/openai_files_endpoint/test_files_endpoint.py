@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.hooks import get_proxy_hook
 from litellm.proxy.management_endpoints.internal_user_endpoints import ui_view_users
 from litellm.proxy.openai_files_endpoints.file_content_streaming_handler import (
@@ -861,6 +861,41 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
             )
         ),
     )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route)
+
+    assert response.status_code == 429, response.text
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [("GET", "/v1/files/file-abc123"), ("DELETE", "/v1/files/file-abc123")],
+    ids=["lookup", "delete"],
+)
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+):
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    refusal: Final = ProxyException(
+        message="busy",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+    )
+    monkeypatch.setattr(proxy_logging, "pre_call_hook", AsyncMock(side_effect=refusal))
     monkeypatch.setitem(
         app.dependency_overrides,
         ps.user_api_key_auth,
