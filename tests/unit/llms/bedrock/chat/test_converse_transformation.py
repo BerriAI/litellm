@@ -621,6 +621,40 @@ def test_bedrock_converse_extra_body_field_wins_over_the_same_top_level_field() 
     assert body["additionalModelRequestFields"]["instructions"] == "from extra_body"
 
 
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("tools", [[], [{"type": "web_search"}]], ids=["empty_tools", "only_dropped_tools"])
+def test_streamed_llama_3_3_request_that_sends_no_tool_config_is_still_replayed_from_converse(
+    tools: list[dict[str, object]], respx_mock: respx.Router
+) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.meta.llama3-3-70b-instruct-v1%3A0/converse"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "Hello there"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/us.meta.llama3-3-70b-instruct-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            tools=tools,
+            stream=True,
+            aws_region_name="us-west-2",
+            client=HTTPHandler(),
+        )
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "Hello there"
+    assert route.call_count == 1
+
+
 _WEATHER_TOOL: Final = {
     "type": "function",
     "function": {
@@ -1729,6 +1763,157 @@ def test_bedrock_cross_region_inference_profile_keeps_prefix_in_converse_url(res
     )
 
     assert response.choices[0].message.content == "routed"
+    assert route.call_count == 1
+
+
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "meta.llama4-maverick-17b-instruct-v1:0",
+        "us.meta.llama4-maverick-17b-instruct-v1:0",
+        "meta.llama4-scout-17b-instruct-v1:0",
+        "us.meta.llama4-scout-17b-instruct-v1:0",
+        "meta.llama3-3-70b-instruct-v1:0",
+        "us.meta.llama3-3-70b-instruct-v1:0",
+        "mistral.pixtral-large-2502-v1:0",
+        "us.mistral.pixtral-large-2502-v1:0",
+        "eu.mistral.pixtral-large-2502-v1:0",
+        "meta.llama3-1-8b-instruct-v1:0",
+        "us.meta.llama3-1-8b-instruct-v1:0",
+        "meta.llama3-1-70b-instruct-v1:0",
+        "us.meta.llama3-1-70b-instruct-v1:0",
+        "mistral.mistral-large-2402-v1:0",
+        "mistral.mistral-large-2407-v1:0",
+        "mistral.mistral-small-2402-v1:0",
+        "writer.palmyra-x4-v1:0",
+        "us.writer.palmyra-x4-v1:0",
+        "writer.palmyra-x5-v1:0",
+        "us.writer.palmyra-x5-v1:0",
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_tool_request_to_model_without_tool_streaming_is_replayed_from_converse(
+    model: str, respx_mock: respx.Router
+) -> None:
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model.replace(':', '%3A')}/converse"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"toolUse": {"toolUseId": "tooluse_1", "name": "get_weather", "input": {"city": "Paris"}}}
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    stream: Final = litellm.completion(
+        model=f"bedrock/{model}",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        stream=True,
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in stream))
+
+    assert [(call.function.name, call.function.arguments) for call in tool_calls] == [
+        ("get_weather", '{"city": "Paris"}')
+    ]
+    assert route.call_count == 1
+
+
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_tool_with_null_parameters_is_replayed_from_converse(respx_mock: respx.Router) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.meta.llama3-3-70b-instruct-v1%3A0/converse"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": "get_time", "input": {}}}],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    stream: Final = litellm.completion(
+        model="bedrock/us.meta.llama3-3-70b-instruct-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": None}}],
+        stream=True,
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in stream))
+
+    assert [tool_call.function.name for tool_call in tool_calls] == ["get_time"]
+    assert json.loads(route.calls.last.request.content)["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_time"
+
+
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "tools"),
+    [
+        pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", None, id="no_tools_on_model_without_tool_streaming"),
+        pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", [], id="empty_tools_on_model_without_tool_streaming"),
+        pytest.param(
+            "us.meta.llama4-maverick-17b-instruct-v1:0",
+            [{"type": "web_search"}],
+            id="only_dropped_tools_on_model_without_tool_streaming",
+        ),
+        pytest.param(
+            "us.meta.llama4-maverick-17b-instruct-v1:0",
+            [{"type": "function", "function": None}],
+            id="only_null_function_tools_on_model_without_tool_streaming",
+        ),
+        pytest.param("us.amazon.nova-pro-v1:0", [_WEATHER_TOOL], id="tools_on_model_with_tool_streaming"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_request_that_bedrock_can_stream_calls_converse_stream(
+    model: str, tools: list[dict[str, object]] | None, respx_mock: respx.Router
+) -> None:
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model.replace(':', '%3A')}/converse-stream"
+    ).mock(return_value=_converse_event_stream_response())
+
+    chunks: Final = list(
+        litellm.completion(
+            model=f"bedrock/{model}",
+            messages=[{"role": "user", "content": "Say hi"}],
+            tools=tools,
+            stream=True,
+            aws_region_name="us-west-2",
+            client=HTTPHandler(),
+        )
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "Hello there"
     assert route.call_count == 1
 
 

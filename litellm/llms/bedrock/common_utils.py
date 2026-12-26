@@ -37,6 +37,7 @@ import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.cost.row_configs import with_row_configs
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -2724,6 +2725,45 @@ def _bedrock_cost_map_flag(
     entries: Final = (model_cost_entry(key) for key in keys)
     values: Final = (entry.get(flag) for entry in entries if entry is not None)
     return next((value for value in values if isinstance(value, bool)), None)
+
+
+def _model_cost_row_with_configs(key: str) -> Mapping[str, object] | None:
+    row: Final = _model_cost_entry(key)
+    if row is None:
+        return None
+    stored: Final = model_cost_table.published().get(key)
+    registered: Final = stored.registered_fields if isinstance(stored, AliasedCostEntry) else frozenset[str]()
+    return with_row_configs(row, registered=registered)
+
+
+_REPLAYED_BY_NAME_BEFORE_THE_FLAG: Final = "meta.llama3-3-70b-instruct-v1:0"
+
+
+def bedrock_converse_rejects_streamed_tools(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
+) -> bool:
+    """Whether the model's cost map row sets ``bedrock_supports_tool_call_streaming: false``, flat or in its config object.
+
+    ConverseStream answers these models with ``This model doesn't support tool use in streaming mode`` when the
+    request carries ``toolConfig``, while Converse accepts the same request. A cost map from before the flag existed
+    still gets the replay for Llama 3.3 70B, the one model that had it by name.
+    """
+    flag: Final = _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", model_cost_entry)
+    return _REPLAYED_BY_NAME_BEFORE_THE_FLAG in model if flag is None else flag is False
+
+
+def bedrock_converse_replays_empty_tool_list(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
+) -> bool:
+    """Whether a streamed request whose ``tools`` put nothing in ``toolConfig`` is replayed from Converse.
+
+    Llama 3.3 70B was replayed whenever the request had a ``tools`` key, even an empty list or one holding only
+    tools Converse has no entry for, and keeps that. Every other model streams such a request from ConverseStream,
+    which accepts it.
+    """
+    return _REPLAYED_BY_NAME_BEFORE_THE_FLAG in model and bedrock_converse_rejects_streamed_tools(
+        model, model_cost_entry
+    )
 
 
 def bedrock_refuses_logit_bias(

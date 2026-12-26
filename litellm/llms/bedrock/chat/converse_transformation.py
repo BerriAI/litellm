@@ -175,6 +175,8 @@ from ..common_utils import (
     BedrockModelInfo,
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
+    bedrock_converse_rejects_streamed_tools,
+    bedrock_converse_replays_empty_tool_list,
     bedrock_converse_supports_parallel_tool_use_config,
     bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
@@ -323,6 +325,16 @@ def _tools_the_model_accepts(
     if bedrock_model_supports_regex_lookaround(model, litellm_params):
         return list(tools)
     return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in tools]
+
+
+def _has_converse_tool_entry(tool: Mapping[str, object]) -> bool:
+    """Whether ``_bedrock_tools_pt`` sends this tool in ``toolConfig`` and does not drop it as a built-in."""
+    return (
+        tool.get("function") is not None
+        or tool.get("input_schema") is not None
+        or "systemTool" in tool
+        or "toolSpec" in tool
+    )
 
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
@@ -1838,7 +1850,11 @@ class AmazonConverseConfig(BaseConfig):
     ):
         optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=tools)
 
-        if "meta.llama3-3-70b-instruct-v1:0" in model and non_default_params.get("stream", False) is True:
+        if non_default_params.get("stream", False) is not True or not bedrock_converse_rejects_streamed_tools(model):
+            return
+        # Tools Converse has no entry for are dropped, and a request left without toolConfig streams.
+        sends_tool_config: Final = any(_has_converse_tool_entry(tool) for tool in _TOOLS_AS_SENT.validate_python(tools))
+        if sends_tool_config or bedrock_converse_replays_empty_tool_list(model):
             optional_params["fake_stream"] = True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
