@@ -72,6 +72,7 @@ attributes! {
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
+    bineric_supports_verbosity: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
