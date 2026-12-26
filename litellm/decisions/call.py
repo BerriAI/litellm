@@ -14,7 +14,7 @@ from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
 from typing_extensions import assert_never
 
 import litellm
-from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
+from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS, takes_query_price
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
 from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
@@ -1222,7 +1222,7 @@ def _is_unbillable(price: object) -> bool:
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:
     return provider in QUERY_PRICED_DECISIONS_PROVIDERS or (
-        per_call_pricing is not None and per_call_pricing.get("litellm_provider") in QUERY_PRICED_DECISIONS_PROVIDERS
+        per_call_pricing is not None and takes_query_price(per_call_pricing.get("litellm_provider"))
     )
 
 

@@ -889,6 +889,30 @@ async def test_a_priced_call_to_a_litellm_proxy_name_the_cost_map_lacks_prints_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
+async def test_a_query_price_on_a_litellm_proxy_name_the_cost_map_lacks_bills_per_query(
+    respx_mock: respx.MockRouter, through_router: bool
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_UNCACHED_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.001"}
+    )
+    connection: Final = {"api_base": "https://proxy.example/v1", "api_key": "proxy-key"}
+
+    response: Final = (
+        await litellm.Router(
+            model_list=[
+                {"model_name": "classifier", "litellm_params": {"model": "litellm_proxy/team-classifier", **connection}}
+            ]
+        ).adecisions(model="classifier", **_PROXY_COST_REQUEST, input_cost_per_query=0.025)
+        if through_router
+        else await litellm.adecisions(
+            model="litellm_proxy/team-classifier", **_PROXY_COST_REQUEST, **connection, input_cost_per_query=0.025
+        )
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.025)
+
+@pytest.mark.asyncio
 async def test_drop_params_drops_a_per_call_price_that_is_not_a_number(respx_mock: respx.MockRouter) -> None:
     respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
     request: Final = {
