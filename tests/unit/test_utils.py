@@ -12755,6 +12755,28 @@ def test_get_valid_models_returns_static_fireworks_models_without_endpoint_check
     assert expected_models <= set(env_inferred_models)
 
 
+def test_get_valid_models_can_disable_endpoint_discovery_for_one_call(
+    monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    api_base: Final = "https://model-list.example.com/v1"
+    discovered_model: Final = "discovered-only-model"
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.get(f"{api_base}/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": discovered_model}]})
+        )
+        models: Final = get_valid_models(
+            check_provider_endpoint=False,
+            custom_llm_provider="openai",
+            api_base=api_base,
+            api_key="local-test",
+        )
+
+    assert not route.called
+    assert "gpt-5-mini" in models
+    assert discovered_model not in models
+
+
 def test_get_valid_models_lists_each_live_together_ai_model_once_under_its_cost_map_key() -> None:
     listed: Final = get_valid_models(check_provider_endpoint=False, custom_llm_provider="together_ai")
     listed_bare_ids: Final = {model.removeprefix("together_ai/") for model in listed}
