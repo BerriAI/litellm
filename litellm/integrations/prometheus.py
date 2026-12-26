@@ -1569,6 +1569,12 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_spend_metric"),
             )
 
+            self.litellm_mcp_tool_call_failures_total = self._counter_factory(
+                name="litellm_mcp_tool_call_failures_total",
+                documentation="Total failed MCP tool calls, segmented by tool and server name",
+                labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_failures_total"),
+            )
+
         except Exception as e:
             print_verbose(f"Got exception on init prometheus client {e}")
             raise e
@@ -2707,20 +2713,18 @@ class PrometheusLogger(CustomLogger):
                 return value
         return None
 
-    def _increment_mcp_tool_call_metrics(
-        self,
+    @staticmethod
+    def _mcp_tool_call_label_values(
         standard_logging_payload: StandardLoggingPayload,
         enum_values: UserAPIKeyLabelValues,
-        response_cost: float,
-    ) -> None:
+    ) -> UserAPIKeyLabelValues | None:
         metadata: Final = standard_logging_payload.get("metadata")
         if not isinstance(metadata, dict):
-            return
+            return None
         mcp_meta: Final = metadata.get("mcp_tool_call_metadata")
         if not isinstance(mcp_meta, dict):
-            return
-
-        mcp_enum_values: Final = UserAPIKeyLabelValues(
+            return None
+        return UserAPIKeyLabelValues(
             mcp_tool_name=mcp_meta.get("name"),
             mcp_server_name=mcp_meta.get("mcp_server_name"),
             hashed_api_key=enum_values.hashed_api_key,
@@ -2730,6 +2734,16 @@ class PrometheusLogger(CustomLogger):
             user=enum_values.user,
             end_user=enum_values.end_user,
         )
+
+    def _increment_mcp_tool_call_metrics(
+        self,
+        standard_logging_payload: StandardLoggingPayload,
+        enum_values: UserAPIKeyLabelValues,
+        response_cost: float,
+    ) -> None:
+        mcp_enum_values: Final = PrometheusLogger._mcp_tool_call_label_values(standard_logging_payload, enum_values)
+        if mcp_enum_values is None:
+            return
         mcp_label_context: Final = PrometheusLabelFactoryContext(mcp_enum_values)
 
         PrometheusLogger._inc_labeled_counter(
@@ -2749,6 +2763,30 @@ class PrometheusLogger(CustomLogger):
                 label_context=mcp_label_context,
                 amount=response_cost,
             )
+
+    def _increment_mcp_tool_call_failure_metrics(
+        self,
+        standard_logging_payload: StandardLoggingPayload,
+        enum_values: UserAPIKeyLabelValues,
+    ) -> None:
+        mcp_enum_values: Final = PrometheusLogger._mcp_tool_call_label_values(standard_logging_payload, enum_values)
+        if mcp_enum_values is None:
+            return
+        mcp_label_context: Final = PrometheusLabelFactoryContext(mcp_enum_values)
+        PrometheusLogger._inc_labeled_counter(
+            self,
+            self.litellm_mcp_tool_calls_total,
+            "litellm_mcp_tool_calls_total",
+            mcp_enum_values,
+            label_context=mcp_label_context,
+        )
+        PrometheusLogger._inc_labeled_counter(
+            self,
+            self.litellm_mcp_tool_call_failures_total,
+            "litellm_mcp_tool_call_failures_total",
+            mcp_enum_values,
+            label_context=mcp_label_context,
+        )
 
     async def _increment_remaining_budget_metrics(
         self,
@@ -3410,6 +3448,10 @@ class PrometheusLogger(CustomLogger):
                 self.litellm_llm_api_failed_requests_metric,
                 "litellm_llm_api_failed_requests_metric",
                 enum_values,
+            )
+            self._increment_mcp_tool_call_failure_metrics(
+                standard_logging_payload=standard_logging_payload,
+                enum_values=enum_values,
             )
             self._increment_zero_cost_requests_metric(
                 zero_cost_diagnostic=standard_logging_payload.get("zero_cost_diagnostic"),

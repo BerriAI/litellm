@@ -348,6 +348,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     # MCP tool call metrics
     "litellm_mcp_tool_calls_total",
     "litellm_mcp_tool_call_spend_metric",
+    "litellm_mcp_tool_call_failures_total",
 ]
 
 
@@ -1053,6 +1054,8 @@ class PrometheusMetricLabels:
     ]
 
     litellm_mcp_tool_call_spend_metric: list[str] = list(litellm_mcp_tool_calls_total)
+
+    litellm_mcp_tool_call_failures_total: tuple[str, ...] = tuple(litellm_mcp_tool_calls_total)
 
     @staticmethod
     def get_labels(label_name: DEFINED_PROMETHEUS_METRICS) -> list[str]:

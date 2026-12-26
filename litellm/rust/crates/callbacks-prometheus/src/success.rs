@@ -575,19 +575,25 @@ impl Success<'_> {
         Ok(())
     }
 
+    fn mcp_values(&self, values: &LabelValues) -> Option<LabelValues> {
+        let tool = self.facts.mcp.as_ref()?;
+        Some(
+            LabelValues::default()
+                .with("mcp_tool_name", py(tool.name.as_ref()))
+                .with("mcp_server_name", py(tool.server_name.as_ref()))
+                .with("hashed_api_key", values.get("hashed_api_key").clone())
+                .with("api_key_alias", values.get("api_key_alias").clone())
+                .with("team", values.get("team").clone())
+                .with("team_alias", values.get("team_alias").clone())
+                .with("user", values.get("user").clone())
+                .with("end_user", values.get("end_user").clone()),
+        )
+    }
+
     fn mcp(&self, values: &LabelValues, response_cost: &Value) -> Result<(), CallbackError> {
-        let Some(tool) = &self.facts.mcp else {
+        let Some(mcp) = self.mcp_values(values) else {
             return Ok(());
         };
-        let mcp = LabelValues::default()
-            .with("mcp_tool_name", py(tool.name.as_ref()))
-            .with("mcp_server_name", py(tool.server_name.as_ref()))
-            .with("hashed_api_key", values.get("hashed_api_key").clone())
-            .with("api_key_alias", values.get("api_key_alias").clone())
-            .with("team", values.get("team").clone())
-            .with("team_alias", values.get("team_alias").clone())
-            .with("user", values.get("user").clone())
-            .with("end_user", values.get("end_user").clone());
         let context = mcp.context(self.settings());
         self.emit
             .inc("litellm_mcp_tool_calls_total", &context, 1.0)?;
@@ -599,6 +605,19 @@ impl Success<'_> {
                 .inc("litellm_mcp_tool_call_spend_metric", &context, cost)?;
         }
         Ok(())
+    }
+
+    /// `_increment_mcp_tool_call_failure_metrics`: a failed MCP tool call counted as a call and
+    /// as a failure.
+    pub(crate) fn mcp_failure(&self, values: &LabelValues) -> Result<(), CallbackError> {
+        let Some(mcp) = self.mcp_values(values) else {
+            return Ok(());
+        };
+        let context = mcp.context(self.settings());
+        self.emit
+            .inc("litellm_mcp_tool_calls_total", &context, 1.0)?;
+        self.emit
+            .inc("litellm_mcp_tool_call_failures_total", &context, 1.0)
     }
 
     fn virtual_key(&self, values: &LabelValues) -> Result<(), CallbackError> {
