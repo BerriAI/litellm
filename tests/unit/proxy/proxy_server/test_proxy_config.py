@@ -5269,8 +5269,9 @@ async def test_a_saved_open_pass_through_stays_open_after_an_admin_read_back_on_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared_in_an_included_file", [False, True])
 async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back_to_it(
-    worker_serving_a_saved_open_pass_through, monkeypatch
+    worker_serving_a_saved_open_pass_through, monkeypatch, declared_in_an_included_file
 ):
     from litellm.proxy import proxy_server
 
@@ -5282,7 +5283,12 @@ async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back
             "headers": {"Authorization": "Bearer os.environ/PT_FILE_ROUTE_KEY"},
         }
     ]
-    Path(config_file).write_text(yaml.safe_dump({"general_settings": {"pass_through_endpoints": file_pass_throughs}}))
+    declared = yaml.safe_dump({"general_settings": {"pass_through_endpoints": file_pass_throughs}})
+    if declared_in_an_included_file:
+        Path(config_file).with_name("included.yaml").write_text(declared)
+        Path(config_file).write_text(yaml.safe_dump({"include": ["included.yaml"]}))
+    else:
+        Path(config_file).write_text(declared)
     monkeypatch.setenv("PT_FILE_ROUTE_KEY", "sk-file-route")
     monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
 

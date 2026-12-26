@@ -6366,14 +6366,6 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
-def _config_file_general_settings(path: str | None) -> Mapping[str, object]:
-    if path is None or not os.path.isfile(path):
-        return MappingProxyType({})
-    with open(path) as config_file:
-        loaded: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(yaml.safe_load(config_file)))
-    return as_str_mapping((loaded or {}).get("general_settings")) or MappingProxyType({})
-
-
 def _with_only_file_pass_through_endpoints(
     config: Mapping[str, object], file_general_settings: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -6860,7 +6852,11 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        file_general_settings: Final = _config_file_general_settings(user_config_file_path)
+        file_general_settings: Final = (
+            as_str_mapping((await self.read_config_file(user_config_file_path)).get("general_settings")) or {}
+            if user_config_file_path is not None and os.path.isfile(user_config_file_path)
+            else {}
+        )
         with open(f"{user_config_file_path}", "w") as config_file:
             yaml.dump(
                 dict(_with_only_file_pass_through_endpoints(new_config, file_general_settings)),

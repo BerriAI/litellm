@@ -5257,7 +5257,7 @@ async def test_write_config_to_file(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch):
+async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch, tmp_path):
     """
     Test that config IS written to file when store_model_in_db is False
     """
@@ -5276,7 +5276,7 @@ async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", mock_general_settings)
 
     # Mock user_config_file_path
-    test_config_path = "/tmp/test_config.yaml"
+    test_config_path = str(tmp_path / "test_config.yaml")
     monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", test_config_path)
 
     proxy_config = ProxyConfig()
