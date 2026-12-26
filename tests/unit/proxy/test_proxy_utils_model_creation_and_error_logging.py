@@ -6789,6 +6789,29 @@ async def test_a_reply_parked_when_a_during_call_guardrail_fails_is_billed_once_
 
 
 @pytest.mark.asyncio
+async def test_the_error_answering_a_billed_parked_reply_reports_that_reply_in_its_cost_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    processing: Final = ProxyBaseLLMRequestProcessing(
+        data={"litellm_logging_obj": logging_obj, "model": "primary", "messages": list(PARKED_PROMPT), "metadata": {}}
+    )
+
+    with pytest.raises(ProxyException) as answered:
+        await processing.handle_llm_api_exception(
+            e=HTTPException(status_code=400, detail="during_call guardrail blocked the request"),
+            user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    reply_cost: Final = 23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    assert float(answered.value.headers["x-litellm-response-cost"]) == pytest.approx(reply_cost)
+
+
+@pytest.mark.asyncio
 async def test_a_content_policy_refusal_raised_without_a_fallback_hop_bills_the_refused_reply_on_the_failure_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

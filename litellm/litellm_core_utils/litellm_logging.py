@@ -1797,6 +1797,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self._parked_success_billed_on_failure: bool = False
         self._sync_success_scheduled: bool = False
         self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
@@ -4414,7 +4415,12 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         self.deferred_success_result = None
         self.enqueue_deferred_logging = None
+        self._parked_success_billed_on_failure = True
         self.record_partial_usage_for_failure(*served)
+
+    @property
+    def parked_success_billed_on_failure(self) -> bool:
+        return self._parked_success_billed_on_failure
 
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True

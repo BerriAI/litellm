@@ -3141,6 +3141,8 @@ def _failed_request_response_cost(
         return failure_row_response_cost(request_data)
     if logging_obj is not None and logging_obj.finalized_cost is not None:
         return logging_obj.finalized_cost.amount
+    if logging_obj is not None and logging_obj.parked_success_billed_on_failure:
+        return failure_row_response_cost(request_data) or 0
     return (failure_row_response_cost(request_data) or 0) if request_data.get("call_type") in IMAGE_CALL_TYPES else 0
 
 
