@@ -1159,6 +1159,20 @@ async def test_no_frame_reaches_the_client_when_the_fallback_also_overflows_befo
     assert host.deployments_called() == ["a", "b"]
 
 
+@pytest.mark.parametrize("keepalive", [PING, SSE_COMMENT])
+async def test_a_keepalive_from_a_fallback_that_then_overflows_before_content_reaches_no_client_and_stays_awaited(
+    make_core: MakeCore, host: ScriptedHost, keepalive: bytes
+) -> None:
+    host.answer("openai/a", anthropic_stream(error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, keepalive, error=context_window("b")))
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await anext(aiter(stream))
+    assert stream.awaits_fallback is True
+
+
 async def test_no_frame_reaches_the_client_when_the_context_window_fallback_sends_an_error_frame_before_content(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
