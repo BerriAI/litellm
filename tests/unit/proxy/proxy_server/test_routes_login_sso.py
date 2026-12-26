@@ -10,11 +10,13 @@ Routes covered:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -784,3 +786,536 @@ def test_login_resume_ignores_a_return_to_without_a_valid_dashboard_session(clie
     client.cookies.clear()
     assert response.status_code == 303
     assert response.headers["location"].endswith("/ui?login=success")
+
+
+_CROSS_SITE_NAVIGATE: Final = {"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"}
+_OTHER_SITE: Final = "http://other.example"
+_CONTROL_PLANE_ORIGIN: Final = "https://cp.example.invalid"
+_PORTAL_ORIGIN: Final = "https://portal.example.invalid:8443"
+_JSON_BODY: Final = '{"username":"admin","password":"password","code":"valid-code","x":"="}'
+_FORM: Final = {"data": {"username": "admin", "password": "password"}}
+_JSON_PAYLOAD: Final = {"json": {"username": "admin", "password": "p", "code": "valid-code"}}
+
+
+def _install_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    extra_settings: Mapping[str, object] | None = None,
+) -> MagicMock:
+    from litellm.proxy import proxy_server as ps
+
+    _install_login_mocks(monkeypatch)
+    settings: Final[dict[str, object]] = {
+        "control_plane_url": _CONTROL_PLANE_ORIGIN,
+        **(extra_settings or {}),
+    }
+    monkeypatch.setattr(ps, "general_settings", settings)
+    monkeypatch.setattr(ps, "redis_usage_cache", None)
+    cache: Final = MagicMock()
+    cache.async_get_cache = AsyncMock(
+        return_value={"token": "jwt-token-xyz", "redirect_url": "https://litellm.example.invalid/ui?login=success"}
+    )
+    cache.async_set_cache = AsyncMock()
+    cache.async_delete_cache = AsyncMock()
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    monkeypatch.setattr(ps, "sso_flow_cache", cache)
+    return cache
+
+
+def _post(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str, request: Mapping[str, object], base_url: str | None
+) -> httpx.Response:
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    if base_url is not None:
+        monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    return client.post(path, follow_redirects=False, **request)
+
+
+def _signed_in(response: httpx.Response, path: str) -> bool:
+    if path == "/v3/login":
+        return response.status_code == 200 and bool(response.json()["code"])
+    return response.status_code == (303 if path == "/login" else 200) and "token=" in response.headers.get(
+        "set-cookie", ""
+    )
+
+
+def _disallowed_origin_params_for_json_path(path: str) -> tuple[object, ...]:
+    return (
+        pytest.param(
+            path,
+            {"content": _JSON_BODY, "headers": {**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"}},
+            None,
+            None,
+            id=f"{path}-text-plain-navigate",
+        ),
+        pytest.param(
+            path,
+            {
+                **_JSON_PAYLOAD,
+                "headers": {"origin": _OTHER_SITE, "sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"},
+            },
+            None,
+            None,
+            id=f"{path}-unlisted-origin-cors-json",
+        ),
+        pytest.param(
+            path,
+            {**_JSON_PAYLOAD, "headers": {"sec-fetch-site": "same-site", "origin": "http://ui.testserver"}},
+            None,
+            None,
+            id=f"{path}-same-site-unlisted-origin",
+        ),
+        pytest.param(
+            path,
+            {**_JSON_PAYLOAD, "headers": {"sec-fetch-site": "same-site"}},
+            None,
+            None,
+            id=f"{path}-same-site-no-origin",
+        ),
+        pytest.param(
+            path,
+            {**_JSON_PAYLOAD, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"}},
+            None,
+            None,
+            id=f"{path}-cross-site-no-cors",
+        ),
+    )
+
+
+_DISALLOWED_ORIGINS: Final = [
+    pytest.param("/login", {**_FORM, "headers": _CROSS_SITE_NAVIGATE}, None, None, id="login-urlencoded-navigate"),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"}},
+        None,
+        None,
+        id="login-urlencoded-no-cors",
+    ),
+    pytest.param(
+        "/login",
+        {"files": {"username": (None, "admin"), "password": (None, "password")}, "headers": _CROSS_SITE_NAVIGATE},
+        None,
+        None,
+        id="login-multipart-navigate",
+    ),
+    *[
+        pytest.param(
+            "/login", {**_FORM, "headers": {"sec-fetch-site": site}}, None, None, id=f"login-fetch-site-{site}"
+        )
+        for site in ("same-site", "none", "unknown", "")
+    ],
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"sec-fetch-mode": "navigate"}},
+        None,
+        None,
+        id="login-partial-fetch-metadata",
+    ),
+    *[
+        pytest.param("/login", {**_FORM, "headers": {"origin": origin}}, None, None, id=f"login-origin-{origin}")
+        for origin in (
+            _OTHER_SITE,
+            "null",
+            "http://[",
+            "https://testserver",
+            "https://testserver:8443",
+            "http://testserver:8080",
+            "http://testserver/path",
+            "http://user@testserver",
+        )
+    ],
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": "http://pub.example"}},
+        "https://pub.example",
+        None,
+        id="login-scheme-downgrade-vs-proxy-base-url",
+    ),
+    pytest.param(
+        "/login",
+        {
+            **_FORM,
+            "headers": {
+                "host": "litellm.corp.example",
+                "sec-fetch-site": "same-site",
+                "sec-fetch-mode": "navigate",
+                "origin": "http://ui.corp.example",
+            },
+        },
+        "http://litellm.corp.example",
+        None,
+        id="login-same-site-subdomain-rejected",
+    ),
+    pytest.param(
+        "/login",
+        {
+            **_FORM,
+            "headers": {
+                "origin": "https://pub.example",
+                "x-forwarded-host": "pub.example",
+                "x-forwarded-proto": "https",
+            },
+        },
+        None,
+        None,
+        id="login-untrusted-forwarded-host-rejected",
+    ),
+    pytest.param(
+        "/login",
+        {
+            **_FORM,
+            "headers": {
+                "origin": "https://pub.example",
+                "x-forwarded-host": "pub.example",
+                "x-forwarded-proto": "https",
+            },
+        },
+        None,
+        {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+        id="login-forwarded-host-outside-trusted-ranges-rejected",
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": _OTHER_SITE}},
+        None,
+        {"ui_login_allowed_origins": ["*"]},
+        id="login-wildcard-allowlist-ignored",
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": "https://portal.example.invalid"}},
+        None,
+        {"ui_login_allowed_origins": [_PORTAL_ORIGIN]},
+        id="login-allowlist-port-mismatch-rejected",
+    ),
+    *_disallowed_origin_params_for_json_path("/v2/login"),
+    *_disallowed_origin_params_for_json_path("/v3/login/exchange"),
+]
+
+
+@pytest.mark.parametrize(("path", "request_kwargs", "base_url", "extra_settings"), _DISALLOWED_ORIGINS)
+def test_disallowed_origin_sign_in_is_refused(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    request_kwargs: Mapping[str, object],
+    base_url: str | None,
+    extra_settings: Mapping[str, object] | None,
+) -> None:
+    cache: Final = _install_sign_in(monkeypatch, extra_settings=extra_settings)
+
+    response: Final = _post(client, monkeypatch, path, request_kwargs, base_url)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == {
+        "message": "Sign-in was submitted from an untrusted origin. Open this proxy's login page and sign in there.",
+        "type": "auth_error",
+        "param": "origin",
+        "code": "403",
+    }
+    assert "token=" not in response.headers.get("set-cookie", "")
+    cache.async_delete_cache.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["/v2/login", "/v3/login/exchange"])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"content-type": "text/plain"}, id="text-plain-headerless"),
+        pytest.param({"content-type": "TEXT/PLAIN; charset=UTF-8"}, id="text-plain-upper"),
+        pytest.param({"content-type": "application/x-www-form-urlencoded"}, id="form-urlencoded"),
+        pytest.param({"content-type": "multipart/form-data; boundary=x"}, id="multipart"),
+        pytest.param({}, id="missing-content-type"),
+        pytest.param(
+            {"origin": _CONTROL_PLANE_ORIGIN, "sec-fetch-site": "cross-site", "content-type": "text/plain"},
+            id="allowed-origin-text-plain",
+        ),
+    ],
+)
+def test_json_session_endpoints_reject_non_json_media_type(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    headers: Mapping[str, str],
+) -> None:
+    cache: Final = _install_sign_in(monkeypatch)
+
+    response: Final = _post(client, monkeypatch, path, {"content": _JSON_BODY, "headers": headers}, None)
+
+    assert response.status_code == 415
+    assert response.json()["error"] == {
+        "message": "Sign-in requests to this endpoint require Content-Type: application/json.",
+        "type": "auth_error",
+        "param": "content-type",
+        "code": "415",
+    }
+    assert "token=" not in response.headers.get("set-cookie", "")
+    cache.async_delete_cache.assert_not_awaited()
+
+
+_ALLOWED_SIGN_IN: Final = [
+    pytest.param("/login", {**_FORM, "headers": {}}, None, None, id="login-headerless"),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate"}},
+        None,
+        None,
+        id="login-same-origin-fetch-metadata",
+    ),
+    pytest.param("/login", {**_FORM, "headers": {"origin": "http://testserver"}}, None, None, id="login-own-origin"),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": "http://TESTSERVER:80"}},
+        None,
+        None,
+        id="login-own-origin-case-and-default-port",
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": "https://pub.example"}},
+        "https://pub.example/litellm",
+        None,
+        id="login-proxy-base-url",
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": _PORTAL_ORIGIN, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"}},
+        None,
+        {"ui_login_allowed_origins": [_PORTAL_ORIGIN]},
+        id="login-explicit-allowed-origin",
+    ),
+    pytest.param("/v2/login", {**_JSON_PAYLOAD, "headers": {}}, None, None, id="v2-headerless-json"),
+    pytest.param(
+        "/v2/login",
+        {**_JSON_PAYLOAD, "headers": {"sec-fetch-site": "same-origin", "origin": "http://testserver"}},
+        None,
+        None,
+        id="v2-same-origin-json",
+    ),
+    *[
+        pytest.param(
+            "/v2/login",
+            {
+                "content": '{"username":"admin","password":"p"}',
+                "headers": {"origin": _PORTAL_ORIGIN, "sec-fetch-site": "cross-site", "content-type": ct},
+            },
+            None,
+            {"ui_login_allowed_origins": [_PORTAL_ORIGIN]},
+            id=f"v2-allowed-origin-{ct}",
+        )
+        for ct in ("application/json", "application/json; charset=utf-8")
+    ],
+    pytest.param("/v3/login/exchange", {**_JSON_PAYLOAD, "headers": {}}, None, None, id="exchange-headerless-json"),
+    pytest.param(
+        "/v3/login/exchange",
+        {
+            "json": {"code": "valid-code"},
+            "headers": {"origin": _CONTROL_PLANE_ORIGIN, "sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"},
+        },
+        None,
+        None,
+        id="exchange-from-control-plane-origin",
+    ),
+    pytest.param(
+        "/v3/login",
+        {
+            "content": '{"username":"admin","password":"p"}',
+            "headers": {**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+        },
+        None,
+        None,
+        id="v3-login-non-session-unchanged",
+    ),
+]
+
+
+@pytest.mark.parametrize(("path", "request_kwargs", "base_url", "extra_settings"), _ALLOWED_SIGN_IN)
+def test_allowed_sign_in_requests_succeed(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    request_kwargs: Mapping[str, object],
+    base_url: str | None,
+    extra_settings: Mapping[str, object] | None,
+) -> None:
+    _install_sign_in(monkeypatch, extra_settings=extra_settings)
+
+    assert _signed_in(_post(client, monkeypatch, path, request_kwargs, base_url), path)
+
+
+@pytest.mark.parametrize(
+    ("extra_settings", "headers", "expected_status"),
+    [
+        pytest.param(
+            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+            {
+                "origin": "https://pub.example",
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "pub.example, inner.local",
+            },
+            303,
+            id="trusted-proxy-forwarded-host-and-proto",
+        ),
+        pytest.param(
+            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+            {"origin": "https://pub.example", "host": "pub.example", "x-forwarded-proto": "https"},
+            303,
+            id="trusted-proxy-tls-termination-host-only",
+        ),
+        pytest.param(
+            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+            {
+                "origin": "https://pub.example:8443",
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "pub.example",
+                "x-forwarded-port": "8443",
+            },
+            303,
+            id="trusted-proxy-forwarded-port",
+        ),
+        pytest.param(
+            {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.0.0.0/8"]},
+            {"origin": "https://pub.example", "x-forwarded-proto": "https", "x-forwarded-host": "pub.example"},
+            303,
+            id="mcp-trusted-proxy-ranges-compatible",
+        ),
+        pytest.param(
+            {"trusted_proxy_ranges": ["10.0.0.0/8"]},
+            {"origin": "http://pub.example", "x-forwarded-proto": "https", "x-forwarded-host": "pub.example"},
+            403,
+            id="trusted-proxy-scheme-mismatch-rejected",
+        ),
+    ],
+)
+def test_trusted_reverse_proxy_forwarded_origin_matching(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_settings: Mapping[str, object],
+    headers: Mapping[str, str],
+    expected_status: int,
+) -> None:
+    from litellm.proxy.proxy_server import app
+
+    _install_sign_in(monkeypatch, extra_settings=extra_settings)
+    trusted_client: Final = TestClient(app, base_url="http://testserver", client=("10.0.0.5", 50000))
+
+    response: Final = _post(trusted_client, monkeypatch, "/login", {**_FORM, "headers": headers}, None)
+
+    assert response.status_code == expected_status
+    if expected_status == 303:
+        assert "token=" in response.headers.get("set-cookie", "")
+    else:
+        assert "token=" not in response.headers.get("set-cookie", "")
+
+
+def test_login_exchange_without_control_plane_url_stays_404_for_another_site_navigation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    response: Final = client.post(
+        "/v3/login/exchange",
+        content='{"code":"abc","x":"="}',
+        headers={**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+    )
+
+    assert response.status_code == 404
+    assert "control_plane_url" in str(response.json())
+
+
+@pytest.mark.parametrize(
+    ("cross_site_post", "same_origin_login"),
+    [
+        pytest.param(
+            lambda client: client.post(
+                "/login", data={"username": "admin", "password": "wrong"}, headers=_CROSS_SITE_NAVIGATE
+            ),
+            lambda client: _form_login(client),
+            id="login",
+        ),
+        pytest.param(
+            lambda client: client.post(
+                "/v2/login",
+                content='{"username":"admin","password":"wrong","x":"="}',
+                headers={**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+            ),
+            lambda client: _json_login(client, "/v2/login"),
+            id="v2_login",
+        ),
+    ],
+)
+def test_refused_cross_site_attempts_do_not_spend_the_failed_login_budget(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_login_throttle: Callable[[], None],
+    cross_site_post: Callable[[TestClient], httpx.Response],
+    same_origin_login: Callable[[TestClient], int],
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.auth import login_throttle
+
+    frozen_now: Final = login_throttle.time.time()
+    monkeypatch.setattr(login_throttle, "time", SimpleNamespace(time=lambda: frozen_now))
+    _install_real_auth(monkeypatch, max_failed_login_attempts_per_source=2)
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+
+    assert [cross_site_post(client).status_code for _ in range(4)] == [403] * 4
+    assert same_origin_login(client) == 401
+
+
+@pytest.mark.asyncio
+async def test_db_backed_allowed_origins_is_loaded_and_scoped_to_configured_origins(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    assert ConfigGeneralSettings().ui_login_allowed_origins is None
+    assert ConfigGeneralSettings.model_validate(
+        {"ui_login_allowed_origins": [_PORTAL_ORIGIN]}
+    ).ui_login_allowed_origins == (_PORTAL_ORIGIN,)
+
+    async def _fake_get_config_param(_prisma_client: object, section: str) -> object:
+        if section == "general_settings":
+            return SimpleNamespace(
+                param_name="general_settings",
+                param_value={"ui_login_allowed_origins": [_PORTAL_ORIGIN]},
+                reload_revision=None,
+            )
+        return None
+
+    monkeypatch.setattr(ps, "get_config_param", _fake_get_config_param)
+    config: Final = ps.ProxyConfig()
+    file_config: Final[dict[str, object]] = {"general_settings": {}}
+    config._load_yaml_settings_stores(file_config)
+    merged: Final = await config._update_config_from_db(
+        prisma_client=object(),  # pyright: ignore[reportArgumentType]  # stub passed straight to fake get_config_param
+        config=file_config,
+        store_model_in_db=True,
+    )
+    resolved: Final = config._config_with_resolved_settings(merged)
+    loaded_general_settings: Final = resolved["general_settings"]
+    assert isinstance(loaded_general_settings, Mapping)
+    assert loaded_general_settings.get("ui_login_allowed_origins") == [_PORTAL_ORIGIN]
+
+    _install_sign_in(monkeypatch)
+    monkeypatch.setattr(ps, "general_settings", loaded_general_settings)
+    allowed_response: Final = _post(
+        client,
+        monkeypatch,
+        "/login",
+        {**_FORM, "headers": {**_CROSS_SITE_NAVIGATE, "origin": _PORTAL_ORIGIN}},
+        None,
+    )
+    assert _signed_in(allowed_response, "/login")
+
+    denied_response: Final = _post(
+        client,
+        monkeypatch,
+        "/login",
+        {**_FORM, "headers": {**_CROSS_SITE_NAVIGATE, "origin": _OTHER_SITE}},
+        None,
+    )
+    assert denied_response.status_code == 403
