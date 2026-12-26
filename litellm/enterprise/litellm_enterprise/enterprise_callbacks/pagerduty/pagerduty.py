@@ -16,6 +16,9 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final, Literal, TypeAlias
 
+from typing_extensions import ReadOnly, TypedDict
+
+from litellm._internal_context import is_tool_error_answered_to_model
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.exceptions import MissingMessageRoleError
@@ -58,6 +61,11 @@ def _customer_id(metadata: StandardLoggingMetadata, key: _CustomerIdKey) -> str 
     return metadata[key] if key in metadata else None
 
 
+class _FailureEventKwargs(TypedDict, total=False):
+    exception: ReadOnly[object]
+    standard_logging_object: ReadOnly[StandardLoggingPayload]
+
+
 class PagerDutyAlerting(SlackAlerting):
     """
     Tracks failed requests and hanging requests separately.
@@ -93,12 +101,15 @@ class PagerDutyAlerting(SlackAlerting):
 
     # ------------------ MAIN LOGIC ------------------ #
 
-    async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object):
+    async def async_log_failure_event(
+        self, kwargs: _FailureEventKwargs, response_obj: object, start_time: object, end_time: object
+    ):
         """
         Record a failure event. Only send an alert to PagerDuty if the
         configured *failure* threshold is exceeded in the specified window.
         """
-        if isinstance(kwargs.get("exception"), MissingMessageRoleError):
+        exception: Final[object] = kwargs.get("exception")
+        if isinstance(exception, MissingMessageRoleError) or is_tool_error_answered_to_model(exception):
             return
         now = datetime.now(timezone.utc)
         standard_logging_payload: StandardLoggingPayload | None = kwargs.get("standard_logging_object")

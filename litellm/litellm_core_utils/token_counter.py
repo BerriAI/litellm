@@ -766,7 +766,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -776,7 +776,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate
@@ -1441,7 +1441,10 @@ def _count_messages(
                     text_field_by_block_type=params.text_field_by_block_type,
                 )
             elif key == "thinking_blocks":
-                num_tokens += sum(map(params.count_function, thinking_block_texts))
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
+                )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
             elif key == "search_results" and isinstance(value, list):
@@ -1473,6 +1476,17 @@ def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
         and isinstance(thinking := block.get("thinking"), str)
         and thinking
     )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    if not isinstance(reasoning_content, str) or reasoning_content == "".join(thinking_block_texts):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:

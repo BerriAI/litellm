@@ -63,7 +63,9 @@ def adls_safe_file_name(payload_id: str | None) -> str:
 _COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
 _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
 _COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
-_cold_storage_sign_in_wait_left: Final[ContextVar[float]] = ContextVar("azure_storage_cold_storage_sign_in_wait_left")
+_cold_storage_sign_in_wait_left: Final[ContextVar[float | None]] = ContextVar(
+    "azure_storage_cold_storage_sign_in_wait_left"
+)
 
 
 def _alias_folder(alias: object) -> str | None:
@@ -492,23 +494,28 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         await asyncio.shield(self._token_refresh_in_flight())
 
     async def _wait_for_sign_in_once_per_request(self) -> None:
-        """While signing in keeps failing, a request's reads share one sign-in wait, so a follow-up reading many earlier
-        turns one by one during an Entra ID outage waits about that long in total. A new request gets the whole wait,
-        and so does every read once a sign-in succeeds again"""
-        left: Final = (
-            _COLD_STORAGE_SIGN_IN_WAIT_SECONDS
-            if self._last_sign_in_succeeded()
-            else _cold_storage_sign_in_wait_left.get(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+        """Once a sign-in fails, a request's reads share what is left of one sign-in wait, so a follow-up reading many
+        earlier turns one by one during an Entra ID outage waits about that long in total. A read waiting on a sign-in
+        that has not answered yet gets the whole wait, so a sign-in slower than the wait costs only the reads that
+        gave up before it answered. A new request gets the whole wait, and so does every read once a sign-in succeeds
+        again"""
+        left_after_a_failure: Final = (
+            None if self._last_sign_in_succeeded() else _cold_storage_sign_in_wait_left.get(None)
         )
+        left: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS if left_after_a_failure is None else left_after_a_failure
         sign_in: Final = asyncio.shield(self._token_refresh_in_flight())
         loop: Final = asyncio.get_running_loop()
         started: Final = loop.time()
         try:
             await asyncio.wait_for(sign_in, timeout=left)
+        except asyncio.TimeoutError:
+            if left_after_a_failure is not None:
+                _ = _cold_storage_sign_in_wait_left.set(0.0)
+            raise
         except BaseException:
             _ = _cold_storage_sign_in_wait_left.set(max(left - (loop.time() - started), 0.0))
             raise
-        _ = _cold_storage_sign_in_wait_left.set(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+        _ = _cold_storage_sign_in_wait_left.set(None)
 
     def _last_sign_in_succeeded(self) -> bool:
         last: Final = self._token_refresh

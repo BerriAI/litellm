@@ -79,17 +79,6 @@ class LiteLLM_UserTable(LiteLLMPydanticObjectBase):
         credit: Final = self.active_rollover_credit()
         return self.max_budget if credit is None or self.max_budget is None else self.max_budget + credit
 
-    def is_over_budget(self) -> bool:
-        max_budget: Final = self.effective_max_budget()
-        if max_budget is None:
-            return False
-        return self.spend >= max_budget
-
-    def has_model_access(self, model_name: str) -> bool:
-        if not self.models:
-            return True
-        return model_name in self.models
-
 
 class SCIMPlaceholder(LiteLLMBaseModel):
     """A user row keyed by a value that names another account by SSO identity or email."""

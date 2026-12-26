@@ -137,20 +137,16 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
 ) -> None:
     remaining: Final = iter(sessions)
     opened: Final[list[str]] = []
-    idle: Final = asyncio.Event()
 
     async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
         frames: Final = next(remaining)
         opened.append(client.url.path)
         for frame in frames:
             await client.send_text(frame)
-        if len(opened) == sessions_opened:
-            idle.set()
 
+    tasks_before_join: Final = asyncio.all_tasks()
     assert await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(0, 0, 0, 0, 0)) is True
-    await asyncio.wait_for(idle.wait(), 1)
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before_join))
 
     assert opened == ["/v1/realtime"] * sessions_opened
 

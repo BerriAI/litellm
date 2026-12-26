@@ -25,6 +25,7 @@ from litellm.proxy.spend_tracking.key_metadata_recovery import (
 )
 from litellm.proxy.utils import hash_token
 from litellm.proxy.db.log_db_metrics import record_db_io
+from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
 
 
 class _FakeClock:
@@ -735,6 +736,21 @@ async def test_recover_cli_session_key_metadata_names_the_user_of_a_jwt_session_
         "alice",
         "deleted-user",
     ]
+
+
+@pytest.mark.asyncio
+async def test_recover_cli_session_key_metadata_never_gives_a_hashed_jwt_session_key_to_a_user_named_like_the_hash():
+    long_users_key: Final = jwt_session_key("a" * 513)
+    assert long_users_key is not None
+    lookalike: Final = long_users_key.removeprefix("jwt-session-")
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[SimpleNamespace(user_id=lookalike, user_email="other@example.com", teams=[])]
+    )
+
+    result: Final = await recover_cli_session_key_metadata(mock_prisma, {long_users_key})
+
+    assert dict(result) == {}
 
 
 @pytest.mark.asyncio

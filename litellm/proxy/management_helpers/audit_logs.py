@@ -8,7 +8,7 @@ import functools
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -17,6 +17,7 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
+from litellm._internal_context import current_request_parent_otel_span
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
@@ -395,6 +396,8 @@ def _audit_write_label(write: _AuditWrite) -> str:
 class _QueuedAuditWrite:
     write: _AuditWrite
     outcome: asyncio.Future[Exception | None]
+    request_span: object
+    may_be_stored: bool = False
 
 
 async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception | None:
@@ -408,10 +411,11 @@ async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception 
 class _AuditWriteQueue:
     """Audit writes waiting for their turn at the database, oldest first."""
 
-    __slots__ = ("_entries",)
+    __slots__ = ("_entries", "_last_insert_can_be_retried")
 
     def __init__(self) -> None:
         self._entries: Final[deque[_QueuedAuditWrite]] = deque()  # mutable-ok: writes join and leave as they are stored
+        self._last_insert_can_be_retried = False
 
     def add(self, entry: _QueuedAuditWrite) -> None:
         self._entries.append(entry)
@@ -419,11 +423,29 @@ class _AuditWriteQueue:
     def put_back(self, entries: Sequence[_QueuedAuditWrite]) -> None:
         self._entries.extendleft(reversed(entries))
 
+    def record_insert(self, failure: Exception | None) -> Exception | None:
+        self._last_insert_can_be_retried = failure is not None and _is_retryable_audit_failure(failure)
+        return failure
+
     def take_next(self) -> tuple[_QueuedAuditWrite, ...]:
-        """The oldest write plus those right behind it that fit in one insert."""
-        row_totals: Final = accumulate(len(entry.write.rows) for entry in self._entries)
+        """The oldest write plus those of the same request right behind it that fit in one insert.
+
+        Writes of other requests wait for their own insert, so each request's trace shows its database step.
+        While the database is failing only the oldest is taken, so a failed insert uses up one write's attempt."""
+        if self._last_insert_can_be_retried:
+            return (self._entries.popleft(),)
+        request_span: Final = self._entries[0].request_span
+        same_request: Final = takewhile(lambda entry: entry.request_span is request_span, self._entries)
+        row_totals: Final = accumulate(len(entry.write.rows) for entry in same_request)
         fitting: Final = sum(1 for _ in takewhile(lambda total: total <= _MAX_ROWS_PER_AUDIT_INSERT, row_totals))
         return tuple(self._entries.popleft() for _ in range(max(fitting, 1)))
+
+
+def _failure_of_queued_insert(entry: _QueuedAuditWrite, failure: Exception | None) -> Exception | None:
+    """A write whose grouped insert failed after the database saved it is stored, not rejected as a duplicate."""
+    if failure is not None and entry.may_be_stored and _is_stored_by_an_earlier_attempt(failure):
+        return None
+    return failure
 
 
 async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_QueuedAuditWrite, ...]) -> None:
@@ -431,20 +453,29 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
     try:
         if len(queued) > 1:
             rows: Final = tuple(chain.from_iterable(entry.write.rows for entry in queued))
-            failure: Final = await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
-            if failure is None or _is_retryable_audit_failure(failure):
+            failure: Final = queue.record_insert(
+                await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
+            )
+            if failure is None:
                 for entry in queued:
-                    entry.outcome.set_result(failure)
+                    entry.outcome.set_result(None)
+                return
+            if _is_retryable_audit_failure(failure):
+                queued[0].outcome.set_result(failure)
                 return
         for entry in queued:
-            entry.outcome.set_result(await _insert_failure(entry.write.insert))
+            entry.outcome.set_result(
+                _failure_of_queued_insert(entry, queue.record_insert(await _insert_failure(entry.write.insert)))
+            )
     finally:
-        queue.put_back(tuple(entry for entry in queued if not entry.outcome.done()))
+        queue.put_back(tuple(replace(entry, may_be_stored=True) for entry in queued if not entry.outcome.done()))
 
 
 async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
     queue: Final = _audit_task_registry.queued_writes()
-    queued: Final = _QueuedAuditWrite(write, asyncio.get_running_loop().create_future())
+    queued: Final = _QueuedAuditWrite(
+        write, asyncio.get_running_loop().create_future(), current_request_parent_otel_span()
+    )
     queue.add(queued)
     async with _audit_task_registry.write_lock():
         while not queued.outcome.done():
