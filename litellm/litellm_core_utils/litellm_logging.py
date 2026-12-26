@@ -215,6 +215,10 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.provider_content_filter import (
+    extract_provider_block,
+    extract_provider_request_id_from_headers,
+)
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -10354,9 +10358,10 @@ def get_standard_logging_object_payload(
         completion_start_time: Final = kwargs.get("completion_start_time", end_time)
         call_type: Final = kwargs.get("call_type")
         cache_hit: Final = kwargs.get("cache_hit", False)
+        unbilled: Final = is_unbilled_non_inference_call(call_type, metadata, response_obj)
         # Extract usage as a plain dict, avoiding Pydantic round-trip
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
-            response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
+            response_obj=None if unbilled else response_obj,
             combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object"))
             or (batch_chat_usage(init_response_obj) if isinstance(init_response_obj, LiteLLMBatch) else None)
             or _systemone_usage(init_response_obj),
@@ -10419,7 +10424,8 @@ def get_standard_logging_object_payload(
             "user", None
         )  # maintain backwards compatibility with old request body check
 
-        if cache_hit is True or served_from_cache(init_response_obj):
+        is_cached: Final = cache_hit is True or served_from_cache(init_response_obj)
+        if is_cached:
             id = f"{id}_cache_hit{time.time()}"  # do not duplicate the request id
         uncached_price: Final = logging_obj.uncached_price(result=init_response_obj) if cache_hit is True else None
         saved_cache_cost: Final = (uncached_price.cost if uncached_price is not None else None) or 0.0
@@ -10659,15 +10665,35 @@ def get_standard_logging_object_payload(
         )
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
-        if logging_obj.recovered_provider_errors:
-            with_recovered: Final[StandardLoggingPayload] = {
+        with_recovered: Final[StandardLoggingPayload] = (
+            {
                 **payload,
                 "recovered_provider_errors": recovered_provider_errors_for_logging(
                     logging_obj.recovered_provider_errors, redact=should_redact_message_logging(kwargs)
                 ),
             }
+            if logging_obj.recovered_provider_errors
+            else payload
+        )
+        if status != "success" or is_cached or unbilled:
             return with_recovered
-        return payload
+        provider_block: Final = extract_provider_block(init_response_obj)
+        if provider_block is None:
+            return with_recovered
+        provider_hidden_params: Final = get_hidden_params(init_response_obj) or EMPTY_MAPPING
+        provider_request_id: Final = extract_provider_request_id_from_headers(
+            kwargs.get("response_headers"),
+            logging_obj.model_call_details.get("response_headers"),
+            provider_hidden_params.get("headers"),
+            provider_hidden_params.get("additional_headers"),
+            clean_hidden_params.get("additional_headers"),
+        )
+        blocked: Final[StandardLoggingPayload] = {
+            **with_recovered,
+            "response_finish_reason": provider_block["finish_reason"],
+            "provider_block": provider_block,
+        }
+        return {**blocked, "provider_request_id": provider_request_id} if provider_request_id is not None else blocked
     except Exception as e:
         verbose_logger.exception("Error creating standard logging object - %s", e)
         return None

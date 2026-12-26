@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.provider_content_filter import snapshotless_provider_fields
 from litellm.litellm_core_utils.ptu_pricing import AZURE_SPILLOVER_FROM_HEADER, AZURE_SPILLOVER_HEADER
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, spend_row_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
@@ -90,6 +91,9 @@ _PAYLOAD_KEYS: Final = frozenset(
         "model_map_information",
         "guardrail_information",
         "cost_breakdown",
+        "response_finish_reason",
+        "provider_block",
+        "provider_request_id",
         "autorouter_savings",
         "autorouter_savings_estimate",
         "autorouter_baseline_observation",
@@ -346,6 +350,9 @@ def spend_log_row_input(
     call_type: Final = kwargs.get("call_type")
     usage: Final = _final_usage(kwargs, _usage(call_type, metadata, response, response_obj_dict))
     payload: Final = _str_mapping(kwargs.get("standard_logging_object", None))
+    fallback_block, fallback_finish_reason, fallback_request_id = (
+        snapshotless_provider_fields(response_obj, kwargs, metadata=metadata) if payload is None else (None, None, None)
+    )
     payload_metadata: Final = _str_mapping(payload.get("metadata")) if payload is not None else None
     hidden_params: Final = _str_mapping(payload.get("hidden_params")) if payload is not None else None
     dynamic_params: Final = _str_mapping(kwargs.get("standard_callback_dynamic_params"))
@@ -441,6 +448,15 @@ def spend_log_row_input(
         )
         if payload is None
         else None,
+        **{
+            field: _bounded(value)
+            for field, value in (
+                ("snapshotless_response_finish_reason", fallback_finish_reason),
+                ("snapshotless_provider_block", fallback_block),
+                ("snapshotless_provider_request_id", fallback_request_id),
+            )
+            if value is not None
+        },
         "subscription_usage": _bounded(
             payload_metadata["claude_subscription_usage"]
             if payload_metadata is not None and "claude_subscription_usage" in payload_metadata

@@ -4135,7 +4135,22 @@ class ClassifierAudit(TypedDict, total=False):
     originating_request_masked: ReadOnly[Mapping[str, JsonValue]]
 
 
+ProviderBlockSource: TypeAlias = Literal["provider_safety_filter", "provider_guardrail"]
+
+
+class StandardLoggingProviderBlock(TypedDict):
+    source: ReadOnly[ProviderBlockSource]
+    reason: ReadOnly[str]
+    finish_reason: ReadOnly[str]
+    native_finish_reason: ReadOnly[str | None]
+    choice_index: ReadOnly[int | None]
+    filtered_choice_indices: ReadOnly[tuple[int, ...]]
+
+
 class StandardLoggingPayload(ClassifierAudit):
+    response_finish_reason: NotRequired[ReadOnly[str | None]]
+    provider_block: NotRequired[ReadOnly[StandardLoggingProviderBlock | None]]
+    provider_request_id: NotRequired[ReadOnly[str | None]]
     cost_finalized: NotRequired[ReadOnly[bool]]
     id: str
     trace_id: str  # Trace multiple LLM calls belonging to same overall request (e.g. fallbacks/retries)

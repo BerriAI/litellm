@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.litellm_core_utils.provider_content_filter import snapshotless_provider_fields
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.llms.anthropic.common_utils import resolve_used_client_oauth_token
@@ -785,11 +786,12 @@ def logging_payload(
     else:
         response_obj_dict = {}
 
+    unbilled: Final = is_unbilled_non_inference_call(call_type, metadata, response_obj_dict)
     # Handle OCR responses which use usage_info instead of usage
     usage: dict = {}
     if call_type in ["ocr", "aocr"]:
         usage = _extract_usage_for_ocr_call(response_obj, response_obj_dict)
-    elif not is_unbilled_non_inference_call(call_type, metadata, response_obj_dict):
+    elif not unbilled:
         # Use response_obj_dict instead of response_obj to avoid calling .get() on Pydantic models
         chat_usage_of_batch: Final = batch_chat_usage(response_obj) if isinstance(response_obj, LiteLLMBatch) else None
         _usage: Final = (
@@ -813,6 +815,11 @@ def logging_payload(
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
     standard_logging_payload: Final = cast(StandardLoggingPayload | None, kwargs.get("standard_logging_object", None))
+    fallback_block, fallback_finish_reason, fallback_request_id = (
+        snapshotless_provider_fields(response_obj, kwargs, metadata=metadata)
+        if standard_logging_payload is None
+        else (None, None, None)
+    )
     standard_logging_metadata: Final = cast(  # cast-ok: excluded fields can remove metadata from the payload
         StandardLoggingMetadata,
         (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {},
@@ -1004,6 +1011,19 @@ def logging_payload(
         ),
         litellm_overhead_time_ms=litellm_overhead_time_ms,
         upstream_provider=upstream_provider,
+        provider_block=(
+            standard_logging_payload.get("provider_block") if standard_logging_payload is not None else fallback_block
+        ),
+        response_finish_reason=(
+            standard_logging_payload.get("response_finish_reason")
+            if standard_logging_payload is not None
+            else fallback_finish_reason
+        ),
+        provider_request_id=(
+            standard_logging_payload.get("provider_request_id")
+            if standard_logging_payload is not None
+            else fallback_request_id
+        ),
         cost_breakdown=(
             standard_logging_payload.get("cost_breakdown", None)
             if standard_logging_payload is not None

@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
 )
+from litellm.litellm_core_utils.provider_content_filter import is_remapped_filter_reason
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
@@ -928,13 +929,14 @@ class AWSEventStreamDecoder:
             verbose_logger.debug("\n\nRaw Chunk: %s\n\n", chunk_data)
             text = ""
             tool_use: ChatCompletionToolCallChunk | None = None
-            finish_reason = ""
             usage: Usage | None = None
             provider_specific_fields: dict[str, object] = {}
             reasoning_content: str | None = None
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
             annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
+            raw_stop_reason: Final[object] = chunk_data.get("stopReason")
+            finish_reason: Final = map_finish_reason(raw_stop_reason) if "stopReason" in chunk_data else ""
             content_block_index: Final = int(chunk_data.get("contentBlockIndex", 0))
             if "start" in chunk_data:
                 start_obj: Final = ContentBlockStartEvent(**chunk_data["start"])
@@ -961,7 +963,6 @@ class AWSEventStreamDecoder:
                 tool_use = self._handle_converse_stop_event(content_block_index)
                 annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
-                finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
                 match chunk_data:
                     case {"stopReason": "guardrail_intervened" | "content_filtered"}:
                         self._blocked_by_filter = True
@@ -987,6 +988,11 @@ class AWSEventStreamDecoder:
                     StreamingChoices(
                         finish_reason=finish_reason,
                         index=0,  # Always 0 - Bedrock never returns multiple choices
+                        provider_specific_fields=(
+                            {"native_finish_reason": raw_stop_reason}
+                            if is_remapped_filter_reason(raw_stop_reason, finish_reason)
+                            else None
+                        ),
                         delta=Delta(
                             content=text if carries_message_content else None,
                             role="assistant" if carries_message_content else None,
