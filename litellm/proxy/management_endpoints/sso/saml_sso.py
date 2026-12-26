@@ -328,6 +328,12 @@ class SAMLAuthHandler:
         return dict(parse_qsl(body.decode("utf-8", "replace")))
 
     @staticmethod
+    def login_started_in_this_browser(request: Request) -> bool:
+        """True when this browser carries the sign-in ticket `build_login_redirect` set.
+        `handle_acs` rejects a response that does not answer that ticket, so call this only after it"""
+        return _SAML_AUTHN_STATE_COOKIE in request.cookies
+
+    @staticmethod
     async def handle_acs(
         request: Request, cache: DualCache, post_data: Mapping[str, str], *, require_sp_initiated: bool = False
     ) -> tuple[CustomOpenID, SSOIdentityAssertion | None] | SAMLDebugIdentity:

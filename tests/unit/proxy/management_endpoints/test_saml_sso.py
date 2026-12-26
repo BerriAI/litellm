@@ -1111,3 +1111,91 @@ def test_an_encrypted_assertion_is_not_retained_and_the_login_log_says_why(caplo
     assert any(
         "1 saml:EncryptedAssertion" in r.getMessage() and "oauth2_id_jag" in r.getMessage() for r in caplog.records
     )
+
+
+_AUTHORIZE_RETURN_TO: Final = "/v1/mcp/server/oauth/attio/authorize?redirect_uri=https%3A%2F%2Fclient.test%2Fcb&state=abc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control_plane_url", [None, "https://control-plane.example.com"])
+@pytest.mark.parametrize(
+    ("unsolicited", "landing"),
+    [(False, _AUTHORIZE_RETURN_TO), (True, "https://proxy.example.com/ui/?login=success")],
+    ids=["login_started_here", "idp_initiated"],
+)
+async def test_saml_callback_resumes_a_same_origin_return_to_only_for_a_login_this_browser_started(
+    saml_env: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    control_plane_url: str | None,
+    unsolicited: bool,
+    landing: str,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints import ui_sso
+    from litellm.proxy.management_endpoints.ui_sso import google_login, saml_callback
+
+    key_pem, cert_pem = saml_env
+    monkeypatch.setenv("SAML_ALLOW_UNSOLICITED", "true")
+    monkeypatch.setattr(proxy_server, "saml_sso_cache", _shared_cache())
+    users: Final = SimpleNamespace(find_unique=AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(litellm_usertable=users))
+    )
+    monkeypatch.setattr(proxy_server, "master_key", "sk-test-master")
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {} if control_plane_url is None else {"control_plane_url": control_plane_url}
+    )
+    monkeypatch.setattr(proxy_server, "user_custom_ui_sso_sign_in_handler", None)
+    monkeypatch.setattr(proxy_server, "user_custom_sso", None)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "generate_key_helper_fn",
+        AsyncMock(return_value={"token": "ui-session-key", "user_id": "alice@example.com"}),
+    )
+    monkeypatch.setattr(ui_sso, "get_user_info_from_db", AsyncMock(return_value=None))
+    monkeypatch.setattr(ui_sso, "check_and_update_if_proxy_admin_id", AsyncMock(return_value="internal_user"))
+    for name in ("MICROSOFT_CLIENT_ID", "GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "DISABLE_ADMIN_UI"):
+        monkeypatch.delenv(name, raising=False)
+
+    login: Final = await google_login(
+        Request(
+            {
+                "type": "http",
+                "scheme": "https",
+                "server": ("proxy.example.com", 443),
+                "path": "/sso/key/generate",
+                "query_string": b"",
+                "headers": [],
+            }
+        ),
+        return_to=_AUTHORIZE_RETURN_TO,
+    )
+    relay: Final = parse_qs(urlparse(login.headers["location"]).query)["RelayState"][0]
+    ticket: Final = SimpleCookie(login.headers["set-cookie"])[_SAML_AUTHN_STATE_COOKIE].value
+    signed: Final = _build_signed_response(key_pem, cert_pem, in_response_to=None if unsolicited else ticket)
+    body: Final = urlencode({"SAMLResponse": _b64(signed), "RelayState": relay}).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await saml_callback(
+        Request(
+            {
+                "type": "http",
+                "scheme": "https",
+                "server": ("proxy.example.com", 443),
+                "path": "/sso/saml/callback",
+                "query_string": b"",
+                "headers": [
+                    (b"cookie", b"" if unsolicited else f"{_SAML_AUTHN_STATE_COOKIE}={ticket}".encode()),
+                    (b"content-type", b"application/x-www-form-urlencoded"),
+                ],
+            },
+            receive,
+        )
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == landing
+    assert "token" in SimpleCookie(response.headers["set-cookie"])
