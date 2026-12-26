@@ -38,6 +38,7 @@ from litellm.constants import (
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     STANDARD_CUSTOMER_ID_HEADERS,
 )
+from litellm.cost.image.providers.fal_ai import fal_ai_job_endpoint
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -3310,17 +3311,6 @@ def _router_model_in_azure_deployment_segment(route: str, llm_router: Router | N
 
 
 FAL_AI_ROUTE_PREFIX: Final = "/fal_ai/"
-_FAL_AI_APP_NAMESPACES: Final = frozenset({"workflows", "comfy"})
-_FAL_AI_JOB_ACTIONS: Final[frozenset[tuple[str, ...]]] = frozenset({(), ("status",), ("status", "stream"), ("cancel",)})
-
-
-def _is_fal_ai_job_endpoint(endpoint: str) -> bool:
-    segments: Final = tuple(endpoint.split("/"))
-    match segments[1:] if segments[0] in _FAL_AI_APP_NAMESPACES else segments:
-        case (_, _, "requests", _, *action):
-            return tuple(action) in _FAL_AI_JOB_ACTIONS
-        case _:
-            return False
 
 
 def fal_ai_models_in_route(route: str) -> tuple[str, ...]:
@@ -3336,7 +3326,7 @@ def fal_ai_models_in_route(route: str) -> tuple[str, ...]:
         for forwarded in RouteChecks.proxy_credential_forwarded_routes(route)
     )
     return tuple(
-        f"{LlmProviders.FAL_AI.value}/{endpoint}" for endpoint in endpoints if not _is_fal_ai_job_endpoint(endpoint)
+        f"{LlmProviders.FAL_AI.value}/{endpoint}" for endpoint in endpoints if fal_ai_job_endpoint(endpoint) is None
     )
 
 

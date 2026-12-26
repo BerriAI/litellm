@@ -1,5 +1,6 @@
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from math import ceil, isfinite
 from types import MappingProxyType
 from typing import Final
@@ -33,12 +34,35 @@ _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str,
 
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
+_APP_NAMESPACES: Final = frozenset({"workflows", "comfy"})
+_JOB_ACTIONS: Final[frozenset[tuple[str, ...]]] = frozenset({(), ("status",), ("status", "stream"), ("cancel",)})
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
 _EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
 
 
 def fal_ai_queue_base() -> str:
     return os.getenv("FAL_AI_QUEUE_API_BASE") or FAL_AI_QUEUE_DEFAULT_BASE
+
+
+@dataclass(frozen=True, slots=True)
+class FalAIJobEndpoint:
+    app: str
+    request_id: str
+    is_result: bool
+
+
+def fal_ai_job_endpoint(endpoint: str) -> FalAIJobEndpoint | None:
+    """
+    The queued job a path under the queue base addresses, or None when fal could run the path as a submit.
+    A path that still holds an escape is never a job, since fal decodes it to a path the proxy did not judge.
+    """
+    segments: Final = tuple(endpoint.strip("/").split("/"))
+    namespace: Final = segments[:1] if segments[0] in _APP_NAMESPACES else ()
+    match segments[len(namespace) :]:
+        case (owner, app, "requests", request_id, *action) if tuple(action) in _JOB_ACTIONS and "%" not in endpoint:
+            return FalAIJobEndpoint(app="/".join((*namespace, owner, app)), request_id=request_id, is_result=not action)
+        case _:
+            return None
 
 
 def _keyed_size(optional_params: Mapping[str, object]) -> str | None:

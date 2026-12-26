@@ -12344,6 +12344,49 @@ class TestFalAIPassthroughRoute:
             assert "no pricing entry" in unpriced.text
             assert len(route.calls) == 1
 
+    @pytest.mark.parametrize(
+        "path",
+        (
+            "fal-ai/flux/requests/x/%2525252e%2525252e/%2525252e%2525252e/%2525252e%2525252e/flux/schnell",
+            "fal-ai/flux/requests/%2525252e%2525252e%2525252fschnell",
+            "fal-ai/flux/requests/x%2525253Fy",
+            "fal-ai/flux/requests/x/schnell",
+            "fal-ai/flux/requests/x/status/schnell",
+            "fal-ai/flux/schnell/requests/x",
+            "workflows/acme/requests/x",
+            "fal-ai/flux/requests",
+        ),
+    )
+    def test_submit_to_a_path_that_only_resembles_a_job_url_returns_400_without_upstream_call(
+        self, client: TestClient, path: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route: Final = upstream.post(url__regex=r"https://queue\.fal\.run/.*").mock(
+                return_value=httpx.Response(200, json={"request_id": "req-1"})
+            )
+            response: Final = client.post(
+                f"/fal_ai/{path}", json={"prompt": "a red boat", "num_images": 1, "image_size": "square"}
+            )
+
+            assert response.status_code == 400, response.text
+            assert "no pricing entry" in response.text
+            assert not route.calls
+
+    @pytest.mark.parametrize("app", ("fal-ai/unpriced-model", "workflows/acme/poster", "comfy/acme/poster"))
+    @pytest.mark.parametrize(
+        ("method", "action"), (("GET", ""), ("GET", "/status"), ("GET", "/status/stream"), ("PUT", "/cancel"))
+    )
+    def test_job_urls_forward_without_a_price(self, client: TestClient, app: str, method: str, action: str) -> None:
+        job_url: Final = f"{app}/requests/764cabcf-b745-4b3e-ae38-1200304cf45b{action}"
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.request(method, f"https://queue.fal.run/{job_url}").mock(
+                return_value=httpx.Response(200, json={"status": "COMPLETED"})
+            )
+            response: Final = client.request(method, f"/fal_ai/{job_url}")
+
+            assert response.status_code == 200, response.text
+            assert response.json() == {"status": "COMPLETED"}
+
     def test_status_get_on_unpriced_endpoint_forwards(self, client: TestClient) -> None:
         with respx.mock(assert_all_called=True) as upstream:
             upstream.get("https://queue.fal.run/fal-ai/unpriced-model/requests/req-9/status").mock(
