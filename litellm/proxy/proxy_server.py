@@ -1162,6 +1162,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     spend_counter_batch_scope,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.proxy.spend_tracking.lens_endpoints import router as lens_spend_insights_router
 from litellm.proxy.spend_tracking.spend_management_endpoints import (
     router as spend_management_router,
 )
@@ -25276,6 +25277,7 @@ include_router(app, organization_router, RouteCategory.MANAGEMENT)
 include_router(app, customer_router, RouteCategory.MANAGEMENT)
 include_router(app, management_v1_router, RouteCategory.MANAGEMENT)
 include_router(app, spend_management_router, RouteCategory.MANAGEMENT)
+include_router(app, lens_spend_insights_router, RouteCategory.MANAGEMENT)
 include_router(app, caching_router, RouteCategory.MANAGEMENT)
 include_router(app, analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, callback_management_endpoints_router, RouteCategory.MANAGEMENT)

@@ -762,6 +762,7 @@ async def test_daily_rows_selects_the_table_and_applies_filters_and_pagination(
         "OR": [{entity_field: None}, {entity_field: {"not": {"in": ["excluded-1"]}}}],
         "model": "model-1",
         "api_key": {"in": ["key-1"]},
+        **({"NOT": [{"tag": {"startsWith": "lens:"}}]} if table is DailyActivityTable.TAG else {}),
     }
     tables: Final = {
         DailyActivityTable.USER: database.litellm_dailyuserspend,

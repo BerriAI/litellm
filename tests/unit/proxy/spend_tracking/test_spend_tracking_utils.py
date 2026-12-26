@@ -10437,3 +10437,70 @@ async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_
 
     (posted,) = writer.posted
     assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]
+
+
+def _lens_payload(monkeypatch: pytest.MonkeyPatch, kill_switch: str | None) -> SpendLogsPayload:
+    from litellm.rust_bridge.lens import LENS_LABEL
+
+    if kill_switch is None:
+        monkeypatch.delenv("LITELLM_LENS_LABELS", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_LENS_LABELS", kill_switch)
+
+    def fake_label(request: object) -> tuple[str, int]:
+        return ("debugging", 3)
+
+    LENS_LABEL.override(fake_label)
+    try:
+        return get_logging_payload(
+            kwargs={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "secret traceback text"}],
+                "litellm_params": {"metadata": {"user_api_key": "test-key", "tags": ["team-tag"]}},
+            },
+            response_obj=litellm.ModelResponse(id="chatcmpl-lens", choices=[], usage=litellm.Usage()),
+            start_time=datetime.datetime.now(timezone.utc),
+            end_time=datetime.datetime.now(timezone.utc),
+        )
+    finally:
+        LENS_LABEL.reset()
+
+
+def test_get_logging_payload_appends_lens_tags_without_storing_the_prompt(monkeypatch: pytest.MonkeyPatch):
+    payload: Final = _lens_payload(monkeypatch, kill_switch=None)
+
+    assert json.loads(payload["request_tags"]) == ["team-tag", "lens:task:debugging", "lens:difficulty:3"]
+    assert "secret traceback text" not in json.dumps(payload, default=str)
+
+
+@pytest.mark.parametrize("kill_switch", ["false", "FALSE"])
+def test_get_logging_payload_skips_lens_tags_when_the_kill_switch_is_off(
+    monkeypatch: pytest.MonkeyPatch, kill_switch: str
+):
+    payload: Final = _lens_payload(monkeypatch, kill_switch=kill_switch)
+
+    assert json.loads(payload["request_tags"]) == ["team-tag"]
+
+
+def test_get_logging_payload_never_fails_when_lens_labeling_raises(monkeypatch: pytest.MonkeyPatch):
+    from litellm.rust_bridge.lens import LENS_LABEL
+
+    def broken(request: object) -> tuple[str, int]:
+        raise RuntimeError("boom")
+
+    LENS_LABEL.override(broken)
+    try:
+        payload: Final = get_logging_payload(
+            kwargs={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "litellm_params": {"metadata": {"user_api_key": "test-key"}},
+            },
+            response_obj=None,
+            start_time=datetime.datetime.now(timezone.utc),
+            end_time=datetime.datetime.now(timezone.utc),
+        )
+    finally:
+        LENS_LABEL.reset()
+
+    assert json.loads(payload["request_tags"]) == []

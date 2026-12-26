@@ -4782,6 +4782,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-lens"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "criterion",
+ "rstest",
+ "serde_json",
+ "strum",
+]
+
+[[package]]
 name = "litellm-license"
 version = "0.1.0"
 dependencies = [
@@ -4967,6 +4978,7 @@ dependencies = [
  "litellm-inference-ocr",
  "litellm-inference-responses",
  "litellm-inference-transcription",
+ "litellm-lens",
  "litellm-llms",
  "litellm-llms-types",
  "litellm-model-catalog",

@@ -540,3 +540,12 @@ def test_customer_app_filter_is_bound_without_replacing_customer_model_or_key_fi
 def test_app_filter_cannot_be_applied_to_a_table_without_app_attribution() -> None:
     with pytest.raises(ValueError, match="App filtering"):
         replace(_scope(), app_id="app-a")
+
+
+def test_where_clause_hides_lens_label_tags_from_tag_activity_only() -> None:
+    tag_sql, tag_params = build_where_clause(_scope(table=DailyActivityTable.TAG, entity_ids=None))
+    user_sql, _ = build_where_clause(_scope(entity_ids=None))
+
+    assert tag_sql == "date >= $1 AND date <= $2 AND tag NOT LIKE 'lens:%'"
+    assert tag_params == ("2026-01-01", "2026-01-31")
+    assert "lens:" not in user_sql

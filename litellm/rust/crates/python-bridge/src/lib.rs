@@ -15,6 +15,7 @@ mod diagnostics;
 mod errors;
 mod execution;
 mod http;
+mod lens;
 mod logger;
 mod marshal;
 mod model_cost;
@@ -105,6 +106,8 @@ mod _rust {
     };
     #[pymodule_export]
     use crate::http::unsupported_tls_settings;
+    #[pymodule_export]
+    use crate::lens::lens_label;
     #[pymodule_export]
     use crate::model_cost::{
         CostMapKept, CostMapRefreshStop, CostMapRefreshed, CostMapSource, FetchPolicy,
