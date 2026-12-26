@@ -326,6 +326,18 @@ def _jsonrpc_error(
     )
 
 
+_PARSE_ERROR: Final = (-32700, "Parse error")
+_NOT_AN_OBJECT_ERROR: Final = (-32600, "Invalid Request: body must be a JSON object")
+
+
+async def _read_jsonrpc_body(request: Request) -> Mapping[str, object] | tuple[int, str]:
+    try:
+        decoded_body: Final = _DECODED_JSON.validate_python(await request.json())
+    except (ValueError, RecursionError):
+        return _PARSE_ERROR
+    return decoded_body if is_str_keyed_dict(decoded_body) else _NOT_AN_OBJECT_ERROR
+
+
 class _JsonRpcRequestId(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -348,6 +360,9 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     raised_status: Final = http_response_status(error.code)
     status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=refusal)
+    if status_code == 400 and error.param == "request_body":
+        body_error: Final = _NOT_AN_OBJECT_ERROR if isinstance(error.__cause__, ValidationError) else _PARSE_ERROR
+        return _jsonrpc_error(None, *body_error)
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
@@ -873,12 +888,25 @@ async def invoke_agent_a2a(
     request_data: dict[str, object] = body
     try:
         try:
-            body = await request.json()
+            parsed_body: Final = await _read_jsonrpc_body(request)
         except RuntimeError as error:
             refusal: Final = form_labelled_body_error(request, error)
             if not isinstance(refusal, ProxyException):
                 raise
             return await _jsonrpc_refusal(request, refusal)
+        if isinstance(parsed_body, tuple):
+            code, message = parsed_body
+            await _log_agent_rejection(
+                proxy_logging_obj=proxy_logging_obj,
+                user_api_key_dict=user_api_key_dict,
+                request_id=None,
+                method=None,
+                rejection=HTTPException(status_code=400, detail=message),
+                target_agent_id=agent_id,
+                model=f"a2a_agent/{agent_id}",
+            )
+            return _jsonrpc_error(None, code, message)
+        body = dict(parsed_body)
         request_data = body
 
         verbose_proxy_logger.debug("A2A request for agent '%s': %s", agent_id, body)
