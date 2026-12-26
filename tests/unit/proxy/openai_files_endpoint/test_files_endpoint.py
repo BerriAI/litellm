@@ -47,7 +47,7 @@ from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
     OpenAIFileObject,
 )
-from litellm.types.utils import ExtractedFileData
+from litellm.types.utils import CallTypes, ExtractedFileData
 
 client = TestClient(app)
 from litellm.caching.caching import DualCache
@@ -5094,6 +5094,17 @@ def test_list_files_key_allowed_openai_model_still_resolves_team_credentials(
         mocker, monkeypatch, _team_openai_plus_global_anthropic_router(), ["team-gpt"]
     )
     assert captured_kwargs.get("api_key") == "team-openai-key"
+
+
+def test_list_files_is_logged_as_a_file_list_not_a_fine_tuning_jobs_list(mocker: MockerFixture, monkeypatch):
+    captured_kwargs = _list_files_captured_kwargs(
+        mocker, monkeypatch, _team_openai_plus_global_anthropic_router(), ["team-gpt"]
+    )
+
+    logging_obj = captured_kwargs.get("litellm_logging_obj")
+    assert logging_obj is not None, "handler did not pass a logging object downstream"
+    assert logging_obj.call_type == CallTypes.afile_list.value
+    assert logging_obj.model_call_details["call_type"] == CallTypes.afile_list.value
 
 
 @pytest.mark.parametrize(
