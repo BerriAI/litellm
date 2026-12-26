@@ -122,33 +122,33 @@ _KEY_QUERY_NAMES: Final = frozenset({"key", "api_key"})
 
 
 _URL_DELIMITERS: Final = re.compile(r"[?&#]")
-_PARAM_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#?]*)")
+_PIECE_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])[^?&#]*")
 
 
-def _names_a_key(name: str) -> bool:
-    return _URL_DELIMITERS.split(unquote_plus(name))[-1] in _KEY_QUERY_NAMES
+def _is_key_pair(text: str) -> bool:
+    name, equals, _ = text.partition("=")
+    return bool(equals) and name in _KEY_QUERY_NAMES
 
 
-def _carries_a_key_pair(value: str) -> bool:
-    return any(_names_a_key(piece.partition("=")[0]) for piece in _URL_DELIMITERS.split(unquote_plus(value))[1:])
+def _holds_a_key(text: str) -> bool:
+    return any(_is_key_pair(piece) for piece in _URL_DELIMITERS.split(unquote_plus(text)))
 
 
-def _redacted_param(name: str, equals: str, value: str) -> str:
-    if _names_a_key(name) or _carries_a_key_pair(value):
+def _redacted_piece(piece: str) -> str:
+    if not _holds_a_key(piece):
+        return piece
+    name, equals, _ = piece.partition("=")
+    if equals and not _holds_a_key(name):
         return f"{name}={REDACTED_HEADER_VALUE}"
-    return f"{name}{equals}{value}"
+    return REDACTED_HEADER_VALUE
 
 
 def redact_key_params_anywhere(url: str) -> str:
-    return _PARAM_AFTER_DELIMITER.sub(lambda found: _redacted_param(found.group(1), "=", found.group(2)), url)
-
-
-def _redacted_query_segment(segment: str) -> str:
-    return _redacted_param(*segment.partition("="))
+    return _PIECE_AFTER_DELIMITER.sub(lambda found: _redacted_piece(found.group(0)), url)
 
 
 def redact_key_query(query: str) -> str:
-    return "&".join(_redacted_query_segment(segment) for segment in query.split("&"))
+    return "&".join(_redacted_piece(segment) for segment in query.split("&"))
 
 
 def redact_key_query_param(url: str) -> str:
