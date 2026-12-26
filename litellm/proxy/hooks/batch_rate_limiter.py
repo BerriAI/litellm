@@ -228,13 +228,19 @@ async def _managed_file_row(file_id: str, parent_otel_span: "Span | None") -> Li
     return await managed_files_obj.get_unified_file_id(file_id, parent_otel_span)
 
 
+def _answered_status(raised: BaseException | None) -> int | None:
+    match raised:
+        case openai.APIStatusError():
+            return raised.status_code
+        case BaseLLMException(status_code_is_synthesized=False):
+            return raised.status_code
+        case _:
+            return None
+
+
 def _provider_status(error: Exception) -> int | None:
     return next(
-        (
-            raised.status_code
-            for raised in (error, error.__cause__)
-            if isinstance(raised, (BaseLLMException, openai.APIStatusError))
-        ),
+        (status for status in (_answered_status(error), _answered_status(error.__cause__)) if status is not None),
         None,
     )
 

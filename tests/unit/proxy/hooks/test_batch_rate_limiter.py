@@ -1288,6 +1288,29 @@ async def test_a_batch_whose_input_file_cannot_be_read_is_refused_under_a_limit(
 
 
 @pytest.mark.asyncio
+async def test_a_dropped_connection_during_the_read_is_refused_as_retryable_without_claiming_a_provider_answer(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("MISTRAL_API_KEY", "mistral-test-key")
+    openai_files.get(url__startswith="https://api.mistral.ai/v1/files/mistral-file-1/content").mock(
+        side_effect=httpx.ConnectError("connection dropped")
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-dropped"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": "mistral-file-1", "custom_llm_provider": "mistral"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 503
+    assert "The provider answered" not in refused.value.detail
+    assert refused.value.detail.endswith("Create the batch again once the provider serves the file.")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("allowed_model", "admitted"), [(_BATCH_MODEL, True), ("some-other-model", False)])
 async def test_a_model_list_alone_checks_a_managed_file_against_its_targets_without_reading_it(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, allowed_model: str, admitted: bool
