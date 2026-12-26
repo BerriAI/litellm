@@ -141,6 +141,12 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/openai_passthrough/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
         # a path the pass-through could forward elsewhere than it reads keeps counting
         ("/anthropic/v1/messages/../files", (BillableCategory.LLM, "/anthropic")),
+        # a model alias is never read as a resource
+        ("/bedrock/model/openai/datasets/converse", (BillableCategory.LLM, "/bedrock")),
+        (
+            "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/openai/batches:rawPredict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
         # a grader run can call a model
         ("/azure/openai/v1/fine_tuning/alpha/graders/run", (BillableCategory.LLM, "/azure")),
         # the pass-through ends the forwarded path at a decoded ? or #
@@ -287,6 +293,9 @@ def test_classify_non_billable_returns_none(path: str):
         "/vertex_ai/v1/projects/p/locations/us-central1/customJobs",
         "/watsonx/ml/v1/fine_tunings",
         "/azure_speech/speechtotext/v3.2/datasets",
+        "/vertex_ai/cachedContents",
+        "/vertex_ai/v1/projects/p/locations/us-central1/hyperparameterTuningJobs",
+        "/watsonx/ml/v4/deployment_jobs",
         "/openai_passthrough/v1/fine_tuning/jobs/ftjob_abc/cancel",
         "/azure/openai/fine_tuning/jobs",
         "/mistral/v1/fine_tuning/jobs",
@@ -347,8 +356,15 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_ONE_SEGMENT_PASSTHROUGH_PREFIXES: Final = tuple(
-    prefix for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1
+_PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API: Final = frozenset({"/bedrock"})
+_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
+    *(
+        (prefix, None)
+        for prefix in billable_route_passthrough_prefixes()
+        if prefix.count("/") == 1 and prefix not in _PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API
+    ),
+    *((prefix, (BillableCategory.LLM, prefix)) for prefix in sorted(_PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API)),
+    ("/mcp", (BillableCategory.MCP, "/mcp")),
 )
 
 
@@ -380,31 +396,22 @@ def _provider_scoped_posts(app: FastAPI) -> tuple[tuple[APIRoute, ...], frozense
     )
 
 
-def test_provider_scoped_routes_below_mcp_count_like_the_route_that_serves_them() -> None:
-    from litellm.proxy.proxy_server import app as proxy_app
-
-    asyncio.run(_load_lazy_features_below(proxy_app, "/mcp"))
-    provider_scoped_routes, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
-
-    assert {path: classify_billable_request(f"/mcp{path}") for path in paths_and_their_neighbours} == {
-        path: (
-            classify_billable_request(path)
-            if _first_route_serving(proxy_app, f"/mcp{path}") in provider_scoped_routes
-            else (BillableCategory.MCP, "/mcp")
-        )
-        for path in paths_and_their_neighbours
-    }
-
-
-@pytest.mark.parametrize("prefix", _ONE_SEGMENT_PASSTHROUGH_PREFIXES)
-def test_provider_scoped_file_and_batch_spellings_never_count_below_a_pass_through_prefix(prefix: str) -> None:
+@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(
+    prefix: str, catch_all_classification: tuple[BillableCategory, str] | None
+) -> None:
     from litellm.proxy.proxy_server import app as proxy_app
 
     asyncio.run(_load_lazy_features_below(proxy_app, prefix))
-    _, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
+    provider_scoped_routes, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
 
     assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
-        path: None for path in paths_and_their_neighbours
+        path: (
+            classify_billable_request(path)
+            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
+            else catch_all_classification
+        )
+        for path in paths_and_their_neighbours
     }
 
 

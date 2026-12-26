@@ -121,17 +121,14 @@ const MANAGEMENT_APIS: [&[&str]; 24] = [
     &["libraries"],
     &["cachedContents"],
     &["fileSearchStores"],
-    // Cohere.
     &["datasets"],
     &["embed-jobs"],
     &["finetuning"],
-    // Vertex.
     &["batchPredictionJobs"],
     &["tuningJobs"],
     &["customJobs"],
     &["hyperparameterTuningJobs"],
     &["ragCorpora"],
-    // watsonx.
     &["fine_tunings"],
     &["deployment_jobs"],
 ];
@@ -143,9 +140,14 @@ const MANAGEMENT_APIS: [&[&str]; 24] = [
 const AZURE_OPENAI_ROOT: &str = "openai";
 const VERTEX_PROJECTS: &str = "projects";
 const VERTEX_LOCATIONS: &str = "locations";
-/// The OpenAI pass-throughs add `/v1` when the path has none, so `/openai_passthrough/files` is
-/// `/v1/files` upstream.
-const PREFIXES_THAT_ADD_THE_VERSION: [&str; 2] = ["/openai", "/openai_passthrough"];
+/// These pass-throughs fill in the root when the path has none (OpenAI adds `/v1`, Vertex adds
+/// `v1/projects/{project}/locations/{location}`), so `/openai_passthrough/files` is `/v1/files` and
+/// `/vertex_ai/cachedContents` a cache create upstream.
+const PREFIXES_THAT_FILL_IN_THE_ROOT: [&str; 4] =
+    ["/openai", "/openai_passthrough", "/vertex_ai", "/vertex-ai"];
+/// The Bedrock pass-through reaches only the runtime and agent runtime APIs, so nothing below it is
+/// a management call, and a model alias there (`model/{alias}/converse`) may hold any segment.
+const PREFIXES_WITHOUT_A_MANAGEMENT_API: [&str; 1] = ["/bedrock"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
 /// A pass-through decodes an escape again, ends the path at a `?` or `#`, and resolves dot segments
@@ -226,20 +228,28 @@ fn is_api_version(part: &str) -> bool {
 }
 
 fn vertex_resource_position(parts: &[&str]) -> Option<usize> {
-    let projects = parts.iter().position(|part| *part == VERTEX_PROJECTS)?;
+    let projects = parts
+        .iter()
+        .take(2)
+        .position(|part| *part == VERTEX_PROJECTS)?;
     (parts.get(projects + 2) == Some(&VERTEX_LOCATIONS)).then_some(projects + 4)
 }
 
+/// The root is read only at the start of the path (`v1/files`, `openai/v1/files`,
+/// `upload/v1beta/files`, `ml/v4/deployment_jobs`), so a model or deployment alias deeper in it
+/// (`models/openai/batches:rawPredict`) never reads as one.
 fn is_resource_position(
     parts: &[&str],
     index: usize,
-    adds_the_version: bool,
+    fills_the_root: bool,
     vertex_resource: Option<usize>,
 ) -> bool {
-    let below_root = index
-        .checked_sub(1)
-        .is_some_and(|root| is_api_version(parts[root]) || parts[root] == AZURE_OPENAI_ROOT);
-    (index == 0 && adds_the_version) || below_root || vertex_resource == Some(index)
+    let below_a_leading_root = match index {
+        1 => is_api_version(parts[0]) || parts[0] == AZURE_OPENAI_ROOT,
+        2 => is_api_version(parts[1]),
+        _ => false,
+    };
+    (index == 0 && fills_the_root) || below_a_leading_root || vertex_resource == Some(index)
 }
 
 fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
@@ -251,13 +261,16 @@ fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
 }
 
 fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
+    if PREFIXES_WITHOUT_A_MANAGEMENT_API.contains(&prefix) {
+        return false;
+    }
     let Some(parts) = plain_parts(below_prefix) else {
         return false;
     };
-    let adds_the_version = PREFIXES_THAT_ADD_THE_VERSION.contains(&prefix);
+    let fills_the_root = PREFIXES_THAT_FILL_IN_THE_ROOT.contains(&prefix);
     let vertex_resource = vertex_resource_position(&parts);
     let names_an_api = (0..parts.len())
-        .filter(|&index| is_resource_position(&parts, index, adds_the_version, vertex_resource))
+        .filter(|&index| is_resource_position(&parts, index, fills_the_root, vertex_resource))
         .any(|index| {
             MANAGEMENT_APIS
                 .iter()
@@ -516,6 +529,84 @@ mod tests {
     #[case::openai_grader_run_still_counts(
         "/azure/openai/v1/fine_tuning/alpha/graders/run",
         Some((Category::Llm, "/azure"))
+    )]
+    #[case::openai_passthrough_versionless_file_upload("/openai_passthrough/files", None)]
+    #[case::openai_passthrough_versionless_batch_create("/openai_passthrough/batches", None)]
+    #[case::openai_passthrough_versionless_batch_cancel(
+        "/openai_passthrough/batches/batch_abc/cancel",
+        None
+    )]
+    #[case::openai_passthrough_versionless_upload("/openai_passthrough/uploads", None)]
+    #[case::openai_passthrough_versionless_fine_tuning(
+        "/openai_passthrough/fine_tuning/jobs",
+        None
+    )]
+    #[case::openai_versionless_file_upload("/openai/files", None)]
+    #[case::openai_passthrough_versionless_inference(
+        "/openai_passthrough/responses/compact",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::vector_store_create("/openai_passthrough/v1/vector_stores", None)]
+    #[case::vector_store_search_still_counts(
+        "/openai_passthrough/v1/vector_stores/vs_abc/search",
+        Some((Category::Llm, "/search"))
+    )]
+    #[case::anthropic_skill_upload("/anthropic/v1/skills", None)]
+    #[case::gemini_cache_create("/gemini/v1beta/cachedContents", None)]
+    #[case::vertex_cache_create(
+        "/vertex_ai/v1/projects/p/locations/us-central1/cachedContents",
+        None
+    )]
+    #[case::vertex_custom_job("/vertex_ai/v1/projects/p/locations/us-central1/customJobs", None)]
+    #[case::vertex_hyperparameter_tuning(
+        "/vertex_ai/v1/projects/p/locations/us-central1/hyperparameterTuningJobs",
+        None
+    )]
+    #[case::vertex_shorthand_cache_create("/vertex_ai/cachedContents", None)]
+    #[case::vertex_shorthand_batch_create("/vertex_ai/batchPredictionJobs", None)]
+    #[case::vertex_shorthand_tuning_create("/vertex-ai/tuningJobs", None)]
+    #[case::vertex_shorthand_inference_still_counts(
+        "/vertex_ai/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::vertex_model_alias_with_a_root_and_a_resource(
+        "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/openai/batches:rawPredict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::watsonx_fine_tuning("/watsonx/ml/v1/fine_tunings", None)]
+    #[case::watsonx_batch_deployment_job("/watsonx/ml/v4/deployment_jobs", None)]
+    #[case::azure_speech_dataset_upload("/azure_speech/speechtotext/v3.2/datasets", None)]
+    #[case::azure_speech_transcription_still_counts(
+        "/azure_speech/speechtotext/v3.2/transcriptions",
+        Some((Category::Llm, "/azure_speech"))
+    )]
+    #[case::bedrock_model_alias_with_openai_and_a_resource(
+        "/bedrock/model/openai/datasets/converse",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::bedrock_model_alias_with_a_version_and_a_resource(
+        "/bedrock/model/v2/skills/invoke",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::bedrock_job_path_keeps_counting(
+        "/bedrock/model-invocation-job",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::inference_through_an_encoded_dot_segment(
+        "/anthropic/v1/files/%2E%2E/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_an_encoded_slash(
+        "/anthropic/v1/files/..%2Fmessages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_a_twice_encoded_dot_segment(
+        "/anthropic/v1/files/%252E%252E/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::file_api_with_an_encoded_resource_name_counts(
+        "/anthropic/v1/%66iles",
+        Some((Category::Llm, "/anthropic"))
     )]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
