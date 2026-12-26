@@ -41,6 +41,11 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
             {"type": "input_audio", "input_audio": {"data": "AUDIO", "format": "wav"}},
         ),
         (
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AUDIO"},
+            {"type": "input_audio", "audio_url": ""},
+            {"type": "input_audio", "input_audio": {"data": "AUDIO"}},
+        ),
+        (
             {"type": "file", "file": {"file_data": "IMAGE", "format": "image/png", "filename": "image.png"}},
             {"type": "file", "file": {"file_data": "", "format": "image/png", "filename": "image.png"}},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMAGE", "detail": "auto"}},
