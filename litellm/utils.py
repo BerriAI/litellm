@@ -112,6 +112,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
     callable_of,
+    coerce_token_limit,
     has_attributes,
     iter_items,
     json_contains,
@@ -6526,6 +6527,9 @@ def _map_params_with_provider_config(
             drop_params=drop_params,
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
             declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            own_max_output_tokens=None
+            if model_info is None
+            else coerce_token_limit(numeric_limits(model_info).get("max_output_tokens")),
         )
     if isinstance(provider_config, litellm.OpenAIConfig):
         return provider_config.map_openai_params(
@@ -7716,12 +7720,13 @@ def get_utc_datetime() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def get_max_tokens(model: str) -> int | None:
+def get_max_tokens(model: str, model_cost: Mapping[str, Mapping[str, object]] | None = None) -> int | None:
     """
     Get the maximum number of output tokens allowed for a given model.
 
     Parameters:
     model (str): The name of the model.
+    model_cost: The cost map to read, ``litellm.model_cost`` when unset.
 
     Returns:
         int: The maximum number of tokens allowed for the given model.
@@ -7753,20 +7758,21 @@ def get_max_tokens(model: str) -> int | None:
         except Exception:
             return None
 
+    cost_map: Final[Mapping[str, Mapping[str, object]]] = litellm.model_cost if model_cost is None else model_cost
     try:
-        if model in litellm.model_cost:
-            entry: Final = _get_model_info_from_model_cost(model)
+        if model in cost_map:
+            entry: Final = cost_map[model]
             if "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb"):
-                return litellm.model_cost[model].get("max_output_tokens")
+                return cast("int | None", entry.get("max_output_tokens"))  # cast-ok: cost-map limits are ints
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
-        if model in litellm.model_cost:  # check if extracted model is in model_list
-            if "max_output_tokens" in litellm.model_cost[model]:
-                return litellm.model_cost[model]["max_output_tokens"]
+        if model in cost_map:  # check if extracted model is in model_list
+            if "max_output_tokens" in cost_map[model]:
+                return cast("int | None", cost_map[model]["max_output_tokens"])  # cast-ok: cost-map limits are ints
         else:
             raise Exception()
         return None

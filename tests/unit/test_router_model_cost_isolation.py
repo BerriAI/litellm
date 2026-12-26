@@ -4441,12 +4441,15 @@ def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
         litellm.get_model_info.cache_clear()
 
 
+@pytest.mark.parametrize("own_limit", [None, 30], ids=["no-own-limit", "own-limit"])
 @pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
-def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_to_its_own_limit_with_or_without_siblings(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, with_plain_sibling: bool
+def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_catalog_with_or_without_siblings(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: int | None, with_plain_sibling: bool
 ) -> None:
     api_base: Final = "http://localhost:12364/v1"
     backend_model: Final = "hosted_vllm/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens("gpt-4.1-mini")
+    assert catalog_max_output_tokens is not None
     route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -4461,10 +4464,12 @@ def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_to_its_o
         )
     )
     monkeypatch.setattr(litellm, "modify_params", True)
-    capped: Final = {
-        "model_name": "namesake-capped",
+    namesake: Final = {
+        "model_name": "namesake",
         "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
-        "model_info": {"id": "namesake-capped-deployment", "max_output_tokens": 30},
+        "model_info": {"id": "namesake-deployment"}
+        if own_limit is None
+        else {"id": "namesake-deployment", "max_output_tokens": own_limit},
     }
     plain: Final = {
         "model_name": "namesake-plain",
@@ -4473,14 +4478,83 @@ def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_to_its_o
     }
     model_keys: Final = {
         key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (backend_model, "namesake-capped-deployment", "namesake-plain-deployment")
+        for key in (backend_model, "namesake-deployment", "namesake-plain-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[namesake, plain] if with_plain_sibling else [namesake])
+
+        router.completion(
+            model="namesake", messages=[{"role": "user", "content": "hi"}], max_tokens=catalog_max_output_tokens * 2
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == catalog_max_output_tokens
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    model: Final = "bedrock/converse/us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+
+    assert (
+        get_modified_max_tokens(
+            model=model,
+            base_model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            user_max_tokens=16000,
+            buffer_perc=None,
+            buffer_num=None,
+        )
+        == 16000
+    )
+
+
+@pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
+def test_drop_params_keeps_an_oversized_max_completion_tokens_off_an_unmapped_zai_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter, with_plain_sibling: bool
+) -> None:
+    api_base: Final = "http://localhost:12365/api/paas/v4"
+    backend_model: Final = "zai/glm-unmapped-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-unmapped-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    capped: Final = {
+        "model_name": "zai-capped",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-capped-deployment", "max_output_tokens": 32768},
+    }
+    plain: Final = {
+        "model_name": "zai-plain",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-plain-deployment"},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "zai-capped-deployment", "zai-plain-deployment")
     }
     try:
         router: Final = Router(model_list=[capped, plain] if with_plain_sibling else [capped])
 
-        router.completion(model="namesake-capped", messages=[{"role": "user", "content": "hi"}], max_tokens=300)
+        router.completion(
+            model="zai-capped",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=200000,
+            drop_params=True,
+        )
 
-        assert json.loads(route.calls[0].request.content)["max_tokens"] == 30
+        assert "max_tokens" not in json.loads(route.calls[0].request.content)
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
