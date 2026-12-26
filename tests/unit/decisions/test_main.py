@@ -913,6 +913,33 @@ async def test_a_query_price_on_a_litellm_proxy_name_the_cost_map_lacks_bills_pe
     assert response._hidden_params["response_cost"] == pytest.approx(0.025)
 
 @pytest.mark.asyncio
+async def test_a_router_deployment_keeps_its_own_decisions_rate_under_a_request_price(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "decisions-rated",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": "https://openai.example/v1",
+                    "api_key": "caller-key",
+                },
+                "model_info": {"input_cost_per_token_decisions": 0.000005},
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(
+        model="decisions-rated", **_PROXY_COST_REQUEST, output_cost_per_token=0.0004
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        _INPUT_TOKENS * 0.000005 + _OUTPUT_TOKENS * 0.0004
+    )
+
+@pytest.mark.asyncio
 async def test_drop_params_drops_a_per_call_price_that_is_not_a_number(respx_mock: respx.MockRouter) -> None:
     respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
     request: Final = {
