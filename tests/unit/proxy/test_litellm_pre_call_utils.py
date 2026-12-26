@@ -58,6 +58,16 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, LitellmUserRoles, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
+from litellm.proxy.auth.auth_method import AuthMethod
+from litellm.proxy.auth.resolvers.models import (
+    EndUserIdentity,
+    OrganizationIdentity,
+    Principal,
+    PrincipalType,
+    ProjectIdentity,
+    TeamIdentity,
+    UserIdentity,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import (
     UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
@@ -4169,6 +4179,193 @@ def test_add_user_api_key_auth_to_request_metadata():
     assert result["messages"] == [{"role": "user", "content": "Hello"}]
 
 
+_KEY_IDENTITY: Final = {
+    "user_api_key_user_id": "key-user",
+    "user_api_key_user_email": "key-user@example.com",
+    "user_api_key_team_id": "key-team",
+    "user_api_key_team_alias": "key-team-alias",
+    "user_api_key_org_id": "key-org",
+    "user_api_key_org_alias": "key-org-alias",
+    "user_api_key_project_id": "key-project",
+    "user_api_key_project_alias": "key-project-alias",
+    "user_api_key_end_user_id": "key-end-user",
+}
+_PRINCIPAL_IDENTITY: Final = {
+    "user_api_key_user_id": "principal-user",
+    "user_api_key_user_email": "principal-user@example.com",
+    "user_api_key_team_id": "principal-team",
+    "user_api_key_team_alias": "principal-team-alias",
+    "user_api_key_org_id": "principal-org",
+    "user_api_key_org_alias": "principal-org-alias",
+    "user_api_key_project_id": "principal-project",
+    "user_api_key_project_alias": "principal-project-alias",
+    "user_api_key_end_user_id": "principal-end-user",
+}
+
+
+def _key_with_its_own_identity() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key="hashed-test-key-123",
+        key_alias="test-key-alias",
+        user_id="key-user",
+        user_email="key-user@example.com",
+        team_id="key-team",
+        team_alias="key-team-alias",
+        org_id="key-org",
+        organization_alias="key-org-alias",
+        project_id="key-project",
+        project_alias="key-project-alias",
+        end_user_id="key-end-user",
+        request_route="/chat/completions",
+    )
+
+
+def _principal(**identity: object) -> Principal:
+    return Principal.model_validate(
+        {"principal_type": PrincipalType.HUMAN, "subject": "principal-subject", "auth_method": AuthMethod.API_KEY}
+        | identity
+    )
+
+
+def _full_principal() -> Principal:
+    return _principal(
+        user=UserIdentity(id="principal-user", email="principal-user@example.com"),
+        organization=OrganizationIdentity(id="principal-org", name="principal-org-alias"),
+        teams=[
+            TeamIdentity(id="principal-team", name="principal-team-alias"),
+            TeamIdentity(id="principal-team-2", name="principal-team-alias-2"),
+        ],
+        project=ProjectIdentity(id="principal-project", name="principal-project-alias"),
+        end_user=EndUserIdentity(id="principal-end-user"),
+    )
+
+
+def _logged_identity(principal: Principal | None) -> dict[str, object]:
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"litellm_metadata": {}},
+        user_api_key_dict=_key_with_its_own_identity(),
+        _metadata_variable_name="litellm_metadata",
+        principal=principal,
+    )["litellm_metadata"]
+    return {field: metadata[field] for field in _KEY_IDENTITY}
+
+
+def test_logged_identity_follows_the_resolved_principal_over_the_key():
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"litellm_metadata": {}},
+        user_api_key_dict=_key_with_its_own_identity(),
+        _metadata_variable_name="litellm_metadata",
+        principal=_full_principal(),
+    )["litellm_metadata"]
+
+    assert {field: metadata[field] for field in _PRINCIPAL_IDENTITY} == _PRINCIPAL_IDENTITY
+    assert metadata["user_api_key_hash"] == "hashed-test-key-123"
+    assert metadata["user_api_key_alias"] == "test-key-alias"
+    assert metadata["user_api_key"] == "hashed-test-key-123"
+
+
+def test_logged_identity_comes_from_the_key_without_a_principal():
+    assert _logged_identity(None) == _KEY_IDENTITY
+
+
+def test_logged_identity_falls_back_to_the_key_for_each_part_the_principal_lacks():
+    only_an_organization: Final = _principal(
+        organization=OrganizationIdentity(id="principal-org", name="principal-org-alias")
+    )
+
+    assert _logged_identity(only_an_organization) == _KEY_IDENTITY | {
+        "user_api_key_org_id": "principal-org",
+        "user_api_key_org_alias": "principal-org-alias",
+    }
+
+
+def test_logged_team_is_the_principal_team_the_key_is_scoped_to_wherever_it_is_listed():
+    key_team_listed_last: Final = _principal(
+        teams=[
+            TeamIdentity(id="principal-team", name="principal-team-alias"),
+            TeamIdentity(id="key-team", name="key-team-as-the-principal-names-it"),
+        ]
+    )
+
+    assert _logged_identity(key_team_listed_last) == _KEY_IDENTITY | {
+        "user_api_key_team_alias": "key-team-as-the-principal-names-it",
+    }
+
+
+@pytest.mark.parametrize(
+    ("principal", "identity"),
+    [(_full_principal(), _PRINCIPAL_IDENTITY), (None, _KEY_IDENTITY)],
+    ids=["principal", "key"],
+)
+def test_forwarded_identity_headers_match_the_logged_identity(monkeypatch, principal, identity):
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", True)
+
+    headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(
+        {}, _key_with_its_own_identity(), principal=principal
+    )
+
+    assert {
+        field: headers[f"x-litellm-{field}"]
+        for field in ("user_api_key_user_id", "user_api_key_team_id", "user_api_key_org_id")
+    } == {
+        field: identity[field] for field in ("user_api_key_user_id", "user_api_key_team_id", "user_api_key_org_id")
+    }
+
+
+def test_globally_forwarded_identity_headers_follow_the_principal(monkeypatch):
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", True)
+
+    forwarded: Final = LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
+        headers={},
+        request_data={},
+        user_api_key_dict=_key_with_its_own_identity(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        principal=_full_principal(),
+    )
+
+    assert forwarded["headers"]["x-litellm-user_api_key_user_id"] == "principal-user"
+
+
+@pytest.mark.asyncio
+async def test_a_user_mapped_from_a_header_is_logged_over_the_principal_resolved_before_the_mapping():
+    request: Final = _make_request_mock(
+        "/v1/chat/completions", {"Content-Type": "application/json", "x-attribution": "mapped-user"}
+    )
+    request.state.principal = _full_principal()
+
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-nano"},
+        request=request,
+        user_api_key_dict=_key_with_its_own_identity(),
+        proxy_config=MagicMock(),
+        general_settings={
+            "user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]
+        },
+        version="test-version",
+    )
+
+    assert updated_data["metadata"]["user_api_key_user_id"] == "mapped-user"
+    assert updated_data["metadata"]["user_api_key_team_id"] == "principal-team"
+
+
+@pytest.mark.asyncio
+async def test_request_metadata_carries_the_principal_resolved_on_the_request():
+    request: Final = _make_chat_request_mock()
+    request.state.principal = _full_principal()
+
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-nano"},
+        request=request,
+        user_api_key_dict=_key_with_its_own_identity(),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    metadata: Final = updated_data["metadata"]
+    assert {field: metadata[field] for field in _PRINCIPAL_IDENTITY} == _PRINCIPAL_IDENTITY
+
+
 def _auth_with_callback_credentials() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(
         api_key="hashed-test-key-123",
@@ -4386,7 +4583,7 @@ def test_add_headers_to_llm_call_by_model_group(data, model_group_settings, expe
 
             if expected_headers_added:
                 # Verify that add_headers_to_llm_call was called
-                mock_add_headers.assert_called_once_with(headers, user_api_key_dict)
+                mock_add_headers.assert_called_once_with(headers, user_api_key_dict, None)
                 # Verify that headers were added to the data
                 assert "headers" in result
                 assert result["headers"] == expected_returned_headers
@@ -4433,7 +4630,7 @@ def test_add_headers_to_llm_call_by_model_group_empty_headers_returned():
             )
 
             # Verify that add_headers_to_llm_call was called
-            mock_add_headers.assert_called_once_with(headers, user_api_key_dict)
+            mock_add_headers.assert_called_once_with(headers, user_api_key_dict, None)
 
             # Verify that no headers were added since returned headers were empty
             assert "headers" not in result
@@ -4480,7 +4677,7 @@ def test_add_headers_to_llm_call_by_model_group_existing_headers_in_data():
             )
 
             # Verify that add_headers_to_llm_call was called
-            mock_add_headers.assert_called_once_with(headers, user_api_key_dict)
+            mock_add_headers.assert_called_once_with(headers, user_api_key_dict, None)
 
             # Verify that headers were overwritten
             assert "headers" in result

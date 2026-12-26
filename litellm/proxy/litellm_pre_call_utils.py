@@ -132,6 +132,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route_template,
     reject_unopted_credential_document,
 )
+from litellm.proxy.auth.resolvers.models import Principal
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars, object_sequence
@@ -2677,7 +2678,7 @@ class LiteLLMProxyRequestSetup:
 
     @staticmethod
     def add_headers_to_llm_call(
-        headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth
+        headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth, principal: Principal | None = None
     ) -> dict[str, str | bytes]:
         """
         Add headers to the LLM call
@@ -2690,7 +2691,7 @@ class LiteLLMProxyRequestSetup:
 
         if litellm.add_user_information_to_llm_headers is True:
             litellm_logging_metadata_headers: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
-                user_api_key_dict=user_api_key_dict
+                user_api_key_dict=user_api_key_dict, principal=principal
             )
             for k, v in litellm_logging_metadata_headers.items():
                 if v is None:
@@ -2709,7 +2710,7 @@ class LiteLLMProxyRequestSetup:
 
     @staticmethod
     def add_headers_to_llm_call_by_model_group(
-        data: dict, headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth
+        data: dict, headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth, principal: Principal | None = None
     ) -> dict:
         """
         Add headers to the LLM call by model group
@@ -2731,7 +2732,7 @@ class LiteLLMProxyRequestSetup:
                 team_id=user_api_key_dict.team_id,
             )  # handles aliases, wildcards, etc.
         ):
-            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict)
+            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict, principal)
             if _headers != {}:
                 data["headers"] = _headers
         return data
@@ -2759,6 +2760,7 @@ class LiteLLMProxyRequestSetup:
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         general_settings: Mapping[str, object] | None = None,
+        principal: Principal | None = None,
     ) -> LitellmDataForBackendLLMCall:
         """
         - Adds user from headers
@@ -2768,7 +2770,7 @@ class LiteLLMProxyRequestSetup:
         data: Final = LitellmDataForBackendLLMCall()
 
         if general_settings and general_settings.get("forward_client_headers_to_llm_api") is True:
-            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict)
+            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict, principal)
             if _headers != {}:
                 data["headers"] = _headers
         _organization: Final = LiteLLMProxyRequestSetup.get_openai_org_id_from_headers(headers, general_settings)
@@ -2954,7 +2956,18 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_sanitized_user_information_from_key(
         user_api_key_dict: UserAPIKeyAuth,
+        principal: Principal | None = None,
     ) -> StandardLoggingUserAPIKeyMetadata:
+        principal_teams: Final = principal.teams if principal is not None else []
+        first_team: Final = next(
+            (team for team in principal_teams if team.id == user_api_key_dict.team_id),
+            principal_teams[0] if principal_teams else None,
+        )
+        user_was_remapped: Final = user_api_key_dict.user_id != user_api_key_dict.authenticated_user_id
+        user: Final = principal.user if principal is not None and not user_was_remapped else None
+        organization: Final = principal.organization if principal is not None else None
+        project: Final = principal.project if principal is not None else None
+        end_user: Final = principal.end_user if principal is not None else None
         stripped_metadata: Final = strip_callback_config(user_api_key_dict.metadata)
         auth_metadata: Final = cast("dict[str, str] | None", stripped_metadata)  # cast-ok: metadata is free-form JSON
         customer: Final = user_api_key_dict.customer_hierarchy
@@ -2967,14 +2980,16 @@ class LiteLLMProxyRequestSetup:
             user_api_key_user_max_budget=user_api_key_dict.user_max_budget,
             user_api_key_team_spend=user_api_key_dict.team_spend,
             user_api_key_team_max_budget=user_api_key_dict.team_max_budget,
-            user_api_key_team_id=user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id,
-            user_api_key_project_id=user_api_key_dict.project_id,
-            user_api_key_project_alias=user_api_key_dict.project_alias,
-            user_api_key_user_id=user_api_key_dict.user_id,
-            user_api_key_org_id=user_api_key_dict.org_id,
-            user_api_key_org_alias=user_api_key_dict.organization_alias,
-            user_api_key_team_alias=user_api_key_dict.team_alias,
-            user_api_key_end_user_id=user_api_key_dict.end_user_id,
+            user_api_key_team_id=(
+                first_team.id if first_team else user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id
+            ),
+            user_api_key_project_id=project.id if project else user_api_key_dict.project_id,
+            user_api_key_project_alias=project.name if project else user_api_key_dict.project_alias,
+            user_api_key_user_id=user.id if user else user_api_key_dict.user_id,
+            user_api_key_org_id=organization.id if organization else user_api_key_dict.org_id,
+            user_api_key_org_alias=organization.name if organization else user_api_key_dict.organization_alias,
+            user_api_key_team_alias=first_team.name if first_team else user_api_key_dict.team_alias,
+            user_api_key_end_user_id=end_user.id if end_user else user_api_key_dict.end_user_id,
             user_api_key_customer_member_id=(customer.customer_member_id if customer else None),
             user_api_key_customer_team_id=(customer.customer_team_id if customer else None),
             user_api_key_customer_org_id=customer.customer_org_id if customer else None,
@@ -2996,7 +3011,7 @@ class LiteLLMProxyRequestSetup:
                 if customer is not None and customer.app_id is not None and customer.app_alias is not None
                 else {}
             ),
-            user_api_key_user_email=user_api_key_dict.user_email,
+            user_api_key_user_email=user.email if user else user_api_key_dict.user_email,
             user_api_key_request_route=user_api_key_dict.request_route,
             user_api_key_budget_reset_at=(
                 user_api_key_dict.budget_reset_at.isoformat() if user_api_key_dict.budget_reset_at else None
@@ -3101,12 +3116,13 @@ class LiteLLMProxyRequestSetup:
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
         _metadata_variable_name: str,
+        principal: Principal | None = None,
     ) -> dict:
         """
         Adds the `UserAPIKeyAuth` object to the request metadata.
         """
         user_api_key_logged_metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
-            user_api_key_dict=user_api_key_dict
+            user_api_key_dict=user_api_key_dict, principal=principal
         )
         protected_keys: Final = (
             "user_api_key_app_id",
@@ -3757,6 +3773,11 @@ def logging_safe_request_headers(
     )
 
 
+def _request_principal(request: Request) -> Principal | None:
+    principal: Final[object] = getattr(request.state, "principal", None)
+    return principal if isinstance(principal, Principal) else None
+
+
 class GuardrailRequestContext(TypedDict):
     url: ReadOnly[str]
     method: ReadOnly[str]
@@ -3925,6 +3946,7 @@ async def add_litellm_data_to_request(
             request_data=data,
             user_api_key_dict=user_api_key_dict,
             general_settings=general_settings,
+            principal=_request_principal(request),
         )
     )
     _headers_after_global_forwarding: Final = _REQUEST_FIELDS.validate_python(data).get("headers")
@@ -3954,7 +3976,10 @@ async def add_litellm_data_to_request(
 
     # check for forwardable headers
     data = LiteLLMProxyRequestSetup.add_headers_to_llm_call_by_model_group(
-        data=data, headers=_headers, user_api_key_dict=user_api_key_dict
+        data=data,
+        headers=_headers,
+        user_api_key_dict=user_api_key_dict,
+        principal=_request_principal(request),
     )
     _forwarded_headers: Final = _REQUEST_FIELDS.validate_python(data).get("headers")
     _forwarded_headers_stamp: Final = forwarded_client_headers_stamp(
@@ -4145,6 +4170,7 @@ async def add_litellm_data_to_request(
         data=data,
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
+        principal=_request_principal(request),
     )
     if exact_cache_partition is not None:
         data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
