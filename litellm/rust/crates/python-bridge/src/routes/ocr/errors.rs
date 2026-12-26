@@ -7,9 +7,14 @@ use pyo3::{
     prelude::*,
 };
 
-use crate::errors::{RustDocumentFetchError, by_fault, upstream_error};
+use crate::errors::{
+    RustDocumentFetchError, aws_credential_failure, by_fault, innermost_aws_error,
+    missing_aws_profile, upstream_error,
+};
 
 const REQUEST_FORMAT_ERROR: &str = "ocr_request_format_error";
+const AWS_CREDENTIAL_FAILURE: &str = "ocr_aws_credential_failure";
+const MISSING_AWS_PROFILE: &str = "ocr_missing_aws_profile";
 
 pub(super) fn to_pyerr(error: Error) -> PyErr {
     Python::attach(|py| rust(py, error).unwrap_or_else(std::convert::identity))
@@ -53,6 +58,15 @@ fn rust(py: Python<'_>, error: Error) -> PyResult<PyErr> {
         let value = mapped.value(py);
         value.setattr("status_code", status)?;
         value.setattr("message", value.str()?)?;
+    }
+    if let Error::Auth(auth) = &error
+        && let Some(failure) = innermost_aws_error(auth)
+    {
+        let value = mapped.value(py);
+        value.setattr(AWS_CREDENTIAL_FAILURE, aws_credential_failure(auth))?;
+        if let Some(profile) = missing_aws_profile(failure) {
+            value.setattr(MISSING_AWS_PROFILE, profile)?;
+        }
     }
     Ok(mapped)
 }
@@ -238,6 +252,91 @@ mod tests {
             let mapped = to_pyerr(error);
             assert!(mapped.is_instance_of::<PyRuntimeError>(py));
             assert_eq!(status_code(py, &mapped), None);
+        });
+    }
+
+    fn profile_failure(
+        source: aws_credential_types::provider::error::CredentialsError,
+    ) -> litellm_auth_aws::Error {
+        litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::Profile,
+            source: litellm_error::Source::new(source),
+        }
+    }
+
+    #[rstest]
+    #[case::missing_profile(
+        litellm_auth_aws::Error::ProfileNotFound { profile: "absent".into() },
+        "profile_not_found",
+        Some("absent")
+    )]
+    #[case::empty_default_chain(
+        litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::DefaultChain,
+            source: litellm_error::Source::new(
+                aws_credential_types::provider::error::CredentialsError::not_loaded(
+                    "no providers in chain provided credentials",
+                ),
+            ),
+        },
+        "no_credentials",
+        None
+    )]
+    #[case::profile_without_keys(
+        profile_failure(aws_credential_types::provider::error::CredentialsError::not_loaded(
+            "the credential provider was not enabled",
+        )),
+        "replay",
+        None
+    )]
+    #[case::sso_logged_out(
+        profile_failure(
+            aws_credential_types::provider::error::CredentialsError::provider_error(
+                std::io::Error::other("failed to load the cached SSO token"),
+            )
+        ),
+        "replay",
+        None
+    )]
+    fn an_aws_credential_failure_names_what_python_signing_raises(
+        #[case] failure: litellm_auth_aws::Error,
+        #[case] kind: &str,
+        #[case] profile: Option<&str>,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let mapped = to_pyerr(Error::Auth(failure.into()));
+            let value = mapped.value(py);
+            assert!(mapped.is_instance_of::<PyRuntimeError>(py));
+            assert_eq!(status_code(py, &mapped), None);
+            let marked: String = value
+                .getattr(AWS_CREDENTIAL_FAILURE)
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(marked, kind);
+            let named = value
+                .getattr_opt(MISSING_AWS_PROFILE)
+                .unwrap()
+                .map(|named| named.extract::<String>().unwrap());
+            assert_eq!(named.as_deref(), profile);
+        });
+    }
+
+    #[rstest]
+    #[case::missing_azure_key(litellm_auth::Error::MissingApiKey {
+        provider: "Azure AI",
+        environment_variable: "AZURE_AI_API_KEY",
+    })]
+    #[case::missing_aws_region(litellm_auth::AwsParams::REGION.missing("AWS"))]
+    fn other_auth_failures_carry_no_aws_credential_marker(
+        #[case] auth: litellm_auth::Error,
+        #[values(AWS_CREDENTIAL_FAILURE, MISSING_AWS_PROFILE)] attribute: &str,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let mapped = to_pyerr(Error::Auth(auth));
+            assert!(!mapped.value(py).hasattr(attribute).unwrap());
         });
     }
 

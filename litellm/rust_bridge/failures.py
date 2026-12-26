@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Final, Protocol, cast  # noqa: TID251  # adapts the public exception mapper
 
@@ -78,3 +79,22 @@ def map_native_failure(
             public_error.response = original.response
             public_error.status_code = original.status_code
     return public_error
+
+
+def aws_signing_failure(kind: str, profile: str | None) -> Exception | None:
+    """The exception Python's AWS signing raises for a credential failure whose outcome needs no STS,
+    IMDS or secret manager call. botocore's environment provider raises `PartialCredentialsError`
+    for an access key without its secret, where Rust's default chain finds nothing."""
+    from botocore.exceptions import NoCredentialsError, ProfileNotFound
+
+    from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+
+    if kind == "web_identity_reference":
+        return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
+    if kind == "missing_web_identity_token":
+        return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
+    if kind == "no_credentials" and not os.environ.get("AWS_ACCESS_KEY_ID"):
+        return NoCredentialsError()
+    if kind == "profile_not_found" and profile is not None:
+        return ProfileNotFound(profile=profile)
+    return None

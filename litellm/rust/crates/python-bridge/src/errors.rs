@@ -103,7 +103,7 @@ fn google_login_failure(failure: &GoogleLoginFailure) -> (&'static str, &str) {
     (failure.exception.into(), failure.message.as_str())
 }
 
-fn innermost_aws_error<'a>(
+pub(crate) fn innermost_aws_error<'a>(
     error: &'a (dyn StdError + 'static),
 ) -> Option<&'a litellm_auth_aws::Error> {
     std::iter::successors(Some(error), |&cause| cause.source())
@@ -126,7 +126,11 @@ fn missing_profile(error: &Error) -> Option<&str> {
     let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
         return None;
     };
-    match innermost_aws_error(auth)? {
+    missing_aws_profile(innermost_aws_error(auth)?)
+}
+
+pub(crate) fn missing_aws_profile(failure: &litellm_auth_aws::Error) -> Option<&str> {
+    match failure {
         litellm_auth_aws::Error::ProfileNotFound { profile } => Some(profile),
         _ => None,
     }
@@ -191,7 +195,7 @@ fn sts_failure(error: &Error) -> Option<StsFailure> {
     })
 }
 
-fn aws_credential_failure(error: &(dyn StdError + 'static)) -> &'static str {
+pub(crate) fn aws_credential_failure(error: &(dyn StdError + 'static)) -> &'static str {
     match innermost_aws_error(error) {
         Some(litellm_auth_aws::Error::WebIdentityTokenReference) => "web_identity_reference",
         Some(litellm_auth_aws::Error::MissingWebIdentityToken) => "missing_web_identity_token",

@@ -1237,29 +1237,36 @@ def is_aws_credential_error(error: BaseException) -> bool:
     return _aws_credential_error_status(error) is not None
 
 
-def _map_aws_credential_error(*, model: str, original_exception: _ProviderHTTPException, error_str: str) -> None:
+def _map_aws_credential_error(
+    *,
+    model: str,
+    original_exception: _ProviderHTTPException,
+    error_str: str,
+    llm_provider: str,
+    exception_provider: str,
+) -> None:
     if not isinstance(original_exception, BaseException):
         return
     match _aws_credential_error_status(original_exception):
         case 403:
             raise PermissionDeniedError(
-                message=f"BedrockException PermissionDeniedError - {error_str}",
+                message=f"{exception_provider} PermissionDeniedError - {error_str}",
                 model=model,
-                llm_provider="bedrock",
+                llm_provider=llm_provider,
                 response=_bedrock_response_with_status(original_exception, 403),
             )
         case 401:
             raise AuthenticationError(
-                message=f"BedrockException Invalid Authentication - {error_str}",
+                message=f"{exception_provider} Invalid Authentication - {error_str}",
                 model=model,
-                llm_provider="bedrock",
+                llm_provider=llm_provider,
                 response=_bedrock_response_with_status(original_exception, 401),
             )
         case None:
             return
 
 
-def _map_bedrock_exception(
+def _map_aws_exception(
     *,
     model: str,
     original_exception: _ProviderHTTPException,
@@ -1269,7 +1276,22 @@ def _map_bedrock_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
-    _map_aws_credential_error(model=model, original_exception=original_exception, error_str=error_str)
+    if custom_llm_provider == "aws_textract":
+        _map_aws_credential_error(
+            model=model,
+            original_exception=original_exception,
+            error_str=error_str,
+            llm_provider=custom_llm_provider,
+            exception_provider=exception_provider,
+        )
+        return
+    _map_aws_credential_error(
+        model=model,
+        original_exception=original_exception,
+        error_str=error_str,
+        llm_provider="bedrock",
+        exception_provider="BedrockException",
+    )
     if custom_llm_provider == "bedrock_mantle":
         mantle_context_window_message = _get_bedrock_mantle_context_window_message(error_str)
         if mantle_context_window_message is not None:
@@ -3143,8 +3165,8 @@ def exception_type(
                     exception_provider=exception_provider,
                     extra_information=extra_information,
                 )
-            elif custom_llm_provider in ("bedrock", "bedrock_mantle"):
-                _map_bedrock_exception(
+            elif custom_llm_provider in ("bedrock", "bedrock_mantle", "aws_textract"):
+                _map_aws_exception(
                     model=model,
                     original_exception=mappable_exception,
                     custom_llm_provider=custom_llm_provider,

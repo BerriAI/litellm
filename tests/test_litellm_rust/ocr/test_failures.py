@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
@@ -20,6 +21,59 @@ from tests.test_litellm_rust.support.callback_recorder import RecordingLogger
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 
 pytestmark = pytest.mark.requires_rust_extension
+
+TEXTRACT_MODEL: Final = "aws_textract/analyze-document"
+TEXTRACT_DOCUMENT: Final = {"type": "image_url", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+AWS_CONFIG: Final = """\
+[profile litellm-qa-region-only]
+region = us-east-1
+
+[profile litellm-qa-partial-keys]
+region = us-east-1
+aws_access_key_id = litellm-qa-access-key-id
+
+[profile litellm-qa-sso-logged-out]
+sso_start_url = https://litellm-qa-never-logged-in.awsapps.com/start
+sso_region = us-east-1
+sso_account_id = 123456789012
+sso_role_name = LiteLLMQa
+region = us-east-1
+
+[profile litellm-qa-sso-session-logged-out]
+sso_session = litellm-qa-never-logged-in
+sso_account_id = 123456789012
+sso_role_name = LiteLLMQa
+region = us-east-1
+
+[sso-session litellm-qa-never-logged-in]
+sso_start_url = https://litellm-qa-never-logged-in.awsapps.com/start
+sso_region = us-east-1
+
+[profile litellm-qa-cred-process-fails]
+credential_process = /bin/false
+region = us-east-1
+"""
+UNUSABLE_AWS_PROFILES: Final = (
+    ("litellm-qa-missing-profile", "The config profile (litellm-qa-missing-profile) could not be found"),
+    ("litellm-qa-region-only", "Unable to locate credentials"),
+    ("litellm-qa-partial-keys", "Partial credentials found in config-file"),
+    ("litellm-qa-sso-logged-out", "Error loading SSO Token"),
+    ("litellm-qa-sso-session-logged-out", "Error loading SSO Token"),
+)
+
+
+@pytest.fixture
+def aws_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    config: Final = tmp_path / "config"
+    config.write_text(AWS_CONFIG)
+    credentials: Final = tmp_path / "credentials"
+    credentials.write_text("")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
 
 @pytest.mark.asyncio
@@ -336,3 +390,111 @@ async def test_native_failures_raise_the_public_exception_class(
     assert len(server.requests) == failure.provider_requests
     if failure.cause is not None:
         assert isinstance(caught.value.__context__, failure.cause)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_config_file")
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("aws_profile_name", "botocore_message"), UNUSABLE_AWS_PROFILES)
+async def test_ocr_contract_unusable_textract_credentials_are_authentication_errors(
+    server: RecordingServer, asynchronous: bool, aws_profile_name: str, botocore_message: str
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call(
+            server,
+            asynchronous,
+            model=TEXTRACT_MODEL,
+            document=dict(TEXTRACT_DOCUMENT),
+            aws_profile_name=aws_profile_name,
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+    assert caught.value.status_code == 401
+    assert caught.value.llm_provider == "aws_textract"
+    assert f"Aws_textractException Invalid Authentication - {botocore_message}" in str(caught.value)
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_config_file")
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_a_textract_role_without_source_credentials_is_an_authentication_error(
+    server: RecordingServer, asynchronous: bool
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call(
+            server,
+            asynchronous,
+            model=TEXTRACT_MODEL,
+            document=dict(TEXTRACT_DOCUMENT),
+            aws_role_name="arn:aws:iam::123456789012:role/litellm-qa",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+    assert caught.value.status_code == 401
+    assert caught.value.llm_provider == "aws_textract"
+    assert "Aws_textractException Invalid Authentication - Unable to locate credentials" in str(caught.value)
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_config_file")
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_a_textract_credential_process_outage_stays_a_server_error(
+    server: RecordingServer, asynchronous: bool
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(litellm.APIConnectionError) as caught:
+        await call(
+            server,
+            asynchronous,
+            model=TEXTRACT_MODEL,
+            document=dict(TEXTRACT_DOCUMENT),
+            aws_profile_name="litellm-qa-cred-process-fails",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+    assert caught.value.status_code == 500
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_config_file")
+@pytest.mark.parametrize(
+    ("aws_profile_name", "public_error_type", "status", "message"),
+    [
+        ("litellm-qa-sso-session-logged-out", litellm.AuthenticationError, 401, "Error loading SSO Token"),
+        ("litellm-qa-cred-process-fails", litellm.APIConnectionError, 500, "could not load AWS profile credentials"),
+    ],
+    ids=["sso-logged-out", "credential-process-outage"],
+)
+async def test_ocr_contract_a_router_deployment_aws_profile_decides_the_credential_error(
+    server: RecordingServer,
+    aws_profile_name: str,
+    public_error_type: type[litellm.APIConnectionError | litellm.AuthenticationError],
+    status: int,
+    message: str,
+) -> None:
+    server.expected_requests = 0
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "textract",
+                "litellm_params": {
+                    "model": TEXTRACT_MODEL,
+                    "api_base": server.base_url,
+                    "aws_profile_name": aws_profile_name,
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with pytest.raises(public_error_type) as caught:
+        await router.aocr(model="textract", document=dict(TEXTRACT_DOCUMENT))
+    assert caught.value.status_code == status
+    assert caught.value.llm_provider == "aws_textract"
+    assert message in str(caught.value)
+    assert server.requests == []
