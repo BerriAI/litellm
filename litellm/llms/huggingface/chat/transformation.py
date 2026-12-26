@@ -117,7 +117,7 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
             if "/" in remaining:
                 provider: Final = first_part
                 if provider == "hf-inference":
-                    route = f"{provider}/models/{model}/v1/chat/completions"
+                    route = f"{provider}/models/{remaining}/v1/chat/completions"
                 elif provider == "novita":
                     route = f"{provider}/v3/openai/chat/completions"
                 elif provider == "fireworks-ai":
