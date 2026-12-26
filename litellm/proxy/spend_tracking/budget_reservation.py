@@ -1524,17 +1524,17 @@ def _caller_groups(
 def _served_name(model: str, route: str, llm_router: Router | None, caller: HoldCaller) -> str:
     """The name request preparation serves `model` as. A body model on the chat, completions, responses, and messages
     routes goes through the team's and key's aliases, the global alias map, and the router `group_alias`. A model a
-    router route names in its URL goes through the global alias map and the key's aliases only. Anything else, or a
-    model its caller already resolved, is served as named."""
+    router route names in its URL goes through the global alias map, the key's aliases, and the router `group_alias`,
+    never the team's aliases. Anything else, or a model its caller already resolved, is served as named."""
     from litellm.proxy.auth.user_api_key_auth import ALIASED_BODY_MODEL_ROUTES
-    from litellm.proxy.litellm_pre_call_utils import global_then_key_alias_target, request_served_model
+    from litellm.proxy.litellm_pre_call_utils import pre_call_served_model, request_served_model
 
     if caller.named_as_served:
         return model
     if route in ALIASED_BODY_MODEL_ROUTES:
         return request_served_model(model, caller.auth, caller.group_alias, llm_router)
     if RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route):
-        return global_then_key_alias_target(model, caller.auth)
+        return pre_call_served_model(model, caller.auth, caller.group_alias)
     return model
 
 

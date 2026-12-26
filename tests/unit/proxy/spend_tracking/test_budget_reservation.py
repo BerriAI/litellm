@@ -780,14 +780,25 @@ def test_a_model_already_resolved_by_its_caller_is_not_resolved_again(named_as_s
     assert expected is not None and reserved == pytest.approx(expected)
 
 
-def test_a_key_alias_into_a_key_router_alias_is_held_at_the_group_it_lands_on() -> None:
+@pytest.mark.parametrize(
+    "route",
+    ["/chat/completions", "/v1beta/models/{model}:generateContent", "/openai/deployments/{model}/chat/completions"],
+)
+def test_a_key_alias_into_a_key_router_alias_is_held_at_the_group_it_lands_on(route: str) -> None:
     router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
     caller: Final = HoldCaller(UserAPIKeyAuth(aliases={"fast": "house"}), group_alias={"house": "reference-flash"})
 
     reserved: Final = estimate_request_max_cost(
-        request_body={**TEAM_MODEL_BODY, "model": "fast"}, route="/chat/completions", llm_router=router, caller=caller
+        request_body={**TEAM_MODEL_BODY, "model": "fast"},
+        route=route.format(model="fast"),
+        llm_router=router,
+        caller=caller,
     )
-    expected: Final = _reference_hold()
+    expected: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route=route.format(model="reference-flash"),
+        llm_router=router,
+    )
 
     assert expected is not None and reserved == pytest.approx(expected)
 
