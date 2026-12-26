@@ -533,7 +533,7 @@ def test_tool_choice_the_guardrail_removed_is_refused_before_bedrock(rig: _Rig) 
 
 
 def _converted_tool(name: str, description: str, properties: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    schema: Final = {"type": "object", "properties": dict(properties), "required": []}
+    schema: Final = {"type": "object", "properties": dict(properties)}
     return {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": schema}}}
 
 

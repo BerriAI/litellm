@@ -72,15 +72,16 @@ _NON_STRICT_TOOL = [
 def test_bedrock_tools_pt_strict_dropped_for_strict_unsupported_models(
     model_id: str,
 ) -> None:
-    """Opus 4.7/4.8, Sonnet 4 and Sonnet 5 reject toolSpec.strict and additionalProperties."""
+    """Opus 4.7/4.8, Sonnet 4 and Sonnet 5 reject toolSpec.strict, but the root schema still
+    reaches them as the caller wrote it, as it does on the Anthropic and Vertex routes."""
     result = _bedrock_tools_pt(_STRICT_TOOL, model=model_id)
     tool_spec = result[0]["toolSpec"]
     assert (
         "strict" not in tool_spec
     ), f"strict leaked into toolSpec for {model_id}: {tool_spec}"
     assert (
-        "additionalProperties" not in tool_spec["inputSchema"]["json"]
-    ), f"additionalProperties leaked into toolSpec for {model_id}: {tool_spec}"
+        tool_spec["inputSchema"]["json"] == _STRICT_TOOL[0]["function"]["parameters"]
+    ), f"root schema rewritten for {model_id}: {tool_spec}"
 
 
 @pytest.mark.parametrize(

@@ -1992,7 +1992,7 @@ def _masked_tools(inputs: GenericGuardrailAPIInputs) -> list:
 
 
 def _converted(name: str, description: str, properties: dict) -> dict:
-    schema = {"type": "object", "properties": properties, "required": []}
+    schema = {"type": "object", "properties": properties}
     return {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": schema}}}
 
 
