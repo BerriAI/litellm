@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -47,6 +48,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     DEFAULT_AUDIO_TOKEN_ESTIMATE,
     PROJECT_ITPM_DESCRIPTOR_KEY,
+    RequestedOutputs,
     _request_stash,
     atomic_check_and_increment_by_n,
     group_returns_every_output,
@@ -1151,21 +1153,88 @@ async def test_chat_n_reserves_only_the_choices_its_deployments_return(
     assert data["n"] == 3
 
 
+_ANTHROPIC_CATCH_ALL: Final = {"model_name": "*", "litellm_params": {"model": "anthropic/*"}}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("catch_all", [(), (_ANTHROPIC_CATCH_ALL,)], ids=["no-catch-all", "anthropic-catch-all"])
 @pytest.mark.parametrize(
     ("deployment_id", "returned_candidates"), [("claude-deployment", 1), ("gemini-deployment", 3)]
 )
 async def test_generate_content_naming_a_deployment_reserves_the_candidates_that_deployment_returns(
-    deployment_id: str, returned_candidates: int
+    catch_all: tuple[Mapping[str, object], ...], deployment_id: str, returned_candidates: int
 ) -> None:
     router: Final = Router(
         model_list=[
             {"model_name": "mixed-genai", **_CLAUDE, "model_info": {"id": "claude-deployment"}},
             {"model_name": "mixed-genai", **_GEMINI, "model_info": {"id": "gemini-deployment"}},
+            *catch_all,
         ]
     )
 
     assert await _reserved_output_candidates(router, deployment_id, {}) == returned_candidates
+
+
+async def _reserved_chat_choices(router: Router, model: str) -> int:
+    cache: Final = DualCache()
+    handler: Final = RateLimitHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        returned_outputs_resolver=partial(resolve_returned_outputs, router),
+    )
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": model, "messages": messages}, "acompletion")
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-chat-routes"), tpm_limit=1_000_000),
+        cache=cache,
+        data={"model": model, "messages": messages, "max_tokens": 50, "n": 3},
+        call_type="acompletion",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None
+    return (stash.reserved_tokens - input_tokens) // 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catch_all", "model", "returned_choices"),
+    [
+        pytest.param((), "openai-deployment", 3, id="openai-deployment-id"),
+        pytest.param((), "claude-deployment", 1, id="claude-deployment-id"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "openai-deployment", 3, id="openai-deployment-id-beside-catch-all"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-deployment", 1, id="claude-deployment-id-beside-catch-all"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "openai-group", 3, id="openai-group-beside-catch-all"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "gpt-unlisted", 1, id="name-only-the-catch-all-serves"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-group,openai-group", 3, id="comma-list-claude-first"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "openai-group, claude-group", 3, id="comma-list-openai-first"),
+        pytest.param((_ANTHROPIC_CATCH_ALL,), "claude-group,claude-backup", 1, id="comma-list-of-claude-groups"),
+        pytest.param((), "claude-group,openai-deployment", 3, id="comma-list-naming-a-deployment"),
+    ],
+)
+async def test_chat_n_reserves_the_choices_of_the_deployment_or_groups_the_request_names(
+    catch_all: tuple[Mapping[str, object], ...], model: str, returned_choices: int
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude-group", **_CLAUDE, "model_info": {"id": "claude-deployment"}},
+            {"model_name": "claude-backup", **_CLAUDE},
+            {"model_name": "openai-group", **_OPENAI, "model_info": {"id": "openai-deployment"}},
+            *catch_all,
+        ]
+    )
+
+    assert await _reserved_chat_choices(router, model) == returned_choices
+
+
+@pytest.mark.parametrize("model", ["github_copilot/gpt-sol-latest", "chatgpt/gpt-6.3-astra"])
+@pytest.mark.parametrize(("outputs", "returns_every_output"), [("choices", True), ("candidates", False)])
+def test_a_signed_in_provider_group_is_judged_without_its_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model: str, outputs: RequestedOutputs, returns_every_output: bool
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    router: Final = Router(model_list=[{"model_name": "signed-in-group", "litellm_params": {"model": model}}])
+
+    assert resolve_returned_outputs(router, "signed-in-group", {}, None, outputs) is returns_every_output
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from litellm.google_genai.adapters.transformation import (
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.token_counter import token_counter
@@ -108,11 +109,8 @@ def _native_generate_content_config(
 
 
 def generate_content_returns_every_candidate(model: str, litellm_params: GenericLiteLLMParams) -> bool:
-    resolved_model, provider, _, _ = litellm.get_llm_provider(
-        model=model,
-        custom_llm_provider=litellm_params.custom_llm_provider,
-        api_base=litellm_params.api_base,
-        api_key=litellm_params.api_key,
+    resolved_model, provider = resolve_model_and_provider_for_metadata(
+        model, litellm_params.custom_llm_provider, litellm_params.api_base
     )
     custom_handler: Final = _custom_generate_content_handler(provider)
     if custom_handler is not None:

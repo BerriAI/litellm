@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -408,13 +408,12 @@ def forwards_every_choice(params: Mapping[str, object]) -> bool:
 
 
 def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams") -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     if forwards_every_choice(_REQUEST_RATE_LIMIT_DATA.validate_python(litellm_params.model_extra or {})):
         return True
-    resolved_model, provider, _, _ = litellm.get_llm_provider(
-        model=model,
-        custom_llm_provider=litellm_params.custom_llm_provider,
-        api_base=litellm_params.api_base,
-        api_key=litellm_params.api_key,
+    resolved_model, provider = resolve_model_and_provider_for_metadata(
+        model, litellm_params.custom_llm_provider, litellm_params.api_base
     )
     supported: Final = _SUPPORTED_PARAMS.validate_python(
         litellm.get_supported_openai_params(model=resolved_model, custom_llm_provider=provider)
@@ -476,9 +475,12 @@ def group_returns_every_output(
     ):
         return True
     registry: Final = router.registry()
-    listed: Final = registry.deployments(model, team_id=team_id) or ()
-    named: Final = None if listed else registry.deployment(model)
-    serving: Final = listed or (() if named is None else (named,))
+    named: Final = (
+        None
+        if model in registry.names(kind="group_set") or not registry.has_deployment(model)
+        else registry.deployment(model)
+    )
+    serving: Final = (named,) if named is not None else tuple(registry.deployments(model, team_id=team_id) or ())
     if not serving:
         return _route_returns_every_output(model, GenericLiteLLMParams(), outputs)
     routes: Final = MappingProxyType({_route_key(params): params for params in map(_route_params, serving)})
@@ -492,12 +494,24 @@ def resolve_returned_outputs(
     team_id: str | None,
     outputs: RequestedOutputs,
 ) -> bool:
-    from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
-
     if router is None or (outputs == "choices" and forwards_every_choice(request)):
         return True
-    groups: Final = (model, *sorted(reachable_fallback_groups(router, request, model)))
+    groups: Final = tuple(dict.fromkeys(_groups_and_their_fallbacks(router, request, _named_groups(model))))
     return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
+
+
+def _named_groups(model: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((model, *filter(None, (part.strip() for part in model.split(","))))))
+
+
+def _groups_and_their_fallbacks(
+    router: "Router", request: Mapping[str, object], groups: Sequence[str]
+) -> Iterator[str]:
+    from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
+
+    for group in groups:
+        yield group
+        yield from sorted(reachable_fallback_groups(router, request, group))
 
 
 def _resolve_returned_outputs_via_proxy_router(
