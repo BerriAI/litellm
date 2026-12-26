@@ -388,6 +388,73 @@ def test_tool_config_transformation():
         assert completion_request["tool_choice"] == expected_choice
 
 
+@pytest.mark.parametrize("tool_config_field", ["toolConfig", "tool_config"])
+@pytest.mark.parametrize(
+    ("function_calling_config", "expected_choice"),
+    [
+        ({"function_calling_config": {"mode": "ANY"}}, "required"),
+        ({"function_calling_config": {"mode": "NONE"}}, "none"),
+        ({"functionCallingConfig": {"mode": "ANY"}, "function_calling_config": {"mode": "NONE"}}, "required"),
+    ],
+)
+def test_tool_mode_reaches_a_non_gemini_model_in_either_nested_spelling(
+    tool_config_field: str, function_calling_config: Mapping[str, object], expected_choice: str
+) -> None:
+    from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents={"role": "user", "parts": [{"text": "Test"}]},
+        **{tool_config_field: function_calling_config},
+    )
+
+    assert completion_request["tool_choice"] == expected_choice
+
+
+@pytest.mark.parametrize(
+    ("function_calling_config", "expected_choice"),
+    [
+        ({"mode": None}, "auto"),
+        ({"mode": 2}, "required"),
+        ({"mode": 3}, "none"),
+        ({"mode": "VALIDATED"}, "auto"),
+    ],
+)
+def test_tool_mode_accepts_every_mode_spelling_google_accepts(
+    function_calling_config: Mapping[str, object], expected_choice: str
+) -> None:
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents={"role": "user", "parts": [{"text": "Test"}]},
+        tool_config={"function_calling_config": function_calling_config},
+        litellm_params=litellm.types.router.GenericLiteLLMParams(),
+    )
+
+    assert completion_request["tool_choice"] == expected_choice
+
+
+@pytest.mark.parametrize(
+    "tool_config",
+    [
+        {"function_calling_config": {"mode": ["ANY"]}},
+        {"functionCallingConfig": {"mode": ["ANY"]}},
+        {"function_calling_config": "ANY"},
+        {"function_calling_config": {"mode": True}},
+        "auto",
+    ],
+)
+def test_request_estimate_ignores_a_malformed_tool_config(tool_config: object) -> None:
+    from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
+
+    completion_request = generate_content_body_to_completion(
+        {"contents": [{"role": "user", "parts": [{"text": "Test"}]}], "tool_config": tool_config}, "gpt-3.5-turbo"
+    )
+
+    assert completion_request is not None
+    assert "tool_choice" not in completion_request
+    assert completion_request["messages"] == [{"role": "user", "content": "Test"}]
+
+
 def test_function_call_message_transformation():
     """Test transformation of messages with function calls"""
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter

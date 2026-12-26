@@ -33,6 +33,7 @@ from litellm.llms.base_llm.google_genai.transformation import (
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_llm import CustomLLM
 from litellm.llms.vertex_ai.gemini.transformation import (
+    camel_to_snake,
     snake_to_camel,
     tool_config_keeping_tool_choice,
     without_streamed_args_flag,
@@ -66,11 +67,7 @@ else:
 base_llm_http_handler = BaseLLMHTTPHandler()
 _GENERATE_CONTENT_RESULT: Final = TypeAdapter(object)
 _CUSTOM_GENERATE_CONTENT_BODY: Final = TypeAdapter(dict[str, object])
-_CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
-    *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
-    "systemInstruction",
-    "system_instruction",
-)
+_CUSTOM_SYSTEM_INSTRUCTION_FIELDS: Final = ("systemInstruction", "system_instruction")
 _GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
@@ -258,12 +255,9 @@ class GenerateContentHelper:
         )
         # Extract systemInstruction from kwargs to pass to transform
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
-        # Native top-level REST fields arrive as loose kwargs and are otherwise dropped.
-        native_request_fields: Final[dict[str, object]] = {
-            field: kwargs[field]
-            for field in generate_content_provider_config.get_generate_content_request_top_level_fields()
-            if field in kwargs
-        }
+        native_request_fields: Final = _native_request_fields(
+            kwargs, generate_content_provider_config.get_generate_content_request_top_level_fields()
+        )
         request_body: Final = generate_content_provider_config.transform_generate_content_request(
             model=model,
             contents=contents,
@@ -299,6 +293,21 @@ class GenerateContentHelper:
             litellm_logging_obj=litellm_logging_obj,
             litellm_call_id=litellm_call_id,
         )
+
+
+def _sent_spellings(request_kwargs: Mapping[str, object], field: str) -> tuple[str, ...]:
+    snake_case: Final = camel_to_snake(field)
+    spellings: Final = (field,) if snake_case == field else (field, snake_case)
+    return tuple(name for name in spellings if name in request_kwargs)
+
+
+def _native_request_fields(request_kwargs: Mapping[str, object], fields: Sequence[str]) -> dict[str, object]:
+    sent: Final = tuple((field, _sent_spellings(request_kwargs, field)) for field in fields)
+    return {
+        field: request_kwargs[next((name for name in names if request_kwargs[name]), names[0])]
+        for field, names in sent
+        if names
+    }
 
 
 def _merge_native_request_fields(
@@ -541,7 +550,12 @@ def _custom_native_call(
         tools=tools,
         optional_params=_CUSTOM_GENERATE_CONTENT_BODY.validate_python(
             {
-                **{field: request_kwargs[field] for field in _CUSTOM_NATIVE_REQUEST_FIELDS if field in request_kwargs},
+                **_native_request_fields(request_kwargs, GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS),
+                **{
+                    field: request_kwargs[field]
+                    for field in _CUSTOM_SYSTEM_INSTRUCTION_FIELDS
+                    if field in request_kwargs
+                },
                 "extra_headers": extra_headers,
                 "extra_query": extra_query,
                 "extra_body": extra_body,

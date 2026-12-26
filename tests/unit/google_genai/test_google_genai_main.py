@@ -532,6 +532,37 @@ async def test_adapter_path_rejects_an_invalid_config_before_calling_upstream(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_config",
+    [
+        {"function_calling_config": {"mode": ["ANY"]}},
+        {"functionCallingConfig": {"mode": True}},
+        "auto",
+    ],
+)
+async def test_adapter_path_rejects_a_malformed_tool_config_before_calling_upstream(
+    _httpx_transport: None, tool_config: object
+) -> None:
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        with pytest.raises(litellm.BadRequestError):
+            await _call_entrypoint("agenerate_content", {"tool_config": tool_config})
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_adapter_path_drops_a_malformed_tool_config_under_drop_params(_httpx_transport: None) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        await _call_entrypoint(
+            "agenerate_content", {"tool_config": {"function_calling_config": {"mode": ["ANY"]}}, "drop_params": True}
+        )
+
+    assert "tool_choice" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("field", ["temperature", "max_output_tokens"])
 async def test_adapter_path_refuses_a_long_malformed_number_string_without_stalling(
@@ -613,6 +644,122 @@ async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_
             await agenerate_content(**request)
 
     assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
+
+
+_SNAKE_CASE_TOP_LEVEL_FIELDS: Final = (
+    ("safety_settings", "safetySettings", [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"}]),
+    ("tool_config", "toolConfig", {"function_calling_config": {"mode": "ANY"}}),
+    ("cached_content", "cachedContent", "cachedContents/abc123"),
+    ("continuation_token", "continuationToken", "dG9rLTE="),
+)
+
+
+async def _native_gemini_request_body(request: Mapping[str, object], stream: bool) -> Mapping[str, object]:
+    from litellm.google_genai.main import agenerate_content
+
+    reply: Final = (
+        httpx.Response(
+            200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+        )
+        if stream
+        else httpx.Response(200, json=_GEMINI_REPLY)
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=reply
+        )
+        if stream:
+            async for _ in await agenerate_content_stream(**request):
+                pass
+        else:
+            await agenerate_content(**request)
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("snake_case_name", "camel_case_name", "value"), _SNAKE_CASE_TOP_LEVEL_FIELDS)
+async def test_native_gemini_request_carries_a_top_level_field_sent_in_snake_case_under_its_camel_case_name(
+    _httpx_transport: None, stream: bool, snake_case_name: str, camel_case_name: str, value: object
+) -> None:
+    body: Final = await _native_gemini_request_body(
+        {
+            "model": "gemini/gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
+            "api_key": "test-key",
+            snake_case_name: value,
+        },
+        stream,
+    )
+
+    assert body[camel_case_name] == value
+    assert snake_case_name not in body
+
+
+@pytest.mark.asyncio
+async def test_native_gemini_request_keeps_the_camel_case_spelling_when_both_spellings_arrive(
+    _httpx_transport: None,
+) -> None:
+    body: Final = await _native_gemini_request_body(
+        {
+            "model": "gemini/gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
+            "api_key": "test-key",
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+            "tool_config": {"function_calling_config": {"mode": "NONE"}},
+        },
+        stream=False,
+    )
+
+    assert body["toolConfig"] == {"functionCallingConfig": {"mode": "ANY"}}
+    assert "tool_config" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_camel_case_value", [None, {}])
+async def test_native_gemini_request_uses_the_snake_case_spelling_when_the_camel_case_one_is_empty(
+    _httpx_transport: None, empty_camel_case_value: object
+) -> None:
+    body: Final = await _native_gemini_request_body(
+        {
+            "model": "gemini/gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
+            "api_key": "test-key",
+            "toolConfig": empty_camel_case_value,
+            "tool_config": {"function_calling_config": {"mode": "ANY"}},
+        },
+        stream=False,
+    )
+
+    assert body["toolConfig"] == {"function_calling_config": {"mode": "ANY"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment_field", ["safetySettings", "safety_settings"])
+async def test_native_gemini_request_carries_a_deployment_level_top_level_field_in_either_spelling(
+    _httpx_transport: None, deployment_field: str
+) -> None:
+    safety_settings: Final = [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"}]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-group",
+                "litellm_params": {
+                    "model": "gemini/gemini-2.0-flash",
+                    "api_key": "test-key",
+                    deployment_field: safety_settings,
+                },
+            }
+        ]
+    )
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, json=_GEMINI_REPLY)
+        )
+        await router.agenerate_content(model="gemini-group", contents=[{"role": "user", "parts": [{"text": "Say hi"}]}])
+
+    assert json.loads(route.calls.last.request.content)["safetySettings"] == safety_settings
 
 
 class _DroppedStream(httpx.AsyncByteStream):
@@ -863,6 +1010,25 @@ async def test_custom_native_content_receives_the_request_body_config_in_either_
     request: Final = {"model": "native_image_test/image-model", "contents": [], config_field: config}
     _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
     assert native_content_handler.requests[0]["config"] == config
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_content_receives_snake_case_top_level_fields_under_their_camel_case_names(
+    native_content_handler: NativeContentLLM, is_async: bool
+) -> None:
+    request: Final = {
+        "model": "native_image_test/image-model",
+        "contents": [],
+        **{snake_case_name: value for snake_case_name, _, value in _SNAKE_CASE_TOP_LEVEL_FIELDS},
+    }
+    _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    optional_params: Final = native_content_handler.requests[0]["optional_params"]
+    assert isinstance(optional_params, dict)
+    assert {name: optional_params.get(name) for _, name, _ in _SNAKE_CASE_TOP_LEVEL_FIELDS} == {
+        camel_case_name: value for _, camel_case_name, value in _SNAKE_CASE_TOP_LEVEL_FIELDS
+    }
+    assert not {snake_case_name for snake_case_name, _, _ in _SNAKE_CASE_TOP_LEVEL_FIELDS} & optional_params.keys()
 
 
 @pytest.mark.parametrize("is_async", [False, True])
