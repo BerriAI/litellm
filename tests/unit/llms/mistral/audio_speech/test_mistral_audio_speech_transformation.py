@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 import litellm
@@ -335,3 +336,69 @@ def test_speech_cost_bills_the_spaces_mistral_charges_for():
     price_per_character: Final = litellm.model_cost["mistral/voxtral-mini-tts-3-1"]["input_cost_per_character"]
     assert len(text) == 43
     assert cost == pytest.approx(43 * price_per_character)
+
+
+def _speech_body_sent_to_mistral(model: str = "voxtral-mini-tts-3-0", **speech_kwargs: object) -> dict[str, object]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(SPEECH_URL).respond(json={"audio_data": base64.b64encode(b"audio").decode()})
+        litellm.speech(
+            model=f"mistral/{model}",
+            input="Hello.",
+            voice="en_paul_neutral",
+            api_key="test-key",
+            **speech_kwargs,
+        )
+    return dict(json.loads(route.calls.last.request.content))
+
+
+def test_speech_sends_mistral_voice_options_the_caller_set():
+    options: Final = {
+        "expressiveness": 2.0,
+        "phoneme_hints": {"LiteLLM": ["l", "aɪ", "t"]},
+        "prompt_cache_key": "greeting",
+        "watermarking": False,
+    }
+    body: Final = _speech_body_sent_to_mistral(**options)
+    assert {key: body.get(key) for key in options} == options
+
+
+def test_speech_sends_no_mistral_voice_option_the_caller_left_unset_or_does_not_own():
+    body: Final = _speech_body_sent_to_mistral(watermarking=None, metadata={"team": "qa"}, unknown_option=1)
+    assert set(body) == {"model", "input", "voice_id"}
+
+
+_ALL_VOICE_OPTIONS: Final = {
+    "expressiveness": 2.0,
+    "phoneme_hints": {"LiteLLM": ["l", "aɪ", "t"]},
+    "prompt_cache_key": "greeting",
+    "watermarking": True,
+}
+
+
+@pytest.mark.parametrize(
+    "model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest", "voxtral-mini-tts-not-in-the-cost-map"]
+)
+def test_speech_leaves_out_the_options_the_cost_map_does_not_mark_supported(model: str):
+    body: Final = _speech_body_sent_to_mistral(model, **_ALL_VOICE_OPTIONS)
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
+        "expressiveness": None,
+        "phoneme_hints": None,
+        "prompt_cache_key": "greeting",
+        "watermarking": True,
+    }
+
+
+@pytest.mark.parametrize("model", ["voxtral-mini-tts-3", "voxtral-mini-tts-3-0", "voxtral-mini-tts-3-1"])
+def test_speech_sends_every_voice_option_to_the_models_the_cost_map_marks_as_supporting_them(model: str):
+    body: Final = _speech_body_sent_to_mistral(model, **_ALL_VOICE_OPTIONS)
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == _ALL_VOICE_OPTIONS
+
+
+def test_speech_leaves_out_the_voice_options_named_in_additional_drop_params():
+    body: Final = _speech_body_sent_to_mistral(
+        **_ALL_VOICE_OPTIONS, additional_drop_params=["expressiveness", "watermarking"]
+    )
+    kept: Final = {"phoneme_hints", "prompt_cache_key"}
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
+        key: value if key in kept else None for key, value in _ALL_VOICE_OPTIONS.items()
+    }

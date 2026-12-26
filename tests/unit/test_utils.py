@@ -1362,6 +1362,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "gemini_supports_function_call_id": {"type": "boolean"},
+            "mistral_supports_expressiveness": {"type": "boolean"},
+            "mistral_supports_phoneme_hints": {"type": "boolean"},
             "gemini_supports_penalty_parameters": {"type": "boolean"},
             "gemini_uses_thinking_level": {"type": "boolean"},
             "gemini_max_image_size": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},

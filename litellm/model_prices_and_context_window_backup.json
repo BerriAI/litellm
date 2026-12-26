@@ -55518,7 +55518,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": false,
+        "mistral_supports_phoneme_hints": false
     },
     "mistral/voxtral-mini-transcribe-3": {
         "input_cost_per_second": 5.83333e-05,
@@ -55662,7 +55664,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": true,
+        "mistral_supports_phoneme_hints": true
     },
     "mistral/voxtral-mini-tts-3-0": {
         "input_cost_per_character": 1.3e-05,
@@ -55678,7 +55682,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": true,
+        "mistral_supports_phoneme_hints": true
     },
     "mistral/voxtral-small-2507": {
         "cache_read_input_token_cost": 1e-08,
@@ -83687,7 +83693,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": false,
+        "mistral_supports_phoneme_hints": false
     },
     "fallback_generalizations": {
         "rules": [
@@ -157055,7 +157063,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": true,
+        "mistral_supports_phoneme_hints": true
     },
     "bedrock_mantle/openai.gpt-6.2-cyber": {
         "cache_creation_input_token_cost": 5.5e-05,
