@@ -433,6 +433,7 @@ from litellm.proxy.anthropic_endpoints.streaming_model_restamp import (
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_SCHEDULED_ROUTE_TYPES,
     SCHEDULER_PRIORITY_HEADER,
+    HookRequesterMetadata,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     bind_v2_request_scope,
@@ -444,6 +445,8 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    requester_metadata_after_hooks,
+    requester_metadata_for_hooks,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -3907,6 +3910,23 @@ class ProxyBaseLLMRequestProcessing:
             key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
         }
 
+    def _seed_hook_requester_metadata(self, metadata_variable_name: str) -> HookRequesterMetadata:
+        before: Final = requester_metadata_for_hooks(self.data, metadata_variable_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        caller_metadata: Final = self.data.get("metadata")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # self.data is the untyped request dict
+        if before.for_hooks is not None and isinstance(caller_metadata, dict):
+            caller_metadata["requester_metadata"] = before.for_hooks
+        return before
+
+    def _settle_hook_requester_metadata(self, before: HookRequesterMetadata) -> None:
+        requester: Final = requester_metadata_after_hooks(self.data, before)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        if requester is None:
+            return
+        route_bucket: Final = self.data.get("litellm_metadata")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # self.data is the untyped request dict
+        if isinstance(route_bucket, dict):
+            route_bucket["requester_metadata"] = requester
+            return
+        self.data["litellm_metadata"] = {"requester_metadata": requester}  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+
     async def common_processing_pre_call_logic(
         self,
         request: Request,
@@ -4209,12 +4229,16 @@ class ProxyBaseLLMRequestProcessing:
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
         )
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            skip_guardrails=skip_guardrails,
-        )
+        hook_requester_metadata: Final = self._seed_hook_requester_metadata(metadata_variable_name)
+        try:
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                skip_guardrails=skip_guardrails,
+            )
+        finally:
+            self._settle_hook_requester_metadata(hook_requester_metadata)
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,

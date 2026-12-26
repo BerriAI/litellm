@@ -470,6 +470,65 @@ def _requester_metadata_snapshot(metadata: Mapping[str, object]) -> Mapping[str,
     return copy.deepcopy({**without_tags, "tags": sent_tags} if sent_tags else without_tags)
 
 
+@dataclass(frozen=True, slots=True)
+class HookRequesterMetadata:
+    """On routes that keep proxy fields in ``litellm_metadata``, ``metadata`` is the provider's own param. When the caller
+    sent ``metadata``, pre-call hooks find the route's ``requester_metadata`` under it (the /chat/completions shape),
+    and what they change there also lands in ``litellm_metadata``, where labels and loggers read it."""
+
+    applies: bool
+    seeded_metadata: Mapping[str, object] | None
+    for_hooks: Mapping[str, object] | None
+    seeded: Mapping[str, object]
+
+
+_NO_HOOK_REQUESTER_METADATA: Final = HookRequesterMetadata(
+    applies=False, seeded_metadata=None, for_hooks=None, seeded={}
+)
+
+
+def requester_metadata_for_hooks(data: Mapping[str, object], metadata_variable_name: str) -> HookRequesterMetadata:
+    caller_metadata: Final = as_str_mapping(data.get("metadata"))
+    if metadata_variable_name != "litellm_metadata" or (caller_metadata is None and "metadata" in data):
+        return _NO_HOOK_REQUESTER_METADATA
+    if caller_metadata is None:
+        return HookRequesterMetadata(applies=True, seeded_metadata=None, for_hooks=None, seeded={})
+    route_bucket: Final = as_str_mapping(data.get("litellm_metadata")) or {}
+    snapshot: Final = dict(as_str_mapping(route_bucket.get("requester_metadata")) or {})
+    return HookRequesterMetadata(
+        applies=True,
+        seeded_metadata=caller_metadata,
+        for_hooks=copy.deepcopy(snapshot),
+        seeded=copy.deepcopy(snapshot),
+    )
+
+
+def _requester_metadata_hooks_left(
+    caller_metadata: Mapping[str, object] | None, before: HookRequesterMetadata
+) -> Mapping[str, object]:
+    if caller_metadata is not None and "requester_metadata" in caller_metadata:
+        return as_str_mapping(caller_metadata["requester_metadata"]) or {}
+    kept_seeded_metadata: Final = caller_metadata is not None and caller_metadata is before.seeded_metadata
+    return {} if kept_seeded_metadata else before.seeded
+
+
+def requester_metadata_after_hooks(
+    data: Mapping[str, object], before: HookRequesterMetadata
+) -> Mapping[str, object] | None:
+    """The route's new ``litellm_metadata.requester_metadata``, or ``None`` when the hooks changed nothing there."""
+    if not before.applies:
+        return None
+    hooked: Final = _requester_metadata_hooks_left(as_str_mapping(data.get("metadata")), before)
+    changed: Final = {
+        key: value for key, value in hooked.items() if key not in before.seeded or before.seeded[key] != value
+    }
+    dropped: Final = frozenset(before.seeded) - frozenset(hooked)
+    if not changed and not dropped:
+        return None
+    current: Final = as_str_mapping((as_str_mapping(data.get("litellm_metadata")) or {}).get("requester_metadata"))
+    return {key: value for key, value in {**(current or {}), **changed}.items() if key not in dropped}
+
+
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     """Only proxy-validated keys are stamped, proven by the unforgeable
     via_virtual_key marker AND a known non-secret shape: the sha256 hex digest
