@@ -28,7 +28,7 @@ pub use litellm_router_types::{
     RoutingStrategy, Spelled,
 };
 pub use mcp::{McpAuth, McpServer, McpTransport};
-pub use model::Model;
+pub use model::{Model, quoted_request_timeout};
 pub use pass_through::{PassThroughEndpoint, PassThroughGuardrail};
 pub use priority::{
     BorrowingEntity, ClassShareEntity, ModelLimitBorrowingConfig, PriorityClassShareConfig,

@@ -14,7 +14,8 @@ use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::unicode::decode_latin1;
-use litellm_router_core::{Op, parse_model_name};
+use litellm_router_core::{Deployment, Op, parse_model_name};
+use litellm_router_types::LitellmParams;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -23,7 +24,7 @@ use crate::{
     headers::Routing,
     hooks::{self, HeldStream, ServedBy},
     model_restamp::ReportedModel,
-    record::{self, CallFailure, ErrorResponse},
+    record::{self, CallFailure, ErrorResponse, ServedDeployment},
     request,
     routing::{self, Host, RouteAttempt},
     stream_event::Counts,
@@ -99,6 +100,10 @@ pub(crate) trait Endpoint: RouteAttempt {
         None
     }
 
+    fn deployment_request_timeout(params: &LitellmParams) -> Option<Duration> {
+        routing::numeric_request_timeout(params)
+    }
+
     /// The output that served the call as the response the client reads.
     fn render(output: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error>;
 }
@@ -131,12 +136,7 @@ where
         let routing = Routing::from_routed(&routed);
         let reported = ReportedModel::of(&model, &routed);
         let (mut output, recorded) = routed.output.response;
-        let deployment = routing::served_deployment(
-            gateway,
-            &recorded.deployment,
-            streamed,
-            E::configured_timeout(gateway, &recorded.deployment.id),
-        );
+        let deployment = served_deployment::<H, E>(gateway, &recorded.deployment, streamed);
         let served = ServedBy {
             deployment: recorded.deployment.clone(),
             model_group: routed.model_group,
@@ -205,15 +205,36 @@ impl<H: Host, E: Endpoint> Drop for ChargedIfDropped<'_, H, E> {
         };
         let gateway = self.gateway;
         let deployment = held.deployment();
-        let served_deployment = routing::served_deployment(
-            gateway,
-            deployment,
-            self.streamed,
-            E::configured_timeout(gateway, &deployment.id),
-        );
+        let served_deployment = served_deployment::<H, E>(gateway, deployment, self.streamed);
         let charge = held.charge(self.hooks.clone(), E::usage, served_deployment);
         litellm_call_scope::spawn_in_call_on(&runtime, charge);
     }
+}
+
+fn served_deployment<H: Host, E: Endpoint>(
+    gateway: &Gateway<H>,
+    deployment: &Deployment,
+    streamed: bool,
+) -> ServedDeployment {
+    ServedDeployment {
+        model: deployment.params.model.clone(),
+        api_base: deployment.params.api_base.clone(),
+        timeout: response_timeout::<H, E>(gateway, deployment, streamed),
+    }
+}
+
+fn response_timeout<H: Host, E: Endpoint>(
+    gateway: &Gateway<H>,
+    deployment: &Deployment,
+    streamed: bool,
+) -> Option<Duration> {
+    routing::timeout(
+        deployment,
+        gateway.router.settings().timeout,
+        streamed,
+        E::configured_timeout(gateway, &deployment.id),
+        E::deployment_request_timeout(&deployment.params),
+    )
 }
 
 /// How a call of the route `E` that ended on `error` is responded to, `raised_on` naming the
@@ -227,15 +248,7 @@ fn error_response<H: Host, E: Endpoint>(
     let timeout = raised_on
         .filter(|_| error.raised_by_provider())
         .and_then(|deployment_id| gateway.router.registry().deployment(deployment_id))
-        .and_then(|deployment| {
-            routing::served_deployment(
-                gateway,
-                &deployment,
-                streamed,
-                E::configured_timeout(gateway, &deployment.id),
-            )
-            .timeout
-        });
+        .and_then(|deployment| response_timeout::<H, E>(gateway, &deployment, streamed));
     ErrorResponse {
         status: error.status().as_u16(),
         in_handler: error.in_handler(),
