@@ -3901,7 +3901,7 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
         ("gemini/gemini-3.5-flash", {"api_key": "test-key"}),
     ),
 )
-@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', ["top_k", 5], [{"top_k": 5}], 5, True))
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5], [{"top_k": 5}], 5, False))
 @pytest.mark.parametrize("stream", (False, True), ids=("whole", "streamed"))
 def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
     model: str, provider_kwargs: Mapping[str, str], extra_body: object, stream: bool, respx_mock: respx.MockRouter
@@ -4018,68 +4018,24 @@ def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
     assert "extra_body" not in sent
 
 
-_CHAT_ROUTES: Final = (
-    pytest.param(
-        "openai/gpt-6.1-terra",
-        "https://api.openai.com/v1/chat/completions",
-        _OPENAI_REPLY,
-        MappingProxyType({"api_key": "test-key"}),
-        id="openai-compatible",
-    ),
-    pytest.param(
-        "bedrock/invoke/mistral.mistral-large-2402-v1:0",
-        _BEDROCK_MISTRAL_URL,
-        _BEDROCK_MISTRAL_REPLY,
-        _FAKE_AWS,
-        id="bedrock-invoke",
-    ),
-    pytest.param(
-        "anthropic/claude-sonnet-5-5",
-        "https://api.anthropic.com/v1/messages",
-        _ANTHROPIC_REPLY,
-        MappingProxyType({"api_key": "test-key"}),
-        id="anthropic",
-    ),
-)
-
-
-@pytest.mark.parametrize(("model", "url", "reply", "provider_kwargs"), _CHAT_ROUTES)
-@pytest.mark.parametrize("empty", ("", False, 0, []), ids=("empty-string", "false", "zero", "empty-list"))
-def test_an_empty_extra_body_means_no_extra_body_on_every_chat_provider(
-    model: str,
-    url: str,
-    reply: Mapping[str, object],
-    provider_kwargs: Mapping[str, str],
-    empty: object,
-    respx_mock: respx.MockRouter,
-) -> None:
-    upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
-
-    response: Final = litellm.completion(
-        model=model, messages=[{"role": "user", "content": "Say hi"}], max_tokens=16, extra_body=empty, **provider_kwargs
-    )
-
-    assert response.choices[0].message.content == "ok"
-    assert "extra_body" not in json.loads(upstream.calls.last.request.content)
-
-
 @pytest.mark.parametrize("configured", ("", False))
-def test_a_deployment_configured_with_an_empty_extra_body_still_serves_requests(
+def test_a_deployment_configured_with_a_non_object_extra_body_answers_400_unless_it_drops_params(
     configured: object, respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_OPENAI_REPLY))
+    params: Final = {"model": "openai/gpt-6.1-terra", "api_key": "test-key", "extra_body": configured}
     router: Final = litellm.Router(
         model_list=[
-            {
-                "model_name": "gpt",
-                "litellm_params": {"model": "openai/gpt-6.1-terra", "api_key": "test-key", "extra_body": configured},
-            }
+            {"model_name": "strict", "litellm_params": params},
+            {"model_name": "lenient", "litellm_params": {**params, "drop_params": True}},
         ]
     )
 
-    response: Final = router.completion(model="gpt", messages=[{"role": "user", "content": "Say hi"}])
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body'"):
+        router.completion(model="strict", messages=[{"role": "user", "content": "Say hi"}])
+    lenient: Final = router.completion(model="lenient", messages=[{"role": "user", "content": "Say hi"}])
 
-    assert response.choices[0].message.content == "ok"
+    assert lenient.choices[0].message.content == "ok"
 
 
 class _TopK(pydantic.BaseModel):

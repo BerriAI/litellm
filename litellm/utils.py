@@ -7394,9 +7394,10 @@ def add_provider_specific_params_to_optional_params(
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46
         if sends_extra_body:
+            callers_extra_body: Final = passed_params.pop("extra_body", None)
             extra_body: Final = dict(
                 object_extra_body(
-                    passed_params.pop("extra_body", None),
+                    callers_extra_body if extra_body_must_be_an_object else callers_extra_body or None,
                     custom_llm_provider=custom_llm_provider,
                     drop_params=drops_unsupported_params,
                     reads_key_value_pairs=True,
