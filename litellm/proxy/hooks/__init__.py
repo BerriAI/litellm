@@ -1,5 +1,8 @@
 import os
+from collections.abc import Mapping
 from typing import Final, Literal
+
+from litellm.integrations.custom_logger import CustomLogger
 
 from . import *
 from .autorouter_baseline_cache import AutoRouterBaselineCache
@@ -35,9 +38,10 @@ from .sensitive_data_routing import (  # noqa: F401  # backwards-compatible pack
 
 # List of all available hooks that can be enabled.
 # Defined before the enterprise import below so that any module re-imported
-# transitively through `litellm.enterprise.enterprise_hooks` can resolve `PROXY_HOOKS`
-# and `get_proxy_hook` from this partially-initialized module without circling.
-PROXY_HOOKS: Final = {
+# transitively through `litellm.enterprise.enterprise_hooks` or
+# `litellm_enterprise.proxy.hooks` can resolve `PROXY_HOOKS` and `get_proxy_hook`
+# from this partially-initialized module without circling.
+PROXY_HOOKS: Final[dict[str, type[CustomLogger]]] = {  # mutable-ok: shared with cycle importers, extended below
     "parallel_request_limiter": ParallelRequestLimiterHook,
     "cache_control_check": PROXY_CacheControlCheck,
     "responses_id_security": ResponsesIDSecurity,
@@ -66,14 +70,37 @@ def get_proxy_hook(
     return PROXY_HOOKS[hook_name]
 
 
-### CHECK IF ENTERPRISE HOOKS ARE AVAILABLE ####
+def _load_enterprise_proxy_hooks() -> Mapping[str, type[CustomLogger]]:
+    """Load managed-files and managed-vector-store hooks, if they are installed.
 
-try:
-    from litellm.enterprise.enterprise_hooks import ENTERPRISE_PROXY_HOOKS
-except ImportError:
-    ENTERPRISE_PROXY_HOOKS = {}
+    Docker images and git checkouts ship ``litellm/enterprise``, so
+    ``litellm.enterprise.enterprise_hooks`` is the historical registry.
+    The PyPI wheel excludes that directory even though ``litellm[proxy]``
+    installs ``litellm_enterprise``, where the hook classes actually live.
+    Fall back to those classes so Anthropic/Vertex batch pass-through cost
+    tracking works on pip installs. An SDK install without
+    ``litellm_enterprise`` keeps the empty mapping.
+    """
+    try:
+        from litellm.enterprise.enterprise_hooks import ENTERPRISE_PROXY_HOOKS
+    except ImportError:
+        pass
+    else:
+        return ENTERPRISE_PROXY_HOOKS  # pyright: ignore[reportUnknownVariableType]  # litellm.enterprise is excluded from the type-check venv
+
+    try:
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+        from litellm_enterprise.proxy.hooks.managed_vector_stores import (
+            PROXY_LiteLLMManagedVectorStores,
+        )
+    except ImportError:
+        return {}
+    return {
+        "managed_files": PROXY_LiteLLMManagedFiles,  # pyright: ignore[reportUnknownVariableType]  # litellm_enterprise is absent from the type-check venv
+        "managed_vector_stores": PROXY_LiteLLMManagedVectorStores,  # pyright: ignore[reportUnknownVariableType]  # litellm_enterprise is absent from the type-check venv
+    }
 
 
-### update PROXY_HOOKS with ENTERPRISE_PROXY_HOOKS ###
+### update PROXY_HOOKS with enterprise hooks when the package is installed ###
 
-PROXY_HOOKS.update(ENTERPRISE_PROXY_HOOKS)
+PROXY_HOOKS.update(_load_enterprise_proxy_hooks())
