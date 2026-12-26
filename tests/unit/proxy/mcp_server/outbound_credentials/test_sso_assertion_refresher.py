@@ -558,6 +558,17 @@ async def test_a_sign_in_landing_mid_renewal_is_not_overwritten():
     assert served.id_token.get_secret_value() == from_login.id_token.get_secret_value()
 
 
+@pytest.mark.asyncio
+async def test_a_user_deleted_mid_renewal_does_not_get_the_assertion_back():
+    rows = _FakeRows({"alice": _stored(_id_token(exp_offset=-1), expires_in=-1)})
+    transport = _FakeTransport(_renewal(_id_token(), refresh_token="rt_2"), on_call=rows.rows.clear)
+
+    served = await _store(rows, transport).fetch("alice")
+
+    assert served is None
+    assert rows.rows == {}
+
+
 class _RecordingCoordinator:
     """Stands in for the cross-replica coordinator, running the winner's refresh inline."""
 

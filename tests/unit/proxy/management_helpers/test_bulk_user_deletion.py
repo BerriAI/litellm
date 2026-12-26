@@ -2,19 +2,21 @@ import asyncio
 import copy
 import itertools
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Final, cast
 
 import fakeredis
 import pytest
 from fastapi import HTTPException
-from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
+from pytest_mock import MockerFixture
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmTableNames, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -28,11 +30,23 @@ from litellm.proxy.management_helpers.bulk_user_deletion import (
     bulk_remove_team_members,
     delete_users_from_current_teams,
 )
+from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
+from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.proxy.mcp_server.oauth2_token_cache import mcp_per_user_token_cache
+from litellm.proxy.mcp_server.operations import (
+    _get_byok_credential,  # pyright: ignore[reportPrivateUsage]  # the read every BYOK tool call makes
+)
+from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import fetch_sso_identity_assertion
+from litellm.proxy.mcp_server.user_env_vars_cache import user_env_vars_cache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.cache_invalidation import PythonCaches
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkDeleteUserRequest
 from litellm.types.proxy.management_endpoints.team_endpoints import BulkTeamMemberDeleteRequest, TeamMemberRef
 from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin")
@@ -85,6 +99,12 @@ class _Rows:
 
     async def find_many(self, where: Mapping[str, object]) -> list[_Record]:
         return [_Record.model_validate(r) for r in self.rows if _matches(r, where)]
+
+    async def find_unique(self, where: Mapping[str, object]) -> _Record | None:
+        """Accepts a plain key or Prisma's compound form, ``{"user_id_server_id": {...}}``."""
+        compound: Final = next(iter(where.values()))
+        found: Final = await self.find_many(compound if isinstance(compound, dict) else where)
+        return found[0] if found else None
 
     async def delete_many(self, where: Mapping[str, object]) -> int:
         before = len(self.rows)
@@ -142,6 +162,9 @@ class _Db:
         org_memberships: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         provider_logins: Sequence[Mapping[str, object]] = (),
+        mcp_credentials: Sequence[Mapping[str, object]] = (),
+        mcp_env_vars: Sequence[Mapping[str, object]] = (),
+        sso_assertions: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.litellm_usertable = _UserTable(users, after_user_read)
         self.litellm_teamtable = _TeamTable(teams)
@@ -151,6 +174,17 @@ class _Db:
         self.litellm_invitationlink = _Rows(invitations)
         self.litellm_organizationmembership = _Rows(org_memberships)
         self.litellm_userprovidercredentials = _Rows(provider_logins)
+        self.litellm_mcpusercredentials = _Rows(mcp_credentials)
+        self.litellm_mcpuserenvvars = _Rows(mcp_env_vars)
+        self.litellm_ssoidentityassertion = _Rows(sso_assertions)
+
+    def saved_logins(self, table: str) -> _Rows:
+        return {
+            "LiteLLM_UserProviderCredentials": self.litellm_userprovidercredentials,
+            "LiteLLM_MCPUserCredentials": self.litellm_mcpusercredentials,
+            "LiteLLM_MCPUserEnvVars": self.litellm_mcpuserenvvars,
+            "LiteLLM_SSOIdentityAssertion": self.litellm_ssoidentityassertion,
+        }[table]
 
 
 class _Tx:
@@ -192,9 +226,9 @@ class _Tx:
             ]
             keys.rows = [k for k in keys.rows if k not in doomed]
             return [_Record.model_validate(k) for k in doomed]
-        if sql.startswith('DELETE FROM "LiteLLM_UserProviderCredentials"'):
+        if sql.startswith("DELETE FROM "):
             assert "WHERE user_id = ANY($1::text[]) RETURNING" in sql and model is not None
-            logins = self._db.litellm_userprovidercredentials
+            logins = self._db.saved_logins(sql.split('"')[1])
             owners = cast(Sequence[str], args[0])
             deleted = [row for row in logins.rows if row["user_id"] in owners]
             logins.rows = [row for row in logins.rows if row["user_id"] not in owners]
@@ -238,6 +272,10 @@ class _WriterDb:
     def litellm_userprovidercredentials(self) -> _Rows:
         return self._db.litellm_userprovidercredentials
 
+    @property
+    def litellm_mcpusercredentials(self) -> _Rows:
+        return self._db.litellm_mcpusercredentials
+
     async def execute_raw(
         self, sql: str, owners: Sequence[str], key_hashes: Sequence[str], user_ids: Sequence[str]
     ) -> int:
@@ -265,9 +303,22 @@ class _FakePrisma:
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
         provider_logins: Sequence[Mapping[str, object]] = (),
+        mcp_credentials: Sequence[Mapping[str, object]] = (),
+        mcp_env_vars: Sequence[Mapping[str, object]] = (),
+        sso_assertions: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.db = _Db(
-            users, teams, memberships, tokens, invitations, org_memberships, after_user_read, provider_logins
+            users,
+            teams,
+            memberships,
+            tokens,
+            invitations,
+            org_memberships,
+            after_user_read,
+            provider_logins,
+            mcp_credentials,
+            mcp_env_vars,
+            sso_assertions,
         )
         self.writer_db = _WriterDb(chats, self.db)
         self._on_lock = on_lock
@@ -1601,3 +1652,134 @@ async def test_user_delete_succeeds_when_redis_cannot_revoke_the_cached_login(
 
     assert [r.success for r in results] == [True]
     assert prisma.db.litellm_userprovidercredentials.rows == []
+
+
+_BYOK_SERVER: Final = MCPServer(
+    server_id="byok", name="byok", transport=MCPTransport.http, url="https://byok.example.com", is_byok=True
+)
+_ENV_SERVER: Final = MCPServer(
+    server_id="env", name="env", transport=MCPTransport.http, url="https://env.example.com"
+)
+_OAUTH_SERVER_ID: Final = "oauth"
+
+
+def _forget_cached_mcp_credentials() -> None:
+    byok_credential_cache.flush_cache()
+    user_env_vars_cache.flush_cache()
+
+
+@pytest.fixture
+def mcp_worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[Worker]:
+    """A peer worker listening on the invalidation channel with the caches the proxy really subscribes.
+
+    The process holds one copy of each cache, so a test plays the peer by reading the credentials back into them
+    after the delete and then applying what the deleting worker published."""
+    monkeypatch.setenv("LITELLM_SALT_KEY", "unit-test-salt")
+    monkeypatch.setattr(proxy_server, "mcp_state_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    subscribed: Final[list[PythonCaches]] = []  # mutable-ok: captures what the proxy subscribes
+
+    def connect(*args: object) -> None:
+        subscribed.append(cast(PythonCaches, args[-1]))
+
+    _forget_cached_mcp_credentials()
+    monkeypatch.setattr(proxy_server, "connect_invalidation", connect)
+    proxy_server.ProxyConfig().start_cache_invalidation_subscriber(
+        redis_cache=RedisCache(host="localhost", port=6379), user_api_key_cache=UserApiKeyCache()
+    )
+    yield Worker(UserApiKeyCache(), subscribed[0])
+    _forget_cached_mcp_credentials()
+
+
+def _saved_mcp_rows(*user_ids: str) -> Mapping[str, Sequence[Mapping[str, object]]]:
+    return {
+        "mcp_credentials": [
+            {"user_id": u, "server_id": server_id, "credential_b64": encrypt_value_helper(f"{server_id}-of-{u}")}
+            for u in user_ids
+            for server_id in ("byok", _OAUTH_SERVER_ID)
+        ],
+        "mcp_env_vars": [
+            {"user_id": u, "server_id": "env", "values_b64": encrypt_value_helper(json.dumps({"TOKEN": f"env-of-{u}"}))}
+            for u in user_ids
+        ],
+        "sso_assertions": [
+            {"user_id": u, "assertion_b64": encrypt_value_helper(json.dumps({"id_token": f"assertion-of-{u}"}))}
+            for u in user_ids
+        ],
+    }
+
+
+async def _usable_mcp_credentials(user_id: str) -> Mapping[str, str | None]:
+    caller: Final = UserAPIKeyAuth(user_id=user_id)
+    assertion: Final = await fetch_sso_identity_assertion(user_id)
+    return {
+        "byok": await _get_byok_credential(_BYOK_SERVER, caller),
+        "oauth": await mcp_per_user_token_cache.get(user_id, _OAUTH_SERVER_ID),
+        "env": (await global_mcp_server_manager._load_user_env_vars(_ENV_SERVER, caller)).get("TOKEN"),
+        "assertion": None if assertion is None else assertion.id_token.get_secret_value(),
+    }
+
+
+async def _sign_in_to_oauth_server(*user_ids: str) -> None:
+    for user_id in user_ids:
+        await mcp_per_user_token_cache.set(user_id, _OAUTH_SERVER_ID, f"oauth-of-{user_id}", ttl=600)
+
+
+def _all_credentials_of(user_id: str) -> Mapping[str, str]:
+    return {name: f"{name}-of-{user_id}" for name in ("byok", "oauth", "env", "assertion")}
+
+
+_NO_CREDENTIALS: Final = {"byok": None, "oauth": None, "env": None, "assertion": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [_delete, _delete_through_scim_or_user_delete])
+async def test_user_deletes_revoke_the_users_mcp_credentials_on_every_worker(
+    delete: Callable[..., Awaitable[object]], mcp_worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invalidation, channel_double = channel()
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+    users: Final = ("mcp-u1", "mcp-u2", "mcp-keep")
+    prisma: Final = _FakePrisma(users=[_user(u) for u in users], **_saved_mcp_rows(*users))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    await _sign_in_to_oauth_server(*users)
+    for user_id in users:
+        assert await _usable_mcp_credentials(user_id) == _all_credentials_of(user_id)
+
+    _ = await delete(prisma, ["mcp-u1", "mcp-u2"])
+
+    db: Final = prisma.db
+    for table in (db.litellm_mcpusercredentials, db.litellm_mcpuserenvvars, db.litellm_ssoidentityassertion):
+        assert {row["user_id"] for row in table.rows} == {"mcp-keep"}
+    assert await _usable_mcp_credentials("mcp-u1") == _NO_CREDENTIALS
+    assert await _usable_mcp_credentials("mcp-u2") == _NO_CREDENTIALS
+    assert await _usable_mcp_credentials("mcp-keep") == _all_credentials_of("mcp-keep")
+
+    _forget_cached_mcp_credentials()
+    before_the_delete: Final = _FakePrisma(**_saved_mcp_rows(*users))
+    monkeypatch.setattr(proxy_server, "prisma_client", before_the_delete)
+    await _sign_in_to_oauth_server(*users)
+    for user_id in users:
+        assert await _usable_mcp_credentials(user_id) == _all_credentials_of(user_id)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    for message in channel_double.published:
+        mcp_worker.apply(message)
+
+    assert await _usable_mcp_credentials("mcp-u1") == _NO_CREDENTIALS
+    assert await _usable_mcp_credentials("mcp-u2") == _NO_CREDENTIALS
+    assert await _usable_mcp_credentials("mcp-keep") == _all_credentials_of("mcp-keep")
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_user_delete_keeps_the_users_mcp_credentials_working(
+    mcp_worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prisma: Final = _FakePrisma(users=[_user("mcp-u1")], fail_commit=True, **_saved_mcp_rows("mcp-u1"))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    await _sign_in_to_oauth_server("mcp-u1")
+
+    results: Final = await _delete(prisma, ["mcp-u1"])
+
+    assert [r.success for r in results] == [False]
+    assert await _usable_mcp_credentials("mcp-u1") == _all_credentials_of("mcp-u1")
