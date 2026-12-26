@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import itertools
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -17,6 +18,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendTransaction
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_counted_models
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows, SharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import (
     PROXY_VirtualKeyModelMaxBudgetLimiter,
@@ -1347,6 +1349,70 @@ async def test_a_live_session_charges_a_delegated_response_to_the_delegated_mode
 
 
 @pytest.mark.asyncio
+async def test_a_delegated_response_whose_model_the_key_budgets_is_billed_to_the_key_and_not_the_team():
+    delegated: Final = {
+        "type": "response.event",
+        "event": {
+            "type": "response.completed",
+            "response": {
+                "id": "resp-1",
+                "model": "gpt-4o-mini",
+                "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+            },
+        },
+    }
+    delegated_cost: Final = (
+        1000 * litellm.model_cost["gpt-4o-mini"]["input_cost_per_token"]
+        + 500 * litellm.model_cost["gpt-4o-mini"]["output_cost_per_token"]
+    )
+    voice_cost: Final = 0.02
+    budget: Final = {"budget_limit": 1.0, "time_period": "1d"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "_arealtime",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "_arealtime",
+                "response_cost": voice_cost + delegated_cost,
+                "model": "gpt-live-1",
+                "model_group": "gpt-live-1",
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {"gpt-4o-mini": budget},
+                    "user_api_key_team_model_max_budget": {"gpt-live-1": budget, "gpt-4o-mini": budget},
+                }
+            },
+        },
+        response_obj=LiteLLMRealtimeStreamLoggingObject(
+            usage=Usage(), results=[{"type": "session.closed", "usage": {"seconds": 12}}, delegated]
+        ),
+    )
+
+    spent: Final = {
+        (entity_type, model): await _spend(
+            limiter,
+            model_budget_spend_cache_key(
+                entity_type=entity_type, entity_id=entity_id, budget_model=model, budget_duration="1d"
+            ),
+        )
+        for (entity_type, entity_id), model in itertools.product(
+            ((Litellm_EntityType.KEY, KEY_HASH), (Litellm_EntityType.TEAM, TEAM_ID)), ("gpt-live-1", "gpt-4o-mini")
+        )
+    }
+    assert spent == {
+        (Litellm_EntityType.KEY, "gpt-live-1"): 0.0,
+        (Litellm_EntityType.KEY, "gpt-4o-mini"): pytest.approx(delegated_cost),
+        (Litellm_EntityType.TEAM, "gpt-live-1"): pytest.approx(voice_cost),
+        (Litellm_EntityType.TEAM, "gpt-4o-mini"): 0.0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_delegated_response_is_charged_to_every_budgeted_group_that_calls_its_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1617,3 +1683,217 @@ async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidd
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
+
+
+LATEST_ALIAS: Final = "anthropic/claude-opus-latest"
+LATEST_TARGET: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-opus-latest']}"
+_ELSEWHERE: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": _ELSEWHERE, "api_key": "k"}}
+
+
+def _router_for_latest_alias(mapping: str) -> Router | None:
+    match mapping:
+        case "router model_group_alias":
+            return Router(model_list=[_OTHER_MODEL], model_group_alias={LATEST_ALIAS: "ours"})
+        case "routing group":
+            return Router(
+                model_list=[_OTHER_MODEL],
+                routing_groups=[{"group_name": LATEST_ALIAS, "models": ["ours"], "routing_strategy": "simple-shuffle"}],
+            )
+        case "the caller's team model" | "another team's team model":
+            return Router(
+                model_list=[
+                    _OTHER_MODEL,
+                    {
+                        **_OTHER_MODEL,
+                        "model_name": "ours_team",
+                        "model_info": {
+                            "team_id": TEAM_ID if mapping == "the caller's team model" else "team-other",
+                            "team_public_model_name": LATEST_ALIAS,
+                        },
+                    },
+                ]
+            )
+        case "config model named after it":
+            return Router(model_list=[{**_OTHER_MODEL, "model_name": LATEST_ALIAS}])
+        case "nothing":
+            return Router(model_list=[_OTHER_MODEL])
+        case "config model on the versioned model":
+            return Router(model_list=[{"model_name": LATEST_ALIAS, "litellm_params": {"model": LATEST_TARGET}}])
+        case _:
+            return None
+
+
+def _latest_alias_budget_limiter(mapping: str, dual_cache: DualCache) -> PROXY_VirtualKeyModelMaxBudgetLimiter:
+    router: Final = _router_for_latest_alias(mapping)
+    return PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=dual_cache,
+        model_access_groups=_model_access_groups({}),
+        shared_windows=_WindowSpendDatabase().replica(),
+        counted_models=lambda model, team_id: latest_alias_counted_models(model, router, team_id),
+    )
+
+
+_MAPPED_ELSEWHERE: Final = (
+    "router model_group_alias",
+    "routing group",
+    "the caller's team model",
+    "config model named after it",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ("key", "team"))
+@pytest.mark.parametrize(
+    "mapping",
+    _MAPPED_ELSEWHERE + ("nothing", "config model on the versioned model", "another team's team model", "no router"),
+)
+async def test_a_latest_name_is_held_to_its_cost_map_models_budget_only_when_nothing_maps_it_elsewhere(
+    scope: str, mapping: str
+) -> None:
+    limiter: Final = _latest_alias_budget_limiter(mapping, DualCache())
+    budget: Final = {LATEST_TARGET: {"max_budget": 0, "budget_duration": "1d"}}
+    admission: Final = (
+        limiter.is_key_within_model_budget(
+            UserAPIKeyAuth(token=KEY_HASH, team_id=TEAM_ID, model_max_budget=budget), LATEST_ALIAS
+        )
+        if scope == "key"
+        else limiter.is_team_within_model_budget(TEAM_ID, budget, None, LATEST_ALIAS)
+    )
+    if mapping in _MAPPED_ELSEWHERE:
+        assert await admission
+        return
+    with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
+        await admission
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", (Litellm_EntityType.KEY, Litellm_EntityType.TEAM))
+@pytest.mark.parametrize("mapping", _MAPPED_ELSEWHERE + ("nothing",))
+async def test_a_latest_name_spends_its_cost_map_models_budget_only_when_nothing_maps_it_elsewhere(
+    scope: Litellm_EntityType, mapping: str
+) -> None:
+    cache: Final = DualCache()
+    budget: Final = {LATEST_TARGET: FAMILY_CAP}
+    await _log_success(
+        _latest_alias_budget_limiter(mapping, cache),
+        {
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "model": _ELSEWHERE,
+                "model_group": LATEST_ALIAS,
+                "response_cost": CHAT_COST,
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": budget if scope == Litellm_EntityType.KEY else {},
+                    "user_api_key_team_model_max_budget": budget if scope == Litellm_EntityType.TEAM else {},
+                }
+            },
+        },
+    )
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=scope,
+        entity_id=KEY_HASH if scope == Litellm_EntityType.KEY else TEAM_ID,
+        budget_model=LATEST_TARGET,
+        budget_duration="1d",
+    )
+    spent: Final = await cache.async_get_cache(spend_key, local_only=True)
+    assert spent == (None if mapping in _MAPPED_ELSEWHERE else CHAT_COST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", (Litellm_EntityType.KEY, Litellm_EntityType.TEAM))
+@pytest.mark.parametrize(("team_id", "held"), [(TEAM_ID, True), ("team-other", False)])
+async def test_a_latest_name_a_group_alias_sends_to_a_team_model_on_its_cost_map_model_spends_that_models_budget(
+    scope: Litellm_EntityType, team_id: str, held: bool
+) -> None:
+    team_model_info: Final = {"team_id": TEAM_ID, "team_public_model_name": "ours"}
+    router: Final = Router(
+        model_list=[
+            _OTHER_MODEL,
+            {
+                "model_name": f"ours_{TEAM_ID}",
+                "litellm_params": {"model": LATEST_TARGET, "api_key": "k"},
+                "model_info": team_model_info,
+            },
+        ],
+        model_group_alias={LATEST_ALIAS: "ours"},
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=_model_access_groups({}),
+        shared_windows=_WindowSpendDatabase().replica(),
+        counted_models=lambda model, caller_team_id: latest_alias_counted_models(model, router, caller_team_id),
+    )
+    budget: Final = {LATEST_TARGET: FAMILY_CAP}
+    key: Final = UserAPIKeyAuth(token=KEY_HASH, team_id=team_id, model_max_budget=budget)
+
+    def admission() -> Awaitable[bool]:
+        if scope == Litellm_EntityType.KEY:
+            return limiter.is_key_within_model_budget(key, LATEST_ALIAS)
+        return limiter.is_team_within_model_budget(team_id, budget, None, LATEST_ALIAS)
+
+    assert await admission()
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "model": LATEST_TARGET if held else _ELSEWHERE,
+                "model_group": LATEST_ALIAS,
+                "response_cost": CHAT_COST,
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": team_id},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": budget if scope == Litellm_EntityType.KEY else {},
+                    "user_api_key_team_model_max_budget": budget if scope == Litellm_EntityType.TEAM else {},
+                    "model_group_alias": LATEST_ALIAS,
+                    "model_info": team_model_info if held else {},
+                }
+            },
+        },
+    )
+    if not held:
+        assert await admission()
+        return
+    with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
+        await admission()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budgeted", ["foo", "team-m"], ids=["router alias name", "team model name"])
+async def test_a_team_model_a_router_alias_reaches_spends_the_budgets_of_both_names(budgeted: str) -> None:
+    team_model_info: Final = {"team_id": TEAM_ID, "team_public_model_name": "team-m"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=_model_access_groups({}),
+        shared_windows=_WindowSpendDatabase().replica(),
+        counted_models=lambda model, caller_team_id: (model,),
+    )
+    budget: Final = {budgeted: FAMILY_CAP}
+    key: Final = UserAPIKeyAuth(token=KEY_HASH, team_id=TEAM_ID, model_max_budget=budget)
+    assert await limiter.is_key_within_model_budget(key, budgeted)
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "model": _ELSEWHERE,
+                "model_group": "foo",
+                "response_cost": CHAT_COST,
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": budget,
+                    "model_group_alias": "foo",
+                    "model_info": team_model_info,
+                }
+            },
+        },
+    )
+    with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
+        await limiter.is_key_within_model_budget(key, budgeted)

@@ -678,6 +678,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import alias_target_model
 from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
@@ -17854,7 +17855,8 @@ async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, 
     prepared: Final = request_served_model(model, caller, None, llm_router)
     if llm_router is None:
         return prepared
-    return await resolve_per_request_model_group_alias(prepared, settings, caller, llm_router) or prepared
+    served: Final = prepared if prepared == model else alias_target_model(prepared, llm_router, caller.team_id)
+    return await resolve_per_request_model_group_alias(served, settings, caller, llm_router) or served
 
 
 async def route_count(

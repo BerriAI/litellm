@@ -60,7 +60,6 @@ from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -94,6 +93,7 @@ from litellm.proxy.auth.auth_utils import (
     team_models_counting_cached_tokens,
 )
 from litellm.proxy.common_utils.callback_utils import get_model_group_from_litellm_kwargs
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_counted_models
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ProxyRateLimitError,
     map_v3_rate_limit_type,
@@ -427,6 +427,12 @@ def _resolve_counted_models_via_proxy_router(model: str, team_id: str | None) ->
     from litellm.proxy.proxy_server import llm_router
 
     return models_counted_for(model, llm_router, team_id)
+
+
+def resolve_latest_alias_counted_models_via_proxy_router(model: str, team_id: str | None) -> tuple[str, ...]:
+    from litellm.proxy.proxy_server import llm_router
+
+    return latest_alias_counted_models(model, llm_router, team_id)
 
 
 def _resolve_ptu_team_ceiling_via_proxy_router(team_id: str, model_group: str) -> PTUTeamCeiling | None:
@@ -1259,6 +1265,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+        latest_alias_resolver: Callable[
+            [str, str | None], tuple[str, ...]
+        ] = resolve_latest_alias_counted_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
             [str, str], PTUTeamCeiling | None
         ] = _resolve_ptu_team_ceiling_via_proxy_router,
@@ -1273,6 +1282,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
+        self.latest_alias_resolver = latest_alias_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
         self.fail_closed_resolver = fail_closed_resolver
         self.force_hash_tag_grouping_resolver = force_hash_tag_grouping_resolver
@@ -2103,15 +2113,16 @@ def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str
     )
 
 
-def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str) -> tuple[str, ...]:
-    """Every name ``model`` is rate limited under: itself, its ``-latest`` target, and its model group when it is a deployment id."""
-    latest: Final = expand_model_latest_alias(model)
+def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str, team_id: str | None) -> tuple[str, ...]:
+    """Every name ``model`` is rate limited under: itself, its ``-latest`` target unless the operator maps the name to
+    another model, and its model group when it is a deployment id."""
+    latest: Final = limiter.latest_alias_resolver(model, team_id)
     group: Final = limiter.deployment_id_group_resolver(model) if model else None
     return latest if not group or group in latest else (*latest, group)
 
 
 def _rate_limited_models(
-    limiter: ParallelRequestLimiterHook, model: RateLimitedModel | None
+    limiter: ParallelRequestLimiterHook, model: RateLimitedModel | None, team_id: str | None
 ) -> tuple[RateLimitedModel, ...]:
     if model is None:
         return ()
@@ -2119,7 +2130,7 @@ def _rate_limited_models(
         model,
         *(
             target
-            for candidate in rate_limit_candidates(limiter, model.requested)[1:]
+            for candidate in rate_limit_candidates(limiter, model.requested, team_id)[1:]
             if (target := rate_limited_model(limiter, candidate)) is not None
         ),
     )
@@ -2937,6 +2948,7 @@ def _settlement_resolved(
         as_str_mapping((as_str_mapping(kwargs.get("standard_logging_object")) or empty).get("metadata")) or empty
     )
     team_id: Final = logging_metadata.get("user_api_key_team_id")
+    caller_team_id: Final = team_id if isinstance(team_id, str) else None
     served_model: Final = rate_limited_model(limiter, get_model_group_from_litellm_kwargs(dict(kwargs)))
     reserved: Final = None if native_state is None else limiter.native_companion.reserved_model(native_state)
     reserved_model: Final = None if reserved is None else RateLimitedModel(requested=reserved[0], group=reserved[1])
@@ -2954,7 +2966,7 @@ def _settlement_resolved(
                             request_metadata, candidate
                         ),
                     }
-                    for candidate in _rate_limited_models(limiter, model)
+                    for candidate in _rate_limited_models(limiter, model, caller_team_id)
                 ],
                 "ptu_ceiling": None
                 if ceiling is None

@@ -1,9 +1,12 @@
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # litellm.model_cost is an untyped module global
 
 import litellm
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
+
+DATED_SNAPSHOT_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
 def _cost_map() -> Mapping[str, object]:
