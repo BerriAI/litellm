@@ -2147,6 +2147,88 @@ describe("CreateMCPServer", () => {
       await waitFor(() => expect(getServerNameInput()).toHaveValue("sqlite"));
       expect(screen.queryByText("stdio is disabled on this proxy")).not.toBeInTheDocument();
     });
+
+    it("prefills logo_url from discovery icon_url and sends it on submit", async () => {
+      const prefillData = {
+        name: "linear",
+        title: "Linear",
+        description: "Issue tracking",
+        category: "Developer Tools",
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        auth_type: "none",
+        icon_url: "https://cdn.simpleicons.org/linear",
+      };
+      const createdLinearServer = {
+        server_id: "new-linear-1",
+        server_name: "linear",
+        alias: "linear",
+        url: "https://mcp.linear.app/mcp",
+        transport: "http",
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(createdLinearServer);
+
+      render(<CreateMCPServer {...defaultProps} prefillData={prefillData} />);
+
+      await waitFor(() => expect(getServerNameInput()).toHaveValue("linear"));
+      expect(screen.getByText("https://cdn.simpleicons.org/linear")).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      });
+
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledTimes(1));
+      const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
+      expect(payload.mcp_info?.logo_url).toBe("https://cdn.simpleicons.org/linear");
+    });
+
+    it("clears a prefilled logo_url when another catalog entry has no icon_url", async () => {
+      const base = { description: "", category: "Developer Tools", transport: "http" };
+      const withIcon = {
+        ...base,
+        name: "linear",
+        title: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        icon_url: "https://cdn.simpleicons.org/linear",
+      };
+      const withoutIcon = {
+        ...base,
+        name: "custom_tool",
+        title: "Custom Tool",
+        url: "https://mcp.example.com/mcp",
+      };
+
+      const { rerender } = render(<CreateMCPServer {...defaultProps} prefillData={withIcon} />);
+      expect(await screen.findByText("https://cdn.simpleicons.org/linear")).toBeInTheDocument();
+
+      rerender(<CreateMCPServer {...defaultProps} prefillData={withoutIcon} />);
+
+      await waitFor(() => expect(getServerNameInput()).toHaveValue("custom_tool"));
+      expect(screen.queryByText("https://cdn.simpleicons.org/linear")).not.toBeInTheDocument();
+    });
+
+    it("clears a prefilled logo_url when going back to discovery", async () => {
+      const onBackToDiscovery = vi.fn();
+      const prefillData = {
+        name: "linear",
+        title: "Linear",
+        description: "Issue tracking",
+        category: "Developer Tools",
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        icon_url: "https://cdn.simpleicons.org/linear",
+      };
+
+      render(<CreateMCPServer {...defaultProps} prefillData={prefillData} onBackToDiscovery={onBackToDiscovery} />);
+      expect(await screen.findByText("https://cdn.simpleicons.org/linear")).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByText("←"));
+      });
+
+      expect(onBackToDiscovery).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("https://cdn.simpleicons.org/linear")).not.toBeInTheDocument();
+    });
   });
 
   describe("with back to discovery button", () => {

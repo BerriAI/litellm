@@ -6683,6 +6683,29 @@ def test_sanitize_virtual_key_clears_oauth_settings():
     assert sanitized.token_exchange_profile is None
 
 
+def test_sanitize_virtual_key_preserves_logo_url_and_strips_other_mcp_info():
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server: Final = generate_mock_mcp_server_db_record()
+    server.mcp_info = {
+        "logo_url": "https://cdn.simpleicons.org/linear",
+        "internal_note": "do-not-leak",
+    }
+
+    sanitized: Final = mgmt._sanitize_mcp_server_for_virtual_key(server)
+
+    assert sanitized.mcp_info == {
+        "is_public": False,
+        "is_public_explicit": False,
+        "logo_url": "https://cdn.simpleicons.org/linear",
+    }
+
+    server_without_logo: Final = generate_mock_mcp_server_db_record()
+    server_without_logo.mcp_info = {"logo_url": ""}
+    sanitized_without_logo: Final = mgmt._sanitize_mcp_server_for_virtual_key(server_without_logo)
+    assert sanitized_without_logo.mcp_info == {"is_public": False, "is_public_explicit": False}
+
+
 def _server_with_env_vars(server_id: str = "srv-env"):
     base = generate_mock_mcp_server_db_record(server_id=server_id)
     return LiteLLM_MCPServerTable(

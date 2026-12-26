@@ -936,9 +936,12 @@ if MCP_AVAILABLE:
         sanitized.updated_at = None
 
         # `mcp_info` is arbitrary metadata; keep only an explicit safe subset.
+        existing_mcp_info: Final = sanitized.mcp_info or {}
+        logo_url: Final = existing_mcp_info.get("logo_url")
         sanitized.mcp_info = {
-            "is_public": (sanitized.mcp_info or {}).get("is_public") is True,
-            "is_public_explicit": (sanitized.mcp_info or {}).get("is_public_explicit") is True,
+            "is_public": existing_mcp_info.get("is_public") is True,
+            "is_public_explicit": existing_mcp_info.get("is_public_explicit") is True,
+            **({"logo_url": logo_url} if isinstance(logo_url, str) and logo_url else {}),
         }
 
         return sanitized
