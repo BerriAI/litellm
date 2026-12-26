@@ -181,7 +181,7 @@ def test_dd_tracer_startup_masks_the_key_in_the_query_string_tag(monkeypatch: py
     finally:
         dd_global_tracer.configure(trace_processors=[])
 
-    assert span.get_tag("http.query.string") == f"alt=sse?key={REDACTED_HEADER_VALUE}&api_key={REDACTED_HEADER_VALUE}"
+    assert span.get_tag("http.query.string") == f"alt={REDACTED_HEADER_VALUE}&api_key={REDACTED_HEADER_VALUE}"
 
 
 def test_dd_tracer_startup_masks_span_urls_when_ddtrace_run_loaded_ddtrace_without_use_ddtrace(

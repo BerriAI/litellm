@@ -121,25 +121,30 @@ class OutboundDNSResolutionError(SSRFError):
 _KEY_QUERY_NAMES: Final = frozenset({"key", "api_key"})
 
 
+_URL_DELIMITERS: Final = re.compile(r"[?&#]")
 _PARAM_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#?]*)")
 
 
+def _names_a_key(name: str) -> bool:
+    return _URL_DELIMITERS.split(unquote_plus(name))[-1] in _KEY_QUERY_NAMES
+
+
+def _carries_a_key_pair(value: str) -> bool:
+    return any(_names_a_key(piece.partition("=")[0]) for piece in _URL_DELIMITERS.split(unquote_plus(value))[1:])
+
+
+def _redacted_param(name: str, equals: str, value: str) -> str:
+    if _names_a_key(name) or _carries_a_key_pair(value):
+        return f"{name}={REDACTED_HEADER_VALUE}"
+    return f"{name}{equals}{value}"
+
+
 def redact_key_params_anywhere(url: str) -> str:
-    return _PARAM_AFTER_DELIMITER.sub(
-        lambda found: (
-            f"{found.group(1)}={REDACTED_HEADER_VALUE}"
-            if unquote_plus(found.group(1)) in _KEY_QUERY_NAMES
-            else found.group(0)
-        ),
-        url,
-    )
+    return _PARAM_AFTER_DELIMITER.sub(lambda found: _redacted_param(found.group(1), "=", found.group(2)), url)
 
 
 def _redacted_query_segment(segment: str) -> str:
-    name, _, _ = segment.partition("=")
-    if unquote_plus(name) in _KEY_QUERY_NAMES:
-        return f"{name}={REDACTED_HEADER_VALUE}"
-    return redact_key_params_anywhere(segment)
+    return _redacted_param(*segment.partition("="))
 
 
 def redact_key_query(query: str) -> str:

@@ -1402,7 +1402,10 @@ def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_on
         (f"alt=sse&key={_QUERY_KEY}", f"alt=sse&key={REDACTED_HEADER_VALUE}"),
         ("alt=sse&apikey=kept", "alt=sse&apikey=kept"),
         (f"start_date=2026-12-01&api_key={_QUERY_KEY}", f"start_date=2026-12-01&api_key={REDACTED_HEADER_VALUE}"),
-        (f"alt=sse?key={_QUERY_KEY}", f"alt=sse?key={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse?key={_QUERY_KEY}", f"alt={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse%3Fkey%3D{_QUERY_KEY}&key={_QUERY_KEY}-2", f"alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
+        (f"ref%3Fkey={_QUERY_KEY}", f"ref%3Fkey={REDACTED_HEADER_VALUE}"),
+        ("q=a%3Fmonkey%3Dkept", "q=a%3Fmonkey%3Dkept"),
         (f"ref?key={_QUERY_KEY}&alt=sse", f"ref?key={REDACTED_HEADER_VALUE}&alt=sse"),
         (f"key={_QUERY_KEY}?tail", f"key={REDACTED_HEADER_VALUE}"),
         ("alt=sse?monkey=kept", "alt=sse?monkey=kept"),
@@ -1466,6 +1469,10 @@ def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(
         (
             f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={_QUERY_KEY}",
             f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt=sse%3Fkey%3D{_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
         ),
     ],
 )

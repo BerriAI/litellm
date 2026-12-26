@@ -796,7 +796,7 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
         ("testserver", "note=%23&alt=sse&key=query-key-of-the-caller", "query-key-of-the-caller", "alt=sse&key="),
         ("testserver", "alt=sse&key=query-key%26of-the-caller", "of-the-caller", "alt=sse&key="),
         ("testserver", "start_date=2026-12-01&api_key=query-key-of-the-caller", "query-key-of-the-caller", "&api_key="),
-        ("testserver", "alt=sse?key=query-key-of-the-caller", "query-key-of-the-caller", "alt=sse?key="),
+        ("testserver", "alt=sse?key=query-key-of-the-caller", "query-key-of-the-caller", "alt="),
     ],
 )
 def test_server_span_urls_mask_a_key_query_value(monkeypatch, host, query, secret, masked):
