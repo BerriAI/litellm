@@ -15168,3 +15168,65 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+def test_gemma4_reasoning_effort_never_sends_thinking_budget():
+    non_default_params = {"reasoning_effort": "high"}
+    optional_params = {}
+
+    VertexGeminiConfig().map_openai_params(
+        non_default_params=non_default_params,
+        optional_params=optional_params,
+        model="gemini/gemma-4-31b-it",
+        drop_params=False,
+    )
+
+    thinking_config = optional_params["thinkingConfig"]
+    assert "thinkingBudget" not in thinking_config
+    assert thinking_config["thinkingLevel"] == "high"
+    assert thinking_config["includeThoughts"] is True
+
+
+@pytest.mark.parametrize(
+    ("reasoning_effort", "expected_level", "include_thoughts"),
+    [
+        ("minimal", "minimal", True),
+        ("low", "minimal", True),
+        ("none", "minimal", False),
+        ("disable", "minimal", False),
+        ("medium", "high", True),
+        ("high", "high", True),
+    ],
+)
+def test_gemma4_reasoning_effort_clamps_to_supported_levels(reasoning_effort, expected_level, include_thoughts):
+    result = VertexGeminiConfig._map_reasoning_effort_to_gemma_thinking_level(reasoning_effort)
+
+    assert result["thinkingLevel"] == expected_level
+    assert result["includeThoughts"] is include_thoughts
+
+
+def test_gemini3_still_uses_level_mapping_and_gemma4_not_treated_as_gemini3():
+    assert VertexGeminiConfig._is_gemma_4("gemini/gemma-4-31b-it") is True
+    assert VertexGeminiConfig._is_gemma_4("gemini/gemini-3-flash") is False
+    assert VertexGeminiConfig._is_gemini_3_or_newer("gemini/gemma-4-31b-it") is False
+
+
+@pytest.mark.parametrize(
+    ("effort_param", "expected_config"),
+    [
+        ({"effort": "high", "summary": "auto"}, {"thinkingLevel": "high", "includeThoughts": True}),
+        ({"effort": "high", "summary": None}, {"thinkingLevel": "high", "includeThoughts": False}),
+        ({"effort": "none"}, {"thinkingLevel": "minimal", "includeThoughts": False}),
+    ],
+    ids=["dict-effort-summary-on", "dict-effort-summary-none", "dict-effort-none"],
+)
+def test_gemma4_dict_effort_threads_include_thoughts(effort_param, expected_config):
+    optional_params = {}
+
+    VertexGeminiConfig().map_openai_params(
+        non_default_params={"reasoning_effort": effort_param},
+        optional_params=optional_params,
+        model="gemini/gemma-4-31b-it",
+        drop_params=False,
+    )
+
+    assert optional_params["thinkingConfig"] == expected_config

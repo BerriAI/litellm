@@ -2045,6 +2045,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         effort: str, model: str, reasoning_effort: object, custom_llm_provider: str | None = None
     ) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
+        if VertexGeminiConfig._is_gemma_4(model):
+            return VertexGeminiConfig._map_reasoning_effort_to_gemma_thinking_level(effort, include_thoughts)
         if gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
@@ -2156,6 +2158,32 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 "thinkingLevel": "minimal" if supports_minimal else "low",
                 "includeThoughts": False,
             }
+        else:
+            raise _unsupported_reasoning_effort(reasoning_effort)
+
+    @staticmethod
+    def _is_gemma_4(model: str) -> bool:
+        model_name: Final = model.split("/")[-1].lower()
+        return model_name.startswith("gemma-4")
+
+    @staticmethod
+    def _map_reasoning_effort_to_gemma_thinking_level(
+        reasoning_effort: str,
+        include_thoughts: bool | None = None,
+    ) -> GeminiThinkingConfig:
+        """
+        Gemma 4 accepts only the `minimal` and `high` thinking levels and
+        rejects any thinking budget.
+        """
+        sends_thoughts: Final = VertexGeminiConfig._include_thoughts(include_thoughts)
+        if reasoning_effort in ("medium", "high"):
+            return {"thinkingLevel": "high", "includeThoughts": sends_thoughts}
+        if reasoning_effort in ("disable", "none"):
+            # Mirrors the Gemini 3 mapping: callers asking for no reasoning must not receive
+            # thought parts back, even though Gemma 4 still thinks at its `minimal` level.
+            return {"thinkingLevel": "minimal", "includeThoughts": False}
+        if reasoning_effort in ("minimal", "low"):
+            return {"thinkingLevel": "minimal", "includeThoughts": sends_thoughts}
         else:
             raise _unsupported_reasoning_effort(reasoning_effort)
 
