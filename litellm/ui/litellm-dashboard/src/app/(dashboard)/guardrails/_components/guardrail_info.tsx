@@ -73,9 +73,17 @@ export interface GuardrailInfoProps {
   onDeleted: () => void;
   accessToken: string | null;
   isAdmin: boolean;
+  isViewOnly?: boolean;
 }
 
-const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose, onDeleted, accessToken, isAdmin }) => {
+const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({
+  guardrailId,
+  onClose,
+  onDeleted,
+  accessToken,
+  isAdmin,
+  isViewOnly,
+}) => {
   const { t, i18n: locale } = useTranslation();
   const [guardrailData, setGuardrailData] = useState<any>(null);
   const [guardrailProviderSpecificParams, setGuardrailProviderSpecificParams] = useState<any>(null);
@@ -368,6 +376,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   };
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
+  const canEdit = isAdmin && !isViewOnly;
 
   return (
     <div className="p-4">
@@ -491,7 +500,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                     <Code className="text-info" />
                     <p className="font-medium text-lg">{t("guardrails.info.overview.customCode")}</p>
                   </div>
-                  {isAdmin && !isConfigGuardrail && (
+                  {canEdit && !isConfigGuardrail && (
                     <Button variant="outline" size="sm" onClick={() => setCustomCodeModalVisible(true)}>
                       <Code />
                       {t("guardrails.info.overview.editCode")}
@@ -533,17 +542,19 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                       />
                     </SimpleTooltip>
                   )}
-                  <GuardrailSettingsActions
-                    guardrail={guardrailData}
-                    isEditing={isEditing}
-                    onEdit={() => setIsEditing(true)}
-                    onEditCode={() => setCustomCodeModalVisible(true)}
-                    accessToken={accessToken}
-                    onDeleted={onDeleted}
-                  />
+                  {canEdit && (
+                    <GuardrailSettingsActions
+                      guardrail={guardrailData}
+                      isEditing={isEditing}
+                      onEdit={() => setIsEditing(true)}
+                      onEditCode={() => setCustomCodeModalVisible(true)}
+                      accessToken={accessToken}
+                      onDeleted={onDeleted}
+                    />
+                  )}
                 </div>
 
-                {isEditing ? (
+                {canEdit && isEditing ? (
                   <TooltipProvider>
                     {/* eslint-disable-next-line react-hooks/refs -- latest-handler ref, read only after validation resolves */}
                     <form onSubmit={form.handleSubmit(submitLatest)}>
@@ -751,7 +762,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       {/* Custom Code Editor Modal */}
       <CustomCodeModal
-        visible={customCodeModalVisible}
+        visible={canEdit && customCodeModalVisible}
         onClose={() => setCustomCodeModalVisible(false)}
         onSuccess={() => {
           setCustomCodeModalVisible(false);
