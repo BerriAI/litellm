@@ -8,6 +8,7 @@ from typing import Final
 
 import pytest
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
+from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
 
 psycopg = pytest.importorskip("psycopg")
@@ -27,6 +28,9 @@ LOOKALIKE_TABLE: Final = "LiteLLMLookalikeTable"
 LOOKALIKE_INDEX: Final = "LiteLLMLookalikeTable_id_idx"
 PARTITIONED_TABLE: Final = "LiteLLM_PartitionedTable"
 PARTITIONED_INDEX: Final = "LiteLLM_PartitionedTable_id_idx"
+CALL_ID_INDEX: Final = next(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogs_litellm_call_id_idx"
+)
 
 
 def _base_url() -> str:
@@ -113,6 +117,33 @@ def test_repair_rebuilds_invalid_litellm_indexes_and_leaves_lookalike_tables_alo
     assert ProxyExtrasDBManager.repair_invalid_indexes() is True
 
     assert _index_validity(scratch_schema) == {HEALTH_INDEX: True, LOOKALIKE_INDEX: False}
+
+
+@requires_db
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_repair_leaves_invalid_request_log_indexes_to_their_builder(scratch_schema: str, partitioned: bool) -> None:
+    table: Final = "LiteLLM_DifferentlyNamedLeaf" if partitioned else "LiteLLM_SpendLogs"
+    builder_owned: Final = CALL_ID_INDEX.partition_index_name(table)
+    operator_index: Final = f"{table}_model_idx"
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" (api_key TEXT, "startTime" TIMESTAMPTZ, '
+            "litellm_call_id TEXT, session_id TEXT, request_id TEXT, model TEXT)"
+            + (' PARTITION BY RANGE ("startTime")' if partitioned else "")
+        )
+        if partitioned:
+            conn.execute(
+                f'CREATE TABLE "{scratch_schema}"."{table}" PARTITION OF "{scratch_schema}"."LiteLLM_SpendLogs" '
+                "FOR VALUES FROM (MINVALUE) TO (MAXVALUE)"
+            )
+    _leave_invalid_index(scratch_schema, table, builder_owned, "litellm_call_id")
+    _leave_invalid_index(scratch_schema, table, operator_index, "model")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema) == {builder_owned: False, operator_index: True}
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[builder_owned] is True
 
 
 @requires_db
@@ -390,3 +421,16 @@ def test_setup_database_repairs_the_index_after_a_recovered_deploy(fresh_databas
     assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
 
     assert _index_validity(fresh_database)[HEALTH_INDEX] is True
+
+
+@requires_db
+@pytest.mark.timeout(300)
+def test_setup_database_leaves_an_invalid_request_log_index_to_the_background_build(fresh_database: str) -> None:
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    _leave_invalid_index(fresh_database, CALL_ID_INDEX.table, CALL_ID_INDEX.name, CALL_ID_INDEX.definition.strip("()"))
+
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    assert _index_validity(fresh_database)[CALL_ID_INDEX.name] is False
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(fresh_database)[CALL_ID_INDEX.name] is True
