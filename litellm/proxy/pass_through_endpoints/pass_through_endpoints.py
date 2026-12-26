@@ -2308,7 +2308,9 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        sent_url: Final = url.copy_merge_params(requested_query_params or {})  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        sent_url: Final = (
+            url if requested_query_params is None else httpx.URL(url, params=requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        )
         logging_url: Final = redact_key_query_suffix(str(sent_url), sent_url.query.decode())
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json

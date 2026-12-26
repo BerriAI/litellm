@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
+    redact_key_params_anywhere,
     redact_key_query_suffix,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
@@ -3782,7 +3783,7 @@ def _url_with_redacted_query_values(request: HTTPConnection) -> str:
     url: Final = str(request.url)
     query: Final = _sent_query(request)
     if query and url.endswith(f"?{query}"):
-        return f"{url.removesuffix(query)}{_redacted_query_values(query)}"
+        return f"{redact_key_params_anywhere(url.removesuffix(query))}{_redacted_query_values(query)}"
     parts: Final = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, _redacted_query_values(parts.query), parts.fragment))
 

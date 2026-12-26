@@ -15637,10 +15637,17 @@ async def test_native_generate_content_logs_its_url_with_the_query_key_masked(pa
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["/gemini/v1beta/models/gemini-3.8-flash:generateContent", "/gemini/v1beta/models/gemini#x:generateContent"],
+    "path, logged_path",
+    [
+        ("/gemini/v1beta/models/gemini-3.8-flash:generateContent", "/gemini/v1beta/models/gemini-3.8-flash:generateContent"),
+        ("/gemini/v1beta/models/gemini#x:generateContent", "/gemini/v1beta/models/gemini#x:generateContent"),
+        (
+            f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={_QUERY_KEY}",
+            f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+    ],
 )
-def test_guardrail_request_context_hides_every_query_value_whatever_the_path_holds(path: str) -> None:
+def test_guardrail_request_context_hides_every_query_value_whatever_the_path_holds(path: str, logged_path: str) -> None:
     request: Final = Request(
         {
             "type": "http",
@@ -15655,5 +15662,5 @@ def test_guardrail_request_context_hides_every_query_value_whatever_the_path_hol
 
     context: Final = guardrail_request_context(request, {}, UserAPIKeyAuth())
 
-    assert context["url"] == f"http://localhost:4000{path}?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"
+    assert context["url"] == f"http://localhost:4000{logged_path}?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"
 

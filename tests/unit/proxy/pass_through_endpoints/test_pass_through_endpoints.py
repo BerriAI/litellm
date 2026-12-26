@@ -16702,6 +16702,12 @@ _UPSTREAM: Final = "https://upstream.example.test/v1beta/models"
         (_UPSTREAM, "x=%23&key=query-key-of-the-caller", f"{_UPSTREAM}?x=%23&key={REDACTED_HEADER_VALUE}", _UPSTREAM),
         (_UPSTREAM, "alt=sse?key=query-key-of-the-caller", f"{_UPSTREAM}?alt={REDACTED_HEADER_VALUE}", _UPSTREAM),
         (
+            f"{_UPSTREAM}?key=provider-key-of-the-proxy&pageSize=5",
+            "alt=sse",
+            f"{_UPSTREAM}?alt=sse",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}&pageSize=5",
+        ),
+        (
             f"{_UPSTREAM}?key=provider-key-of-the-proxy",
             "",
             f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",

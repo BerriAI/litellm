@@ -21,7 +21,7 @@ from urllib.parse import unquote
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
-from litellm.litellm_core_utils.url_utils import redact_key_query, redact_key_query_param
+from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere, redact_key_query, redact_key_query_param
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -151,7 +151,7 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
     try:
         if span is None or not span.is_recording():
             return
-        path: Final = str(scope.get("path") or "")
+        path: Final = redact_key_params_anywhere(str(scope.get("path") or ""))
         method: Final = str(scope.get("method") or "")
         first_segment: Final = path.lstrip("/").split("/", 1)[0]
         if first_segment in PASSTHROUGH_PREFIXES:
@@ -180,7 +180,7 @@ def _masked_url_attribute(key: str, value: str, queries: tuple[tuple[str, str], 
     if sent is None:
         return redact_key_query_param(value)
     query, masked = sent
-    return f"{value.removesuffix(query)}{masked}"
+    return f"{redact_key_params_anywhere(value.removesuffix(query))}{masked}"
 
 
 def _key_masked_url_attributes(attributes: Mapping[str, object], raw_query: str) -> Mapping[str, str]:

@@ -18,6 +18,7 @@ from httpx._types import CookieTypes, QueryParamTypes, RequestContent, RequestFi
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.url_utils import redact_key_query_param
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig, PassthroughStreamCollector
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -633,7 +634,7 @@ def llm_passthrough_route(
         api_key=provider_api_key,
         additional_args={
             "complete_input_dict": request_data,
-            "api_base": str(updated_url),
+            "api_base": redact_key_query_param(str(updated_url)),
             "headers": {name: _loggable_header_text(value) for name, value in headers.items()},
         },
     )

@@ -1437,6 +1437,11 @@ def test_redact_key_query_masks_a_bare_query_string(query: str, logged: str) -> 
             f"http://localhost:4000/v1beta/models?key={REDACTED_HEADER_VALUE}",
         ),
         ("http://localhost:4000/v1beta/models", "", "http://localhost:4000/v1beta/models"),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?key={_QUERY_KEY}?alt=sse",
+            "alt=sse",
+            f"http://localhost:4000/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}?alt=sse",
+        ),
     ],
 )
 def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(

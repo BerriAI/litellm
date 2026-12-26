@@ -163,7 +163,7 @@ def redact_key_query_param(url: str) -> str:
 def redact_key_query_suffix(url: str, query: str) -> str:
     suffix: Final = f"?{query}"
     if query and url.endswith(suffix):
-        return f"{url.removesuffix(suffix)}?{redact_key_query(query)}"
+        return f"{redact_key_params_anywhere(url.removesuffix(suffix))}?{redact_key_query(query)}"
     return redact_key_query_param(url)
 
 

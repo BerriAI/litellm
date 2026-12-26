@@ -954,3 +954,33 @@ async def test_router_relays_an_openai_model_on_a_foundry_base_as_azure_ai(monke
     assert str(sent.url) == f"{FOUNDRY_BASE}/models/chat/completions?api-version=2024-05-01-preview"
     assert sent.headers["api-key"] == "deployment-key"
     assert json.loads(sent.content)["model"] == "gpt-5.4-mini"
+
+
+def test_llm_passthrough_route_logs_a_client_query_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    client = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))))
+
+    llm_passthrough_route(
+        model="vllm/my-custom-model",
+        endpoint="v1/chat/completions",
+        method="POST",
+        request_url="http://localhost:4000/vllm/v1/chat/completions",
+        api_base="https://upstream.test",
+        request_query_params={"key": "query-key-of-the-caller", "ref": "1"},
+        json={"model": "my-custom-model", "messages": [{"role": "user", "content": "hi"}]},
+        client=client,
+    )
+
+    assert logged.api_bases == [f"https://upstream.test/v1/chat/completions?key={REDACTED_HEADER_VALUE}&ref=1"]

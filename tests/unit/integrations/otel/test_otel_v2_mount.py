@@ -164,6 +164,15 @@ def test_passthrough_hook_renames_catch_all_span():
     assert span.attributes["http.route"] == "/openai/v1/chat/completions"
 
 
+def test_passthrough_hook_masks_a_key_the_request_path_carries():
+    span = _FakeSpan()
+    _passthrough_span_name_hook(
+        span, {"path": "/gemini/v1beta/models/m:generateContent?key=query-key-of-the-caller", "method": "POST"}
+    )
+    assert span.name == f"POST /gemini/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
+    assert span.attributes["http.route"] == f"/gemini/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
+
+
 def test_passthrough_hook_leaves_non_passthrough_route_unchanged():
     """A normal route keeps its low-cardinality template name (hook no-ops)."""
     span = _FakeSpan()
