@@ -2708,5 +2708,101 @@
       "FIPPA"
     ],
     "estimated_latency_ms": 1
+  },
+  {
+    "id": "india-dpdp-pii-protection",
+    "title": "India PII Protection (DPDP Act 2023)",
+    "description": "Protects Indian personal identifiers for deployments that process digital personal data under India's Digital Personal Data Protection Act, 2023, as one of the reasonable security safeguards a Data Fiduciary takes under section 8(5) of the Act. Masks Aadhaar numbers, Permanent Account Numbers (PAN), Indian passport numbers, payment card numbers, and email addresses. Aadhaar numbers are masked only when an Aadhaar keyword in English or Hindi is next to the number.",
+    "icon": "ShieldCheckIcon",
+    "iconColor": "text-red-500",
+    "iconBg": "bg-red-50",
+    "guardrails": [
+      "in-dpdp-government-identifiers",
+      "in-dpdp-financial",
+      "in-dpdp-contact-information"
+    ],
+    "complexity": "Low",
+    "guardrailDefinitions": [
+      {
+        "guardrail_name": "in-dpdp-government-identifiers",
+        "litellm_params": {
+          "guardrail": "litellm_content_filter",
+          "mode": "pre_call",
+          "patterns": [
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "in_aadhaar",
+              "action": "MASK"
+            },
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "in_pan",
+              "action": "MASK"
+            },
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "passport_india",
+              "action": "MASK"
+            }
+          ],
+          "pattern_redaction_format": "[{pattern_name}_REDACTED]"
+        },
+        "guardrail_info": {
+          "description": "Masks Aadhaar numbers, Permanent Account Numbers (PAN), and Indian passport numbers"
+        }
+      },
+      {
+        "guardrail_name": "in-dpdp-financial",
+        "litellm_params": {
+          "guardrail": "litellm_content_filter",
+          "mode": "pre_call",
+          "patterns": [
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "credit_card",
+              "action": "MASK"
+            }
+          ],
+          "pattern_redaction_format": "[{pattern_name}_REDACTED]"
+        },
+        "guardrail_info": {
+          "description": "Masks payment card numbers"
+        }
+      },
+      {
+        "guardrail_name": "in-dpdp-contact-information",
+        "litellm_params": {
+          "guardrail": "litellm_content_filter",
+          "mode": "pre_call",
+          "patterns": [
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "email",
+              "action": "MASK"
+            }
+          ],
+          "pattern_redaction_format": "[{pattern_name}_REDACTED]"
+        },
+        "guardrail_info": {
+          "description": "Masks email addresses"
+        }
+      }
+    ],
+    "templateData": {
+      "policy_name": "india-dpdp-pii-protection",
+      "description": "India PII protection policy for the Digital Personal Data Protection Act, 2023. Masks Aadhaar numbers, PAN, Indian passport numbers, payment card numbers, and email addresses.",
+      "guardrails_add": [
+        "in-dpdp-government-identifiers",
+        "in-dpdp-financial",
+        "in-dpdp-contact-information"
+      ],
+      "guardrails_remove": []
+    },
+    "tags": [
+      "PII Protection",
+      "India",
+      "DPDP"
+    ],
+    "estimated_latency_ms": 1
   }
 ]
