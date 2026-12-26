@@ -85,6 +85,10 @@ if TYPE_CHECKING:
     )
 
 
+class _FallbackChainUsageFields(TypedDict, total=False):
+    fallback_refusal_categories: ReadOnly[object]
+
+
 _NON_TOKEN_MODEL_COST_FIELDS: Final = (
     "cost_per_second",
     "input_cost_per_second",
@@ -1324,6 +1328,23 @@ class ChunkProcessor:
         ]
         return values[-1] if values else None
 
+    def _last_fallback_chain_fields(
+        self, chunks: Sequence["_UsageBearingChunk | ModelResponse"]
+    ) -> _FallbackChainUsageFields:
+        """litellm's ``fallback_refusal_categories`` from the last chunk that reports a fallback chain, which the
+        Anthropic cost calculator needs beside ``usage.iterations`` to price each attempt."""
+        chain_usages: Final = [
+            usage_chunk
+            for chunk in chunks
+            if (usage_chunk := self.extract_usage_chunk(chunk)) is not None
+            and getattr(usage_chunk, "fallback_refusal_categories", None) is not None
+        ]
+        if not chain_usages:
+            return _FallbackChainUsageFields()
+        return _FallbackChainUsageFields(
+            fallback_refusal_categories=getattr(chain_usages[-1], "fallback_refusal_categories", None),
+        )
+
     @staticmethod
     def _finish_reason_of_choice(choice: object) -> str | None:
         match choice:
@@ -1515,7 +1536,11 @@ class ChunkProcessor:
             if value is not None
         }
 
-        returned_usage = Usage(**_usage_fields(returned_usage.model_dump()), **provider_pricing_fields)
+        returned_usage = Usage(
+            **_usage_fields(returned_usage.model_dump()),
+            **provider_pricing_fields,
+            **self._last_fallback_chain_fields(chunks),
+        )
 
         return returned_usage
 
