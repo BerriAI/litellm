@@ -167,6 +167,7 @@ class BedrockBatchConnection:
     s3_secret_access_key: str | None = None
     s3_encryption_key_id: str | None = None
     bedrock_tags: Sequence[Mapping[str, str]] | None = None
+    bedrock_vpc_config: Mapping[str, Sequence[str]] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
