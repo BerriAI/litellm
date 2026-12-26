@@ -448,6 +448,26 @@ def _inherited_constraint_sets(
     return frozenset(inherited_required), frozenset(inherited_excluded)
 
 
+def _policy_inherited_tags(
+    request_kwargs: _RequestKwargsLike, metadata_variable_name: Literal["metadata", "litellm_metadata"]
+) -> object:
+    # A LiteLLM-run batch row sends its own litellm_metadata beside the metadata the proxy
+    # stamped with the key's policy, so a bucket the proxy never stamped takes it from there.
+    buckets: Final = (
+        as_str_mapping(request_kwargs.get(metadata_variable_name)),
+        as_str_mapping(request_kwargs.get("metadata")),
+    )
+    return next((bucket["inherited_tags"] for bucket in buckets if bucket and "inherited_tags" in bucket), None)
+
+
+def _string_tags(tags: object) -> tuple[str, ...]:
+    return tuple(tag for tag in _tag_sequence(tags) if isinstance(tag, str))
+
+
+def _inherited_plain_tags(inherited_tags: object, routing_prefix: str) -> tuple[str, ...]:
+    return tuple(_split_tags(_strip_routing_prefix(_string_tags(inherited_tags), routing_prefix)[0])[1])
+
+
 def _tags_that_route(request_tags: Sequence[str], metadata: object, routing_prefix: str) -> tuple[str, ...]:
     if not routing_prefix:
         return tuple(request_tags)
@@ -621,15 +641,20 @@ async def get_deployments_for_tag(
         # explicit, caller-declared routing directive, exempt from the "maybe
         # foreign to this group" heuristics below.
         routing_confirmed: Final = _strip_routing_prefix(request_tags or [], routing_prefix)[1]
-        required_tags, positive_tags, excluded_patterns = _split_tags(
+        required_tags, request_positive_tags, excluded_patterns = _split_tags(
             _tags_that_route(request_tags or (), metadata, routing_prefix)
         )
-        inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
-            metadata.get("inherited_tags"), routing_prefix
+        policy_tags: Final = _policy_inherited_tags(request_kwargs, metadata_variable_name)
+        inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(policy_tags, routing_prefix)
+        positive_tags: Final = (
+            request_positive_tags
+            if match_any
+            else list(dict.fromkeys((*request_positive_tags, *_inherited_plain_tags(policy_tags, routing_prefix))))
         )
+        reported_tags: Final = list(dict.fromkeys((*(request_tags or ()), *_string_tags(policy_tags))))
 
-        excluded_set: Final = frozenset(excluded_patterns)
-        required_set: Final = frozenset(required_tags)
+        excluded_set: Final = frozenset(excluded_patterns) | (inherited_excluded_set or frozenset[str]())
+        required_set: Final = frozenset(required_tags) | (inherited_required_set or frozenset[str]())
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
         candidates: Final = _require_all_tags(allowed_deployments, required_set)
 
@@ -649,7 +674,7 @@ async def get_deployments_for_tag(
                 inherited_required_set,
                 routing_confirmed,
                 model,
-                request_tags,
+                reported_tags,
             )
 
         if has_positive_filter:
@@ -702,7 +727,7 @@ async def get_deployments_for_tag(
                     inherited_required_set,
                     routing_confirmed,
                     model,
-                    request_tags,
+                    reported_tags,
                 )
 
             if (
@@ -720,7 +745,7 @@ async def get_deployments_for_tag(
                     inherited_required_set,
                     routing_confirmed,
                     model,
-                    request_tags,
+                    reported_tags,
                 )
 
             return new_healthy_deployments if len(new_healthy_deployments) > 0 else default_deployments
