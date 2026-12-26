@@ -27,11 +27,14 @@ export interface ConfigurationSchema {
 }
 
 export interface ModelDescriptor {
+  readonly prices: ModelPrices;
+  readonly providers: readonly string[];
   readonly id: string;
   readonly name: string;
   readonly family: string;
   readonly version: string;
   readonly detail: string;
+  readonly pricing: string | undefined;
   readonly tooltip: string;
   readonly maxInputTokens: number;
   readonly maxOutputTokens: number;
@@ -86,13 +89,56 @@ export const parseModelGroups = (body: unknown): ModelGroupsParseResult => {
   return { kind: "ok", groups };
 };
 
-const isChatGroup = (group: ModelGroupInfo): boolean => group.mode === undefined || group.mode === "chat";
+export const SESSION_CHAT_MODES: ReadonlySet<string> = new Set(["chat", "responses"]);
+export const HAND_ADDED_CHAT_MODES: ReadonlySet<string> = new Set(["chat"]);
 
-export const formatUsdPerMillionTokens = (costPerToken: number): string => {
-  const perMillion = costPerToken * 1_000_000;
-  const digits = perMillion === 0 || perMillion >= 0.01 ? perMillion.toFixed(2) : perMillion.toPrecision(2);
-  return `$${digits}`;
+export const formatUsd = (amount: number): string =>
+  `$${amount === 0 || Math.abs(amount) >= 0.01 ? amount.toFixed(2) : amount.toPrecision(2)}`;
+
+export const formatUsdPerMillionTokens = (costPerToken: number): string => formatUsd(costPerToken * 1_000_000);
+
+export type ModelPrices = Pick<ModelGroupInfo, "inputCostPerToken" | "outputCostPerToken">;
+
+export interface TokenUsage {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+}
+
+export type GroupPrices = Readonly<Record<string, ModelPrices>>;
+
+export interface AnsweringModel {
+  readonly requested: string;
+  readonly served: string | undefined;
+  readonly fellBack: boolean;
+  readonly requestedPrices: ModelPrices;
+  readonly groupPrices: GroupPrices;
+}
+
+export interface AnswerPricing {
+  readonly answeredBy: string | undefined;
+  readonly prices: ModelPrices | undefined;
+}
+
+const pricesOf = (group: ModelGroupInfo): ModelPrices => ({
+  inputCostPerToken: group.inputCostPerToken,
+  outputCostPerToken: group.outputCostPerToken,
+});
+
+export const answerPricing = (answer: AnsweringModel): AnswerPricing => {
+  const { requested, served, fellBack, requestedPrices, groupPrices } = answer;
+  if (served === undefined || served === requested) {
+    return { answeredBy: undefined, prices: requestedPrices };
+  }
+  if (Object.hasOwn(groupPrices, served)) {
+    return { answeredBy: served, prices: groupPrices[served] };
+  }
+  return fellBack ? { answeredBy: served, prices: undefined } : { answeredBy: undefined, prices: requestedPrices };
 };
+
+export const requestCost = (usage: TokenUsage | undefined, prices: ModelPrices): number | undefined =>
+  usage === undefined || prices.inputCostPerToken === undefined || prices.outputCostPerToken === undefined
+    ? undefined
+    : usage.promptTokens * prices.inputCostPerToken + usage.completionTokens * prices.outputCostPerToken;
 
 const priceLine = (label: string, costPerToken: number | undefined): string =>
   costPerToken === undefined ? `${label}: no price configured` : `${label}: ${formatUsdPerMillionTokens(costPerToken)} per 1M tokens`;
@@ -105,6 +151,14 @@ const pricingDetail = (group: ModelGroupInfo): string => {
   const output = group.outputCostPerToken === undefined ? "n/a" : formatUsdPerMillionTokens(group.outputCostPerToken);
   return `${input} in / ${output} out per 1M tokens`;
 };
+
+const compactUsd = (costPerToken: number | undefined): string =>
+  costPerToken === undefined ? "-" : formatUsdPerMillionTokens(costPerToken).replace(/\.00$/, "");
+
+const pricingColumn = (group: ModelGroupInfo): string | undefined =>
+  group.inputCostPerToken === undefined && group.outputCostPerToken === undefined
+    ? undefined
+    : `${compactUsd(group.inputCostPerToken)}/${compactUsd(group.outputCostPerToken)}`;
 
 const capitalize = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
 
@@ -146,11 +200,14 @@ const tooltipFor = (group: ModelGroupInfo): string => {
 };
 
 const describeGroup = (group: ModelGroupInfo): ModelDescriptor => ({
+  prices: pricesOf(group),
+  providers: group.providers,
   id: group.modelGroup,
   name: group.modelGroup,
   family: group.modelGroup,
   version: "1.0",
   detail: pricingDetail(group),
+  pricing: pricingColumn(group),
   tooltip: tooltipFor(group),
   maxInputTokens: group.maxInputTokens ?? ASSUMED_MAX_INPUT_TOKENS,
   maxOutputTokens: group.maxOutputTokens ?? ASSUMED_MAX_OUTPUT_TOKENS,
@@ -159,8 +216,11 @@ const describeGroup = (group: ModelGroupInfo): ModelDescriptor => ({
   configurationSchema: effortSchema(group.supportedReasoningEfforts),
 });
 
-export const describeModels = (groups: readonly ModelGroupInfo[]): readonly ModelDescriptor[] =>
-  groups.filter(isChatGroup).map(describeGroup);
+export const describeModels = (groups: readonly ModelGroupInfo[], listedModes: ReadonlySet<string>): readonly ModelDescriptor[] =>
+  groups.filter((group) => group.mode === undefined || listedModes.has(group.mode)).map(describeGroup);
+
+export const groupPricesOf = (groups: readonly ModelGroupInfo[]): GroupPrices =>
+  Object.freeze(Object.fromEntries(groups.map((group) => [group.modelGroup, pricesOf(group)])));
 
 export const reasoningEffortFrom = (configuration: ConfigurationValues | undefined): string | undefined => {
   const effort = configuration?.[REASONING_EFFORT_KEY];

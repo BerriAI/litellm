@@ -80,3 +80,75 @@ export class CancellationTokenSource {
     this.emitter.fire();
   }
 }
+
+export const StatusBarAlignment = { Left: 1, Right: 2 } as const;
+
+export interface MockStatusBarItem {
+  name: string | undefined;
+  text: string;
+  tooltip: string | undefined;
+  command: string | undefined;
+  shown: boolean;
+  show(): void;
+  dispose(): void;
+}
+
+export const createdStatusBarItems: MockStatusBarItem[] = [];
+
+export const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 } as const;
+
+export interface ShownMessage {
+  readonly level: "error" | "warning" | "information";
+  readonly message: string;
+  readonly buttons: readonly string[];
+}
+
+export const shownMessages: ShownMessage[] = [];
+export const messageAnswers: (string | undefined)[] = [];
+export const inputPrompts: (string | undefined)[] = [];
+export const inputAnswers: (string | undefined)[] = [];
+
+const showMessage =
+  (level: ShownMessage["level"]) =>
+  async (message: string, ...items: unknown[]): Promise<string | undefined> => {
+    shownMessages.push({ level, message, buttons: items.filter((item): item is string => typeof item === "string") });
+    return messageAnswers.shift();
+  };
+
+export const window = {
+  showErrorMessage: showMessage("error"),
+  showWarningMessage: showMessage("warning"),
+  showInformationMessage: showMessage("information"),
+  showInputBox: async (options?: { readonly prompt?: string }): Promise<string | undefined> => {
+    inputPrompts.push(options?.prompt);
+    return inputAnswers.shift();
+  },
+  withProgress: async <T>(_options: unknown, task: (progress: { report(value: unknown): void }, token: MockCancellationToken) => Promise<T>): Promise<T> =>
+    task({ report: () => undefined }, new CancellationTokenSource().token),
+  createStatusBarItem: (): MockStatusBarItem => {
+    const item: MockStatusBarItem = {
+      name: undefined,
+      text: "",
+      tooltip: undefined,
+      command: undefined,
+      shown: false,
+      show() {
+        item.shown = true;
+      },
+      dispose() {
+        item.shown = false;
+      },
+    };
+    createdStatusBarItems.push(item);
+    return item;
+  },
+};
+
+export const executedCommands: unknown[][] = [];
+
+export const commands = {
+  executeCommand: async (...args: unknown[]): Promise<undefined> => {
+    executedCommands.push(args);
+    return undefined;
+  },
+};
