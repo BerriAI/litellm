@@ -9,7 +9,7 @@ from pydantic import StrictBool, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_TeamTable
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.utils import premium_user_check
 from litellm.repositories.table_repositories import GuardrailsRepository
@@ -76,45 +76,6 @@ async def should_proceed_based_on_metadata(data: Mapping[str, object], guardrail
     return True
 
 
-async def should_proceed_based_on_api_key(user_api_key_dict: UserAPIKeyAuth, guardrail_name: str) -> bool:
-    """
-    checks if this guardrail should be applied to this call
-    """
-    if user_api_key_dict.permissions is not None:
-        # { prompt_injection: true, rail_2: false }
-        verbose_proxy_logger.debug(
-            "Guardrails valid for API Key= %s - checking which to apply",
-            user_api_key_dict.permissions,
-        )
-
-        if not isinstance(user_api_key_dict.permissions, dict):
-            verbose_proxy_logger.error(
-                "API Key permissions must be a dict - %s running guardrail %s",
-                user_api_key_dict,
-                guardrail_name,
-            )
-            return True
-
-        for _guardrail_name, should_run in user_api_key_dict.permissions.items():
-            if should_run is False:
-                verbose_proxy_logger.debug(
-                    "Guardrail %s skipped because request set to False",
-                    _guardrail_name,
-                )
-                continue
-
-            # lookup the guardrail in guardrail_name_config_map
-            guardrail_item: GuardrailItem = litellm.guardrail_name_config_map[_guardrail_name]
-
-            guardrail_callbacks = guardrail_item.callbacks
-            if guardrail_name in guardrail_callbacks:
-                return True
-
-        # Do not proceeed if - "metadata": { "guardrails": { "lakera_prompt_injection": false } }
-        return False
-    return True
-
-
 _GUARDRAIL_ENTRIES: Final = TypeAdapter(list[str | dict[str, object]])
 _MODIFY_GUARDRAILS_PERMISSION: Final = TypeAdapter(dict[Literal["modify_guardrails"], StrictBool])
 _STRING_KEYED: Final = TypeAdapter(Mapping[str, object])
@@ -177,7 +138,7 @@ def _entry_guardrail_names(entry: object) -> frozenset[str]:
         return frozenset()
 
 
-def _listed_guardrail_names(bucket: object) -> frozenset[str]:
+def listed_guardrail_names(bucket: object) -> frozenset[str]:
     try:
         entries: Final = _STRING_KEYED.validate_python(bucket).get("guardrails")
     except ValidationError:
@@ -194,7 +155,7 @@ def _unregistered_metadata_guardrails(metadata: object, loaded: frozenset[str]) 
         entries: Final = _STRING_KEYED.validate_python(metadata).get("guardrails")
         toggles: Final = _STRING_KEYED.validate_python(entries, strict=True)
     except ValidationError:
-        return _listed_guardrail_names(metadata) - loaded
+        return listed_guardrail_names(metadata) - loaded
     return frozenset(
         name
         for name in toggles.keys() - loaded
@@ -207,7 +168,7 @@ def reject_unregistered_request_guardrails(
 ) -> None:
     loaded: Final = loaded_guardrail_names()
     unregistered: Final = (
-        ((_listed_guardrail_names(data) | _listed_guardrail_names(data.get("litellm_metadata"))) - loaded)
+        ((listed_guardrail_names(data) | listed_guardrail_names(data.get("litellm_metadata"))) - loaded)
         | _unregistered_metadata_guardrails(data.get("metadata"), loaded)
         | frozenset(name for name in pipeline_names if PipelineExecutor.find_guardrail_callback(name) is None)
     )

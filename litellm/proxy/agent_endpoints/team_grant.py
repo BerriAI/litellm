@@ -117,8 +117,9 @@ async def access_of_author(
 
     The key's user must be a member of the team, and unless ``creating``, the team and the key must both be able to
     call the agent. It is stricter than calling in these ways: view-only users, agents' own keys and impersonating
-    tokens are refused, and under ``agent_access_default_deny`` a team with no agent rules is refused even when the
-    key grants the agent. It reads outside any transaction, so call it before opening one.
+    tokens are refused, under ``agent_access_default_deny`` a team with no agent rules is refused even when the
+    key grants the agent, and a managed agent that only the key names is refused, since ``access_at_review`` would
+    refuse its approval. It reads outside any transaction, so call it before opening one.
     """
     member: Final = await _member_of(client, auth, team_id)
     if isinstance(member, Refused):
@@ -130,13 +131,19 @@ async def access_of_author(
     if isinstance(author, Refused):
         return author
     try:
-        access: Final = await _access_through(author, team)
+        team_access: Final = await _team_access(team)
+        access: Final = await _access_through(author, team_access)
         if isinstance(access, Refused):
             return access
         refusal: Final = await _agent_refusal(author, access, agent_id, may_call)
+        if refusal is not None:
+            return refusal
+        target: Final = await AgentIdentityStore.from_client(client).agent(agent_id)
     except HTTPException as exc:
         return _unverified(exc)
-    return identity if refusal is None else refusal
+    if isinstance(target, AgentIdentityFailure):
+        return _ACCESS_UNAVAILABLE
+    return identity if _reaches(team_access, target, agent_id) else _AGENT_NOT_ALLOWED
 
 
 async def editable(
@@ -159,7 +166,8 @@ async def editable(
     if isinstance(author, Refused):
         return author
     try:
-        access: Final = await _access_through(author, member[1])
+        team_access: Final = await _team_access(member[1])
+        access: Final = await _access_through(author, team_access)
         if isinstance(access, Refused):
             return () if access == _AGENT_NOT_ALLOWED else access
         agents: Final = await load()
@@ -181,7 +189,11 @@ async def editable(
     except HTTPException as exc:
         refused: Final = _unverified(exc)
         return () if refused == _AGENT_NOT_ALLOWED else refused
-    return tuple(agent for agent, refusal in refusals if refusal is None)
+    return tuple(
+        agent
+        for agent, refusal in refusals
+        if refusal is None and (not agent.identity_managed or _names(team_access, agent.agent_id))
+    )
 
 
 async def _member_of(
@@ -247,9 +259,8 @@ async def _team_access(team: LiteLLM_TeamTable) -> AgentAccess | Refused:
     return team_access
 
 
-async def _access_through(auth: UserAPIKeyAuth, team: LiteLLM_TeamTable) -> AgentAccess | Refused:
+async def _access_through(auth: UserAPIKeyAuth, team_access: AgentAccess | Refused) -> AgentAccess | Refused:
     """What the team and the key let the caller call, together. The same for every agent."""
-    team_access: Final = await _team_access(team)
     if isinstance(team_access, Refused):
         return team_access
 
@@ -276,7 +287,11 @@ async def _agent_refusal(
     return NOT_FOUND if isinstance(access, UnrestrictedAgentAccess) else _AGENT_NOT_ALLOWED
 
 
-def _reaches(access: AgentAccess, target: AgentResponse | None, agent_id: str) -> bool:
+def _names(access: AgentAccess | Refused, agent_id: str) -> bool:
+    return isinstance(access, RestrictedAgentAccess) and agent_id in access.agent_ids
+
+
+def _reaches(access: AgentAccess | Refused, target: AgentResponse | None, agent_id: str) -> bool:
     """Whether a team with ``access`` can call the agent, decided without a key."""
     registered: Final = global_agent_registry.get_agent_by_id(agent_id)
     if target is None and registered is not None and registered.identity_managed:
@@ -285,9 +300,9 @@ def _reaches(access: AgentAccess, target: AgentResponse | None, agent_id: str) -
         # A managed agent is called only when it is enabled and something names it.
         if not target.enabled or target.identity is None or not target.identity.active:
             return False
-        return isinstance(access, RestrictedAgentAccess) and target.agent_id in access.agent_ids
-    if isinstance(access, UnrestrictedAgentAccess):
-        return True
+        return _names(access, target.agent_id)
+    if not isinstance(access, RestrictedAgentAccess):
+        return isinstance(access, UnrestrictedAgentAccess)
     stable_id: Final = global_agent_registry.stable_agent_id(agent_id)
     return not global_agent_registry.ids_for_agent(stable_id).isdisjoint(access.agent_ids)
 

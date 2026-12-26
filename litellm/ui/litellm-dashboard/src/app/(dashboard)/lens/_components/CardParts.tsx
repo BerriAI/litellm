@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { OTHER_COLOR } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { cn } from "@/lib/cva.config";
 import { UNLABELED } from "./apiReport";
+import { groupBy } from "./groupBy";
 import { formatPercent, signedChange, wholeUsd } from "./insightsFormat";
 import type { CacheUse, Measure, TaskSpend, UnavailableReason } from "./insightsTypes";
 import { useTaskLabel } from "./useTaskLabel";
@@ -40,7 +41,7 @@ export interface KpiItem {
 
 export function KpiStrip({ items, note }: { items: readonly KpiItem[]; note?: string }) {
   const { t, i18n } = useTranslation();
-  const missing = Map.groupBy(
+  const missing = groupBy(
     items.filter(({ measure }) => measure.kind === "unavailable"),
     ({ measure }) => (measure.kind === "unavailable" ? measure.reason : "noData"),
   );

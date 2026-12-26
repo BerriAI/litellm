@@ -33,7 +33,6 @@ import dataclasses
 import functools
 import itertools
 import json
-import math
 import queue
 import threading
 import time
@@ -113,6 +112,7 @@ from litellm.llms.custom_httpx.first_output_deadline import (
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
+    FirstOutputWatch,
     SupportsAclose,
     SupportsClose,
     SyncStreamCleanup,
@@ -120,7 +120,6 @@ from litellm.llms.custom_httpx.stream_close import (
     aclose_if_supported,
     close_async_stream,
     close_if_supported,
-    first_output_read,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
@@ -183,6 +182,7 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
+    failover_excluded: tuple[str, ...] = ()
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
     attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
     # The params the dict targets on the way to this stream merged into the request.
@@ -202,6 +202,9 @@ class StreamAttempt:
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
+    # A text-completion stream's provider error before its first chunk counts nothing, as it does when
+    # the client reads that chunk, so only the router's own first-output expiry is held against it.
+    first_read_error_counts_nothing: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
@@ -246,6 +249,7 @@ class StreamAttempt:
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
+            "failover_excluded": list(self.failover_excluded),
             "attempted_targets": list(self.attempted_targets),
             "params": self.params,
         }
@@ -295,9 +299,13 @@ class StreamAttempt:
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
-        return await self.core.retry_stream(
+        retried: Final = await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
+        if len(retried) == 3:
+            return retried
+        failure, self.failover_excluded = retried
+        return failure
 
     # -- the stream's outcome, reported once when it ends --------------------------------------
 
@@ -378,6 +386,8 @@ class StreamAttempt:
         """The stream failed before its attempt returned it. ``_dispatch_stream_failure`` logs that in
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
+        if self.first_read_error_counts_nothing and not is_stream_ttft_expiry(error):
+            return
         _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
@@ -437,14 +447,16 @@ _StepT = TypeVar("_StepT")
 
 
 async def _anext_before(
-    items: AsyncIterator[_ItemT], deadline: float, expired: Callable[[], MidStreamFallbackError]
-) -> tuple[_ItemT, bool]:
-    """``items``' next item and whether reading it disarmed the deadline (``first_output_arrived``), or
-    the router's expiry once ``deadline`` passes first. Any other error, a provider's own
-    ``TimeoutError`` included, propagates unchanged."""
+    items: AsyncIterator[_ItemT],
+    deadline: float,
+    expired: Callable[[], MidStreamFallbackError],
+    watch: FirstOutputWatch,
+) -> _ItemT:
+    """``items``' next item, or the router's expiry once ``deadline`` passes first. Any other error, a
+    provider's own ``TimeoutError`` included, propagates unchanged."""
     scope: Final = anyio.CancelScope(deadline=deadline)
-    with first_output_read(scope), scope:
-        return await items.__anext__(), scope.deadline == math.inf
+    with watch.read(scope), scope:
+        return await items.__anext__()
     raise expired()
 
 
@@ -454,15 +466,16 @@ async def _until_first_output(
     has_output: Callable[[_ItemT], bool],
     expired: Callable[[], MidStreamFallbackError],
 ) -> AsyncGenerator[_ItemT, None]:
+    watch: Final = FirstOutputWatch()
     while True:
         if deadline - anyio.current_time() <= 0:
             raise expired()
         try:
-            item, output_arrived = await _anext_before(items, deadline, expired)
+            item = await _anext_before(items, deadline, expired, watch)
         except StopAsyncIteration:
             return
         yield item
-        if output_arrived or has_output(item):
+        if watch.arrived or has_output(item):
             async for following in items:
                 yield following
             return
@@ -725,7 +738,7 @@ def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
     try:
-        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
     except queue.Empty:
         return None
 
@@ -1981,18 +1994,83 @@ def _is_keepalive_frame(chunk: object) -> bool:
     return is_anthropic_ping_chunk(chunk) or _is_sse_comment_frame(chunk)
 
 
+_SSE_DEFAULT_EVENT_NAMES: Final = frozenset((b"", b"message"))
+
+
+def _sse_data_type(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_frame_event
+
+    event: Final = sse_frame_event(frame)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
+
+
+def _sse_named_event(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name
+
+    names: Final = tuple(name for name in map(sse_event_name, frame.splitlines()) if name is not None)
+    if names and names[-1] not in _SSE_DEFAULT_EVENT_NAMES:
+        return names[-1].decode("utf-8", "replace")
+    return None
+
+
+def _sse_frame_type(frame: bytes) -> str | None:
+    return _sse_named_event(frame) or _sse_data_type(frame)
+
+
 def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
-        (
-            b"event: message_start\n",
-            b"event: message_start\r\n",
-            b"event:message_start\n",
-            b"event:message_start\r\n",
+    return (
+        isinstance(chunk, (bytes, bytearray))
+        and chunk.startswith(
+            (
+                b"event: message_start\n",
+                b"event: message_start\r\n",
+                b"event:message_start\n",
+                b"event:message_start\r\n",
+            )
         )
+        and _sse_frame_type(bytes(chunk)) == "message_start"
     )
+
+
+_RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
+    (
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    )
+)
+_RETRY_AWAITED_FRAME_TYPE_NAMES: Final = (
+    b"message_start",
+    *(frame_type.encode() for frame_type in _RETRY_OUTPUT_FRAME_TYPES),
+)
+
+
+def _names_no_awaited_frame_type(frame: bytes) -> bool:
+    return b"\\u" not in frame and not any(name in frame for name in _RETRY_AWAITED_FRAME_TYPE_NAMES)
+
+
+def _dispatches_no_sse_event(frame: bytes) -> bool:
+    return all(line.partition(b":")[0] != b"data" for line in frame.splitlines())
+
+
+def _awaited_frame_type(chunk: object) -> str | None:
+    if isinstance(chunk, (bytes, bytearray)):
+        frame: Final = bytes(chunk)
+        if _names_no_awaited_frame_type(frame):
+            return None
+        if _dispatches_no_sse_event(frame):
+            return "message_start" if _sse_named_event(frame) == "message_start" else None
+        data_type: Final = _sse_data_type(frame)
+        return "message_start" if data_type == "message_start" else _sse_named_event(frame) or data_type
+    event: Final = as_str_mapping(chunk)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -2458,13 +2536,13 @@ async def _anthropic_yield_recovered(
         else _anthropic_replayed_stream(recovered)
     )
     frames: Final = sse_frames(events) if message_start_sent else events
-    awaiting_repeat = message_start_sent  # rebind-ok: until the response's message_start or other output comes
+    awaiting_repeat = message_start_sent  # rebind-ok: until the response's first message output comes
     try:
         async for frame in frames:
             wrapper.follow_source_attribution()
-            repeats_message_start = awaiting_repeat and _opens_message_start(frame)
-            awaiting_repeat = awaiting_repeat and _is_keepalive_frame(frame)
-            if not repeats_message_start:
+            frame_type = _awaited_frame_type(frame) if awaiting_repeat else None
+            awaiting_repeat = awaiting_repeat and frame_type not in _RETRY_OUTPUT_FRAME_TYPES
+            if frame_type != "message_start":
                 yield frame
     finally:
         with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
@@ -2778,6 +2856,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._hidden_params = {**prepared[0], "additional_headers": prepared[1]}
         self.fallback_headers_adopted = True
         return prepared
+
+    def provider_request_ids(self) -> httpx.Headers | None:
+        from litellm.responses.streaming_iterator import provider_request_id_headers_of_responses_stream
+
+        return provider_request_id_headers_of_responses_stream(self._billing_source)
 
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
@@ -3642,6 +3725,7 @@ async def _open_text_completion_stream(
     def expired() -> MidStreamFallbackError:
         return _first_output_expired(attempt, first_output.seconds, source)
 
+    attempt.first_read_error_counts_nothing = True  # rebind-ok: the attempt carries how its failure is counted
     try:
         first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)
     except BaseException:

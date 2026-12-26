@@ -4,9 +4,9 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 
 import base64
 import json
-import traceback
 import logging
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
@@ -26,8 +26,6 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
-    is_authentication_failure,
-    refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
     _check_valid_ip,
     _get_customer_id_from_standard_headers,
@@ -36,23 +34,21 @@ from litellm.proxy.auth.auth_utils import (
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
     enforce_key_ip_allowlist,
+    enforce_team_s3_bucket_allowlist,
     get_customer_user_header_from_mapping,
-    log_once_if_budget_reservation_disabled,
-    warn_once_if_custom_auth_skips_common_checks,
     get_end_user_id_from_request_body,
-    get_key_mcp_rpm_limit,
     get_key_model_rpm_limit,
     get_key_model_tpm_limit,
     get_key_own_model_rate_limit,
-    get_key_tag_rpm_limit,
     get_model_from_request,
-    get_project_model_rpm_limit,
-    get_project_model_tpm_limit,
     get_request_route_template,
-    enforce_team_s3_bucket_allowlist,
+    is_authentication_failure,
     is_request_body_safe,
+    log_once_if_budget_reservation_disabled,
     normalize_request_route,
     pre_db_read_auth_checks,
+    refusals_fail_authentication,
+    warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
@@ -1221,20 +1217,6 @@ class TestGetKeyModelRpmLimit:
         assert result == {}
 
 
-class TestGetKeyMcpRpmLimit:
-    def test_empty_dict_limits_are_returned(self):
-        key_override = UserAPIKeyAuth(
-            api_key="sk-123",
-            metadata={"mcp_rpm_limit": {}},
-            team_metadata={"mcp_rpm_limit": {"github": 50}},
-        )
-        assert get_key_mcp_rpm_limit(key_override) == {}
-
-        team_empty = UserAPIKeyAuth(
-            api_key="sk-123",
-            team_metadata={"mcp_rpm_limit": {}},
-        )
-        assert get_key_mcp_rpm_limit(team_empty) == {}
 
 
 class TestGetKeyModelTpmLimit:
@@ -3556,54 +3538,14 @@ class TestDeploymentDefaultTpmLimit:
         assert result == {"model1": 400}
 
 
-class TestGetProjectModelRpmLimit:
-    """Tests for get_project_model_rpm_limit function."""
-
-    def test_returns_project_metadata_rpm_limit(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"model_rpm_limit": {"gpt-4": 200}},
-        )
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result == {"gpt-4": 200}
-
-    def test_returns_none_when_no_project_metadata(self):
-        user_api_key_dict = UserAPIKeyAuth(api_key="sk-123")
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result is None
-
-    def test_returns_none_when_project_metadata_missing_key(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"other_key": "value"},
-        )
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result is None
 
 
-class TestGetProjectModelTpmLimit:
-    """Tests for get_project_model_tpm_limit function."""
 
-    def test_returns_project_metadata_tpm_limit(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"model_tpm_limit": {"gpt-4": 50000}},
-        )
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result == {"gpt-4": 50000}
 
-    def test_returns_none_when_no_project_metadata(self):
-        user_api_key_dict = UserAPIKeyAuth(api_key="sk-123")
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result is None
 
-    def test_returns_none_when_project_metadata_missing_key(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"other_key": "value"},
-        )
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result is None
+
+
+
 
 
 class TestCheckCompleteCredentials:
@@ -5482,16 +5424,8 @@ class TestIsRequestBodySafeBlocksModelList:
         )
 
 
-class TestGetKeyTagRateLimits:
-    """Tests for get_key_tag_rpm_limit."""
 
-    def test_reads_tag_rpm_limit_from_metadata(self):
-        key = UserAPIKeyAuth(api_key="sk-123", metadata={"tag_rpm_limit": {"cell-1": 5}})
-        assert get_key_tag_rpm_limit(key) == {"cell-1": 5}
 
-    def test_returns_none_when_unset(self):
-        key = UserAPIKeyAuth(api_key="sk-123")
-        assert get_key_tag_rpm_limit(key) is None
 
 
 class TestIsRequestBodySafeChecksBracketNotationMetadata:

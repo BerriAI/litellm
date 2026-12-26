@@ -2,7 +2,7 @@ import asyncio
 import os
 import socket
 import sys
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -37,9 +37,17 @@ class Store:
 
     @asynccontextmanager
     async def transaction(
-        self, *, read: bool = False, setup: bool = False, limit: float = 15.0
+        self,
+        *,
+        read: bool = False,
+        setup: bool = False,
+        limit: float = 15.0,
+        prepare: Callable[[Connection], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[Transaction, None]:
-        """A transaction that fails with OperationalError once `limit` seconds have passed since it connected."""
+        """A transaction that fails with OperationalError once `limit` seconds have passed since it connected.
+
+        `prepare` runs inside it before any lock is taken. Whatever streams to the server belongs there.
+        """
         # wait_for can swallow a cancellation on Python 3.10.
         async with timeout(2):
             await self.slots.acquire()
@@ -59,7 +67,7 @@ class Store:
             cut: Final = asyncio.get_running_loop().call_later(limit, _sever, db)
             try:
                 async with db:
-                    result: Final = await self._begin(db, schema, read=read, setup=setup, limit=limit)
+                    result: Final = await self._begin(db, schema, read=read, setup=setup, limit=limit, prepare=prepare)
                     if isinstance(result, Unavailable):
                         raise result
                     yield result
@@ -71,7 +79,14 @@ class Store:
             self.slots.release()
 
     async def _begin(
-        self, db: Connection, schema: str | None, *, read: bool, setup: bool, limit: float
+        self,
+        db: Connection,
+        schema: str | None,
+        *,
+        read: bool,
+        setup: bool,
+        limit: float,
+        prepare: Callable[[Connection], Awaitable[None]] | None,
     ) -> Transaction | Unavailable:
         # Writers must see the previous lock holder's commit, whatever the database's default.
         await db.execute(
@@ -88,6 +103,9 @@ class Store:
         await db.execute("SET LOCAL TIME ZONE 'UTC'")
         if schema:
             await db.execute("SELECT set_config('search_path',quote_ident(%s),true)", (schema,))
+        if prepare:
+            # Before the locks: the server applies no timeout while it reads a client's stream, as in COPY.
+            await prepare(db)
         return await self._load(db, read=read, setup=setup)
 
     async def _load(self, db: Connection, *, read: bool, setup: bool) -> Transaction | Unavailable:
