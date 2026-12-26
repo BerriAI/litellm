@@ -3622,6 +3622,461 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field, value", [("aws_region_name", "eu-west-1"), ("aws_access_key_id", None)])
+@pytest.mark.parametrize(
+    "key_fields, body_model, general_settings, is_allowed",
+    [
+        ({}, "no-aws", {}, True),
+        ({"aliases": {"key-alias": "no-aws"}}, "key-alias", {}, True),
+        ({"router_settings": {"model_group_alias": {"key-alias": "no-aws"}}}, "key-alias", {}, True),
+        ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws", {}, False),
+        (
+            {
+                "aliases": {"pinned-bedrock": "no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "no-aws",
+            {},
+            False,
+        ),
+        (
+            {
+                "aliases": {"no-aws-backup": "pinned-bedrock"},
+                "router_settings": {"fallbacks": [{"no-aws": ["no-aws-backup"]}]},
+            },
+            "no-aws",
+            {},
+            True,
+        ),
+        ({"router_settings": {"model_group_alias": {"no-aws": "pinned-bedrock"}}}, "no-aws", {}, False),
+        ({"aliases": {"key-alias": "pinned-bedrock"}}, "key-alias", {}, False),
+        ({}, "no-aws", {"completion_model": "pinned-bedrock"}, False),
+        ({}, "unserved-group", {}, False),
+    ],
+    ids=[
+        "plain_group",
+        "key_alias_to_plain_group",
+        "router_settings_alias_to_plain_group",
+        "router_settings_fallback_to_bedrock",
+        "key_alias_does_not_rename_a_bedrock_fallback",
+        "key_alias_does_not_rename_a_plain_fallback",
+        "router_settings_alias_to_bedrock",
+        "key_alias_to_bedrock",
+        "completion_model_bedrock",
+        "unserved_model",
+    ],
+)
+async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_served_by(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str | None,
+    key_fields: Mapping[str, object],
+    body_model: str,
+    general_settings: Mapping[str, object],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": general_settings,
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+                {
+                    "model_name": "no-aws-backup",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"},
+                },
+                {
+                    "model_name": "pinned-bedrock",
+                    "litellm_params": {
+                        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                        "aws_region_name": "us-east-1",
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": body_model, "messages": [{"role": "user", "content": "hi"}], field: value}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert field in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_string, body_fields, body_model, is_allowed",
+    [
+        (b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),
+        (b"", (("api_key", "<API_KEY>"),), "haiku,us", True),
+        (b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
+    ],
+    ids=[
+        "query_api_key_leaves_the_batch_split",
+        "body_api_key_serves_a_comma_named_group_whole",
+        "body_api_base_serves_a_comma_named_group_whole",
+    ],
+)
+async def test_the_comma_batch_judgement_follows_the_request_body_the_router_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    query_string: bytes,
+    body_fields: tuple[tuple[str, str], ...],
+    body_model: str,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "haiku,us",
+                    "litellm_params": {
+                        **bedrock_params,
+                        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": query_string,
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": body_model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                        **dict(body_fields),
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_template, path, path_params, query_string, key_aliases, is_allowed",
+    [
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/pinned-bedrock/chat/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/completions",
+            "/engines/pinned-bedrock/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/embeddings",
+            "/engines/pinned-bedrock/embeddings",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin,pinned-bedrock/chat/completions",
+            {"model": "region-optin,pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        ("/queue/chat/completions", "/queue/chat/completions", {}, b"model=pinned-bedrock", {}, False),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin/chat/completions",
+            {"model": "region-optin"},
+            b"",
+            {},
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/key-alias/chat/completions",
+            {"model": "key-alias"},
+            b"",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "pinned-bedrock"},
+            False,
+        ),
+    ],
+    ids=[
+        "engines_chat",
+        "engines_completions",
+        "engines_embeddings",
+        "engines_chat_comma_batch",
+        "queue_query_model",
+        "engines_url_model_opted_in",
+        "query_model_key_alias_to_opted_in",
+        "engines_key_alias_to_opted_in",
+        "query_model_key_alias_to_pinned",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_template: str,
+    path: str,
+    path_params: Mapping[str, str],
+    query_string: bytes,
+    key_aliases: Mapping[str, str],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, aliases=dict(key_aliases))
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_template and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": query_string,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": path_params,
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": "region-optin", "input": "hi", "prompt": "hi", "aws_region_name": "us-west-2"}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_path, query_string, image_generation_model, model_alias_map, is_allowed",
+    [
+        ("/v1/images/generations", b"", "pinned-bedrock", {}, False),
+        ("/v1/images/generations", b"", "region-optin", {}, True),
+        ("/v1/images/generations", b"", "region-optin", {"region-optin": "pinned-bedrock"}, False),
+        ("/v1/images/generations", b"model=region-optin", "pinned-bedrock", {}, True),
+        ("/v1/images/edits", b"", "pinned-bedrock", {}, False),
+        ("/v1/images/edits", b"model=region-optin", "pinned-bedrock", {}, True),
+        ("/v1/chat/completions", b"", "pinned-bedrock", {}, True),
+    ],
+    ids=[
+        "generation_default_pinned",
+        "generation_default_opted_in",
+        "generation_default_global_alias_to_pinned",
+        "generation_url_model_outranks_pinned_default",
+        "edit_default_pinned",
+        "edit_url_model_outranks_pinned_default",
+        "chat_does_not_serve_the_image_default",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    query_string: bytes,
+    image_generation_model: str,
+    model_alias_map: Mapping[str, str],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/stability.stable-image-core-v1:1",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {"image_generation_model": image_generation_model},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {"model_name": "openai-images", "litellm_params": {"model": "openai/gpt-image-1"}},
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_path and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route_path,
+            "headers": [],
+            "query_string": query_string,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": {},
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": "openai-images",
+                        "prompt": "hi",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],
@@ -4782,6 +5237,110 @@ async def test_centralized_common_checks_holds_the_end_user_to_the_model_a_team_
     finally:
         for attribute, value in originals.items():
             setattr(_proxy_server_mod, attribute, value)
+    assert request_data["model"] == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize(
+    ("key_aliases", "must_raise"),
+    [
+        pytest.param({}, False, id="fallback-group-ignores-aws-fields"),
+        pytest.param({"gpt-4o-mini": "pinned-bedrock"}, True, id="fallback-group-aliased-to-bedrock"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_centralized_common_checks_judges_body_aws_fields_against_the_team_member_budget_fallback(
+    monkeypatch: pytest.MonkeyPatch, key_aliases: dict[str, str], must_raise: bool
+) -> None:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.utils import ProxyLogging
+
+    budget_id: Final = "member-budget-1"
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_membership_reservation(user_id="u1", team_id="t1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id="t1", budget_id=budget_id),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team("t1"),
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1", models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"], metadata={"team_member_budget_id": budget_id}
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_member_default_budget(budget_id),
+        value=LiteLLM_BudgetTable(
+            budget_id=budget_id, model_max_budget={"gpt-4o": {"max_budget": 0.00004, "budget_duration": "1d"}}
+        ),
+        model_type=LiteLLM_BudgetTable,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(
+            entity_type=Litellm_EntityType.TEAM_MEMBER,
+            entity_id=team_member_budget_entity_id(user_id="u1", team_id="t1"),
+            budget_model="gpt-4o",
+            budget_duration="1d",
+        ),
+        value=0.0001,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ],
+        fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}],
+    )
+    for attribute, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "general_settings": {"disable_budget_reservation": True},
+        "llm_model_list": router.model_list,
+        "llm_router": router,
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": user_api_key_cache,
+        "spend_counter_cache": DualCache(),
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=user_api_key_cache),
+        "model_max_budget_limiter": limiter,
+    }.items():
+        monkeypatch.setattr(_proxy_server_mod, attribute, value, raising=False)
+    request: Final = Request(scope={"type": "http", "path_params": {}, "headers": []})
+    request._url = URL(url="/v1/chat/completions")
+    request_data: Final = {
+        "model": "gpt-4o",
+        "aws_region_name": "us-west-2",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with (
+        pytest.raises(ValueError, match="Rejected Request: aws_region_name is not allowed in request body")
+        if must_raise
+        else nullcontext()
+    ):
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                api_key="<API_KEY>",
+                token="hashed",
+                user_id="u1",
+                team_id="t1",
+                models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"],
+                aliases=key_aliases,
+                user_role=LitellmUserRoles.INTERNAL_USER,
+            ),
+            request=request,
+            request_data=request_data,
+            route="/v1/chat/completions",
+        )
     assert request_data["model"] == "gpt-4o-mini"
 
 

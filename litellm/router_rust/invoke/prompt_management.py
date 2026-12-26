@@ -12,7 +12,11 @@ from typing import Final
 from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names, without
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
-from litellm.router_rust.invoke.shaping import as_dict, update_kwargs_with_deployment
+from litellm.router_rust.invoke.shaping import (
+    as_dict,
+    update_kwargs_with_deployment,
+    without_caller_aws_fields_the_target_does_not_opt_in,
+)
 
 _PROMPT_MANAGEMENT_PARAMS: Final = frozenset(
     {"bitbucket_config", "dotprompt_config", "prompt_id", "prompt_variables", "prompt_label", "prompt_version"}
@@ -93,27 +97,39 @@ async def prompt_management_acompletion(
         raise ValueError(
             f"Prompt variables is set but not a dictionary. Got={prompt_variables}, type={type(prompt_variables)}"
         )
+    guarded: Final[dict[str, object]] = {  # mutable-ok: the prompt managers take the request kwargs as a dict
+        **without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
+    }
     rendered_model, rendered_messages, optional_params = logging_obj.get_chat_completion_prompt(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue, reportOptionalMemberAccess]  # the request's Logging object
         model=litellm_model,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
         messages=messages,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
-        non_default_params=get_non_default_completion_params(kwargs=kwargs),  # pyright: ignore[reportArgumentType]  # the request kwargs
+        non_default_params=get_non_default_completion_params(kwargs=guarded),
         prompt_id=prompt_id,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
         prompt_variables=prompt_variables,
         prompt_label=prompt_label,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
-        request_kwargs=kwargs,
+        request_kwargs=guarded,
         injected_for_every_deployment=True,
     )
-    cache_params, cache_kwargs, ignored = with_model_cache_controls(data, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
+    cache_params, cache_kwargs, ignored = with_model_cache_controls(data, guarded)
     filtered_data: Final = without(cache_params, *_PROMPT_MANAGEMENT_PARAMS)
-    final: Final[dict[str, object]] = {**filtered_data, **cache_kwargs, **optional_params}  # pyright: ignore[reportUnknownVariableType]  # mutable-ok: the call's kwargs
+    target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
+    calls_directly: Final = target_list is None or len(target_list) == 0
+    caller_kwargs: Final = (
+        without_caller_aws_fields_the_target_does_not_opt_in(
+            cache_kwargs, {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
+        )
+        if calls_directly
+        else cache_kwargs
+    )
+    dropped: Final = frozenset(cache_kwargs) - frozenset(caller_kwargs)
+    final: Final[dict[str, object]] = {**filtered_data, **caller_kwargs, **without(optional_params, *dropped)}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # mutable-ok: the call's kwargs
     final["model"] = rendered_model
     final["messages"] = rendered_messages
     final["litellm_logging_obj"] = logging_obj
     final["prompt_id"] = prompt_id
     final["prompt_variables"] = prompt_variables
     final["prompt_label"] = prompt_label
-    target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
-    if target_list is None or len(target_list) == 0:  # a direct call to the rendered model
+    if calls_directly:
         _ = final.pop("original_function")
         response: Final = await core.host.invoke("acompletion")(**final)  # pyright: ignore[reportUnknownMemberType]  # the core's host
         report_ignored_cache_controls(response, ignored)

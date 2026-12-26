@@ -6027,6 +6027,7 @@ class _Driver:
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             rechecks_header_scope=shape.is_fallback or self._cut_deployment is not None,
             header_forwarding_admits=partial(client_header_forwarding_admits, group, self._request, self._core),
+            names_a_deployment=self._plan.kind != "search",
         )
 
     def _caller_key_owner(self, deployment: Mapping[str, object]) -> str | None:

@@ -64,6 +64,7 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    AWS_CREDENTIAL_AND_REGION_PARAMS,
     VERTEX_TARGET_PARAMS,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -170,7 +171,9 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     param
     for param in _BANNED_REQUEST_BODY_PARAMS
-    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
+    if param not in VERTEX_TARGET_PARAMS
+    and param not in AWS_CREDENTIAL_AND_REGION_PARAMS
+    and param not in CustomPricingLiteLLMParams.model_fields
 )
 
 

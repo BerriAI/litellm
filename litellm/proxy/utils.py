@@ -104,7 +104,12 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
-from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
+from litellm.proxy.auth.auth_utils import (
+    carried_aws_fields,
+    model_name_holds_a_newline,
+    runs_as_comma_batch,
+    unopted_aws_field_error,
+)
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -2707,6 +2712,36 @@ def _raise_malformed_listing_filter_return(error: MalformedListingFilterReturn) 
     )
 
 
+def _reject_caller_aws_fields_the_template_model_does_not_opt_in(
+    caller_aws_fields: tuple[tuple[str, object], ...],
+    model_before_template: object,
+    request_fields: Mapping[str, object],
+    caller: UserAPIKeyAuth,
+) -> None:
+    template_model: Final = request_fields.get("model")
+    if not isinstance(template_model, str) or template_model == model_before_template:
+        return
+    from litellm.proxy.proxy_server import current_general_settings, llm_router
+
+    error: Final = unopted_aws_field_error(
+        caller_aws_fields,
+        template_model,
+        current_general_settings(),
+        llm_router,
+        caller.team_id,
+        runs_as_batch=runs_as_comma_batch(
+            caller.request_route, "api_key" in request_fields or "api_base" in request_fields
+        ),
+    )
+    if error is not None:
+        raise ProxyException(
+            message=f"Authentication Error, {error}",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
 def _proxy_hook_factory(hook_name: str) -> Callable[..., CustomLogger]:
     return get_proxy_hook(hook_name)
 
@@ -4310,12 +4345,18 @@ class ProxyLogging:
         ):
             from litellm.proxy.prompts.prompt_registry import parse_prompt_version
 
+            request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: untyped request body, read with .get
+            caller_aws_fields: Final = carried_aws_fields(request_fields)
+            model_before_template: Final = request_fields.get("model")
             await self._process_prompt_template(
                 data=data,
                 litellm_logging_obj=litellm_logging_obj,
                 prompt_id=prompt_id,
                 prompt_version=parse_prompt_version(data.get("prompt_version", None)),
                 call_type=call_type,
+            )
+            _reject_caller_aws_fields_the_template_model_does_not_opt_in(
+                caller_aws_fields, model_before_template, request_fields, user_api_key_dict
             )
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in

@@ -5431,6 +5431,14 @@ class TestConfigBaseForHealthCheck:
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 
+    @pytest.mark.parametrize(
+        "param", ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_region_name"]
+    )
+    def test_request_naming_an_aws_key_or_region_still_inherits_config_credentials(self, param: str) -> None:
+        base: Final = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
+        assert base["vertex_credentials"] == "configured-creds"
+        assert base["api_key"] == "sk-configured"
+
     def test_add_model_flow_keeps_its_own_credentials(self):
         """Adding a second deployment for an already-configured name sends a
         complete connection; it is tested as sent, not as configured."""
