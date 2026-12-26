@@ -10503,6 +10503,8 @@
       "connectTools": "连接工具",
       "tools": "工具",
       "deepResearch": "深度研究",
+      "autoExpandToolOutput": "自动展开工具输出",
+      "autoExpandToolOutputDescription": "回复完成时展开每个工具的请求和响应",
       "turnOffDeepResearch": "关闭深度研究",
       "imageModeTools": "根据描述生成图片",
       "preparingFiles": "正在准备文件…",

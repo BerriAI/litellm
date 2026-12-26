@@ -10805,6 +10805,8 @@
       "connectTools": "Connect tools",
       "tools": "Tools",
       "deepResearch": "Deep research",
+      "autoExpandToolOutput": "Auto-expand tool output",
+      "autoExpandToolOutputDescription": "Open each tool's request and response when a reply finishes",
       "turnOffDeepResearch": "Turn off deep research",
       "imageModeTools": "Create an image from your description",
       "preparingFiles": "Preparing files…",
