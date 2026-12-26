@@ -186,6 +186,20 @@ def is_message_thread_not_found(exception: object) -> bool:
     return getattr(exception, "status_code", None) == 404 and MESSAGE_THREAD_NOT_FOUND_ERROR_CODE in str(exception)
 
 
+_NO_ENDPOINT_FOR_REQUEST_MESSAGES: Final = (
+    "No endpoints found that support",
+    "No endpoints found that can handle the requested parameters",
+)
+
+
+def is_no_endpoint_for_request(exception: object) -> bool:
+    """Whether OpenRouter answered 404 because no provider of the model supports what the request asked for,
+    such as tools or a parameter: the deployment still serves requests that do not ask for it."""
+    return getattr(exception, "status_code", None) == 404 and any(
+        message in str(exception) for message in _NO_ENDPOINT_FOR_REQUEST_MESSAGES
+    )
+
+
 # The calls on an existing response id. ``compact_responses`` is left out: it sends a model and input,
 # so its 404 can mean a missing model rather than a missing response.
 RESPONSE_ID_CALL_TYPES: Final = frozenset(
