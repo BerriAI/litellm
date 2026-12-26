@@ -135,31 +135,34 @@ async def rerank(
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
             dispatched_call_type=CallTypes.arerank.value,
         )
+        failure: Final = transformed_exception if transformed_exception is not None else e
         log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, HTTPException):
+        if isinstance(failure, ProxyException):
+            raise failure
+        if isinstance(failure, HTTPException):
             raise ProxyException(
-                message=getattr(e, "message", str(e)),
-                type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
-                param=openai_error_param(e),
+                message=getattr(failure, "message", str(failure.detail)),
+                type=openai_error_type(failure, error_status_code(failure, status.HTTP_400_BAD_REQUEST)),
+                param=openai_error_param(failure),
                 headers=under_caller_headers(
-                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                    relayable_raised_headers(failure), litellm_call_id_headers(litellm_call_id) or {}
                 ),
-                code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
+                code=error_status_code(failure, status.HTTP_400_BAD_REQUEST),
             )
         else:
-            error_msg: Final = f"{e}"
+            error_msg: Final = f"{failure}"
             raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=openai_error_type(e, error_status_code(e, 500)),
-                param=openai_error_param(e),
+                message=getattr(failure, "message", error_msg),
+                type=openai_error_type(failure, error_status_code(failure, 500)),
+                param=openai_error_param(failure),
                 headers=under_caller_headers(
-                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                    relayable_raised_headers(failure), litellm_call_id_headers(litellm_call_id) or {}
                 ),
-                code=error_status_code(e, 500),
+                code=error_status_code(failure, 500),
             )
