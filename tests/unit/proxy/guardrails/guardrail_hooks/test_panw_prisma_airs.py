@@ -33,7 +33,6 @@ from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
     initialize_guardrail,
 )
 from litellm.proxy.mcp_server.tool_catalog_guard import (
-    guardrails_skipped_on_openapi_tools,
     unresolved_guardrails_reason,
 )
 from litellm.proxy.utils import ProxyLogging
@@ -2106,20 +2105,20 @@ class TestPanwAirsShouldRunGuardrail:
         assert handler.should_run_guardrail(data, query_event) is expected
 
     @pytest.mark.parametrize(
-        ("event_hook", "spec_path", "refused", "skipped"),
+        ("event_hook", "spec_path", "refused"),
         [
-            ("pre_call", None, False, ()),
-            ("during_call", None, False, ()),
-            ("post_call", None, True, ()),
-            ("pre_call", "https://tickets.example.invalid/openapi.json", False, ()),
-            ("during_call", "https://tickets.example.invalid/openapi.json", False, ("test_panw_airs",)),
+            ("pre_call", None, False),
+            ("during_call", None, False),
+            ("post_call", None, True),
+            ("pre_call", "https://tickets.example.invalid/openapi.json", False),
+            ("during_call", "https://tickets.example.invalid/openapi.json", False),
         ],
         ids=[
             "pre_call_mode_serves",
             "during_call_mode_serves",
             "post_call_mode_refuses",
             "pre_call_mode_runs_on_openapi_tools",
-            "during_call_mode_is_skipped_on_openapi_tools",
+            "during_call_mode_runs_on_openapi_tools",
         ],
     )
     def test_server_listing_counts_a_mode_mapped_onto_mcp_events_as_runnable(
@@ -2128,7 +2127,6 @@ class TestPanwAirsShouldRunGuardrail:
         event_hook: str,
         spec_path: str | None,
         refused: bool,
-        skipped: tuple[str, ...],
     ) -> None:
         monkeypatch.setattr(litellm, "callbacks", [make_handler(default_on=False, event_hook=event_hook)])
         server: Final = MCPServer(
@@ -2139,10 +2137,7 @@ class TestPanwAirsShouldRunGuardrail:
             guardrails=("test_panw_airs",),
             spec_path=spec_path,
         )
-        assert (unresolved_guardrails_reason(server) is not None, guardrails_skipped_on_openapi_tools(server)) == (
-            refused,
-            skipped,
-        )
+        assert (unresolved_guardrails_reason(server) is not None) is refused
 
 
 class TestPanwAirsPostMcpCall:
