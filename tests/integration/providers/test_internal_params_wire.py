@@ -537,7 +537,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "abliteration", "ai21", "ai21_chat", "aiand", "aiml", "aiohttp_openai", "amazon_nova", "anthropic",
     "anthropic_google_cloud",
     "anthropic_text", "apertis", "assemblyai", "azure_ai", "baseten", "bigmodel", "cerebras", "charity_engine",
-    "chatgpt", "chutes", "clf_ai_gateway", "cloudflare", "codestral", "cognition", "cohere", "cohere_chat",
+    "chatgpt", "chutes", "clf_ai_gateway", "closerouter", "cloudflare", "codestral", "cognition", "cohere", "cohere_chat",
     "cometapi", "compactifai", "coralbricks", "coreweave", "cortecs", "custom", "custom_openai", "cysuo",
     "darkbloom", "dashscope",
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
