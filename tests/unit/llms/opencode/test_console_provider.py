@@ -1654,10 +1654,11 @@ async def test_systemone_forwards_the_callers_safety_identifier(
     assert json.loads(route.calls.last.request.content)["safety_identifier"] == "user-123"
 
 
+@pytest.mark.parametrize(("audio", "media_type"), [(b"audio-bytes", "audio/wav"), (b"ID3-audio", "audio/mpeg")])
 def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for_events(
-    opencode_catalog: None,
+    opencode_catalog: None, audio: bytes, media_type: str
 ) -> None:
-    chunk: Final = base64.b64encode(b"audio-bytes").decode()
+    chunk: Final = base64.b64encode(audio).decode()
     events: Final = (
         f'data: {{"type":"speech.audio.delta","audio":"{chunk}"}}\n\ndata: {{"type":"speech.audio.done"}}\n\n'
     )
@@ -1672,8 +1673,8 @@ def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for
             api_key="console-key",
             stream_format="sse",
         )
-    assert response.content == b"audio-bytes"
-    assert response.response.headers["content-type"] == "audio/wav"
+    assert response.content == audio
+    assert response.response.headers["content-type"] == media_type
     assert response.hidden_params["billed_characters"] == len("Hi  there.")
 
 

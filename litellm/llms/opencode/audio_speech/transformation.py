@@ -39,6 +39,13 @@ _AUDIO_MEDIA_TYPES: Final[Mapping[str, str]] = {
     "wav": "audio/wav",
     "pcm": "audio/pcm",
 }
+_MP3_PREFIXES: Final = (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+
+
+def _media_type_of(audio: bytes) -> str:
+    return "audio/mpeg" if audio.startswith(_MP3_PREFIXES) else "audio/wav"
+
+
 _UNKNOWN_WAV_SIZE: Final = b"\xff\xff\xff\xff"
 _WAV_HEADER_BYTES: Final = 44
 
@@ -217,7 +224,7 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         audio: Final = _with_wav_sizes(b"".join(base64.b64decode(event.audio) for event in events if event.audio))
         media_type: Final = _AUDIO_MEDIA_TYPES.get(
-            _requested_field(raw_response.request, "response_format") or "", "audio/wav"
+            _requested_field(raw_response.request, "response_format") or "", _media_type_of(audio)
         )
         kept_headers: Final = tuple(
             (name, value)
