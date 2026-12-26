@@ -417,6 +417,72 @@ print(factorial(5))  # Output: 120
                 input_type="response",
             )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("input_type", ["request", "response"])
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    async def test_block_detects_fenced_code_with_crlf_and_cr_newlines(
+        self, newline: str, input_type: Literal["request", "response"]
+    ) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(
+            guardrail_name="test",
+            blocked_languages=["python"],
+            action="block",
+            confidence_threshold=0.7,
+            detect_execution_intent=False,
+        )
+        expected_exc: Final = ModifyResponseException if input_type == "request" else HTTPException
+        with pytest.raises(expected_exc):
+            await guardrail.apply_guardrail(
+                inputs={"texts": [f"Here is code:{newline}```python{newline}print(1){newline}```{newline}Done."]},
+                request_data={"model": "gpt-4", "metadata": {}},
+                input_type=input_type,
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    async def test_mask_preserves_crlf_and_cr_newlines_outside_the_masked_block(self, newline: str) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(
+            guardrail_name="test", blocked_languages=["python"], action="mask"
+        )
+        blocked: Final = f"```python{newline}print(1){newline}```"
+        allowed: Final = f"```text{newline}hello{newline}```"
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [f"before{newline}{blocked}{newline}between{newline}{allowed}{newline}after"]},
+            request_data={"model": "gpt-4", "metadata": {}},
+            input_type="response",
+        )
+        assert result["texts"] == [
+            f"before{newline}{guardrail.MASK_PLACEHOLDER}{newline}between{newline}{allowed}{newline}after"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    async def test_untagged_block_with_crlf_and_cr_newlines_is_blocked_when_all_languages_are_blocked(
+        self, newline: str
+    ) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=[])
+        with pytest.raises(HTTPException):
+            await guardrail.apply_guardrail(
+                inputs={"texts": [f"```{newline}rm -rf /{newline}```"]},
+                request_data={"model": "gpt-4", "metadata": {}},
+                input_type="response",
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("input_type", ["request", "response"])
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    async def test_allowed_block_with_crlf_and_cr_newlines_is_returned_unchanged(
+        self, newline: str, input_type: Literal["request", "response"]
+    ) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"])
+        text: Final = f"Summary:{newline}```text{newline}plain output{newline}```{newline}Done."
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]},
+            request_data={"model": "gpt-4", "metadata": {}},
+            input_type=input_type,
+        )
+        assert result["texts"] == [text]
+
     # ---- Tests for response-side blocking with detect_execution_intent=True ----
 
     @pytest.mark.asyncio
