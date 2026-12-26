@@ -344,6 +344,7 @@ class HealthCheckHelpers:
             DECISIONS_CALL_PARAMS,
             EXTRACTION_CALL_PARAMS,
             _filter_model_params,
+            decisions_probe_params,
         )
         from litellm.realtime_api.main import realtime_health_check
 
@@ -428,7 +429,7 @@ class HealthCheckHelpers:
                         "questions": _decisions_health_check_questions(
                             model=model, custom_llm_provider=custom_llm_provider
                         ),
-                        **_filter_model_params(model_params=model_params),
+                        **decisions_probe_params(model_params),  # pyright: ignore[reportUnknownArgumentType]  # model_params is this helper's untyped dict
                     }
                 )
             ),

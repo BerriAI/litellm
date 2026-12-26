@@ -72,6 +72,13 @@ def _custom_fields(kwargs: Mapping[str, object], registered: Mapping[str, object
     }
 
 
+def request_sends_rates(kwargs: Mapping[str, object]) -> bool:
+    """Whether the request sent a rate of its own, not only an uplift or a vector size, which price nothing alone."""
+    return request_set_prices(kwargs) or any(
+        is_billable_price(price) for field, price in request_price_fields(kwargs).items() if field in _RATE_FIELDS
+    )
+
+
 def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
     deployment's price. The Router marks only the call's own ``model_info`` kwarg, never the request metadata the proxy

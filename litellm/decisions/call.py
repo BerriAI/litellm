@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.per_call_pricing import (
     is_billable_price,
     per_call_model_info,
     request_price_fields,
+    request_sends_rates,
     request_set_prices,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -1165,7 +1166,10 @@ def prepare_call(
             },
             custom_llm_provider=provider,
         )
-        logging_obj.set_per_call_pricing(per_call_pricing, request_set_prices(priced_kwargs))
+        logging_obj.set_per_call_pricing(
+            per_call_pricing if request_sends_rates(priced_kwargs) else None,
+            request_set_prices(priced_kwargs),
+        )
     return DecisionsCall(
         model=canonical_model,
         requested_model=model,
