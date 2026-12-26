@@ -8,7 +8,7 @@ from fastapi import HTTPException, status
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.mcp_server.db import readable_mcp_server
+from litellm.proxy.mcp_server.db import readable_mcp_server, servers_with_accounts
 from litellm.proxy.mcp_server.role_write_rules import gateway_only, in_service
 from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 from litellm.repositories.table_repositories import MCPServerRepository
@@ -50,7 +50,7 @@ def _may_be_added(
     server_id: str, saved: Mapping[str, LiteLLM_MCPServerTable | None], configured: Mapping[str, MCPServer]
 ) -> bool:
     from_config: Final = configured.get(server_id)
-    if from_config is not None and gateway_only(_as_saved(from_config)):
+    if from_config is not None and (from_config.additional_auth or gateway_only(_as_saved(from_config))):
         return False
     if server_id not in saved:
         return from_config is not None
@@ -76,18 +76,35 @@ def _refuse_closed_server(
     added: Sequence[MCPToolsetTool],
     rows: "Sequence[prisma_db_models.LiteLLM_MCPServerTable]",
     configured: Mapping[str, MCPServer],
+    with_accounts: frozenset[str],
 ) -> None:
     """A tool in a toolset is usable by whoever is given the toolset, so a server that only a proxy admin may hand
     out stays out of it."""
     server_ids: Final = tuple(dict.fromkeys(tool["server_id"] for tool in added))
     named: Final = frozenset(server_ids)
     saved: Final = {row.server_id: readable_mcp_server(row) for row in rows if row.server_id in named}
-    closed: Final = next((each for each in server_ids if not _may_be_added(each, saved, configured)), None)
+    closed: Final = next(
+        (each for each in server_ids if each in with_accounts or not _may_be_added(each, saved, configured)), None
+    )
     if closed is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"error": f"Only a proxy admin can add a tool of MCP server '{closed}' to a toolset."},
         )
+
+
+async def servers_open_to_roles(prisma_client: "PrismaClient", server_ids: Sequence[str]) -> tuple[str, ...]:
+    """Which of these servers a role may add a tool of, by the rules the save follows, so a picker lists no tool the
+    save refuses."""
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    configured: Final = global_mcp_server_manager.config_mcp_servers
+    named: Final = tuple(dict.fromkeys(server_ids))
+    asked: Final = frozenset(named)
+    rows: Final = await MCPServerRepository(prisma_client, use_writer=True).table.find_many()
+    saved: Final = {row.server_id: readable_mcp_server(row) for row in rows if row.server_id in asked}
+    with_accounts: Final = await servers_with_accounts(prisma_client.writer_db, named)
+    return tuple(each for each in named if each not in with_accounts and _may_be_added(each, saved, configured))
 
 
 async def check_role_toolset(
@@ -119,7 +136,9 @@ async def check_role_toolset(
         rows: Final = await MCPServerRepository(prisma_client, use_writer=True).table.find_many()
         if new_name:
             _refuse_group_name(new_name, rows, configured)
-        _refuse_closed_server(added, rows, configured)
+        named: Final = tuple(tool["server_id"] for tool in added)
+        with_accounts: Final = await servers_with_accounts(prisma_client.writer_db, named)
+        _refuse_closed_server(added, rows, configured, with_accounts)
     if toolset_id is None or not (tools or unchanged):
         return None
     sent: Final = _entries(tools or ())

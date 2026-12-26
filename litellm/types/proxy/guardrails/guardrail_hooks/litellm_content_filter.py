@@ -1,4 +1,3 @@
-from enum import Enum
 from typing import Literal, TypedDict
 
 from pydantic import Field
@@ -36,13 +35,6 @@ class CompetitorIntentResult(TypedDict, total=False):
     signals: list[str]
     action_hint: CompetitorActionHint
     evidence: list[CompetitorIntentEvidenceEntry]
-
-
-# Detection type enum
-class DetectionType(str, Enum):
-    PATTERN = "pattern"
-    BLOCKED_WORD = "blocked_word"
-    CATEGORY_KEYWORD = "category_keyword"
 
 
 # Typed detection dictionaries

@@ -73,6 +73,7 @@ from litellm.constants import (
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
     REDACTED_BY_LITELLM,
     REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT,
+    SENT_SESSION_ID_PARAM_KEY,
     SPEND_LOG_QUEUE_MAX_BYTES,
     SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS,
     SPEND_LOG_WRITE_BATCH_MAX_BYTES,
@@ -81,7 +82,11 @@ from litellm.constants import (
     VLLM_CHOICE_FIELDS,
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_own_pricing_provider,
+    base_model_pricing_provider,
+)
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
@@ -164,7 +169,7 @@ from litellm import (
     ModelResponseStream,
     Router,
 )
-from litellm._internal_context import service_target
+from litellm._internal_context import is_tool_error_answered_to_model, service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
@@ -187,7 +192,7 @@ from litellm.integrations.custom_guardrail import (
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import NO_OP_STREAM_CHUNK_HOOK, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -219,6 +224,7 @@ from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_al
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -241,6 +247,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     registered_model_info,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -420,6 +427,7 @@ from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
+    looks_up_model_info_at_runtime,
     without_huggingface_tokenizer_downloads,
 )
 
@@ -2010,10 +2018,29 @@ def _input_cost_per_query(
         return None
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     published_rates: Final = (
-        _published_cost_per_query(pricing_model, custom_llm_provider)
-        for pricing_model in pricing_models(base_model, model)
+        _published_cost_per_query(pricing_model, pricing_provider)
+        for pricing_model, pricing_provider in _pricing_candidates(base_model, model, custom_llm_provider)
     )
     return next((rate for rate in published_rates if rate is not None), None)
+
+
+def _pricing_candidates(
+    base_model: str | None, model: str, custom_llm_provider: str | None
+) -> tuple[tuple[str, str | None], ...]:
+    return tuple(
+        (pricing_model, _candidate_pricing_provider(pricing_model, base_model, custom_llm_provider))
+        for pricing_model in pricing_models(base_model, model)
+    )
+
+
+def _candidate_pricing_provider(
+    pricing_model: str, base_model: str | None, custom_llm_provider: str | None
+) -> str | None:
+    if pricing_model != base_model or looks_up_model_info_at_runtime(pricing_model, None):
+        return custom_llm_provider
+    if looks_up_model_info_at_runtime(None, custom_llm_provider):
+        return base_model_own_pricing_provider(pricing_model) or custom_llm_provider
+    return base_model_pricing_provider(pricing_model, custom_llm_provider) or custom_llm_provider
 
 
 def _cost_per_query(model_cost_key: str) -> float | None:
@@ -2046,9 +2073,9 @@ def _estimated_token_input_cost(
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
         return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
-    pricing_models_to_try: Final = pricing_models(base_model, model)
     candidate_costs: Final = (
-        _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
+        _priced_input_cost(pricing_model, pricing_provider, prompt_tokens)
+        for pricing_model, pricing_provider in _pricing_candidates(base_model, model, custom_llm_provider)
     )
     return next((cost for cost in candidate_costs if cost is not None), None)
 
@@ -2605,9 +2632,23 @@ def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
 
-def _resolves_own_stream_chunk_hook(callback: object) -> bool:
-    hook: Final = getattr(callback, "async_post_call_streaming_hook", None)
-    return getattr(hook, "__func__", None) is not CustomLogger.async_post_call_streaming_hook
+def _resolve_callback(callback: object) -> object:
+    if not isinstance(callback, str):
+        return callback
+    return litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
+        cast(_custom_logger_compatible_callbacks_literal, callback)
+    )
+
+
+def _may_run_own_stream_chunk_hook(callback: object) -> bool:
+    try:
+        resolved: Final = _resolve_callback(callback)
+        if not isinstance(resolved, CustomLogger):
+            return False
+        hook: Final = getattr(resolved, "async_post_call_streaming_hook", None)
+        return getattr(hook, "__func__", None) is not NO_OP_STREAM_CHUNK_HOOK
+    except Exception:  # noqa: BLE001  # callback code can raise anything; the hook loop reports it if it runs
+        return True
 
 
 class LateStreamChunkHookWatch:
@@ -2615,17 +2656,17 @@ class LateStreamChunkHookWatch:
 
     def __init__(self, hook_needed_at_start: bool) -> None:
         self._watching: bool = not hook_needed_at_start and ProxyLogging.callback_capabilities().has_guardrail
-        self._unchecked_chunks: Final[list[object]] = []  # mutable-ok: grows as the stream sends chunks
+        self._sent_text: Final[list[str]] = []  # mutable-ok: grows as the stream sends chunks
 
     def text_sent_before_hook_appeared(self, chunk: object, chunk_text: Callable[[object], str]) -> str | None:
         if not self._watching:
             return None
         if not ProxyLogging.has_streaming_chunk_hook_overrides():
-            self._unchecked_chunks.append(chunk)
+            self._sent_text.append(chunk_text(chunk))
             return None
         self._watching = False
-        text: Final = "".join(chunk_text(sent) for sent in self._unchecked_chunks)
-        self._unchecked_chunks.clear()
+        text: Final = "".join(self._sent_text)
+        self._sent_text.clear()
         return text
 
 
@@ -3490,26 +3531,6 @@ class ProxyLogging:
         if dynamic_success_callbacks is None:
             return list(global_callbacks)
         return list(dict.fromkeys(dynamic_success_callbacks + global_callbacks))
-
-    def _parse_pre_mcp_call_hook_response(
-        self,
-        response: MCPPreCallResponseObject,
-        original_request: MCPPreCallRequestObject,
-    ) -> Mapping[str, object]:
-        """
-        Parse the response from the pre_mcp_tool_call_hook
-
-        1. Check if the call should proceed
-        2. Apply any argument modifications
-        3. Handle validation errors
-        """
-        result: Final = {
-            "should_proceed": response.should_proceed,
-            "modified_arguments": response.modified_arguments or original_request.arguments,
-            "error_message": response.error_message,
-            "hidden_params": response.hidden_params,
-        }
-        return result
 
     def create_mcp_request_object_from_kwargs(self, kwargs: dict) -> "MCPPreCallRequestObject":
         """
@@ -4954,13 +4975,8 @@ class ProxyLogging:
             if isinstance(callback, CustomLoggerV2):
                 hook_callbacks.append(callback)
                 continue
-            if isinstance(callback, str):
-                resolved = litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
-                    cast(_custom_logger_compatible_callbacks_literal, callback)
-                )
-            else:
-                resolved = callback
-            if resolved is None or not isinstance(resolved, CustomLogger):
+            resolved = _resolve_callback(callback)
+            if not isinstance(resolved, CustomLogger):
                 continue
             resolved_callbacks.append(resolved)
             hook_callbacks.append(resolved)
@@ -5036,7 +5052,7 @@ class ProxyLogging:
         (the per-chunk hook, distinct from the iterator wrapper)."""
         caps: Final = ProxyLogging.callback_capabilities()
         return caps.has_streaming_chunk_override or (
-            caps.has_guardrail and any(_resolves_own_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
+            caps.has_guardrail and any(_may_run_own_stream_chunk_hook(callback) for callback in litellm.callbacks)
         )
 
     def needs_iterator_wrap(self) -> bool:
@@ -5405,7 +5421,11 @@ class ProxyLogging:
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
-        if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
+        if (
+            AlertType.llm_exceptions in self.alert_types
+            and not _is_client_error_exception(original_exception)
+            and not is_tool_error_answered_to_model(original_exception)
+        ):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
 
@@ -5675,6 +5695,13 @@ class ProxyLogging:
                 **(
                     {"proxy_server_request": dict(logging_safe_proxy_server_request)}
                     if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
+                **(
+                    sent_session_kwargs(
+                        {key: value for key, value in request_fields.items() if key != SENT_SESSION_ID_PARAM_KEY}
+                    )
+                    if error_type != ProxyErrorTypes.auth_error
                     else {}
                 ),
                 "metadata": {
@@ -6258,7 +6285,6 @@ class ProxyLogging:
 
             for callback in litellm.callbacks:
                 try:
-                    _callback: CustomLogger | None = None
                     if isinstance(callback, CustomGuardrail):
                         if callback.guardrail_name in pipeline_gated:
                             continue
@@ -6280,13 +6306,8 @@ class ProxyLogging:
                             is not True
                         ):
                             continue
-                    if isinstance(callback, str):
-                        _callback = litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
-                            cast(_custom_logger_compatible_callbacks_literal, callback)
-                        )
-                    else:
-                        _callback = callback
-                    if _callback is not None and isinstance(_callback, CustomLogger):
+                    _callback = _resolve_callback(callback)
+                    if isinstance(_callback, CustomLogger):
                         response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
                             _callback, response, data
                         )
@@ -6926,7 +6947,7 @@ class ProxyLogging:
         read_tap: "_ReadBytesTap[object] | None",
         provider_stream: object,
     ) -> "Callable[[Logging], Awaitable[None]] | None":
-        """Refuse a stream that error cut off before it parked a chat response, returning how to bill what the
+        """Refuse a stream that error cut off before it parked its response, returning how to bill what the
         provider sent so far on the failure row, or None when the stream is not refused here."""
         if read_tap is not None:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
@@ -6937,18 +6958,20 @@ class ProxyLogging:
                 read_tap=read_tap,
                 provider_stream=provider_stream,
             )
-        if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
+        if not ProxyLogging._refuse_cut_off_stream(request_data, error, provider_stream):
             return None
-        return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
+        return partial(ProxyLogging._bill_cut_off_stream, provider_stream)
 
     @staticmethod
-    def _refuse_cut_off_chat_stream(
-        request_data: Mapping[str, object], error: Exception, provider_stream: object
-    ) -> bool:
+    def _refuse_cut_off_stream(request_data: Mapping[str, object], error: Exception, provider_stream: object) -> bool:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
             return False
-        if logging_obj.stream_success_claimed or not isinstance(getattr(provider_stream, "chunks", None), list):
+        if logging_obj.stream_success_claimed:
+            return False
+        if logging_obj.call_type not in _RESPONSES_CALL_TYPES and not isinstance(
+            getattr(provider_stream, "chunks", None), list
+        ):
             return False
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return False
@@ -7017,6 +7040,16 @@ class ProxyLogging:
             await unlogged_billing(logging_obj)
 
     @staticmethod
+    async def _bill_cut_off_stream(provider_stream: object, logging_obj: Logging) -> None:
+        cut_off_responses: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(
+            provider_stream
+        )
+        if cut_off_responses is not None:
+            ProxyLogging._bill_cut_off_responses_stream(cut_off_responses, logging_obj)
+            return
+        await ProxyLogging._bill_cut_off_chat_stream(provider_stream, logging_obj)
+
+    @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
         partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
             provider_stream, logging_obj
@@ -7046,7 +7079,8 @@ class ProxyLogging:
                 model=cut_off.response.model,
                 usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
                 service_tier=served_tier if isinstance(served_tier, str) else None,
-            )
+            ),
+            bill=usage.cost if UPSTREAM_USAGE_COST in cut_off.response.hidden_params else None,
         )
 
     @staticmethod
@@ -11664,7 +11698,7 @@ def get_openapi_url() -> str | None:
 _get_openapi_url: Final = get_openapi_url
 
 
-def _recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
+def recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
     if prisma_client is None:
         return
     asyncio.create_task(prisma_client.recreate_read_only_writer(reason="postgres_read_only_transaction"))
@@ -11683,7 +11717,7 @@ def handle_exception_on_proxy(e: Exception, litellm_call_id: str | None = None) 
     if PrismaDBExceptionHandler.is_read_only_transaction_error(e):
         from litellm.proxy.proxy_server import prisma_client
 
-        _recreate_writer_on_read_only_transaction(prisma_client)
+        recreate_writer_on_read_only_transaction(prisma_client)
 
     if isinstance(e, ProxyException):
         return with_litellm_call_id(e, litellm_call_id)
@@ -11736,16 +11770,6 @@ def is_known_model(model: str | None, llm_router: Router | None) -> bool:
         is_in_list = True
 
     return is_in_list
-
-
-def is_known_vector_store_index(index_name: str) -> bool:
-    """
-    Returns True if the vector store index is in the llm_router vector store indexes
-    """
-
-    if litellm.vector_store_index_registry is None:
-        return False
-    return index_name in litellm.vector_store_index_registry.get_vector_store_indexes()
 
 
 def join_paths(base_path: str, route: str) -> str:

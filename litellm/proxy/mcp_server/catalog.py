@@ -29,6 +29,7 @@ from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.proxy.mcp_server.stored_auth_profiles import try_read_stored_auth_profiles, with_stored_auth_profiles
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
@@ -455,7 +456,9 @@ class CatalogSnapshots:
             closed.set()
             self._staged_routing.reset(routing_token)
 
-    async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
+    async def _stage_servers(
+        self, rows: Sequence[BaseModel], stored_accounts: Mapping[str, JsonValue] | None, *, reuse_unchanged: bool
+    ) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,
@@ -487,7 +490,9 @@ class CatalogSnapshots:
                 ):
                     # Re-use existing server instance to avoid re-running build_mcp_server_from_table()
                     # which can perform network discovery for OAuth2 servers.
-                    new_registry[server.server_id] = existing_server
+                    new_registry[server.server_id] = with_stored_auth_profiles(
+                        existing_server, stored_accounts, existing_server
+                    )
                     continue
 
                 warn_on_server_name_fields(
@@ -509,7 +514,7 @@ class CatalogSnapshots:
                 if existing_server is not None and existing_server.short_prefix:
                     new_server.short_prefix = existing_server.short_prefix
                 carry_forward_resolved_oauth_endpoints(new_server=new_server, previous_server=existing_server)
-                new_registry[server.server_id] = new_server
+                new_registry[server.server_id] = with_stored_auth_profiles(new_server, stored_accounts, existing_server)
             except Exception as e:
                 verbose_logger.exception(
                     "Skipping MCP server %s (%s) during DB reload: %s",
@@ -536,7 +541,7 @@ class CatalogSnapshots:
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
 
-        raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
+        raw_rows: Final = await get_runtime_mcp_server_rows(prisma_client)
         database_identity: Final = hashlib.sha256(
             json.dumps(
                 tuple(sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows))
@@ -545,7 +550,11 @@ class CatalogSnapshots:
         verbose_logger.info("Found %s MCP servers in database", len(raw_rows))
 
         previous_registry: Final = self.manager.registry
-        new_registry: Final = await self._stage_servers(raw_rows, reuse_unchanged=reuse_unchanged)
+        # Read after the rows, so older accounts are never paired with a newer updated_at
+        stored_accounts: Final = await try_read_stored_auth_profiles(
+            prisma_client, {row.server_id: row.updated_at for row in raw_rows}
+        )
+        new_registry: Final = await self._stage_servers(raw_rows, stored_accounts, reuse_unchanged=reuse_unchanged)
 
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
@@ -623,7 +632,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        return stored_accounts is not None and len(registered_registry) == len(raw_rows)
 
 
 def catalog_operation(

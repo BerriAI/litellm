@@ -157,7 +157,7 @@ describe("MCPToolArgumentsForm", () => {
     await user.clear(screen.getByPlaceholderText("Enter ratio"));
     await user.type(screen.getByPlaceholderText("Enter ratio"), "1.5");
 
-    const expected = { city: "berlin", count: 7, ratio: 1.5, verbose: false };
+    const expected = { city: "berlin", count: 7, ratio: 1.5 };
     await expect(submit(ref)).resolves.toEqual(expected);
   });
 
@@ -281,6 +281,67 @@ describe("MCPToolArgumentsForm", () => {
     });
 
     await expect(submit(ref)).resolves.toEqual({ city: "paris", count: 3 });
+  });
+
+  it("sends no number or boolean the user never set when the schema declares no default for it", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: { limit: { type: "integer" }, max_price: { type: "number" }, include_archived: { type: "boolean" } },
+      required: [],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({});
+  });
+
+  it("leaves a nested number or boolean out of the JSON it sends unless the schema declares a default for it", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: {
+        options: {
+          type: "object",
+          properties: {
+            dry_run: { type: "boolean" },
+            limit: { type: "integer" },
+            offset: { type: "integer", default: 0 },
+          },
+        },
+      },
+      required: [],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({ options: { offset: 0 } });
+  });
+
+  it("sends no optional JSON field whose seed would lack a number or boolean the schema requires", async () => {
+    const properties: InputSchema["properties"] = {
+      paging: {
+        type: "object",
+        properties: { limit: { type: "integer" }, include_archived: { type: "boolean" } },
+        required: ["limit", "include_archived"],
+      },
+      ids: { type: "array", items: { type: "integer" }, minItems: 1 },
+      window: {
+        type: "object",
+        properties: { size: { type: "integer", default: 5 } },
+        required: ["size"],
+      },
+    };
+
+    await expect(submit(renderForm({ type: "object", properties, required: [] }))).resolves.toEqual({
+      window: { size: 5 },
+    });
+  });
+
+  it("still seeds a required JSON field so the user has a template to complete", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: {
+        paging: { type: "object", properties: { limit: { type: "integer" } }, required: ["limit"] },
+      },
+      required: ["paging"],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({ paging: {} });
   });
 
   it("shows the empty state and submits nothing when the schema has no properties", async () => {

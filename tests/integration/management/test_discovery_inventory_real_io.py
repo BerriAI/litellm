@@ -39,17 +39,27 @@ async def test_snapshot_pins_membership_and_metadata_but_not_observation_time(st
     source: Final = await create(store, AWS)
     await scan(store, source, ROWS)
     first: Final = await page(store)
-    assert first.count == 51
+    assert first.count == 201
     await scan(store, source, ROWS)
     second: Final = await page(store, first.next)
     last: Final = await page(store, second.next)
-    assert [len(p.rows) for p in (first, second, last)] == [25, 25, 1]
+    assert [len(p.rows) for p in (first, second, last)] == [100, 100, 1]
     assert last.next is None
     assert [r.external_id for r in (*first.rows, *second.rows, *last.rows)] == [a.external_id for a in ROWS]
     await scan(store, source, (Agent(external_id="000", name="new"), *ROWS[1:]))
     await scan(store, source, ROWS)
     with pytest.raises(Conflict):
         await page(store, first.next)
+
+
+@pytest.mark.parametrize("count,sizes", [(100, [100]), (101, [100, 1])])
+async def test_a_page_holds_up_to_a_hundred_agents(store: Store, count: int, sizes: list[int]) -> None:
+    source: Final = await create(store, AWS)
+    await scan(store, source, ROWS[:count])
+    first: Final = await page(store)
+    pages: Final = (first,) if first.next is None else (first, await page(store, first.next))
+    assert [len(p.rows) for p in pages] == sizes
+    assert pages[-1].next is None
 
 
 async def test_failed_scan_preserves_inventory_then_empty_and_return_preserve_first_seen(store: Store):
@@ -64,7 +74,7 @@ async def test_failed_scan_preserves_inventory_then_empty_and_return_preserve_fi
     assert failed.rows[0].last_seen == before.rows[0].last_seen
     await scan(store, source, ())
     assert (await page(store)).rows == ()
-    assert (await page(store, missing=True)).count == 51
+    assert (await page(store, missing=True)).count == 201
     await scan(store, source, ROWS[:1])
     assert (await page(store)).rows[0].first_seen == before.rows[0].first_seen
     async with store.transaction() as tx:
@@ -169,7 +179,7 @@ async def test_pages_cross_from_one_source_into_the_next_with_the_same_external_
     while not pages or cursor:
         pages.append(await page(store, cursor))
         cursor = pages[-1].next
-    assert [len(p.rows) for p in pages] == [25, 25, 25, 25, 2]
+    assert [len(p.rows) for p in pages] == [100, 100, 100, 100, 2]
     expected: Final = [
         (source_id, agent.external_id) for source_id in sorted((east.source_id, west.source_id)) for agent in ROWS
     ]
@@ -195,7 +205,7 @@ async def test_a_page_link_holds_only_under_its_own_filter(store: Store) -> None
     await scan(store, source, ROWS)
     cursor: Final = (await page(store)).next
     async with store.transaction(read=True) as tx:
-        assert (await inventory(tx, None, False, cursor)).rows[0].external_id == "025"
+        assert (await inventory(tx, None, False, cursor)).rows[0].external_id == "100"
         for source_id, missing in ((source.source_id, False), (None, True)):
             with pytest.raises(Conflict) as refused:
                 await inventory(tx, source_id, missing, cursor)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -114,6 +115,58 @@ func TestTeamMemberDeleteTreatsAlreadyRemovedMemberAsDeleted(t *testing.T) {
 			}
 			if d.Id() != "" {
 				t.Fatalf("expected ID cleared, got %q", d.Id())
+			}
+		})
+	}
+}
+
+// membersKeptByDelete applies the proxy's /team/member_delete rule: a member is
+// removed when the request carries its user_id or its email.
+func membersKeptByDelete(request map[string]interface{}, roster []teamRosterMember) []string {
+	if len(roster) == 0 {
+		return nil
+	}
+	member := roster[0]
+	rest := membersKeptByDelete(request, roster[1:])
+	userEmail, hasEmail := request["user_email"]
+	if request["user_id"] == member.UserID || (hasEmail && userEmail == member.UserEmail) {
+		return rest
+	}
+	return append([]string{member.UserID}, rest...)
+}
+
+func TestTeamMemberDeleteKeepsTeammatesWithTheSameEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stateEmail    string
+		teammateEmail string
+	}{
+		{"both emails empty", "", ""},
+		{"only the removed member has an email", "user@example.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := newTeamMemberDeleteServer(t, http.StatusOK, `{}`)
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+				"team_id":    "team-1",
+				"user_id":    "user-1",
+				"user_email": tc.stateEmail,
+				"role":       "user",
+			})
+			d.SetId("team-1:user-1")
+
+			if err := resourceLiteLLMTeamMemberDelete(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if len(*calls) != 1 {
+				t.Fatalf("member_delete calls = %v, want one", *calls)
+			}
+
+			kept := membersKeptByDelete((*calls)[0], []teamRosterMember{
+				{UserID: "user-1", UserEmail: "user@example.com", Role: "user"},
+				{UserID: "user-2", UserEmail: tc.teammateEmail, Role: "user"},
+			})
+			if len(kept) != 1 || kept[0] != "user-2" {
+				t.Fatalf("members left after removing user-1 = %v, want only user-2", kept)
 			}
 		})
 	}
@@ -625,4 +678,106 @@ func TestTeamMemberSendsBudgetOnlyAsConfigured(t *testing.T) {
 
 	planAndApplyTeamMember(t, res, client, nil, config("user", 0))
 	assertMemberBudget(t, "create with an explicit zero", lastTeamMemberPayload(t, requests, "/team/member_add"), true, float64(0))
+}
+
+// The proxy has the members once /team/member_add succeeds, so a failed read
+// afterwards must not fail the create: Terraform taints a failed create, and
+// the next apply removes and re-adds the members, which resets their spend.
+func newTeamInfoDownServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == endpointTeamInfo {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"error":"unavailable"}`))
+			return
+		}
+		w.Write([]byte(`{"updated_team_memberships":[{"user_id":"user-1","team_id":"team-1"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestTeamMemberCreateSucceedsWhenTheReadBackFails(t *testing.T) {
+	five := 5.0
+	d := teamMemberCreateData(t, &five)
+	if err := resourceLiteLLMTeamMemberCreate(d, NewClient(newTeamInfoDownServer(t).URL, "test-key", true)); err != nil {
+		t.Fatalf("create failed after the member was added, so Terraform taints it and the next apply deletes and re-adds the member: %v", err)
+	}
+	if d.Id() != "team-1:user-1" {
+		t.Fatalf("resource ID = %q, want team-1:user-1", d.Id())
+	}
+	if got := d.Get("max_budget_in_team"); got != 5.0 {
+		t.Fatalf("max_budget_in_team = %v, want the configured 5 kept in state", got)
+	}
+}
+
+func TestTeamMemberReadKeepsAnEmptyConfiguredEmail(t *testing.T) {
+	d := readTeamMemberFromState(t, teamInfoWithBudget("5"), map[string]string{"user_email": ""})
+	if got := d.Get("user_email"); got != "" {
+		t.Fatalf("user_email after read = %q, want it left empty so the next plan has no change", got)
+	}
+}
+
+func TestTeamMemberReadKeepsBudgetWhenTheProxyDoesNotReportIt(t *testing.T) {
+	member := `{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":"user@example.com","role":"admin"}]}`
+	for name, body := range map[string]string{
+		"no team_memberships":     member + `}`,
+		"null team_memberships":   member + `,"team_memberships":null}`,
+		"no litellm_budget_table": member + `,"team_memberships":[{"user_id":"user-1"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := readTeamMemberFromState(t, body, map[string]string{
+				"max_budget_in_team": "25", memberBudgetConfiguredAttr: "true",
+			})
+			if got := d.Get("max_budget_in_team"); got != 25.0 {
+				t.Errorf("max_budget_in_team after read = %v, want 25 kept because the response does not say what the budget is", got)
+			}
+			if !d.Get(memberBudgetConfiguredAttr).(bool) {
+				t.Errorf("%s turned false, which plans a budget update on every run", memberBudgetConfiguredAttr)
+			}
+			if got := d.Get("role"); got != "admin" {
+				t.Errorf("role = %v, want admin still refreshed from the roster", got)
+			}
+		})
+	}
+}
+
+func TestTeamRosterReadGivesUpOnAProxyThatNeverAnswers(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	configured := teamRosterTimeout
+	teamRosterTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { teamRosterTimeout = configured })
+
+	client := NewClient(srv.URL, "test-key", true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := getTeamRoster(client, "team-1")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read returned no error from a proxy that never answered")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("read is still waiting on a proxy that never answers")
+	}
+}
+
+func TestTeamMemberReadFailsOnAMalformedBudgetTable(t *testing.T) {
+	d, err := readTeamMember(t, http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":"user@example.com","role":"user"}]},
+		"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":"not a number"}}]}`)
+	if err == nil {
+		t.Fatal("read should fail on a budget table it cannot decode, instead of storing zero settings as drift")
+	}
+	if got := d.Get("max_budget_in_team"); got != 25.0 {
+		t.Fatalf("max_budget_in_team = %v after a failed read, want 25 kept", got)
+	}
 }

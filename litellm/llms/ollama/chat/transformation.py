@@ -64,7 +64,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think, reject_input_audio
+from ..common_utils import OllamaError, cached_prompt_tokens_details, done_chunk_usage, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -540,6 +540,9 @@ class OllamaChatConfig(BaseConfig):
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     total_tokens=sum_of(prompt_tokens, completion_tokens),
+                    prompt_tokens_details=cached_prompt_tokens_details(
+                        response_fields.get("prompt_eval_cached_count"), prompt_eval_count
+                    ),
                 )
             ),
         )
@@ -580,11 +583,7 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |
     eval_count: Final = chunk.get("eval_count")
     if chunk.get("done") is not True or not isinstance(prompt_eval_count, int) or not isinstance(eval_count, int):
         return None
-    return ChatCompletionUsageBlock(
-        prompt_tokens=prompt_eval_count,
-        completion_tokens=eval_count,
-        total_tokens=prompt_eval_count + eval_count,
-    )
+    return done_chunk_usage(chunk, prompt_eval_count, eval_count)
 
 
 def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
