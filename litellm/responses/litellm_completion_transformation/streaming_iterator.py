@@ -110,6 +110,7 @@ from litellm.types.utils import (
 from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_MAX_STREAMED_TOOL_CALL_ID_PIECES: Final = 256
 
 
 def _text_offset_of(delta: tuple[int, str]) -> int:
@@ -122,6 +123,10 @@ def _int_or_zero(value: object) -> int:
 
 class _CopiesWithUpdate(Protocol):
     def model_copy(self, *, update: Mapping[str, object]) -> object: ...
+
+
+def _ends_in_pieces_of(pieces: tuple[str, ...], call_id: str) -> bool:
+    return any("".join(pieces[start:]) == call_id for start in range(len(pieces) - 1))
 
 
 def _output_items_with_ids(
@@ -280,6 +285,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_item_id_by_call_id: dict[str, str] = {}  # mutable-ok: filled per call id as tool call events stream
         self._tool_call_id_by_index: dict[int, str] = {}
         self._ambiguous_tool_call_indexes: set[int] = set()
+        self._streamed_tool_call_ids: tuple[tuple[int, str], ...] = ()
+        self._joined_tool_call_ids: frozenset[str] = frozenset()
         self._next_output_index: int = 0
         self._final_tool_events_queued: bool = False
         self._sequence_number: int = 0
@@ -586,6 +593,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 existing: Final = self._tool_call_id_by_index.get(index)
                 if existing is not None and existing != call_id:
                     self._ambiguous_tool_call_indexes.add(index)
+                if len(self._streamed_tool_call_ids) < _MAX_STREAMED_TOOL_CALL_ID_PIECES and (
+                    existing != call_id or not self._tool_args_by_call_id.get(call_id)
+                ):
+                    self._streamed_tool_call_ids = (*self._streamed_tool_call_ids, (index, call_id))
                 self._tool_call_id_by_index[index] = call_id
             return call_id
         if index is None or index in self._ambiguous_tool_call_indexes:
@@ -687,6 +698,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if not call_id_raw:
                 continue
             call_id = str(call_id_raw)
+            self._finish_joined_tool_call_on_its_streamed_item(call_id)
             output_index = self._get_or_assign_tool_output_index(call_id)
 
             fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
@@ -763,6 +775,35 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
             )
             self._pending_tool_events.append(item_done_event)
+
+    def _finish_joined_tool_call_on_its_streamed_item(self, call_id: str) -> None:
+        if call_id in self._tool_item_id_by_call_id:
+            return
+        last_piece: Final = next(
+            (pieces[-1] for pieces in self._streamed_tool_call_id_pieces() if _ends_in_pieces_of(pieces, call_id)),
+            None,
+        )
+        if last_piece is None or last_piece not in self._tool_item_id_by_call_id:
+            return
+        self._tool_item_id_by_call_id[call_id] = self._tool_item_id_by_call_id[last_piece]
+        self._tool_args_by_call_id[call_id] = self._tool_args_by_call_id.get(last_piece, "")
+        self._tool_output_index_by_call_id[call_id] = self._get_or_assign_tool_output_index(last_piece)
+        self._joined_tool_call_ids = self._joined_tool_call_ids | {call_id}
+
+    def _streamed_tool_call_id_pieces(self) -> tuple[tuple[str, ...], ...]:
+        indexes: Final = frozenset(index for index, _ in self._streamed_tool_call_ids)
+        pieces_by_index: Final = (
+            tuple(call_id for index, call_id in self._streamed_tool_call_ids if index == wanted) for wanted in indexes
+        )
+        return tuple(pieces for pieces in pieces_by_index if len(pieces) > 1)
+
+    def _with_streamed_tool_item_id(self, item: object) -> object:
+        call_id: Final[object] = getattr(item, "call_id", None)
+        if not isinstance(call_id, str) or call_id not in self._joined_tool_call_ids:
+            return item
+        return require_attributes(item, _CopiesWithUpdate, "model_copy").model_copy(
+            update={"id": self._tool_item_id_by_call_id[call_id]}
+        )
 
     def _queue_web_search_events(self, call_id: str, web_search_call: object) -> None:
         self._pending_tool_events.extend(self._web_search_events(call_id, web_search_call))
@@ -1972,7 +2013,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             (*self._closed_reasoning_ids, self._cached_reasoning_item_id),
         )
         compaction_aligned: Final = _output_items_with_ids(reasoning_aligned, "compaction", (self._compaction_item_id,))
-        streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
+        tool_aligned: Final = tuple(map(self._with_streamed_tool_item_id, compaction_aligned))
+        streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, tool_aligned)
         return tuple(sorted(streamed_items, key=self._streamed_output_position))
 
     def _is_unstreamed_empty_message(self, item: object) -> bool:
