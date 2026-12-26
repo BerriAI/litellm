@@ -1681,6 +1681,36 @@ def test_mistral_aliases_retire_and_bill_like_the_versions_they_serve(path: Path
     }
 
 
+def _input_window_and_costs(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {key: value for key, value in row.items() if "cost" in key or key == "max_input_tokens"}
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("route", ("codestral", "text-completion-codestral"))
+@pytest.mark.parametrize("alias", ("codestral-2508", "mistral-code-latest", "mistral-code-fim-latest"))
+def test_codestral_aliases_take_input_and_bill_like_codestral_latest(path: Path, route: str, alias: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    alias_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"{route}/{alias}"])
+    latest_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"{route}/codestral-latest"])
+    assert _input_window_and_costs(alias_row) == _input_window_and_costs(latest_row)
+
+
+class _OutputCap(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    max_output_tokens: int | None = None
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("route", ("codestral", "text-completion-codestral"))
+@pytest.mark.parametrize("alias", ("codestral-2508", "mistral-code-latest", "mistral-code-fim-latest"))
+def test_codestral_aliases_cap_output_no_lower_than_their_mistral_rows(path: Path, route: str, alias: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    alias_cap: Final = _OutputCap.model_validate(prices[f"{route}/{alias}"]).max_output_tokens
+    mistral_cap: Final = _OutputCap.model_validate(prices[f"mistral/{alias}"]).max_output_tokens
+    assert alias_cap is None or (mistral_cap is not None and alias_cap >= mistral_cap)
+
+
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
     model: Final = "gmi/google/gemini-4-hydrogen"
     row: Final = prices[model]
