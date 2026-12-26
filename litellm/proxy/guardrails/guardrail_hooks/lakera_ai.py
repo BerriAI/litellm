@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the system path
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -33,6 +33,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata
+from litellm.responses.litellm_completion_transformation.compaction_items import compaction_summary
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
     GuardrailEventHooks,
@@ -45,6 +46,27 @@ from litellm.types.guardrails import (
 GUARDRAIL_NAME: Final = "lakera_prompt_injection"
 _DECODED_JSON: Final = TypeAdapter(object)
 THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
+
+
+_STRUCTURAL_FIELDS: Final = frozenset({"type", "role", "id", "call_id", "tool_use_id", "status"})
+
+
+def _iter_input_text(value: object) -> Iterator[str]:
+    pending = [value]  # rebind-ok: explicit stack, the recursive detector bans recursion
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            if current:
+                yield current
+            continue
+        fields = object_mapping(current)
+        if fields is None:
+            pending.extend(reversed(object_items(current)))
+        elif fields.get("type") == "input_json" and "data" in fields:
+            yield json.dumps(fields["data"], ensure_ascii=False)
+        else:
+            pending.extend(reversed([field for name, field in fields.items() if name not in _STRUCTURAL_FIELDS]))
+            yield from filter(None, (compaction_summary(fields),))
 
 
 def _category_score(scores: Mapping[str, object], category: str) -> float | None:
@@ -247,7 +269,10 @@ class lakeraAI_Moderation(CustomGuardrail):
                 }
             )
         elif "input" in data and isinstance(data["input"], list):
-            text = "\n".join(data["input"])
+            text = "\n".join(_iter_input_text(data.get("input")))
+            if not text:
+                verbose_proxy_logger.debug("Skipping lakera prompt injection, no text found in input")
+                return
             _json_data = json.dumps(
                 {
                     "input": text,
