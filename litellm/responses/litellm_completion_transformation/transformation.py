@@ -4698,6 +4698,15 @@ class LiteLLMCompletionResponsesConfig:
             )
         )
 
+        if any(isinstance(item, CustomToolCallOutputItem) for item in responses_output):
+            for item in responses_output:
+                if isinstance(item, GenericResponseOutputItem) and item.type == "reasoning":
+                    item.summary = [
+                        {"type": "summary_text", "text": part.text}
+                        for part in item.content
+                        if isinstance(part, OutputText)
+                    ]
+
         # Convert server-side tool results (e.g. Anthropic code execution)
         # into code_interpreter_call output items, replacing the corresponding
         # function_call items so the output matches OpenAI's native shape.
