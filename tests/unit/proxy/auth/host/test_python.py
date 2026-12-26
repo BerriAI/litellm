@@ -21,7 +21,7 @@ from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPE
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
-from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
+from litellm.models.team import LiteLLM_ModelTable, LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
@@ -676,6 +676,87 @@ async def test_team_model_access_judges_the_model_a_claude_spelling_reads_back_t
     team: Final = LiteLLM_TeamTable(team_id="eu", models=team_models)
 
     assert await replace(_host(route=route), llm_router=router).team_model_access(team, model) is allowed
+
+
+_SONNET_EU: Final = "Claude Sonnet 5.6 – EU"
+_HAIKU_EU: Final = "Claude Haiku 5.5 – EU"
+_ALIAS_TO_HAIKU: Final = {"claude-sonnet-5-6-eu": _HAIKU_EU}
+
+
+def _eu_router() -> Router:
+    prices: Final = {"input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}
+    return Router(
+        model_list=[
+            {
+                "model_name": _SONNET_EU,
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-6", "api_key": "sk-test", **prices},
+                "model_info": {"anthropic_model_name": "claude-sonnet-5-6-eu"},
+            },
+            {
+                "model_name": _HAIKU_EU,
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-test", **prices},
+            },
+        ]
+    )
+
+
+def _eu_team(model_aliases: dict[str, str], router_settings: dict[str, object] | None) -> LiteLLM_TeamTable:
+    return LiteLLM_TeamTable(
+        team_id="t-eu",
+        models=[_HAIKU_EU],
+        router_settings=router_settings,
+        litellm_model_table=LiteLLM_ModelTable(model_aliases=model_aliases, created_by="admin", updated_by="admin"),
+    )
+
+
+_TEAM_ALIAS_CASES: Final = pytest.mark.parametrize(
+    ("model_aliases", "router_settings", "reaches_haiku"),
+    [
+        ({}, None, False),
+        (_ALIAS_TO_HAIKU, None, True),
+        ({}, {"model_group_alias": _ALIAS_TO_HAIKU}, True),
+    ],
+    ids=["no_alias", "team_model_alias", "team_router_settings_alias"],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model_aliases", "allowed"), [({}, False), (_ALIAS_TO_HAIKU, True)], ids=["no_alias", "team_alias"])
+async def test_team_model_access_judges_the_model_a_same_named_team_alias_reaches(
+    model_aliases: dict[str, str], allowed: bool
+) -> None:
+    host: Final = replace(_host(route="/v1/messages"), llm_router=_eu_router())
+
+    assert await host.team_model_access(_eu_team(model_aliases, None), "claude-sonnet-5-6-eu") is allowed
+
+
+@pytest.mark.asyncio
+@_TEAM_ALIAS_CASES
+async def test_a_jwt_users_model_budget_is_judged_on_the_model_a_same_named_team_alias_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    model_aliases: dict[str, str],
+    router_settings: dict[str, object] | None,
+    reaches_haiku: bool,
+) -> None:
+    install_rust_auth_stores(
+        monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"t-eu": _eu_team(model_aliases, router_settings)}))
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", _SONNET_EU, "1mo"), value=5.0, ttl=600
+    )
+    host: Final = replace(
+        _host(route="/v1/messages", request_data={"model": "claude-sonnet-5-6-eu"}),
+        prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the team read goes through the repository
+        model_max_budget_limiter=limiter,
+        llm_router=_eu_router(),
+    )
+    user: Final = LiteLLM_UserTable(
+        user_id="u1", user_role="internal_user", model_max_budget={_SONNET_EU: {"budget_limit": 1.0, "time_period": "1mo"}}
+    )
+
+    with nullcontext() if reaches_haiku else pytest.raises(litellm.BudgetExceededError):
+        await host.jwt_user_model_budget(user, "u1", "t-eu")
 
 
 class _OneAgent:

@@ -17,7 +17,7 @@ After the move:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
@@ -45,11 +45,12 @@ from litellm.proxy.auth.user_api_key_auth import (
     budget_served_model,
     check_key_model_budget_with_fallback,
     check_user_model_budget,
-    claude_listed_model,
+    claude_listed_team_model,
     enforce_user_model_budget,
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
     get_model_names_for_budget_checks,
+    reads_back_claude_spelling,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
@@ -63,6 +64,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 _MODEL_MAX_BUDGET: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 if TYPE_CHECKING:
+    from litellm.proxy._types import LiteLLM_TeamTable
     from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.router import Router
@@ -210,13 +212,22 @@ class BudgetChecks:
             return
         await self._user_model(token, models)
 
-    async def jwt_user_model(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
+    async def jwt_user_model(
+        self,
+        user: LiteLLM_UserTable,
+        user_id: str,
+        team_id: str | None,
+        team_row: Callable[[str], Awaitable[LiteLLM_TeamTable | None]],
+    ) -> None:
         """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path,
-        judged on the model a listed Claude spelling reads back to, since this runs before the request is rewritten."""
+        judged on the model the request reaches once a listed Claude spelling is read back with the team's aliases,
+        since this runs before the request is rewritten."""
         requested: Final = self._requested_model(team_id)
         model: Final = (
-            claude_listed_model(requested, self.route, self.llm_router, team_id, ())
-            if isinstance(requested, str)
+            claude_listed_team_model(
+                requested, self.route, self.llm_router, None if team_id is None else await team_row(team_id)
+            )
+            if isinstance(requested, str) and reads_back_claude_spelling(requested, self.route, self.llm_router)
             else requested
         )
         if self._skips_budget_checks_for(model):

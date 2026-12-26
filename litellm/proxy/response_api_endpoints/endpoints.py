@@ -2997,7 +2997,9 @@ async def _responses_websocket_session(
     if result is None:
         return
     sent_model, first_message = result
-    resolved_model: Final = await claude_listed_request_model(sent_model, user_api_key_dict, "/v1/responses")
+    resolved_model: Final = await claude_listed_request_model(
+        sent_model, user_api_key_dict, "/v1/responses", llm_router
+    )
 
     data: dict[str, object] = {
         "model": resolved_model,

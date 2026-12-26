@@ -175,6 +175,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -341,18 +342,16 @@ _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_ROUTER_SETTINGS: Final = TypeAdapter(Mapping[str, object])
 
 
-def claude_listed_model(
-    model: str, route: str, llm_router: litellm.Router | None, team_id: str | None, alias_maps: tuple[object, ...]
-) -> str:
-    """The model a Claude Code or `anthropic_model_name` spelling of `model` reads back to on the routes that read
-    them back, else `model`, so a JWT's team pick judges the model the request reaches."""
-    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
-        return model
-    if not claude_code_looks_listed(model) and not is_configured_anthropic_name(llm_router, model):
-        return model
-    return claude_code_requested_group(model, llm_router, team_id, alias_maps) or model
+def reads_back_claude_spelling(model: str, route: str, llm_router: litellm.Router | None) -> bool:
+    """Whether `route` reads `model` back as a Claude Code or `anthropic_model_name` spelling of another model."""
+    return (
+        route in _CLAUDE_MODEL_ROUTES
+        and llm_router is not None
+        and (claude_code_looks_listed(model) or is_configured_anthropic_name(llm_router, model))
+    )
 
 
 async def _normalize_claude_model(
@@ -372,11 +371,9 @@ async def _normalize_claude_model(
         else [requested]
     )
     body_model: Final = next((name for name in candidates if name == sent_model), None)
-    if not isinstance(body_model, str):
+    if not isinstance(body_model, str) or not reads_back_claude_spelling(body_model, route, llm_router):
         return
-    if not claude_code_looks_listed(body_model) and not is_configured_anthropic_name(llm_router, body_model):
-        return
-    source: Final = await claude_listed_request_model(body_model, valid_token, route)
+    source: Final = await claude_listed_request_model(body_model, valid_token, route, llm_router)
     if request is not None:
         request.scope[_CLAUDE_MODEL_NORMALIZED] = True
     if source == body_model:
@@ -384,22 +381,43 @@ async def _normalize_claude_model(
     rewrite_request_model(request_data, request, source)
 
 
-async def claude_listed_request_model(model: str, valid_token: UserAPIKeyAuth, route: str) -> str:
+async def claude_listed_request_model(
+    model: str, valid_token: UserAPIKeyAuth, route: str, llm_router: litellm.Router | None
+) -> str:
     """The model a request from `valid_token` on `route` naming `model` reaches once a Claude Code or
-    `anthropic_model_name` spelling is read back, else `model`."""
-    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+    `anthropic_model_name` spelling is read back with the key's, team's, and router_settings aliases, else `model`."""
+    from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
 
-    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
-        return model
-    if not claude_code_looks_listed(model) and not is_configured_anthropic_name(llm_router, model):
+    if llm_router is None or not reads_back_claude_spelling(model, route, llm_router):
         return model
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    return claude_listed_model(
-        model, route, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
+    return (
+        claude_code_requested_group(
+            model, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
+        )
+        or model
     )
+
+
+def claude_listed_team_model(
+    model: str, route: str, llm_router: litellm.Router | None, team: LiteLLM_TeamTable | None
+) -> str:
+    """The model a JWT acting in `team` reaches by naming `model`, read back with the team's model aliases and its
+    router_settings aliases as routing reads that request, so the JWT's team pick and per-model budget judge it."""
+    if llm_router is None or not reads_back_claude_spelling(model, route, llm_router):
+        return model
+    alias_maps: Final = (
+        ()
+        if team is None
+        else (
+            team_model_aliases(team),
+            _ROUTER_SETTINGS.validate_python(attribute_or_none(team, "router_settings") or {}).get("model_group_alias"),
+        )
+    )
+    return claude_code_requested_group(model, llm_router, None if team is None else team.team_id, alias_maps) or model
 
 
 _CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"
