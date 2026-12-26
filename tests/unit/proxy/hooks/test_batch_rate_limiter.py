@@ -588,6 +588,45 @@ async def test_batch_input_without_a_model_is_read_through_the_team_deployment(
     assert forwarded_usage.total_tokens == _token_counter_total(rows)
 
 
+@pytest.mark.asyncio
+async def test_a_model_less_batch_on_a_team_deployment_naming_an_unloaded_credential_never_reads_with_the_env_key(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "openai/*",
+                    "litellm_params": {"model": "openai/*", "litellm_credential_name": "team-cred-gone"},
+                    "model_info": {"id": "team-openai", "team_id": "team-1"},
+                }
+            ]
+        ),
+    )
+    _, _, batch_limiter = _make_limiters()
+    rows: Final = _batch_rows(("Hello",))
+    environment_route: Final = _serve_file(openai_files, "file-abc123", rows)
+    team_key: Final = UserAPIKeyAuth(api_key="sk", team_id="team-1", team_models=["openai/*"], models=[_BATCH_MODEL])
+
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'team-cred-gone' is loaded"):
+        await batch_limiter.count_input_file_usage(
+            file_id="file-abc123", custom_llm_provider="openai", user_api_key_dict=team_key, data={}
+        )
+    forwarded_usage: Final = await batch_limiter.count_input_file_usage(
+        file_id="file-abc123", custom_llm_provider="openai", user_api_key_dict=team_key, data={"api_key": "sk-forwarded"}
+    )
+
+    assert environment_route.call_count == 1
+    assert environment_route.calls.last.request.headers["authorization"] == "Bearer sk-forwarded"
+    assert forwarded_usage.total_tokens == _token_counter_total(rows)
+
+
 _ROUTED_FILE_URL: Final = "https://routed.example/v1/files/file-abc123/content"
 
 

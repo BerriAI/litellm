@@ -783,8 +783,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if user_api_key_dict is not None
             else None
         )
+        caller_credentials: Final = explicit_request_credentials(data)
         fetch_kwargs.update(
-            extract_file_access_credentials({**(team_credentials or {}), **explicit_request_credentials(data)})
+            extract_file_access_credentials({**(team_credentials or {}), **caller_credentials})
+            if caller_credentials
+            else _input_file_read_credentials(team_credentials or {})
         )
         return file_id, fetch_kwargs
 
