@@ -25354,7 +25354,10 @@ if _server_root_paths:
 
 
 async def _stream_mcp_asgi_response(
-    handle_fn: Callable[[Scope, Receive, Send], Coroutine[object, object, object]], scope: dict, receive: Receive
+    handle_fn: Callable[[Scope, Receive, Send], Coroutine[object, object, object]],
+    scope: Scope,
+    receive: Receive,
+    header_timeout: float = 30.0,
 ) -> "StreamingResponse":
     """
     Call an ASGI MCP handler and return a StreamingResponse so SSE/streaming works.
@@ -25364,8 +25367,19 @@ async def _stream_mcp_asgi_response(
     """
     from starlette.responses import StreamingResponse
 
+    from litellm.proxy.mcp_server.scope_challenge import (
+        HEADER_DEADLINE_SCOPE_KEY,
+        MCPHeaderDeadline,
+        header_deadline_from_scope,
+    )
+
     headers_ready: Final[asyncio.Future] = asyncio.get_running_loop().create_future()
     body_queue: Final[asyncio.Queue] = asyncio.Queue(maxsize=1024)
+    existing_deadline: Final = header_deadline_from_scope(scope)
+    if existing_deadline is not None:
+        existing_deadline.extend(header_timeout)
+    header_deadline: Final = existing_deadline or MCPHeaderDeadline(header_timeout)
+    handler_scope: Final[Scope] = {**scope, HEADER_DEADLINE_SCOPE_KEY: header_deadline}
 
     async def bridging_send(message: Mapping[str, object]) -> None:
         if message["type"] == "http.response.start":
@@ -25378,7 +25392,7 @@ async def _stream_mcp_asgi_response(
             if not message.get("more_body", False):
                 await body_queue.put(None)  # EOF sentinel
 
-    handler_task: Final = asyncio.create_task(handle_fn(scope, receive, bridging_send))
+    handler_task: Final = asyncio.create_task(handle_fn(handler_scope, receive, bridging_send))
 
     # If the handler task dies (exception or cancellation) without sending the EOF
     # sentinel, body_iter() would block forever on body_queue.get().  The callback
@@ -25399,7 +25413,7 @@ async def _stream_mcp_asgi_response(
     handler_task.add_done_callback(_ensure_eof)
 
     try:
-        status, raw_headers = await asyncio.wait_for(asyncio.shield(headers_ready), timeout=30.0)
+        status, raw_headers = await header_deadline.wait(headers_ready)
     except asyncio.TimeoutError:
         handler_task.cancel()
         raise HTTPException(status_code=504, detail="MCP handler did not respond in time")

@@ -8309,17 +8309,19 @@ class MCPServerManager:
         from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 
         scope_response: Final = get_scope_response()
-        if scope_response is not None and not (
-            (
+        if scope_response is not None:
+            holds_managed_oauth: Final = (
                 mcp_server.is_gateway_managed_oauth2
                 and mcp_server.needs_user_oauth_token
                 and not mcp_server.spec_path
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
-            or checks_forwarded_token(mcp_server)
-            or scope_response.awaits_forwarded_token
-        ):
-            scope_response.allow()
+            if holds_managed_oauth or checks_forwarded_token(mcp_server) or scope_response.awaits_forwarded_token:
+                scope_response.extend_deadline(
+                    mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
+                )
+            else:
+                scope_response.allow()
 
         caller_oauth2_headers: Final = oauth2_headers
         oauth2_headers = await self._resolve_oauth2_headers_for_tool_call(mcp_server, oauth2_headers, user_api_key_auth)
