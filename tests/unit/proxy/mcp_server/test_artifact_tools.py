@@ -1149,6 +1149,26 @@ async def test_artifacts_turned_off_in_config_are_not_listed_to_any_caller(prism
 
 
 @pytest.mark.asyncio
+async def test_artifacts_turned_off_in_dashboard_are_not_listed_to_any_caller(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints
+
+    monkeypatch.delitem(proxy_server.general_settings, "artifacts_enabled", raising=False)
+
+    async def _disabled_in_db(prisma_client, key):
+        return False if key == "artifacts_enabled" else None
+
+    monkeypatch.setattr(proxy_setting_endpoints, "ui_setting_from_primary", _disabled_in_db)
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    assert await artifact_tool_definitions(OWNER_KEY) == ()
+    for caller in (OWNER_KEY, None):
+        page = await global_mcp_server_manager.get_tools_page(server=server, user_api_key_auth=caller)
+        assert page.tools == []
+
+
+@pytest.mark.asyncio
 async def test_artifacts_turned_off_in_config_still_let_a_granted_key_open_a_session(prisma, monkeypatch):
     from litellm.proxy.mcp_server import operations
 
