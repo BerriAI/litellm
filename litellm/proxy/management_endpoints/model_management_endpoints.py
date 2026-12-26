@@ -1545,6 +1545,21 @@ def _displayed_entry(
         return MappingProxyType({})
 
 
+def _derived_max_tokens_entries(
+    stored_model_info: Mapping[str, object],
+    displayed_entry: Mapping[str, object],
+    discovered_limits: tuple[Mapping[str, object], ...],
+) -> tuple[Mapping[str, object], ...]:
+    """The ``max_tokens`` ``/model/info`` fills in from the deployment's own limits, which it does only when neither
+    the deployment, the cost map, nor discovery sets one."""
+    if any(source.get("max_tokens") is not None for source in (stored_model_info, displayed_entry, *discovered_limits)):
+        return ()
+    return tuple(
+        {"max_tokens": derived_max_tokens(shown)}
+        for shown in (stored_model_info, *({**limits, **stored_model_info} for limits in discovered_limits))
+    )
+
+
 def _discovered_limits(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
 ) -> tuple[Mapping[str, object], ...]:
@@ -1677,16 +1692,14 @@ def update_db_model(
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
         discovered_limits: Final = _discovered_limits(db_model, incoming_model_info, listed_row)
+        displayed_entry: Final = _displayed_entry(db_model, incoming_model_info, listed_row)
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
-            _displayed_entry(db_model, incoming_model_info, listed_row),
+            displayed_entry,
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *discovered_limits,
-            *(
-                {"max_tokens": derived_max_tokens({**limits, **stored_model_info})}
-                for limits in (MappingProxyType({}), *discovered_limits)
-            ),
+            *_derived_max_tokens_entries(stored_model_info, displayed_entry, discovered_limits),
         )
         echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)

@@ -4240,6 +4240,31 @@ def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_
     assert shown(deployment(stored))[1]["max_tokens"] == 100
 
 
+def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="catalog-own-limit",
+        litellm_params=LiteLLM_Params(model="openai/gpt-4.1-mini", api_key="fake-key"),
+        model_info=ModelInfo.model_validate({"id": "catalog-own-limit-id", "max_output_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(model_info={**echoed, "max_tokens": 50}), llm_router=router
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (50, 50)
+
+
 @pytest.mark.parametrize("provider", ["ollama", "ollama_chat", "lemonade", "huggingface"])
 def test_storing_a_model_info_price_never_asks_a_provider_server_about_the_model(
     provider: str, provider_lookups: list[httpx.Request]

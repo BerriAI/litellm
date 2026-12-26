@@ -109,9 +109,11 @@ def _own_token_limit(deployment_model_info: Mapping[str, object] | None, field: 
     )
 
 
-def _catalog_max_output_tokens(base_model: str) -> int | None:
+def _catalog_max_output_tokens(model: str) -> int | None:
+    from litellm.utils import get_model_info_helper
+
     try:
-        return litellm.get_max_tokens(model=base_model)
+        return coerce_token_limit(get_model_info_helper(model=model, catalog_only=True).get("max_output_tokens"))
     except Exception:  # noqa: BLE001  # an unmapped model has no catalog limit, so only the deployment's own one applies
         return None
 
@@ -120,8 +122,15 @@ def _catalog_max_input_tokens(model: str, api_base: str | None, api_key: str | N
     from litellm.utils import get_model_info_for_call
 
     try:
-        return get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+        return coerce_token_limit(get_model_info_for_call(model, None, api_base, api_key).get("max_input_tokens"))
     except Exception:  # noqa: BLE001  # an unmapped model has no catalog window, which only skips the shared-window case
+        return None
+
+
+def _huggingface_max_output_tokens(base_model: str) -> int | None:
+    try:
+        return litellm.get_max_tokens(model=base_model)
+    except Exception:  # noqa: BLE001  # a model the Hugging Face hub does not describe has no limit to clamp to
         return None
 
 
@@ -149,7 +158,10 @@ def get_modified_max_tokens(
         if user_max_tokens is None:
             return None
 
-        max_output_tokens: Final = _catalog_max_output_tokens(base_model) or _own_token_limit(
+        catalog_max_output_tokens: Final = (
+            _catalog_max_output_tokens(model) if base_model == model else _huggingface_max_output_tokens(base_model)
+        )
+        max_output_tokens: Final = catalog_max_output_tokens or _own_token_limit(
             deployment_model_info, "max_output_tokens"
         )
 

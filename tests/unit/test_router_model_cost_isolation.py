@@ -4441,6 +4441,51 @@ def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
         litellm.get_model_info.cache_clear()
 
 
+@pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
+def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_to_its_own_limit_with_or_without_siblings(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, with_plain_sibling: bool
+) -> None:
+    api_base: Final = "http://localhost:12364/v1"
+    backend_model: Final = "hosted_vllm/gpt-4.1-mini"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-namesake",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    capped: Final = {
+        "model_name": "namesake-capped",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "namesake-capped-deployment", "max_output_tokens": 30},
+    }
+    plain: Final = {
+        "model_name": "namesake-plain",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "namesake-plain-deployment"},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "namesake-capped-deployment", "namesake-plain-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[capped, plain] if with_plain_sibling else [capped])
+
+        router.completion(model="namesake-capped", messages=[{"role": "user", "content": "hi"}], max_tokens=300)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 30
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 @pytest.mark.parametrize(
     "own_limit, own_value, requested, sent",
     [
@@ -5164,25 +5209,27 @@ def test_a_non_routing_mode_pin_still_reaches_the_shared_row(monkeypatch: pytest
     )
 
 
-def test_a_responses_pin_still_opts_an_unmapped_bedrock_mantle_model_into_the_responses_api(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "backend_model", ["bedrock_mantle/openai.unmapped-routing-test-model", "perplexity/unmapped-routing-test-model"]
+)
+def test_a_responses_pin_still_reaches_providers_that_read_it_by_model_name(
+    monkeypatch: pytest.MonkeyPatch, backend_model: str
 ) -> None:
-    """Bedrock Mantle reads a model's Responses API support off its shared row by name, so a ``responses`` pin
-    on the only deployment of a Mantle model missing from the cost map still opts that model in."""
-    from litellm.llms.bedrock_mantle.common_utils import mantle_supports_responses
-
+    """Bedrock Mantle and Perplexity read a model's Responses API support off its shared row by name, so a
+    ``responses`` pin on the only deployment of such a model missing from the cost map still opts that model in."""
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     Router(
         model_list=[
             {
-                "model_name": "mantle-responses",
-                "litellm_params": {"model": "bedrock_mantle/openai.unmapped-routing-test-model", "api_key": "sk-test"},
-                "model_info": {"id": "mantle-responses-id", "mode": "responses"},
+                "model_name": "pinned-responses",
+                "litellm_params": {"model": backend_model, "api_key": "sk-test"},
+                "model_info": {"id": "pinned-responses-id", "mode": "responses"},
             }
         ]
     )
+    litellm.get_model_info.cache_clear()
 
-    assert mantle_supports_responses("openai.unmapped-routing-test-model", litellm.model_cost) is True
+    assert litellm.get_model_info(backend_model)["mode"] == "responses"
 
 
 def test_a_non_routing_mode_pin_leaves_a_responses_row_on_the_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:

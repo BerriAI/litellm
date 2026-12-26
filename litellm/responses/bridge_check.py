@@ -45,7 +45,9 @@ _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
 RESPONSES_ONLY_PROVIDERS: Final = frozenset({"chatgpt", "github_copilot"})
-ROW_ROUTED_RESPONSES_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
+RESPONSES_PIN_READ_BY_NAME_PROVIDERS: Final = frozenset(
+    {LlmProviders.BEDROCK_MANTLE.value, LlmProviders.PERPLEXITY.value}
+)
 ROUTABLE_MODES: Final = frozenset({"chat", "responses"})
 
 
@@ -64,9 +66,9 @@ def keep_registered_mode(backend_key: str, shared_model_info: Mapping[str, objec
     routing mode registered for its shared backend row, which the SDK and every sibling deployment route by,
     and no other mode replaces a registered ``responses`` mode either.
 
-    A ``responses`` pin marks a row with no routing mode only on Bedrock Mantle, which reads a model's Responses API
-    support off that row by name, so elsewhere an unpinned sibling of a model missing from the cost map stays on chat
-    completions. A mode the row inherits from the built-in entry its registration falls back to counts as registered.
+    A ``responses`` pin marks a row with no routing mode only on Bedrock Mantle and Perplexity, which read a model's
+    Responses API support off that row by name, so elsewhere an unpinned sibling of a model missing from the cost map
+    stays on chat completions. A mode the row inherits from the built-in entry its registration falls back to counts as registered.
     A ``chatgpt`` or ``github_copilot`` row takes any mode until it is ``responses``, since those providers read it by
     name to pick their endpoint. Other modes, such as ``audio_transcription``, still reach the row, since their readers
     look the model up by name. A ``mode`` that is not a string names no mode, so it never reaches the row."""
@@ -82,7 +84,7 @@ def keep_registered_mode(backend_key: str, shared_model_info: Mapping[str, objec
         deployment_mode not in ROUTABLE_MODES or provider in RESPONSES_ONLY_PROVIDERS
     ):
         return shared_model_info
-    if registered_mode is None and deployment_mode == "responses" and provider in ROW_ROUTED_RESPONSES_PROVIDERS:
+    if registered_mode is None and deployment_mode == "responses" and provider in RESPONSES_PIN_READ_BY_NAME_PROVIDERS:
         return shared_model_info
     if registered_mode is None:
         return without_mode
