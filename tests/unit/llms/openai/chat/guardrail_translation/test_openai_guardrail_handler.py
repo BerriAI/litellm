@@ -2899,6 +2899,71 @@ class TestStreamingScanKey:
             assert len(ended) == len(released) and all(a is b for a, b in zip(ended, released, strict=True))
 
 
+def _weather_tool_call(location: str) -> dict:
+    return {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"location": location})},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [None, "Let me check."])
+async def test_history_reasoning_content_is_guardrailed_and_written_back(content: Optional[str]):
+    guardrail = MockGuardrail()
+    data = {
+        "messages": [
+            {"role": "user", "content": "weather in boston?"},
+            {
+                "role": "assistant",
+                "content": content,
+                "reasoning_content": "the user wants boston weather",
+                "tool_calls": [_weather_tool_call("boston")],
+            },
+        ]
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.last_inputs["texts"] == [
+        "weather in boston?",
+        *([] if content is None else [content]),
+        "the user wants boston weather",
+    ]
+    assert data["messages"] == [
+        {"role": "user", "content": "WEATHER IN BOSTON?"},
+        {
+            "role": "assistant",
+            "content": None if content is None else content.upper(),
+            "reasoning_content": "THE USER WANTS BOSTON WEATHER",
+            "tool_calls": [_weather_tool_call("BOSTON")],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_reasoning_content_is_sent_as_is_when_only_tool_results_are_scanned():
+    guardrail = MockGuardrail()
+    guardrail.scan_only_tool_results = True
+    data = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Let me check.",
+                "reasoning_content": "the user wants boston weather",
+                "tool_calls": [_weather_tool_call("boston")],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.last_inputs["texts"] == ["sunny"]
+    assert data["messages"][0]["reasoning_content"] == "the user wants boston weather"
+    assert data["messages"][1]["content"] == "SUNNY"
+
+
 class _EmailMaskingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,

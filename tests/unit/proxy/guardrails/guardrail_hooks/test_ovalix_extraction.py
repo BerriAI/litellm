@@ -1,6 +1,8 @@
 import base64
 from typing import Final
 
+import pytest
+
 from litellm.proxy.guardrails.guardrail_hooks.ovalix.ovalix_extraction import (
     extract_file_parts_from_images,
     extract_file_parts_from_messages,
@@ -430,6 +432,22 @@ def test_tool_result_text_indices_counts_a_speech_style_ahead_of_its_text():
         {"role": "tool", "tool_call_id": "c1", "content": "result"},
     ]
     assert tool_result_text_indices(messages, ["calm", "ask", "result"]) == frozenset({2})
+
+
+@pytest.mark.parametrize(
+    ("texts", "tool_result_position"),
+    [(("ask", "answer", "thought", "result"), 3), (("ask", "answer", "result"), 2)],
+    ids=["texts hold the reasoning", "texts leave the reasoning out"],
+)
+def test_tool_result_text_indices_finds_the_tool_result_after_replayed_reasoning(
+    texts: tuple[str, ...], tool_result_position: int
+) -> None:
+    messages = [
+        {"role": "user", "content": "ask"},
+        {"role": "assistant", "content": "answer", "reasoning_content": "thought"},
+        {"role": "tool", "tool_call_id": "c1", "content": "result"},
+    ]
+    assert tool_result_text_indices(messages, texts) == frozenset({tool_result_position})
 
 
 def test_tool_result_text_indices_empty_when_texts_do_not_replay_messages():
