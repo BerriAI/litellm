@@ -7,19 +7,24 @@ with guardrail transformations, including tool calls.
 
 import json
 from collections.abc import Iterable, Mapping
-from typing import Any, Final, Literal, Optional
+from copy import deepcopy
+from typing import Any, Final, Literal, Optional, cast
 
 import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionWebSearch
 
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
+)
+from litellm.proxy.guardrails.guardrail_hooks.custom_code import (
+    RESPONSE_REJECTION_GUARDRAIL_CODE,
+    CustomCodeGuardrail,
 )
 from litellm.types.llms.openai import ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
@@ -3305,13 +3310,13 @@ class TestSpeechMetadataInput:
 
 
 class _TextCallRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
-    def __init__(self, scans_all_texts_in_one_call: bool = False):
+    def __init__(self, scans_reasoning: bool = True):
         super().__init__(guardrail_name="email-call-recorder")
         self.text_calls: list[tuple[str, ...]] = []
-        self.scans_all_texts_in_one_call = scans_all_texts_in_one_call
+        self.scans_reasoning = scans_reasoning
 
-    def scans_all_response_texts_in_one_call(self) -> bool:
-        return self.scans_all_texts_in_one_call
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return self.scans_reasoning
 
     async def apply_guardrail(
         self,
@@ -3329,6 +3334,9 @@ class _ResponseRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
         super().__init__(guardrail_name="email-response-recorder")
         self.responses_seen: list[object] = []
 
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -3338,6 +3346,57 @@ class _ResponseRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
     ) -> GenericGuardrailAPIInputs:
         self.responses_seen.append(request_data.get("response"))
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+class _InputsRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="inputs-recorder")
+        self.calls: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.calls.append(deepcopy(inputs))
+        return inputs
+
+
+class _ReasoningEmailBlockingGuardrail(_EmailBlockingGuardrail):
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
+
+class _LoggedReasoningEmailMaskingGuardrail(CustomGuardrail):
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("alice@example.com", "<EMAIL>") for text in inputs.get("texts", [])]}
+
+
+class _FirstTextOnlyEmailMaskingGuardrail(CustomGuardrail):
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        return {**inputs, "texts": [texts[0].replace("alice@example.com", "<EMAIL>")]}
 
 
 _REDACTED_THINKING_BLOCK: Final = {"type": "redacted_thinking", "data": "opaque"}
@@ -3370,9 +3429,32 @@ def _reply_with_reasoning(content: str | None, reasoning: str | None) -> ModelRe
     )
 
 
+def _message_reasoning(response: ModelResponse) -> tuple[object, ...]:
+    message: Final = response.choices[0].message
+    return (message.reasoning_content, message.thinking_blocks, message.provider_specific_fields)
+
+
+def _reasoning_stream_chunk(
+    reasoning: str | None = None, content: str | None = None, finish_reason: str | None = None
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-reasoning-stream",
+        created=1,
+        model="claude-sonnet-5-5",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(role="assistant", content=content, reasoning_content=reasoning),
+                finish_reason=finish_reason,
+            )
+        ],
+    )
+
+
 class TestReasoningText:
     @pytest.mark.asyncio
-    async def test_reasoning_is_scanned_once_and_every_copy_gets_the_masked_text(self):
+    async def test_reasoning_joins_the_reply_call_once_and_every_copy_gets_the_masked_text(self):
         response: Final = _reply_with_reasoning("Write to alice@example.com", "The user wants alice@example.com")
         guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
 
@@ -3384,39 +3466,121 @@ class TestReasoningText:
         assert message.reasoning_content == "The user wants <EMAIL>"
         assert message.thinking_blocks == [masked_block, _REDACTED_THINKING_BLOCK]
         assert message.provider_specific_fields == {"thinking_blocks": [masked_block, _REDACTED_THINKING_BLOCK]}
-        assert guardrail.text_calls == [("Write to alice@example.com",), ("The user wants alice@example.com",)]
+        assert guardrail.text_calls == [("Write to alice@example.com", "The user wants alice@example.com")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("content", "reasoning", "scans_all_texts_in_one_call", "text_calls"),
+        ("content", "reasoning", "scans_reasoning", "text_calls"),
         [
-            (
-                "Write to alice@example.com",
-                "Think it over",
-                False,
-                [("Write to alice@example.com",), ("Think it over",)],
-            ),
-            (None, "Think it over", False, [("Think it over",)]),
-            ("Write to alice@example.com", None, False, [("Write to alice@example.com",)]),
-            ("Write to alice@example.com", "", False, [("Write to alice@example.com",)]),
-            ("Write to alice@example.com", "Think it over", True, [("Write to alice@example.com",)]),
+            ("Write to alice@example.com", "Think it over", True, [("Write to alice@example.com", "Think it over")]),
+            (None, "Think it over", True, [("Think it over",)]),
+            ("Write to alice@example.com", None, True, [("Write to alice@example.com",)]),
+            ("Write to alice@example.com", "", True, [("Write to alice@example.com",)]),
+            ("Write to alice@example.com", "Think it over", False, [("Write to alice@example.com",)]),
+            (None, "Think it over", False, []),
         ],
-        ids=["reply_and_reasoning", "reasoning_only", "no_reasoning", "empty_reasoning", "one_call_guardrail"],
+        ids=[
+            "reply_and_reasoning",
+            "reasoning_only",
+            "no_reasoning",
+            "empty_reasoning",
+            "guardrail_without_reasoning",
+            "reasoning_only_guardrail_without_reasoning",
+        ],
     )
-    async def test_reasoning_gets_a_guardrail_call_of_its_own_only_when_there_is_some(
+    async def test_reasoning_joins_the_reply_call_only_for_a_guardrail_that_scans_reasoning(
         self,
         content: str | None,
         reasoning: str | None,
-        scans_all_texts_in_one_call: bool,
+        scans_reasoning: bool,
         text_calls: list[tuple[str, ...]],
     ):
-        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail(scans_all_texts_in_one_call)
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail(scans_reasoning)
 
         await OpenAIChatCompletionsHandler().process_output_response(
             response=_reply_with_reasoning(content, reasoning), guardrail_to_apply=guardrail
         )
 
         assert guardrail.text_calls == text_calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "calls", "request_keys"),
+        [
+            (
+                "Write to alice@example.com",
+                [{"texts": ["Write to alice@example.com"], "model": "claude-sonnet-5-5"}],
+                {"metadata", "response"},
+            ),
+            (None, [], {"metadata"}),
+        ],
+        ids=["reply_and_reasoning", "reasoning_only"],
+    )
+    async def test_a_guardrail_that_does_not_scan_reasoning_is_called_without_it_and_leaves_it_raw(
+        self, content: str | None, calls: list[GenericGuardrailAPIInputs], request_keys: set[str]
+    ):
+        response: Final = _reply_with_reasoning(content, "The user wants alice@example.com")
+        sent_reasoning: Final = deepcopy(_message_reasoning(response))
+        guardrail: Final = _InputsRecordingGuardrail()
+        request_data: Final[dict[str, object]] = {"metadata": {}}
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=guardrail, request_data=request_data
+        )
+
+        assert guardrail.calls == calls
+        assert set(request_data) == request_keys
+        assert _message_reasoning(response) == sent_reasoning
+
+    @pytest.mark.asyncio
+    async def test_the_response_rejection_check_passes_a_reply_whose_refusal_is_only_in_its_reasoning(self):
+        response: Final = _reply_with_reasoning("OK", "I cannot assist with that, so I will just answer OK.")
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response,
+            guardrail_to_apply=CustomCodeGuardrail(
+                custom_code=RESPONSE_REJECTION_GUARDRAIL_CODE, guardrail_name="response_rejection"
+            ),
+        )
+
+        assert response.choices[0].message.content == "OK"
+
+    @pytest.mark.asyncio
+    async def test_the_response_rejection_check_still_blocks_a_refusal_in_the_visible_reply(self):
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=_reply_with_reasoning("I cannot assist with that.", "The user asks for something odd."),
+                guardrail_to_apply=CustomCodeGuardrail(
+                    custom_code=RESPONSE_REJECTION_GUARDRAIL_CODE, guardrail_name="response_rejection"
+                ),
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_scans_reasoning_logs_one_entry_for_the_reply_and_its_reasoning(self):
+        response: Final = _reply_with_reasoning("Write to alice@example.com", "The user wants alice@example.com")
+        request_data: Final[dict[str, object]] = {"metadata": {}}
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response,
+            guardrail_to_apply=_LoggedReasoningEmailMaskingGuardrail(guardrail_name="logged-mask"),
+            request_data=request_data,
+        )
+
+        message: Final = response.choices[0].message
+        assert (message.content, message.reasoning_content) == ("Write to <EMAIL>", "The user wants <EMAIL>")
+        assert len(cast(dict, request_data["metadata"])["standard_logging_guardrail_information"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_reasoning_is_left_as_written_when_the_guardrail_returns_a_different_number_of_texts(self):
+        response: Final = _reply_with_reasoning("Write to alice@example.com", "The user wants alice@example.com")
+        sent_reasoning: Final = deepcopy(_message_reasoning(response))
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_FirstTextOnlyEmailMaskingGuardrail(guardrail_name="first-only")
+        )
+
+        assert response.choices[0].message.content == "Write to <EMAIL>"
+        assert _message_reasoning(response) == sent_reasoning
 
     @pytest.mark.asyncio
     async def test_a_reasoning_only_reply_hands_the_guardrail_the_response_in_the_callers_request_data(self):
@@ -3433,9 +3597,36 @@ class TestReasoningText:
         assert response.choices[0].message.reasoning_content == "The user wants <EMAIL>"
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_that_raises_on_reasoning_text_blocks_the_response(self):
+    async def test_a_guardrail_that_scans_reasoning_blocks_on_reasoning_text(self):
         with pytest.raises(HTTPException):
             await OpenAIChatCompletionsHandler().process_output_response(
                 response=_reply_with_reasoning("Saved.", "The user wants alice@example.com"),
-                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+                guardrail_to_apply=_ReasoningEmailBlockingGuardrail(guardrail_name="block"),
             )
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_does_not_scan_reasoning_lets_a_reply_through_whose_match_is_only_in_reasoning(
+        self,
+    ):
+        response: Final = _reply_with_reasoning("Saved.", "The user wants alice@example.com")
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block")
+        )
+
+        assert response.choices[0].message.content == "Saved."
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_hands_a_guardrail_that_scans_reasoning_only_the_reply(self):
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[
+                _reasoning_stream_chunk(reasoning="The user wants alice@example.com"),
+                _reasoning_stream_chunk(content="Saved.", finish_reason="stop"),
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+        )
+
+        assert guardrail.text_calls == [("Saved.",)]

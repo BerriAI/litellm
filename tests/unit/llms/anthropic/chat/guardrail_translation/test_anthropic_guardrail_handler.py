@@ -20,7 +20,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.llms.anthropic.chat.guardrail_translation.handler import (
@@ -4996,13 +4996,13 @@ class TestOutputMcpConnectorBlocks:
 
 
 class TextCallRecordingGuardrail(MockCanaryMaskingGuardrail):
-    def __init__(self, scans_all_texts_in_one_call: bool = False):
+    def __init__(self, scans_reasoning: bool = True):
         super().__init__(guardrail_name="text-call-recorder")
         self.text_calls: list[tuple[str, ...]] = []
-        self.scans_all_texts_in_one_call = scans_all_texts_in_one_call
+        self.scans_reasoning = scans_reasoning
 
-    def scans_all_response_texts_in_one_call(self) -> bool:
-        return self.scans_all_texts_in_one_call
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return self.scans_reasoning
 
     async def apply_guardrail(
         self,
@@ -5015,7 +5015,30 @@ class TextCallRecordingGuardrail(MockCanaryMaskingGuardrail):
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
 
 
+class OutputCallRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="output-call-recorder")
+        self.calls: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.calls.append(deepcopy(inputs))
+        return inputs
+
+
 class CanaryRaisingGuardrail(CustomGuardrail):
+    def __init__(self, scans_reasoning: bool):
+        super().__init__(guardrail_name="raise-on-canary")
+        self.scans_reasoning = scans_reasoning
+
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return self.scans_reasoning
+
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -5028,9 +5051,41 @@ class CanaryRaisingGuardrail(CustomGuardrail):
         return inputs
 
 
+class LoggedReasoningMaskingGuardrail(CustomGuardrail):
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("POISON", "[BLOCKED]") for text in inputs.get("texts") or ()]}
+
+
+class FirstTextOnlyMaskingGuardrail(CustomGuardrail):
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts") or []
+        return {**inputs, "texts": [texts[0].replace("POISON", "[BLOCKED]")]}
+
+
 THINKING_BLOCK: Final = {"type": "thinking", "thinking": "Restating POISON.", "signature": "sig-a"}
+MASKED_THINKING_BLOCK: Final = {"type": "thinking", "thinking": "Restating [BLOCKED].", "signature": "sig-a"}
 REDACTED_THINKING_BLOCK: Final = {"type": "redacted_thinking", "data": "opaque"}
 REPLY_TEXT_BLOCK: Final = {"type": "text", "text": "Saved POISON."}
+MASKED_REPLY_TEXT_BLOCK: Final = {"type": "text", "text": "Saved [BLOCKED]."}
 
 
 def _reply_with_blocks(*blocks: object) -> dict[str, object]:
@@ -5067,41 +5122,51 @@ class TestOutputThinkingBlocks:
 
         await AnthropicMessagesHandler().process_output_response(
             response=cast(Any, response),
-            guardrail_to_apply=MockCanaryMaskingGuardrail(),
+            guardrail_to_apply=TextCallRecordingGuardrail(),
             litellm_logging_obj=MagicMock(),
         )
 
         returned_blocks: Final = cast(list[object], response["content"])
         assert all(returned is sent for returned, sent in zip(returned_blocks, sent_blocks, strict=True))
         assert [_block_fields(block) for block in returned_blocks] == [
-            {"type": "thinking", "thinking": "Restating [BLOCKED].", "signature": "sig-a"},
-            {"type": "redacted_thinking", "data": "opaque"},
-            {"type": "text", "text": "Saved [BLOCKED]."},
+            MASKED_THINKING_BLOCK,
+            REDACTED_THINKING_BLOCK,
+            MASKED_REPLY_TEXT_BLOCK,
         ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("blocks", "scans_all_texts_in_one_call", "text_calls"),
+        ("blocks", "scans_reasoning", "text_calls"),
         [
             (
                 (THINKING_BLOCK, THINKING_BLOCK, REPLY_TEXT_BLOCK),
-                False,
-                [("Saved POISON.",), ("Restating POISON.",)],
+                True,
+                [("Saved POISON.", "Restating POISON.")],
             ),
-            ((REDACTED_THINKING_BLOCK, REPLY_TEXT_BLOCK), False, [("Saved POISON.",)]),
-            (({**THINKING_BLOCK, "thinking": ""}, REPLY_TEXT_BLOCK), False, [("Saved POISON.",)]),
-            ((REPLY_TEXT_BLOCK,), False, [("Saved POISON.",)]),
-            ((THINKING_BLOCK, REPLY_TEXT_BLOCK), True, [("Saved POISON.",)]),
+            ((THINKING_BLOCK,), True, [("Restating POISON.",)]),
+            ((REDACTED_THINKING_BLOCK, REPLY_TEXT_BLOCK), True, [("Saved POISON.",)]),
+            (({**THINKING_BLOCK, "thinking": ""}, REPLY_TEXT_BLOCK), True, [("Saved POISON.",)]),
+            ((REPLY_TEXT_BLOCK,), True, [("Saved POISON.",)]),
+            ((THINKING_BLOCK, REPLY_TEXT_BLOCK), False, [("Saved POISON.",)]),
+            ((THINKING_BLOCK,), False, []),
         ],
-        ids=["thinking", "redacted_thinking", "empty_thinking", "no_thinking", "one_call_guardrail"],
+        ids=[
+            "thinking",
+            "thinking_only",
+            "redacted_thinking",
+            "empty_thinking",
+            "no_thinking",
+            "guardrail_without_reasoning",
+            "thinking_only_guardrail_without_reasoning",
+        ],
     )
-    async def test_thinking_text_gets_a_guardrail_call_of_its_own_only_when_there_is_some(
+    async def test_thinking_text_joins_the_reply_call_only_for_a_guardrail_that_scans_reasoning(
         self,
         blocks: tuple[dict[str, str], ...],
-        scans_all_texts_in_one_call: bool,
+        scans_reasoning: bool,
         text_calls: list[tuple[str, ...]],
     ) -> None:
-        guardrail: Final = TextCallRecordingGuardrail(scans_all_texts_in_one_call=scans_all_texts_in_one_call)
+        guardrail: Final = TextCallRecordingGuardrail(scans_reasoning=scans_reasoning)
 
         await AnthropicMessagesHandler().process_output_response(
             response=cast(Any, _reply_with_blocks(*blocks)),
@@ -5112,15 +5177,102 @@ class TestOutputThinkingBlocks:
         assert guardrail.text_calls == text_calls
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_that_raises_on_thinking_text_blocks_the_response(self) -> None:
-        response: Final = _reply_with_blocks(THINKING_BLOCK, {"type": "text", "text": "Saved."})
+    @pytest.mark.parametrize(
+        ("blocks", "calls", "request_keys"),
+        [
+            (
+                (THINKING_BLOCK, REPLY_TEXT_BLOCK),
+                [{"texts": ["Saved POISON."], "model": "claude-sonnet-5-5"}],
+                {"metadata", "response"},
+            ),
+            ((THINKING_BLOCK,), [], {"metadata"}),
+        ],
+        ids=["thinking_and_reply", "thinking_only"],
+    )
+    async def test_a_guardrail_that_does_not_scan_reasoning_is_called_without_thinking_and_leaves_it_raw(
+        self,
+        blocks: tuple[dict[str, str], ...],
+        calls: list[GenericGuardrailAPIInputs],
+        request_keys: set[str],
+    ) -> None:
+        guardrail: Final = OutputCallRecordingGuardrail()
+        response: Final = _reply_with_blocks(*blocks)
+        request_data: Final[dict[str, object]] = {"metadata": {}}
 
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+            request_data=request_data,
+        )
+
+        assert guardrail.calls == calls
+        assert set(request_data) == request_keys
+        assert response["content"] == list(blocks)
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_scans_reasoning_logs_one_entry_for_the_reply_and_its_thinking(self) -> None:
+        response: Final = _reply_with_blocks(THINKING_BLOCK, REPLY_TEXT_BLOCK)
+        request_data: Final[dict[str, object]] = {"metadata": {}}
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=LoggedReasoningMaskingGuardrail(guardrail_name="logged-mask"),
+            request_data=request_data,
+        )
+
+        assert response["content"] == [MASKED_THINKING_BLOCK, MASKED_REPLY_TEXT_BLOCK]
+        assert len(cast(dict, request_data["metadata"])["standard_logging_guardrail_information"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_thinking_is_left_as_written_when_the_guardrail_returns_a_different_number_of_texts(self) -> None:
+        response: Final = _reply_with_blocks(THINKING_BLOCK, REPLY_TEXT_BLOCK)
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=FirstTextOnlyMaskingGuardrail(guardrail_name="first-only"),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert response["content"] == [THINKING_BLOCK, MASKED_REPLY_TEXT_BLOCK]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_object", [False, True], ids=["dict_block", "object_block"])
+    async def test_a_thinking_only_reply_is_masked_for_a_guardrail_that_scans_reasoning(self, as_object: bool) -> None:
+        response: Final = _reply_with_blocks(
+            AnthropicResponseContentBlockThinking.model_validate(THINKING_BLOCK) if as_object else THINKING_BLOCK
+        )
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=TextCallRecordingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert [_block_fields(block) for block in cast(list[object], response["content"])] == [MASKED_THINKING_BLOCK]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_scans_reasoning_blocks_on_thinking_text(self) -> None:
         with pytest.raises(GuardrailRaisedException):
             await AnthropicMessagesHandler().process_output_response(
-                response=cast(Any, response),
-                guardrail_to_apply=CanaryRaisingGuardrail(guardrail_name="raise-on-canary"),
+                response=cast(Any, _reply_with_blocks(THINKING_BLOCK, {"type": "text", "text": "Saved."})),
+                guardrail_to_apply=CanaryRaisingGuardrail(scans_reasoning=True),
                 litellm_logging_obj=MagicMock(),
             )
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_does_not_scan_reasoning_lets_a_reply_through_whose_canary_is_only_in_thinking(
+        self,
+    ) -> None:
+        response: Final = _reply_with_blocks(THINKING_BLOCK, {"type": "text", "text": "Saved."})
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=CanaryRaisingGuardrail(scans_reasoning=False),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert response["content"] == [THINKING_BLOCK, {"type": "text", "text": "Saved."}]
 
 
 FAILED_TOOL_RESULT_REQUEST: Final = {

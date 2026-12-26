@@ -70,10 +70,6 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamingScanKey,
     StreamTransformSink,
 )
-from litellm.llms.base_llm.guardrail_translation.reasoning import (
-    guardrailed_reasoning_texts,
-    write_reasoning_text,
-)
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
     anthropic_mcp_server_name,
@@ -207,6 +203,11 @@ class _TextAttrBlock(Protocol):
 
 
 @runtime_checkable
+class _ThinkingAttrBlock(Protocol):
+    thinking: str
+
+
+@runtime_checkable
 class _ToolUseAttrBlock(Protocol):
     name: str
     input: Mapping[str, object]
@@ -279,6 +280,28 @@ def _thinking_block_text(block: object) -> str | None:
     return (
         thinking if stream_item_field(block, "type") == "thinking" and isinstance(thinking, str) and thinking else None
     )
+
+
+def _thinking_blocks(response_content: Sequence[object]) -> tuple[tuple[object, str], ...]:
+    return tuple(
+        (block, thinking) for block in response_content if (thinking := _thinking_block_text(block)) is not None
+    )
+
+
+def _write_back_thinking(content_block: object, thinking: str) -> None:
+    if isinstance(content_block, _WritableMessage):
+        _as_writable(content_block)["thinking"] = thinking
+    elif isinstance(content_block, _ThinkingAttrBlock):
+        content_block.thinking = thinking  # rebind-ok: the thinking block is the client-visible object rewritten
+
+
+def _write_back_thinking_rewrites(
+    thinking_blocks: Sequence[tuple[object, str]], thinking_texts: Sequence[str], guardrailed: Sequence[str]
+) -> None:
+    rewrites: Final = MappingProxyType(dict(zip(thinking_texts, guardrailed)))
+    for block, thinking in thinking_blocks:
+        if rewrites.get(thinking, thinking) != thinking:
+            _write_back_thinking(block, rewrites[thinking])
 
 
 def _legacy_hook_block(block: object) -> object:
@@ -414,6 +437,15 @@ def _split_web_search_texts(
 ) -> tuple[Sequence[str], Sequence[str]]:
     split_at: Final = web_search_count if len(guardrailed) == web_search_count + reply_count else 0
     return guardrailed[:split_at], guardrailed[split_at:]
+
+
+def _split_output_texts(
+    guardrailed: Sequence[str], web_search_count: int, reply_count: int, thinking_count: int
+) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
+    reply_end: Final = web_search_count + reply_count
+    if len(guardrailed) != reply_end + thinking_count:
+        return (*_split_web_search_texts(guardrailed, web_search_count, reply_count), ())
+    return guardrailed[:web_search_count], guardrailed[web_search_count:reply_end], guardrailed[reply_end:]
 
 
 def _web_search_rewrites_by_block(
@@ -1903,8 +1935,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         request_data: dict[str, object] | None = None,
     ) -> "AnthropicMessagesResponse":
         """
-        Process output response by applying guardrails to text content and tool calls, and to thinking text in
-        calls of its own.
+        Process output response by applying guardrails to text content and tool calls, and to thinking text when the
+        guardrail scans output reasoning.
 
         Args:
             response: Anthropic MessagesResponse object
@@ -1930,6 +1962,10 @@ class AnthropicMessagesHandler(BaseTranslation):
         response_content: Final = self._get_response_content(response)
         if not response_content:
             return response
+        thinking_blocks: Final = (
+            _thinking_blocks(response_content) if guardrail_to_apply.scans_output_reasoning(request_data or {}) else ()
+        )
+        thinking_texts: Final = tuple(dict.fromkeys(thinking for _, thinking in thinking_blocks))
 
         # Step 1: Extract all text content and tool calls from response
         self._extract_from_content_blocks(
@@ -1948,8 +1984,10 @@ class AnthropicMessagesHandler(BaseTranslation):
             )
         )
 
+        texts_to_scan: Final = [*(target.value for target in web_search_strings), *texts_to_check, *thinking_texts]
+
         # Step 2: Apply guardrail to all texts in batch
-        if texts_to_check or tool_calls_to_check or web_search_strings:
+        if texts_to_scan or tool_calls_to_check:
             request_data = self._prepare_request_data(
                 request_data,
                 response,
@@ -1958,7 +1996,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             )
 
             inputs: Final = self._build_guardrail_inputs(
-                [*(target.value for target in web_search_strings), *texts_to_check],
+                texts_to_scan,
                 images_to_check,
                 tool_calls_to_check,
                 response,
@@ -1972,8 +2010,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
 
-            web_search_rewrites, reply_rewrites = _split_web_search_texts(
-                guardrailed_inputs.get("texts", []), len(web_search_strings), len(texts_to_check)
+            web_search_rewrites, reply_rewrites, thinking_rewrites = _split_output_texts(
+                guardrailed_inputs.get("texts", []), len(web_search_strings), len(texts_to_check), len(thinking_texts)
             )
 
             # Step 3: Map guardrail responses back to original response structure
@@ -1994,44 +2032,11 @@ class AnthropicMessagesHandler(BaseTranslation):
             )
             if unchanged_tool_use_ids is not None:
                 _redact_output_safeguard_results(response, unchanged_tool_use_ids)
-
-        await self._apply_guardrail_to_output_thinking(
-            response, response_content, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
-        )
+            _write_back_thinking_rewrites(thinking_blocks, thinking_texts, thinking_rewrites)
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed output response: %s", response)
 
         return response
-
-    async def _apply_guardrail_to_output_thinking(
-        self,
-        response: "AnthropicMessagesResponse",
-        response_content: Sequence[object],
-        guardrail_to_apply: "CustomGuardrail",
-        litellm_logging_obj: "LiteLLMLoggingObj | None",
-        user_api_key_dict: "UserAPIKeyAuth | None",
-        request_data: dict[str, object] | None,  # mutable-ok: same contract as process_output_response
-    ) -> None:
-        thinking_blocks: Final = tuple(
-            (block, thinking) for block in response_content if (thinking := _thinking_block_text(block)) is not None
-        )
-        if not thinking_blocks or guardrail_to_apply.scans_all_response_texts_in_one_call():
-            return
-        scanned_request_data: Final = self._prepare_request_data(
-            request_data, response, user_api_key_dict, key="response"
-        )
-        if guardrail_to_apply.restores_response_text(scanned_request_data):
-            return
-        rewrites: Final = await guardrailed_reasoning_texts(
-            tuple(thinking for _, thinking in thinking_blocks),
-            model=stream_item_field(response, "model"),
-            guardrail_to_apply=guardrail_to_apply,
-            litellm_logging_obj=litellm_logging_obj,
-            request_data=scanned_request_data,
-        )
-        for block, scanned in thinking_blocks:
-            if rewrites[scanned] != scanned:
-                write_reasoning_text(block, "thinking", rewrites[scanned])
 
     async def process_output_streaming_response(
         self,

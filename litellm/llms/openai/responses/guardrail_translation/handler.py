@@ -28,6 +28,7 @@ Output: response.output is List[GenericResponseOutputItem] where each has:
     - text: str
 """
 
+import asyncio
 import copy
 import json
 import time
@@ -35,6 +36,8 @@ import uuid
 from collections import Counter
 from collections.abc import (
     AsyncIterable,
+    Awaitable,
+    Callable,
     Collection,
     Container,
     Iterable,
@@ -44,6 +47,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
+from functools import partial
 from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
 from typing import (
@@ -80,7 +84,6 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamingScanKey,
     StreamTransformSink,
 )
-from litellm.llms.base_llm.guardrail_translation.reasoning import guardrailed_reasoning_texts
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
@@ -241,6 +244,40 @@ def _provider_thinking_texts(response: object) -> tuple[tuple[_ProviderThinkingB
 
 def _answer_output_items(outputs: Sequence[object]) -> tuple[tuple[int, object], ...]:
     return tuple((index, item) for index, item in enumerate(outputs) if stream_item_field(item, "type") != "reasoning")
+
+
+def _reasoning_text_inputs(texts: Sequence[str], model: object) -> GenericGuardrailAPIInputs:
+    return (
+        GenericGuardrailAPIInputs(texts=list(texts), model=model)
+        if isinstance(model, str) and model
+        else GenericGuardrailAPIInputs(texts=list(texts))
+    )
+
+
+async def _guardrailed_reasoning_texts(
+    texts: tuple[str, ...],
+    model: object,
+    guardrail_to_apply: "CustomGuardrail",
+    litellm_logging_obj: "LiteLLMLoggingObj | None",
+    request_data: dict[str, object],
+) -> Sequence[str]:
+    guardrailed: Final = await guardrail_to_apply.apply_guardrail(
+        inputs=_reasoning_text_inputs(texts, model),
+        request_data=request_data,
+        input_type="response",
+        logging_obj=litellm_logging_obj,
+    )
+    return guardrailed.get("texts") or texts
+
+
+async def _scan_reasoning_batch(
+    batch: tuple[str, ...], scan: Callable[[tuple[str, ...]], Awaitable[Sequence[str]]]
+) -> tuple[str, ...]:
+    texts: Final = await scan(batch)
+    if len(texts) == len(batch) or len(batch) == 1:
+        return tuple(texts[: len(batch)])
+    single_texts: Final = await asyncio.gather(*(scan((text,)) for text in batch))
+    return tuple(guardrailed[0] for guardrailed in single_texts)
 
 
 def _response_reasoning_texts(response: object) -> tuple[tuple[_ReasoningTextPosition, str], ...]:
@@ -2396,12 +2433,22 @@ class OpenAIResponsesHandler(BaseTranslation):
         litellm_logging_obj: "LiteLLMLoggingObj | None",
         request_data: dict[str, object],
     ) -> Mapping[_OutputPosition, str]:
-        rewrites: Final = await guardrailed_reasoning_texts(
-            tuple(text for _, text in reasoning_texts),
+        distinct_texts: Final = tuple(dict.fromkeys(text for _, text in reasoning_texts))
+        batches: Final = (
+            (distinct_texts,)
+            if guardrail_to_apply.scans_each_text_separately()
+            else tuple((text,) for text in distinct_texts)
+        )
+        scan: Final = partial(
+            _guardrailed_reasoning_texts,
             model=stream_item_field(response, "model"),
             guardrail_to_apply=guardrail_to_apply,
             litellm_logging_obj=litellm_logging_obj,
             request_data=request_data,
+        )
+        guardrailed_batches: Final = await asyncio.gather(*(_scan_reasoning_batch(batch, scan) for batch in batches))
+        rewrites: Final = MappingProxyType(
+            dict(zip(distinct_texts, chain.from_iterable(guardrailed_batches), strict=True))
         )
         await self._apply_guardrail_responses_to_output(
             response=response,

@@ -1892,15 +1892,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         Handles the text of text blocks, and when masking also the thinking of thinking blocks.
         """
         pii_processed_text: Final = self._pii_processor(request_data, mode).text
-        content: Final = response.get("content")
-        if not isinstance(content, list):
+        content: Final = as_object_list(response.get("content"))
+        if content is None:
             return response
         text_keys: Final = _MASKED_BLOCK_TEXT_KEYS if mode == "mask" else _RESTORED_BLOCK_TEXT_KEYS
 
         targets: Final = tuple(
-            (block, found)
-            for block in as_object_list(content) or ()
-            if (found := _anthropic_block_text(block, text_keys)) is not None
+            (block, found) for block in content if (found := _anthropic_block_text(block, text_keys)) is not None
         )
         for block, (key, text_value) in targets:
             set_item(block, key, await pii_processed_text(text_value))
@@ -2499,7 +2497,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         metadata: Final = _request_metadata(request_fields)
         pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
-        if input_type == "response" and self.restores_response_text(request_fields):
+        if input_type == "response" and self._restores_response_text(request_fields):
             reused: Final = _reused_pii_tokens(metadata)
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
@@ -2517,7 +2515,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ),
         }
 
-    def restores_response_text(self, request_data: Mapping[str, object]) -> bool:
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return not self._restores_response_text(request_data)
+
+    def _restores_response_text(self, request_data: Mapping[str, object]) -> bool:
         return self._callback_role == "restore" or (
             self._callback_role is None
             and not self.apply_to_output
