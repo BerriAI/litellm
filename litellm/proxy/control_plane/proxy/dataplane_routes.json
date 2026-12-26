@@ -726,6 +726,8 @@
 {"path": "/spend/capture_rate", "methods": ["GET"], "category": "management"},
 {"path": "/spend/keys", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs", "methods": ["GET"], "category": "management"},
+{"path": "/spend/logs/replication", "methods": ["GET"], "category": "management"},
+{"path": "/spend/logs/replication", "methods": ["PATCH"], "category": "management"},
 {"path": "/spend/logs/session/ui", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs/ui", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs/ui/{request_id}", "methods": ["GET"], "category": "management"},

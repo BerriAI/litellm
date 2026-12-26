@@ -60,7 +60,7 @@ vi.mock("../detail", () => ({
     onSelectLog,
   }: {
     open: boolean;
-    logEntry?: { request_id: string } | null;
+    logEntry?: { request_id: string; source_region?: string | null } | null;
     sessionId?: string | null;
     onClose: () => void;
     allLogs?: { request_id: string }[];
@@ -68,7 +68,12 @@ vi.mock("../detail", () => ({
   }) {
     const nextLog = allLogs.find((log) => log.request_id !== logEntry?.request_id);
     return (
-      <div data-testid="log-details-drawer" data-log-id={logEntry?.request_id ?? ""} data-session-id={sessionId ?? ""}>
+      <div
+        data-testid="log-details-drawer"
+        data-log-id={logEntry?.request_id ?? ""}
+        data-log-region={logEntry?.source_region ?? ""}
+        data-session-id={sessionId ?? ""}
+      >
         {open ? "open" : "closed"}
         <button type="button" onClick={onClose}>
           close-drawer
@@ -127,7 +132,7 @@ const defaultProps = {
   isActive: true,
 };
 
-const row = (requestId: string) => document.querySelector(`[data-row-id="${requestId}"]`);
+const row = (requestId: string) => screen.queryByText(requestId)?.closest("tr") ?? null;
 const lastCall = () => vi.mocked(uiSpendLogsCall).mock.calls.at(-1)?.[0];
 
 const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
@@ -644,6 +649,38 @@ describe("RequestLogsPanel", () => {
 
       await waitFor(() => expect(drawer()).toHaveAttribute("data-log-id", "req-keyboard"));
       expect(urlParams().get("log_id")).toBe("req-keyboard");
+    });
+
+    it("links to the selected replica even when another region has the same request id", async () => {
+      const user = userEvent.setup();
+      const eu = logEntry({ request_id: "req-shared", source_region: "eu" });
+      respondWith([logEntry({ request_id: "req-shared", source_region: "us" }), eu]);
+      renderPanel();
+
+      await user.click(await screen.findByText("Source region: eu"));
+
+      await waitFor(() => expect(urlParams().get("log_source_region")).toBe("eu"));
+      expect(urlParams().get("log_id")).toBe("req-shared");
+      expect(urlParams().get("log_start_time")).toBe(eu.startTime);
+      expect(drawer()).toHaveAttribute("data-log-region", "eu");
+    });
+
+    it("loads the exact replica from a shared link when another region is on the current page", async () => {
+      const eu = logEntry({ request_id: "req-shared", source_region: "eu" });
+      vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => ({
+        data: [
+          params?.log_source_region === "eu" && params.log_start_time === eu.startTime
+            ? eu
+            : logEntry({ request_id: "req-shared", source_region: "us" }),
+        ],
+        total: 1,
+        page: 1,
+        page_size: 1,
+        total_pages: 1,
+      }));
+      renderPanel(`?log_id=req-shared&log_source_region=eu&log_start_time=${encodeURIComponent(eu.startTime)}`);
+
+      await waitFor(() => expect(drawer()).toHaveAttribute("data-log-region", "eu"));
     });
 
     it("opens a multi-request session from its focused row and exposes its accessible name", async () => {
