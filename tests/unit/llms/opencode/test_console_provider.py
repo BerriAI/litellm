@@ -1675,3 +1675,56 @@ def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for
     assert response.content == b"audio-bytes"
     assert response.response.headers["content-type"] == "audio/wav"
     assert response.hidden_params["billed_characters"] == len("Hi  there.")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_returned(
+    opencode_catalog: None, stream: bool
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_BLOCK_CONTENT_REPLY)
+        )
+        first: Final = litellm.completion(
+            model="opencode/fixture-chat", messages=[{"role": "user", "content": "ping"}], api_key="console-key"
+        )
+        litellm.completion(
+            model="opencode/fixture-chat",
+            messages=[
+                {"role": "user", "content": "ping"},
+                first.choices[0].message.model_dump(exclude_none=True),
+                {"role": "user", "content": "again"},
+                {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"},
+                {"role": "user", "content": "last"},
+            ],
+            api_key="console-key",
+            stream=stream,
+        )
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "considering"}]},
+            {"type": "text", "text": "pong"},
+        ],
+    }
+    assert sent[3] == {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_native_messages_sends_the_callers_anthropic_beta_to_opencode(
+    opencode_catalog: None, provider: str
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("messages", "fixture-messages"))
+        )
+        await litellm.anthropic.messages.acreate(
+            model=f"{provider}/fixture-messages",
+            api_key="console-key",
+            max_tokens=128,
+            messages=[{"role": "user", "content": "hello"}],
+            extra_headers={"anthropic-beta": "client-beta-1", "x-opencode-session": "conversation-1"},
+        )
+    assert "client-beta-1" in route.calls.last.request.headers["anthropic-beta"]

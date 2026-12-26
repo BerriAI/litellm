@@ -85,6 +85,7 @@ class _OpenCodeReportedCostMixin:
 
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
+_ASSISTANT_MESSAGE: Final[TypeAdapter[AllMessageValues]] = TypeAdapter(dict[str, object])  # pyright: ignore[reportAssignmentType]  # the replayed turn keeps the caller's keys
 
 
 def _block_text(blocks: object, block_type: str) -> str:
@@ -106,8 +107,40 @@ def _message_with_text_content(message: Mapping[str, object]) -> Mapping[str, ob
     return {
         **message,
         "content": _block_text(blocks, "text"),
-        **({"reasoning_content": reasoning} if reasoning else {}),
+        **(
+            {"reasoning_content": reasoning, "thinking_blocks": [{"type": "thinking", "thinking": reasoning}]}
+            if reasoning
+            else {}
+        ),
     }
+
+
+def _unsigned_thinking(message: Mapping[str, object]) -> str:
+    thinking_blocks: Final = message.get("thinking_blocks")
+    blocks: Final = _CONTENT_BLOCKS.validate_python(thinking_blocks) if isinstance(thinking_blocks, list) else ()
+    return (
+        ""
+        if any(block.get("type") != "thinking" or block.get("signature") for block in blocks)
+        else "".join(text for block in blocks if isinstance(text := block.get("thinking"), str))
+    )
+
+
+def _message_with_replayed_thinking(message: AllMessageValues) -> AllMessageValues:
+    """OpenCode models that answer in content blocks only take their thinking back in that shape."""
+    fields: Final = _OBJECT.validate_python(message)
+    thinking: Final = _unsigned_thinking(fields)
+    text: Final = fields.get("content")
+    if fields.get("role") != "assistant" or not thinking or not (text is None or isinstance(text, str)):
+        return message
+    return _ASSISTANT_MESSAGE.validate_python(
+        {
+            **{key: value for key, value in fields.items() if key not in ("reasoning_content", "thinking_blocks")},
+            "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": thinking}]},
+                *([{"type": "text", "text": text}] if text else []),
+            ],
+        }
+    )
 
 
 def _with_text_content(raw_response: httpx.Response) -> httpx.Response:
@@ -205,6 +238,23 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
             api_key=api_key,
             json_mode=json_mode,
         )
+
+    def transform_request(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
+        raw: Final[object] = super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # legacy OpenAI transformer accepts untyped mappings
+            model,
+            [_message_with_replayed_thinking(message) for message in messages],
+            dict(optional_params),
+            dict(litellm_params),
+            headers if isinstance(headers, dict) else dict(headers),
+        )
+        return TypeAdapter(dict[str, object]).validate_python(raw)
 
     def get_model_response_iterator(
         self,

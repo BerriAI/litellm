@@ -231,7 +231,7 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 content=audio,
                 request=raw_response.request,
             ),
-            **({"usage": _token_usage(usage)} if usage is not None and bills_audio_tokens else {}),
+            usage=_token_usage(usage) if usage is not None and bills_audio_tokens else None,
         )
         speech_response.hidden_params = {**speech_response.hidden_params, **billed_characters}
         if usage is not None:

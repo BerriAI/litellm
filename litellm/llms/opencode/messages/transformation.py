@@ -57,6 +57,9 @@ class OpenCodeMessagesConfig(AnthropicMessagesConfig):
             "v1/messages",
         )
 
+    def should_filter_anthropic_beta_headers(self) -> bool:
+        return False
+
 
 class OpenCodeGoMessagesConfig(OpenCodeMessagesConfig):
     llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
