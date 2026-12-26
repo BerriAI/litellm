@@ -1,8 +1,11 @@
 import asyncio
+import uuid
 from collections.abc import Awaitable, Iterable, Mapping
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
+
+from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -73,14 +76,30 @@ def is_refused_item(
     return is_refused_call(message_field(item, id_field), message_field(item, "name"), refused_ids, refused_names)
 
 
+def _empty_assistant_message() -> ResponseOutputMessage:
+    return ResponseOutputMessage(
+        type="message",
+        id=f"msg_{uuid.uuid4().hex}",
+        status="completed",
+        role="assistant",
+        content=[ResponseOutputText(type="output_text", text="", annotations=[])],
+    )
+
+
+def _only_reasoning_items(items: tuple[object, ...]) -> bool:
+    return all(message_field(item, "type") == "reasoning" for item in items)
+
+
 def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: object) -> ResponsesAPIResponse:
     refused_ids, refused_names = refused_tool_call_identifiers(tool_calls)
-    kept: Final = [
-        item
-        for item in parts_of(message_field(response, "output"))
-        if not is_refused_item(item, "function_call", "call_id", refused_ids, refused_names)
-    ]
-    return response.model_copy(update={"output": kept})
+    original: Final = parts_of(message_field(response, "output"))
+    kept: Final = tuple(
+        item for item in original if not is_refused_item(item, "function_call", "call_id", refused_ids, refused_names)
+    )
+    output: Final = (
+        (*kept, _empty_assistant_message()) if len(kept) < len(original) and _only_reasoning_items(kept) else kept
+    )
+    return response.model_copy(update={"output": list(output)})
 
 
 def _is_refused_chat_tool_call(call: object, refused_ids: frozenset[str], refused_names: frozenset[str]) -> bool:
