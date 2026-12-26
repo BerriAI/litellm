@@ -4749,6 +4749,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "sap": _complete_sap,
             "aiohttp_openai": _complete_aiohttp_openai,
             "cometapi": _complete_with_provider_config,
+            "clinepass": _complete_with_provider_config,
             "minimax": _complete_with_provider_config,
             "hosted_vllm": _complete_with_provider_config,
             "edenai": _complete_with_provider_config,
@@ -7759,6 +7760,7 @@ def moderation(
     custom_llm_provider: str | None = None,
     **kwargs,
 ) -> OpenAIModerationResponse:
+    litellm.ClinePassConfig.validate_moderation(model=model, custom_llm_provider=custom_llm_provider)
     api_base: Final = _text_or_none(kwargs.get("api_base", None))
     caller_client: Final = kwargs.get("client", None)
     key_provider, dynamic_api_key = (
@@ -7834,6 +7836,7 @@ async def amoderation(
 ) -> OpenAIModerationResponse:
     from openai import AsyncOpenAI
 
+    litellm.ClinePassConfig.validate_moderation(model=model, custom_llm_provider=custom_llm_provider)
     optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
     (model, custom_llm_provider, _dynamic_api_key, _dynamic_api_base) = _moderation_provider_route(

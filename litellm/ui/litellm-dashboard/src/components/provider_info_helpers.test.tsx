@@ -298,6 +298,7 @@ describe("provider_info_helpers", () => {
         Providers.Bivia,
         Providers.BYTEZ,
         Providers.CLARIFAI,
+        Providers.CLINEPASS,
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,

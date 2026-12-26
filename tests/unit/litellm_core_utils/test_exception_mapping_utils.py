@@ -2032,6 +2032,7 @@ DEVIATIONS_FROM_THE_OPENAI_SHAPE = {
     "bedrock": {
         500: (litellm.ServiceUnavailableError, 503),
     },
+    "clinepass": {402: (litellm.APIError, 402)},
     "databricks": {
         422: (litellm.BadRequestError, 400),
     },
@@ -2085,6 +2086,7 @@ PROVIDERS_WITH_A_HANDLER = (
     "azure",
     "azure_ai",
     "bedrock",
+    "clinepass",
     "cloudflare",
     "cohere",
     "cysuo",
@@ -2404,6 +2406,7 @@ PROVIDERS_THAT_RECOGNISE_A_FULL_CONTEXT_WINDOW = (
     "anthropic",
     "azure",
     "azure_ai",
+    "clinepass",
     "cysuo",
     "databricks",
     "deepseek",
@@ -2424,6 +2427,7 @@ PROVIDERS_THAT_RECOGNISE_A_CONTENT_POLICY_BLOCK = (
     "ai21",
     "azure",
     "azure_ai",
+    "clinepass",
     "deepseek",
     "fireworks_ai",
     "groq",

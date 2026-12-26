@@ -690,6 +690,7 @@ clf_ai_gateway_models: set[str] = set()  # mutable-ok: filled at import like sib
 perplexity_models: Set[str] = set()
 watsonx_models: Set[str] = set()
 gemini_models: Set[str] = set()
+clinepass_models: set[str] = set()  # mutable-ok: filled from the model cost map at import
 xai_models: Set[str] = set()
 zai_models: Set[str] = set()
 bigmodel_models: Final[set[str]] = set()  # mutable-ok: provider registry is populated and extended at runtime
@@ -880,6 +881,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "clf_ai_gateway": clf_ai_gateway_models,
             "perplexity": perplexity_models,
             "watsonx": watsonx_models,
+            "clinepass": clinepass_models,
             "gemini": gemini_models,
             "fireworks_ai": fireworks_ai_models,
             "together_ai": together_ai_models,
@@ -1241,6 +1243,7 @@ def _known_models() -> frozenset[str]:
         | runwayml_models
         | vertex_language_models
         | watsonx_models
+        | clinepass_models
         | gemini_models
         | text_completion_codestral_models
         | text_completion_inception_models
@@ -1388,6 +1391,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "perplexity": perplexity_models,
         "maritalk": maritalk_models,
         "watsonx": watsonx_models,
+        "clinepass": clinepass_models,
         "gemini": gemini_models,
         "fireworks_ai": fireworks_ai_models | fireworks_ai_embedding_models,
         "aleph_alpha": aleph_alpha_models,
@@ -2408,6 +2412,7 @@ if TYPE_CHECKING:
     from .llms.scaledown.chat.transformation import (
         ScaleDownChatConfig as ScaleDownChatConfig,
     )
+    from .llms.clinepass.chat.transformation import ClinePassConfig as ClinePassConfig
     from .llms.cerebras.chat import CerebrasConfig as CerebrasConfig
     from .llms.nadir.chat.transformation import NadirConfig as NadirConfig
     from .llms.baseten.chat import BasetenConfig as BasetenConfig

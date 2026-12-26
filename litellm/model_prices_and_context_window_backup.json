@@ -21371,6 +21371,10 @@
             "supports_thinking_cache_preservation": true
         }
     },
+    "clinepass/deepseek-v4-flash": {
+        "litellm_provider": "clinepass",
+        "mode": "chat"
+    },
     "cloudflare/clef-omni": {
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",
