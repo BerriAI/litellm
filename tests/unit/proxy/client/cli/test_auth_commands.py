@@ -2895,6 +2895,29 @@ class TestPkceLogoutCommand:
             if url.endswith("/revoke")
         ] == ["llm_srefresh_old", "llm_srefresh_rotated"]
 
+    def test_print_token_readies_the_keychain_before_renewing_and_saves_the_rotated_pair_as_a_renewal(
+        self, isolated_home, secret_vault_factory
+    ):
+        """The keychain stages only a renewal, and it can skip its pre-flight only when the renewal readied it
+        before the proxy spent the old refresh token."""
+        vault = secret_vault_factory()
+        readied_before_the_refresh = []
+
+        class _RenewingSession(_FakeSession):
+            def post(self, url, *, data=None, json=None, timeout, allow_redirects):
+                self.posts.append((url, data))
+                readied_before_the_refresh.append(vault.preparations)
+                return _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE)
+
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=vault)
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", _RenewingSession):
+            printed = self.runner.invoke(cli, ["auth", "print-token"], obj={"secret_vault": vault})
+
+        assert printed.stdout == "sk-cli-rotated\n"
+        assert readied_before_the_refresh == [1]
+        assert vault.renewals == [vault.blob]
+
     def test_a_logout_after_the_keychain_refused_the_erase_does_not_revoke_the_login_again(
         self, isolated_home, secret_vault_factory
     ):
