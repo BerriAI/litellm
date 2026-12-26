@@ -9807,7 +9807,7 @@ def _get_retry_after_from_exception_header(
     https://github.com/openai/openai-python/blob/af67cfab4210d8e497c05390ce14f39105c77519/src/openai/_base_client.py#L631
     """
     try:
-        import email  # openai import
+        import email.utils
 
         # About the Retry-After header: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
         #
@@ -9823,7 +9823,7 @@ def _get_retry_after_from_exception_header(
                     retry_after = -1
                 else:
                     retry_date: Final = email.utils.mktime_tz(retry_date_tuple)
-                    retry_after = int(retry_date - time.time())
+                    retry_after = retry_date - time.time()
         else:
             retry_after = -1
 
