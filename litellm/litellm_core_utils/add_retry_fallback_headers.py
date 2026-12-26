@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.hidden_params import (
     RouterWrappedStream,
     get_hidden_params_storage,
     set_hidden_params,
+    stored_attribute,
 )
 
 
@@ -122,6 +123,11 @@ class HiddenParamsAsyncIteratorWrapper:
     @_inner.setter
     def _inner(self, value: object) -> None:
         self.inner = value
+
+    @property
+    def custom_llm_provider(self) -> str | None:
+        provider: Final = stored_attribute(self.inner, "custom_llm_provider")
+        return provider if isinstance(provider, str) else None
 
     def __aiter__(self) -> "HiddenParamsAsyncIteratorWrapper":
         return self
