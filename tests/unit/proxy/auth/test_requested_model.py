@@ -39,6 +39,12 @@ def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> t
         ("/azure/az-group/chat/completions", ("az-group",)),
         ("/azure_ai/az-group/chat/completions", ("az-group",)),
         ("/azure/openai/deployments/plain/chat/completions", ("plain",)),
+        ("/azure/openai/deployments/unconfigured/chat/completions", ("unconfigured",)),
+        ("/azure_ai/openai/deployments/unconfigured/embeddings", ("unconfigured",)),
+        ("/azure/OpenAI/Deployments/unconfigured/chat/completions", ("unconfigured",)),
+        ("/azure/deployments/unconfigured/chat/completions", ("unconfigured",)),
+        ("/azure//openai//deployments//unconfigured/chat/completions", ("unconfigured",)),
+        ("/azure/az-group/openai/deployments/gpt-dep/chat/completions", ("az-group",)),
         ("/nvidia_nim/nim/llama/v1/chat/completions", ("nim/llama",)),
         ("/NVIDIA_NIM/nim/llama/v1/chat/completions", ("nim/llama",)),
         ("/fal_ai/fal-ai/flux/schnell", ("fal_ai/fal-ai/flux/schnell",)),
@@ -61,7 +67,8 @@ def test_a_provider_path_decides_the_model_over_the_request(route: str, expected
     [
         "/bedrock/model/anthropic.claude/count-tokens",
         "/bedrock/guardrail/g1/version/1/apply",
-        "/azure/openai/deployments/unconfigured/chat/completions",
+        "/azure/openai/v1/chat/completions",
+        "/azure/openai/deployments",
         "/azure/plain/chat/completions",
         "/azure_ai/az-group",
         "/nvidia_nim/plain/v1/chat/completions",
@@ -101,6 +108,11 @@ def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, ex
         "/gemini/v1beta/models/secret%3AgenerateContent",
         "/gemini/v1beta/models/secret%253AgenerateContent",
         "/gemini/v1beta/%6dodels/secret:generateContent",
+        "/azure/openai/deployments/plain/../secret/chat/completions",
+        "/azure/openai/deployments/plain/%2e%2e/secret/chat/completions",
+        "/azure/openai/deployments/plain/%252e%252e/secret/chat/completions",
+        "/azure/openai%2Fdeployments%2Fsecret/chat/completions",
+        "/azure_ai/openai/%64eployments/secret/chat/completions",
         f"{_VERTEX_MODELS}/allowed:countTokens/../secret:generateContent",
         f"{_VERTEX_MODELS}/allowed:countTokens/%2e%2e/secret:generateContent",
         f"{_VERTEX_MODELS}/secret%3AgenerateContent",
@@ -114,6 +126,11 @@ def test_a_path_the_upstream_reads_differently_names_the_model_it_reaches(route:
 def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
     assert _requested("/fal_ai/fal-ai/flux/schnell", "body-model", checks_url_model=False) == ("body-model",)
     assert _requested("/bedrock/model/claude/converse", "body-model", checks_url_model=False) == ("claude",)
+    for prefix in ("/azure", "/azure_ai"):
+        configured, unconfigured = (f"{prefix}/openai/deployments/{name}/embeddings" for name in ("plain", "other"))
+        assert _requested(configured, "body-model", checks_url_model=False) == ("plain",)
+        assert _requested(unconfigured, "body-model", checks_url_model=False) == ("body-model",)
+        assert _requested(unconfigured, checks_url_model=False) == ()
     for route in ("/gemini/v1beta/models/gemini:generateContent", f"{_VERTEX_MODELS}/gemini:generateContent"):
         assert _requested(route, "body-model", checks_url_model=False) == ("body-model",)
         assert _requested(route, checks_url_model=False) == ("gemini",)
