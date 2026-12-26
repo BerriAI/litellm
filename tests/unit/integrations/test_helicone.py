@@ -7,6 +7,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -262,6 +263,8 @@ def test_helicone_logging_async(helicone_global_state: Path, monkeypatch: pytest
         litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(helicone.answer)))
     )
     monkeypatch.setenv("HELICONE_API_KEY", "<API_KEY>")
+    monkeypatch.delenv("HELICONE_MOCK", raising=False)
+    monkeypatch.setattr(litellm_logging, "heliconeLogger", HeliconeLogger())
     litellm.success_callback = ["helicone"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as completions_thread:
@@ -273,7 +276,7 @@ def test_helicone_logging_async(helicone_global_state: Path, monkeypatch: pytest
             pytest.fail("completions did not return while Helicone held its replies")
         finally:
             helicone.release.set()
-    logs_received: Final = [helicone.received.acquire(timeout=30) for _ in responses]
+    logs_received: Final = [helicone.received.acquire(timeout=10) for _ in responses]
 
     assert [response.choices[0].message.content for response in responses] == [
         "It's simple to use and easy to get started"
