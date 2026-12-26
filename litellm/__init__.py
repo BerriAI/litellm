@@ -750,6 +750,7 @@ wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+beatapi_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -948,6 +949,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
             "coreweave": coreweave_models,
+            "beatapi": beatapi_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -1299,6 +1301,7 @@ def _known_models() -> frozenset[str]:
         | huawei_maas_models
         | lyceum_models
         | coreweave_models
+        | beatapi_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1455,6 +1458,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
         "coreweave": coreweave_models,
+        "beatapi": beatapi_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,

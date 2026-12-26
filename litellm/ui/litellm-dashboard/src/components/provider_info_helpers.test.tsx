@@ -70,6 +70,16 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
   });
 
+  it("resolves BeatAPI metadata, display name, placeholder, and bundled models", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BEATAPI");
+    expect(provider_map.BEATAPI).toBe(metadata?.litellm_provider);
+    expect(getProviderLogoAndName("beatapi").displayName).toBe(metadata?.provider_display_name);
+    expect(getProviderLogoAndName("BEATAPI").displayName).toBe(Providers.BEATAPI);
+    const placeholder = getPlaceholder("BEATAPI");
+    expect(placeholder).toBe(metadata?.default_model_placeholder);
+    expect(getProviderModels("BEATAPI", BUNDLED_MODEL_MAP)).toContain(placeholder);
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -294,6 +304,7 @@ describe("provider_info_helpers", () => {
     it("should map every provider to a bundled logo except the known logoless set, never a raw /ui/assets path", () => {
       const knownLogolessProviders = [
         Providers.AUTO_ROUTER,
+        Providers.BEATAPI,
         Providers.Bespoke,
         Providers.Bivia,
         Providers.BYTEZ,

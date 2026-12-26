@@ -4011,6 +4011,34 @@
     "default_model_placeholder": "coreweave/zai-org/GLM-5.3-Flash"
   },
   {
+    "provider": "BEATAPI",
+    "provider_display_name": "BeatAPI",
+    "litellm_provider": "beatapi",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.beatapi.io/v1",
+        "tooltip": "Optional. Leave blank to use the provider's default endpoint.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "beatapi/claude-opus-5-6"
+  },
+  {
     "provider": "LYCEUM",
     "provider_display_name": "Lyceum",
     "litellm_provider": "lyceum",
