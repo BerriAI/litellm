@@ -7,6 +7,7 @@ import functools
 import itertools
 import json
 import selectors
+from collections.abc import Mapping
 from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Final, List, Optional, ParamSpec, Tuple, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
@@ -476,6 +477,32 @@ def _follow_up_stream() -> List[bytes]:
         ),
         _compact_sse_event("message_stop", {"type": "message_stop"}),
     ]
+
+
+def _thinking_delta(delta: Mapping[str, str]) -> bytes:
+    return _sse_event("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": delta})
+
+
+_THINKING_WITH_A_USAGE_UPDATE: Final = [
+    _text_then_tool_use_stream()[0],
+    _sse_event(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+    ),
+    _thinking_delta({"type": "thinking_delta", "thinking": "The user wants "}),
+    _sse_event(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": None, "stop_sequence": None},
+            "usage": {"input_tokens": 30, "output_tokens": 4},
+        },
+    ),
+    _thinking_delta({"type": "thinking_delta", "thinking": "section 1."}),
+    _thinking_delta({"type": "signature_delta", "signature": "SIG"}),
+    _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+]
+_SERVER_TOOL_USE_ENDING: Final = _text_then_tool_use_stream()[LIVE_TEXT_FRAMES:]
 
 
 class GatedStream:
@@ -1457,6 +1484,38 @@ class TestAgenticStreamingIteratorHoldBack:
         assert await _read_until_ping(iterator) == chunks[:LIVE_TEXT_FRAMES]
         release_hooks.set()
         assert await _drain_without_pings(iterator) == chunks[LIVE_TEXT_FRAMES:]
+
+    @_on_virtual_clock
+    async def test_a_usage_only_message_delta_does_not_hold_back_the_deltas_that_follow_it(self):
+        upstream: Final = GatedStream(_THINKING_WITH_A_USAGE_UPDATE, _SERVER_TOOL_USE_ENDING)
+        iterator: Final = _build_hold_back_iterator(upstream, _hooks_returning(None))
+
+        assert await _read_until_ping(iterator) == _THINKING_WITH_A_USAGE_UPDATE
+
+        upstream.gate.set()
+        assert await _drain_without_pings(iterator) == [SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES]
+
+    @pytest.mark.asyncio
+    async def test_a_follow_up_after_a_usage_only_message_delta_leaves_no_live_block_open(self):
+        iterator: Final = _build_hold_back_iterator(
+            MockAsyncStream([*_THINKING_WITH_A_USAGE_UPDATE, *_SERVER_TOOL_USE_ENDING]),
+            _hooks_returning(MockAsyncStream(_follow_up_stream())),
+        )
+
+        events: Final = _wire_events(await _drain_without_pings(iterator))
+
+        assert _block_starts(events) == [(0, "thinking"), (1, "text")]
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
+        assert [data["delta"]["type"] for event, data in events if event == "content_block_delta"] == [
+            "thinking_delta",
+            "thinking_delta",
+            "signature_delta",
+            "text_delta",
+        ]
+        assert [data["delta"]["stop_reason"] for event, data in events if event == "message_delta"] == [
+            None,
+            "end_turn",
+        ]
 
     @_on_virtual_clock
     async def test_a_frame_the_stream_cut_off_waits_for_the_hooks(self):
