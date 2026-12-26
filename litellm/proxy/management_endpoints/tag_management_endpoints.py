@@ -81,6 +81,7 @@ class _TagRecord(Protocol):
     description: str | None
     models: Sequence[str]
     model_info: object
+    spend: float
     budget_id: str | None
     created_at: datetime
     updated_at: datetime
@@ -626,6 +627,8 @@ async def info_tag(
                 "updated_at": tag_record.updated_at.isoformat(),
                 "created_by": tag_record.created_by,
             }
+            if user_api_key_has_admin_view(user_api_key_dict):
+                tag_dict["spend"] = tag_record.spend
 
             # Add budget info if available
             if hasattr(tag_record, "litellm_budget_table") and tag_record.litellm_budget_table:
@@ -751,6 +754,8 @@ async def list_tags(
                 "updated_at": tag_record.updated_at.isoformat(),
                 "created_by": tag_record.created_by,
             }
+            if user_api_key_has_admin_view(user_api_key_dict):
+                tag_dict["spend"] = tag_record.spend
 
             # Add budget info if available
             if hasattr(tag_record, "litellm_budget_table") and tag_record.litellm_budget_table:
