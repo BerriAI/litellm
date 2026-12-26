@@ -262,6 +262,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    get_deployment_order,
     model_cost_registration_batch,
     native_structured_output_support,
     with_named_credential,
@@ -17186,7 +17187,9 @@ class CountRoute:
         healthy: Final = tuple(
             deployment for deployment in allowed if deployment_model_id(deployment) not in cooling_down
         )
-        return simple_shuffle(lambda _model: None, healthy or allowed, self.served, self.select_request)
+        return simple_shuffle(
+            lambda _model: None, _lowest_order_deployments(healthy or allowed), self.served, self.select_request
+        )
 
 
 def _count_context_management(
@@ -17835,6 +17838,13 @@ async def _first_caller_allowed_deployment(
     served: str, select_request: Mapping[str, object], routable: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object] | None:
     return next(iter(await _caller_allowed_deployments(served, select_request, routable)), None)
+
+
+def _lowest_order_deployments(deployments: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:
+    lowest: Final = min((order for order in map(get_deployment_order, deployments) if order is not None), default=None)
+    if lowest is None:
+        return deployments
+    return tuple(deployment for deployment in deployments if get_deployment_order(deployment) == lowest)
 
 
 async def _cooling_down_ids(deployments: tuple[Mapping[str, object], ...]) -> frozenset[str]:
