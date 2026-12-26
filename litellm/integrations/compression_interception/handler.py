@@ -124,6 +124,10 @@ def _compression_savings_from_counts(
     )
 
 
+def _counts_past(tokens: object, limit: int) -> bool:
+    return isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > limit
+
+
 def _record_compression_savings(kwargs: dict[str, object], savings: CompressionSavingsMetadata) -> None:
     """
     Attach savings to the request's litellm metadata so they land in the
@@ -268,12 +272,10 @@ class CompressionInterceptionLogger(CustomLogger):
             if left_whole_until_overflow
             else self.compression_trigger,
         )
-        first_pass_tokens: Final = first_pass.get("compressed_tokens")
         still_overflows: Final = (
             reads_back
             and not left_whole_until_overflow
-            and isinstance(first_pass_tokens, int)
-            and first_pass_tokens > overflow_tokens
+            and _counts_past(first_pass.get("compressed_tokens"), overflow_tokens)
         )
         compressed: Final = (
             await compress_request(drops_left_out_tool_exchanges=True, trigger=self.compression_trigger)
