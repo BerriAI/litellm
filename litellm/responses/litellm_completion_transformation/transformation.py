@@ -1488,10 +1488,28 @@ def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
         return False
 
 
-def target_writes_thinking_blocks_apart(model: str, custom_llm_provider: str | None) -> bool:
-    return target_refuses_blank_text(model, custom_llm_provider) and not target_binds_thinking_blocks(
-        model, custom_llm_provider
+def _first_known_model_name(model: str, base_model: object) -> str | None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.llms.bedrock.application_inference_profile import found_claude_profile_model
+
+    return next(
+        (
+            name
+            for name in (model, base_model, found_claude_profile_model(model))
+            if isinstance(name, str) and AnthropicModelInfo.names_a_bundled_model(name)
+        ),
+        None,
     )
+
+
+def target_writes_thinking_blocks_apart(model: str, custom_llm_provider: str | None, base_model: object) -> bool | None:
+    """``None`` when nothing says which Claude the target is, such as a bare application inference profile ARN."""
+    if not target_refuses_blank_text(model, custom_llm_provider) or target_binds_thinking_blocks(
+        model, custom_llm_provider
+    ):
+        return False
+    known_name: Final = _first_known_model_name(model, base_model)
+    return None if known_name is None else not target_binds_thinking_blocks(known_name, custom_llm_provider)
 
 
 def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
@@ -2040,7 +2058,9 @@ class LiteLLMCompletionResponsesConfig:
                 _resolved_chat_config(model, custom_llm_provider)
             ),
             target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
-            target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
+            target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(
+                model, custom_llm_provider, _routed_base_model(request_kwargs)
+            ),
         )
         converted_messages: Final = (
             input_messages
@@ -2150,7 +2170,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
         target_binds_thinking_blocks: bool = False,
-        target_writes_thinking_blocks_apart: bool = False,
+        target_writes_thinking_blocks_apart: bool | None = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2486,7 +2506,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
         target_binds_thinking_blocks: bool = False,
-        target_writes_thinking_blocks_apart: bool = False,
+        target_writes_thinking_blocks_apart: bool | None = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2512,7 +2532,9 @@ class LiteLLMCompletionResponsesConfig:
         a reasoning item holding several unmarked blocks ahead of text and a
         client tool call was saved before blocks recorded their place, with
         text between them. That item keeps only its newest block, since Claude
-        rejects the blocks side by side.
+        rejects the blocks side by side. It is ``None`` when nothing
+        says which Claude the target is, and then the signatures on the item's
+        blocks decide.
         """
         messages: list[
             AllMessageValues
@@ -2539,7 +2561,7 @@ class LiteLLMCompletionResponsesConfig:
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
                 _reasoning_items_before_text_and_a_client_tool_call(input_items)
-                if replay_reasoning and target_writes_thinking_blocks_apart
+                if replay_reasoning and target_writes_thinking_blocks_apart is not False
                 else frozenset[int]()
             )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
@@ -2563,6 +2585,10 @@ class LiteLLMCompletionResponsesConfig:
                 holds_blocks_of_unknown_place = (
                     index in reasoning_items_before_text_and_a_client_tool_call
                     and _are_side_by_side_thinking_blocks_of_unknown_place(chat_completion_messages)
+                    and (
+                        target_writes_thinking_blocks_apart
+                        or _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
+                    )
                 )
                 may_surround_an_unreplayed_remote_mcp_step = (
                     replay_reasoning

@@ -1399,6 +1399,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def names_a_bundled_model(model: str) -> bool:
+        """Reads only the bundled map, since the router adds an entry to the runtime one for every deployment."""
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        return any(candidate in bundled for candidate in AnthropicModelInfo._model_map_lookup_candidates(model))
+
+    @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:
         """Read boolean capability ``key`` from the exact model-map entry only.
 
