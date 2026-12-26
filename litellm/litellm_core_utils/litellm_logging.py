@@ -304,6 +304,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     RawRequestTypedDict,
+    RebuiltStreamLogprobs,
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
@@ -1250,6 +1251,22 @@ def _guardrail_masked_logged_messages(run: _GuardrailHookRun) -> bool:
 def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
     content: Final = run.hook_input.content
     return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
+
+
+def _masked_reply_without_stream_logprobs(run: _GuardrailHookRun) -> object:
+    """A stream's rebuilt logprobs spell the reply as the model sent it, so they leave the log with the text a
+    guardrail masked."""
+    unmasked: Final = run.hook_input.unhooked_result
+    masked: Final = run.result
+    if not (
+        isinstance(masked, ModelResponse)
+        and isinstance(unmasked, ModelResponse)
+        and any(isinstance(getattr(choice, "logprobs", None), RebuiltStreamLogprobs) for choice in unmasked.choices)
+    ):
+        return masked
+    return masked.model_copy(
+        update={"choices": [choice.model_copy(update={"logprobs": None}) for choice in masked.choices]}
+    )
 
 
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
@@ -3199,8 +3216,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if run.hook_input.content is None:
             return run.details, run.result
         masked_reply: Final = _guardrail_masked_reply(run)
-        hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
-        logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
+        hooked_result: Final = (
+            _masked_reply_without_stream_logprobs(run) if masked_reply else run.hook_input.unhooked_result
+        )
+        logged_reply: Final = self._loggable_reply(hooked_result) if masked_reply else None
         logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)
         payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
         if payload is None or (not logged_messages and logged_reply is None):

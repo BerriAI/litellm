@@ -193,6 +193,16 @@ def _stored_finish_reason_indices(cached_result: Mapping[str, object]) -> frozen
     return frozenset(index for index, choice in enumerate(choices) if choice.get("finish_reason") is not None)
 
 
+def _without_logprobs(
+    cached_result: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the dict shape the stream converters read
+    try:
+        choices: Final = _CACHED_CHOICES.validate_python(cached_result.get("choices"))
+    except ValidationError:
+        return dict(cached_result)
+    return {**cached_result, "choices": [{**choice, "logprobs": None} for choice in choices]}
+
+
 def _sse_event_data(line: str) -> Mapping[str, object] | None:
     if not line.startswith("data:"):
         return None
@@ -1455,20 +1465,22 @@ class LLMCachingHandler:
         model: str,
         stored_model_prefix: str | None,
     ) -> CustomStreamWrapper:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import a_callback_can_rewrite_replies
         from litellm.utils import (
             CustomStreamWrapper,
             convert_to_streaming_response,
             convert_to_streaming_response_async,
         )
 
+        replayed_result: Final = _without_logprobs(cached_result) if a_callback_can_rewrite_replies() else cached_result
         _stream_cached_result: AsyncGenerator[ModelResponseStream, None] | Generator[ModelResponseStream, None, None]
         if call_type == CallTypes.acompletion.value or call_type == CallTypes.atext_completion.value:
             _stream_cached_result = convert_to_streaming_response_async(
-                response_object=cached_result,
+                response_object=replayed_result,
             )
         else:
             _stream_cached_result = convert_to_streaming_response(
-                response_object=cached_result,
+                response_object=replayed_result,
             )
         return CustomStreamWrapper(
             completion_stream=_stream_cached_result,

@@ -10,6 +10,8 @@ content frame, restoring per-token cadence on cache hits.
 """
 
 from datetime import datetime
+from itertools import accumulate, count
+from collections.abc import Iterator
 from typing import Final, Literal
 
 import pytest
@@ -22,7 +24,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response_async,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponseStream
+from litellm.types.utils import ModelResponseStream, TopLogprob
 
 
 def _async_payload(content="Hello world! How are you?"):
@@ -361,6 +363,82 @@ async def test_async_logprobs_only_on_first_chunk():
         assert c.choices[0].logprobs is None
 
 
+def _token_logprobs(tokens: tuple[str, ...]) -> list[dict[str, JsonValue]]:
+    return [{"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []} for token in tokens]
+
+
+def _payload_with_logprobs(content: str, logprobs: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    payload: Final = _async_payload(content=content)
+    return {**payload, "choices": [{**payload["choices"][0], "logprobs": logprobs}]}
+
+
+def _tokens_sent_with(choice: object) -> list[str]:
+    logprobs: Final = getattr(choice, "logprobs", None)
+    return [entry.token for entry in (*(logprobs.content or ()), *(logprobs.refusal or ()))] if logprobs else []
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_streams_logprobs_never_spell_text_the_stream_has_not_sent_yet(replay):
+    tokens: Final = ("Write", " to", " alice", "@example", ".com", " today")
+    cached: Final = _payload_with_logprobs("".join(tokens), {"content": _token_logprobs(tokens)})
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    sent_text: Final = list(accumulate(chunk.choices[0].delta.content or "" for chunk in chunks))
+    sent_tokens: Final = list(accumulate("".join(_tokens_sent_with(chunk.choices[0])) for chunk in chunks))
+    assert all(text.startswith(spelled) for text, spelled in zip(sent_text, sent_tokens))
+    assert sent_tokens[-1] == "".join(tokens)
+    assert len([chunk for chunk in chunks if _tokens_sent_with(chunk.choices[0])]) > 1
+
+
+def _top_logprob_counting_its_copies(copies: Iterator[int]) -> TopLogprob:
+    class _CountedTopLogprob(TopLogprob):
+        def __deepcopy__(self, memo: dict[int, object] | None = None) -> "_CountedTopLogprob":
+            next(copies)
+            return self
+
+    return _CountedTopLogprob(token="word", logprob=-0.2, bytes=None)
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_copies_each_tokens_logprobs_once_not_once_per_chunk(replay):
+    tokens: Final = tuple(f" word{index}" for index in range(40))
+    copies: Final = count()
+    entries: Final = [
+        {**entry, "top_logprobs": [_top_logprob_counting_its_copies(copies)]} for entry in _token_logprobs(tokens)
+    ]
+    cached: Final = _payload_with_logprobs("".join(tokens), {"content": entries})
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    copied: Final = next(copies)
+    assert len(chunks) > len(tokens) / 2
+    assert copied <= len(tokens), f"{copied} copies of {len(tokens)} tokens over {len(chunks)} chunks"
+
+
+@pytest.mark.parametrize(
+    "logprobs",
+    [
+        {"content": _token_logprobs(("another", " reply"))},
+        {"content": None, "refusal": _token_logprobs(("I", " cannot"))},
+    ],
+    ids=["tokens_that_do_not_spell_the_text", "refusal_tokens"],
+)
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_sends_logprobs_it_cannot_place_with_its_last_text_chunk(replay, logprobs):
+    cached: Final = _payload_with_logprobs("Write to alice@example.com today", logprobs)
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    with_text: Final = [index for index, chunk in enumerate(chunks) if chunk.choices[0].delta.content]
+    with_tokens: Final = [index for index, chunk in enumerate(chunks) if _tokens_sent_with(chunk.choices[0])]
+    assert len(with_text) > 1
+    assert with_tokens == [with_text[-1]]
+
+
 @pytest.mark.asyncio
 async def test_async_metadata_propagated_to_every_chunk():
     chunks = await _collect_async(_async_payload())
@@ -475,9 +553,7 @@ def test_sync_annotations_arrive_once_with_the_last_content_slice():
     assert chunks[last_content].choices[0].delta.annotations == annotations
 
 
-async def _client_stream(
-    message: dict[str, JsonValue], replay: Literal["async", "sync"]
-) -> list[dict[str, JsonValue]]:
+async def _client_stream(message: dict[str, JsonValue], replay: Literal["async", "sync"]) -> list[dict[str, JsonValue]]:
     payload: Final = {
         **_async_payload(),
         "choices": [{"index": 0, "message": {"role": "assistant", **message}, "finish_reason": "stop"}],
