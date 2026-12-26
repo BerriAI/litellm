@@ -5568,6 +5568,8 @@ def _request_app(request: Request) -> FastAPI:
 async def _get_pass_through_endpoints_from_db(
     endpoint_id: str | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    *,
+    raise_on_read_error: bool = False,
 ) -> list[PassThroughGenericEndpoint]:
     from litellm.proxy._types import LitellmUserRoles
     from litellm.proxy.proxy_server import get_config_general_settings
@@ -5578,7 +5580,11 @@ async def _get_pass_through_endpoints_from_db(
         response: Final[ConfigFieldInfo] = await get_config_general_settings(
             field_name="pass_through_endpoints", user_api_key_dict=user_api_key_dict
         )
+    except HTTPException:
+        return []
     except Exception:
+        if raise_on_read_error:
+            raise
         return []
 
     pass_through_endpoint_data: Final = response.field_value
@@ -6073,5 +6079,5 @@ async def initialize_pass_through_endpoints_in_db() -> tuple[PassThroughRouteFai
     """
     Gets all pass-through endpoints from db and initializes them in the proxy server.
     """
-    pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db()
+    pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db(raise_on_read_error=True)
     return await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints)

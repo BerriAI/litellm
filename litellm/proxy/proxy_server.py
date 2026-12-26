@@ -10353,6 +10353,7 @@ class ProxyConfig:
         global llm_router, llm_model_list, master_key, general_settings
 
         still_desired_ids: frozenset[str] | None = None
+        refresh_pass_through_endpoints = False  # rebind-ok: set once the stored settings load
 
         try:
             # warm the config cache so the per-param reads below all hit
@@ -10385,15 +10386,24 @@ class ProxyConfig:
                     db_general_settings=db_general_settings.param_value,
                 )
 
-            # initialize vector stores, guardrails, etc. table in db
-            await self._init_non_llm_objects_in_db(
-                prisma_client=prisma_client,
-                refresh_pass_through_endpoints=_general_settings_row_is_readable(db_general_settings),
-                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
+            refresh_pass_through_endpoints = _general_settings_row_is_readable(  # rebind-ok: settings are loaded now
+                db_general_settings
             )
 
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:add_deployment - %s", e)
+
+        try:
+            # initialize vector stores, guardrails, etc. table in db
+            await self._init_non_llm_objects_in_db(
+                prisma_client=prisma_client,
+                refresh_pass_through_endpoints=refresh_pass_through_endpoints,
+                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
+            )
+        except Exception as e:  # noqa: BLE001  # log and carry on, like the reconcile handler above
+            verbose_proxy_logger.exception(
+                "litellm.proxy.proxy_server.py::ProxyConfig:add_deployment non-LLM objects - %s", e
+            )
 
         # Read while the lock is still held: once it is released the next reconcile can
         # begin, and clear_cache's leading wipe would make this look like a mass drop.
