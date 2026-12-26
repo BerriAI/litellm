@@ -838,16 +838,6 @@ impl ProvideCredentials for WebIdentityProvider {
                 .resolve_web_identity_token()
                 .await
                 .map_err(CredentialsError::provider_error)?;
-            if !self.unapplied_tag_keys.is_empty() {
-                tracing::warn!(
-                    "aws_session_tags {:?} are not applied to role {}: STS AssumeRoleWithWebIdentity takes no Tags \
-                     parameter, so these credentials carry none of them. On this login AWS reads session tags only \
-                     from the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to \
-                     set and the role's trust policy has to allow with sts:TagSession.",
-                    self.unapplied_tag_keys,
-                    self.role
-                );
-            }
             let response = self
                 .client
                 .assume_role_with_web_identity()
@@ -862,6 +852,16 @@ impl ProvideCredentials for WebIdentityProvider {
             let credentials = response.credentials().ok_or_else(|| {
                 CredentialsError::provider_error(Error::MissingWebIdentityCredentials)
             })?;
+            if !self.unapplied_tag_keys.is_empty() {
+                tracing::warn!(
+                    "aws_session_tags {:?} are not applied to role {}: STS AssumeRoleWithWebIdentity takes no Tags \
+                     parameter, so these credentials carry none of them. On this login AWS reads session tags only \
+                     from the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to \
+                     set and the role's trust policy has to allow with sts:TagSession.",
+                    self.unapplied_tag_keys,
+                    self.role
+                );
+            }
             let expiration = SystemTime::try_from(*credentials.expiration())
                 .map_err(CredentialsError::provider_error)?;
             Ok(Credentials::new(
@@ -2870,6 +2870,44 @@ mod tests {
             unapplied
                 .iter()
                 .all(|line| line.contains(TARGET_ROLE) && line.contains("\"team\"")),
+            "{logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_web_identity_login_sts_refuses_logs_no_tag_warning() {
+        let sts = Sts {
+            unreachable: true,
+            ..Sts::default()
+        };
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_web_identity_token: Some("oidc/file/var/run/secrets/token".into()),
+                aws_role_name: Some(TARGET_ROLE.into()),
+                aws_session_name: Some("oidc-session".into()),
+                aws_session_tags: Some(vec![AwsSessionTag {
+                    key: "team".into(),
+                    value: "growth".into(),
+                }]),
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let result = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, Some(Arc::new(Tokens(Some("resolved.jwt.value"))))),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await;
+
+        assert!(result.is_err());
+        let logged = warnings.0.lock().unwrap().clone();
+        assert!(
+            logged.iter().all(|line| !line.contains("are not applied")),
             "{logged:?}"
         );
     }

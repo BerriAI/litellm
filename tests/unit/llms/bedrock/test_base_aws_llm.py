@@ -2686,6 +2686,32 @@ def test_web_identity_login_warns_that_session_tags_are_not_sent(
     assert all(_TAGGED_ROLE_ARN in message and "'env'" in message and "'team'" in message for message in unapplied)
 
 
+def test_failed_web_identity_login_logs_no_tag_warning(caplog, monkeypatch):
+    """The tag warning describes credentials STS issued, so a login STS refuses logs only its own error."""
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    sts = MagicMock()
+    sts.exceptions.InvalidIdentityTokenException = type("InvalidIdentityTokenException", (Exception,), {})
+    sts.assume_role_with_web_identity.side_effect = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "sts unavailable"}}, "AssumeRoleWithWebIdentity"
+    )
+
+    with (
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+        pytest.raises(ClientError),
+    ):
+        BaseAWSLLM().get_credentials(
+            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+            aws_role_name=_TAGGED_ROLE_ARN,
+            aws_session_name="web-identity-session",
+            aws_region_name="us-east-1",
+            aws_session_tags=list(_SESSION_TAGS),
+        )
+
+    assert sts.assume_role_with_web_identity.call_count == 1
+    assert [r.getMessage() for r in caplog.records if "are not applied" in r.getMessage()] == []
+
+
 @pytest.mark.parametrize(
     ("litellm_params", "expected_warnings"),
     [({"metadata": {"user_api_key_team_id": "team-growth"}}, 1), (None, 0)],

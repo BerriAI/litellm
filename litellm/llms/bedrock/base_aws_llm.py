@@ -1136,16 +1136,6 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if aws_external_id is not None:
             assume_role_params["ExternalId"] = aws_external_id
 
-        if aws_session_tags:
-            verbose_logger.warning(
-                "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
-                "parameter, so these credentials carry none of them. On this login AWS reads session tags only from "
-                "the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to set and "
-                "the role's trust policy has to allow with sts:TagSession.",
-                [tag["Key"] for tag in aws_session_tags],
-                aws_role_name,
-            )
-
         try:
             sts_response: Final = sts_client.assume_role_with_web_identity(**assume_role_params)
         except sts_client.exceptions.InvalidIdentityTokenException as e:
@@ -1155,6 +1145,16 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 status_code=401,
                 message=f"AWS STS rejected the web identity token: {e}.{detail}",
             ) from e
+
+        if aws_session_tags:
+            verbose_logger.warning(
+                "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
+                "parameter, so these credentials carry none of them. On this login AWS reads session tags only from "
+                "the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to set and "
+                "the role's trust policy has to allow with sts:TagSession.",
+                [tag["Key"] for tag in aws_session_tags],
+                aws_role_name,
+            )
 
         iam_creds_dict: Final = {
             "aws_access_key_id": sts_response["Credentials"]["AccessKeyId"],
