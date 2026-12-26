@@ -97,6 +97,23 @@ def _mask_flag(value: object) -> bool:
     return bool(value) if parsed is None else parsed
 
 
+def _known_response_cost(kwargs: Mapping[str, object]) -> float | None:
+    standard_logging_payload: Final = _as_gettable(kwargs.get("standard_logging_object"))
+    if standard_logging_payload is None:
+        return None
+    cost: Final = standard_logging_payload.get("response_cost")
+    cost_lookup_failed: Final = (
+        standard_logging_payload.get("response_cost_failure_debug_info") is not None
+        and standard_logging_payload.get("cache_hit") is not True
+    )
+    if not isinstance(cost, (int, float, str)) or cost_lookup_failed:
+        return None
+    try:
+        return float(cost)
+    except ValueError:
+        return None
+
+
 def _parent_of(span: object) -> trace.SpanContext | None:
     parent: Final = getattr(span, "parent", None)
     return parent if isinstance(parent, trace.SpanContext) else None
@@ -454,6 +471,9 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         metadata: Final = LangfuseOtelLogger._extract_langfuse_metadata(kwargs)
         LangfuseOtelLogger._set_metadata_attributes(span=span, metadata=metadata)
+        response_cost: Final = _known_response_cost(kwargs)
+        if response_cost is not None:
+            safe_set_attribute(span, "gen_ai.usage.cost", response_cost)
 
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
