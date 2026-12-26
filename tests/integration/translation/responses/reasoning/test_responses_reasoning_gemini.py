@@ -301,7 +301,7 @@ GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE: Final = replace(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 50}',
-                "call_id": "call_584229__thought__" + GEMINI_3_8_FLASH_THOUGHTS_OFF_THOUGHT_SIGNATURE,
+                "call_id": "call_584229_7c9d7b48e2ee",
                 "name": "read_file",
                 "type": "function_call",
                 "id": "fc_call_584229__thought__" + GEMINI_3_8_FLASH_THOUGHTS_OFF_THOUGHT_SIGNATURE,

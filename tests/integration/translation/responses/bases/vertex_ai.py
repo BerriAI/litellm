@@ -1408,24 +1408,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 40}',
-                "call_id": (
-                    "call_316157__thought__AY89a18zqWYsP1fCe9VRYni0L9f03IJNDHvm1boNA4Q2dVNJPzZZvrxcHGuC7kCwx5e9kBdKsGEQ9/"
-                    "Nr4AjO5c6ukC2h2NEeTinmhak8IRJNBkDQ7OZ7at4q5KYoqYfDZ8aNohtXWBxVdoSK9YZHp+nPGYE7zmXk1icksF+WJG0ga0jBai"
-                    "vzjYeChB7DEp/pEfxa5e/5etULNzsfurb4+l7Aht/DYaH/Z+EEttmrxrDlKI9SHGOfDy8YRn7XcDJyjYjIJ/Hgcoa3/STN5kaEJs"
-                    "+7FzyrN64sSOyhzsP1H5dSM27anFBLUjs5KHg15CoDirSbIlRLlOHJWQ2k9Ql3ljBfNePDAds4/zH2VchSqiZfsIS5XwUGm8D7L5"
-                    "65vzTzknZtb+zSZivDPPs/fCe3iCNYY4YEeSt2Zz/hy7baM06u6Vb1cljWtmckLoQgpiHJhY/yA5IhrHLqTx+PnBTgud6+yx7r/9"
-                    "Wiu8ttxeU8vupqAERoBj9yOmysvjloE6N7g/9qwsRvvoxICo8luVQmA1xWqkDMTLT3LNfEwIpWmEr0Tx+y4chAZitmuKUBZdtPfr"
-                    "ayO96GB7iPjRUarEKs/px3hHyaSs7QzZZM/ymeeihqYyWzr81GN14/MsHs72eX3sl+ooYhxM/qhpOSjFiMgffLrD7NlAwcBtXfNI"
-                    "7fQWjbkLYf+mu6hCMSY8gshIkSLFcRv8ijH3eK2RBQWzvDsjkNgiuTlXetgYFVe5/Q3YJvCCdPsbn/Fd/dc3etq5XTGJ9B1ecsI7"
-                    "KFdWOX8Q5HrrfWFOuo7BuWXNnFBN7pd1RwzWI3cveysx77EgQ/fMS0Iqb9FsM4i8SIY6tW5KIj+Q0SdnGR2Fkh214QxDUwT53ThP"
-                    "Des9mapBpR4lxIqvROoMcMPoMFlcvENF9S8oeE17cifQTVFrQT6xGeWL3vV7AVGVhuP7RjIX9cU/NK2qBof50qfI2BC+aqiu6Wtz"
-                    "WQ2IdfrhCfCChccr0Jh4IldyF/0mW45PijT0mguv0vwceuVrtwLkYSK7gsnb6REGUmQ4WXWy9VwrCmcYzmX5igAN/ml0sML0+k1p"
-                    "DHtYVcflnjAT1s/wiQFJ4Pg1vUXmpjGSOUb7KiyKeiUvgTTdqD1EXHAWxnFJtgwwz/6p+VhkiZvvwOJY/GSciX14pMtA57VsGd+2"
-                    "eUTRdpuEbffVWjuuyeyZd6Xgm2PNLnCIvP8sS0FLJAKhOYau1OmGwkl5gsteZqSgjg2l7hXJf3lHhXv4UrRRj/YwX8SEg/YPSzhu"
-                    "rb3bBdLKBUPfQs3h/DlOnGbQqi7efhq5seYJBldPpiEtwChm7o6mJ6J4cr1AqLTtDmQR6XF5ZN/oE6XGHpa2XY9N4tJmSrnIq6ku"
-                    "unngTfpD7yejAg9bHVy8r4FWjU9wU2AgYHBZneDXTiVKDaJDzYPdoufiADokGyWntWksp+B3jH+El+kI7c3uu/tL28HVep3u8Jz/"
-                    "XlLqEgh4oViCrcsyqqjLsUrfQ8oDmiDJZfbxECR7GHDxJ9yA=="
-                ),
+                "call_id": "call_316157_069de6ea2aee",
                 "name": "read_file",
                 "type": "function_call",
                 "id": (
@@ -1621,19 +1604,7 @@ GEMINI_3_1_PRO_PREVIEW_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "start_line": 10, "end_line": 30}',
-                "call_id": (
-                    "call_226688__thought__AY89a18mH4gPpBuF8sZq3BxEt7fVfeky9tDk6WrFiAYqUNfy1TwKL5UEuc60FQFzZzoY6BhtmNYM/Y"
-                    "nvWntgJG06tpD+R69L+px8wJWN2jf96nYOxDNe5xM3Z6yz7QO1XikWun/bqStP3GVvN2xCTRBeQxkN0n5+NPDWYXC94zo2uikRYf"
-                    "1XZ5IsCrbwhDgFhqzyv+3CpEmBpN7ghzonZp6GL23N0ELNi95QEzZMcGrD31Z3xx6Db+KblQL9yVKVj7STHJ4Bno3sU6heJx9NMJ"
-                    "bM55wI5SNcZqi8YqkS3KliWRxcPdWbkekAOCWUFYYFG0JEB0iOibkqcCV6j7bZaJD3v9qdqpaSbG1Q3yl5Ncb1KMMGLwbMyjN9t3"
-                    "XrFQuqtM1x3OE8hofM3bNPMYGna3DDEmlporSsQlE6W8Cxa70IsBaFY5h7eQjKCkxLSOhZmGfmuukLLpxXWG8ZHzdtOB7vmpIcBo"
-                    "lW2TcQCamojGpvWdxKz/JhU9WB9xac6A5luWXnIA+YC/Pu793XzkDrST8jT4bei8Wi37sfAhRUkVeUw6VAAYbZKONNM43U/ih3Bw"
-                    "JvpJoY5voZVyhm4JTT66q9vSTUSiR4oQz/ipXDUKVfWFhqEWoh3Nh5elhFe1oZyx8q+lGwXm4VcrGNtb5xwWGnAsQN9GV30egFGN"
-                    "cEKFq3rnODehteSTTaHF6YaqklMypgS/K09SfshF0waKvX0GDouVMbnO3bFfMxGU1CofWB3b3q6RbIdv+O37WekKo0O8S6OwQRdp"
-                    "fOCNXcwpwsRczX4s9IoGRK5IIKr1/6cQze7LA2Gi00gBIe9RpbSMJHo/XJyDsP6KT1IAAtoEkyGBzsVjBEU4ggVsG6n8ka5y4myF"
-                    "gwMQeNrN5DNqFL+nVzxqUF97pRU7Xw37SlNNi9DgGnqhyWY/T6Vvr4yhCsYR2BElGCq0C1YUF9OQ8+gp2CBrtd+bRLHz5iNyUMoP"
-                    "umSAn6B1+GyU5JFPQwC9YvNK6ug+9s2akQgYYgNAnDS7aXj2djQ57nwPqnsg=="
-                ),
+                "call_id": "call_226688_b8d4744ed27f",
                 "name": "read_file",
                 "type": "function_call",
                 "id": (
@@ -1805,15 +1776,7 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "end_line": 50, "start_line": 1}',
-                "call_id": (
-                    "call_268046__thought__AY89a180ZmYN6Zq/ICj0BCu+eBS75TWGlATeX2fsIhoKaFuGLfTjmizARO/YOhSzt4TK8d1jl7skKb"
-                    "Dq23TdvRVOJfjPsI85UiVCF8DZC4gSdHQbTXiDtBUsue7BxMBnoNfPJe34Y1p6WqjbaK44zsfJybZVsWJSmQOW5Ky8qnBZXfEL9d"
-                    "yz2j0rQbN5IMGUV36wrA4vKLfUj6vS1dwzz2LETuK1rT/EFKXDG2Pwgo11yMzoZuPvC8VvNrQXqJ/Tizd/cuuc+Fiht7V4EvrEDn"
-                    "DH0ZFMW4gyS52mfjE8/hnIFIgzaFkhP7mWHBOwEt3ZSPZPQ2d6ZEOXD+1clQXSOWMv9Ks4Iwvy8hrcri60cdqbFdbHxF48OgfWUy"
-                    "2dUycP6kuKwWUJ+sDNT1pNlb6pfhKdmP7wd6QvjudKrrunGZbWr9CjkiAGVOD8RfcQK8Z7LUC11RyHqGDXLxJA1kzR4W4wct1Y6u"
-                    "WF3TRN8QsSLpuXLS+sITYsvEaRtT/wcCBVYu+dHephEAo2UXmaMfkZ8QxrWtf/VOwDZegQiVpBkxOZyAoByiDJrCwFa/osvXXcj0"
-                    "BtweIKpKKUdLy77BVE7IHaJikXSIRmpwYZRnA="
-                ),
+                "call_id": "call_268046_5f6ee7a30fb4",
                 "name": "read_file",
                 "type": "function_call",
                 "id": (
