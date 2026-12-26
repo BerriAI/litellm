@@ -1,11 +1,14 @@
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from dataclasses import replace
-from typing import Final
+from typing import Final, Literal, overload
 
 import httpx
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    handle_messages_with_text_only_content_lists_as_str,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -89,6 +92,40 @@ class CloudflareChatConfig(OpenAIGPTConfig):
             api_key=api_key,
             api_base=api_base,
         )
+
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: base signature
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: base signature
+
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: base signature
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: base signature
+
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: base signature
+        model: str,
+        is_async: bool = False,
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: base signature
+        # Join after the base transform: it can leave a tool message with only its text parts.
+        transform: Final = super()._transform_messages
+
+        async def _async_transform() -> list[AllMessageValues]:  # mutable-ok: base signature
+            transformed: Final = await transform(messages=messages, model=model, is_async=True)
+            return list(handle_messages_with_text_only_content_lists_as_str(transformed))
+
+        if is_async:
+            return _async_transform()
+        transformed: Final = transform(messages=messages, model=model, is_async=False)
+        return list(handle_messages_with_text_only_content_lists_as_str(transformed))
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
