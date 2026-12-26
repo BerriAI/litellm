@@ -409,10 +409,6 @@ def test_path_only_model_alias_refuses_an_unallowed_deployment(gateway: Gateway,
 def test_mixed_body_and_path_model_is_refused_or_served_by_the_body_model(
     gateway: Gateway, route: str, kind: str
 ) -> None:
-    pytest.skip(
-        "BUG: a key scoped to model A that sends model A in the body and an unallowed model B in the "
-        "/openai/deployments or /engines path is served by deployment B"
-    )
     with wire_server(_path_model_reply) as allowed_wire, wire_server(_path_model_reply) as other_wire:
         with gateway.scenario() as scenario:
             allowed: Final = scenario.model(model=f"openai/{_PATH_MODEL_BACKEND}", api_base=allowed_wire.url)
