@@ -1829,7 +1829,6 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         pdf_used: bool = False,
         file_id_used: bool = False,
         mcp_server_used: bool = False,
-        web_search_tool_used: bool = False,
         tool_search_used: bool = False,
         programmatic_tool_calling_used: bool = False,
         input_examples_used: bool = False,
@@ -1912,12 +1911,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             (ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,) if is_mid_conversation_tool_change_used else (),
         )
 
-        # Don't send any beta headers to Vertex, except web search which is required
-        if is_vertex_request is True:
-            # Vertex AI requires web search beta header for web search to work
-            if web_search_tool_used:
-                headers["anthropic-beta"] = ANTHROPIC_BETA_HEADER_VALUES.WEB_SEARCH_2025_03_05.value
-        elif len(all_betas) > 0:
+        # VertexAIAnthropicConfig sets and filters every Vertex beta, so the caller's anthropic-beta header passes through
+        if is_vertex_request is not True and len(all_betas) > 0:
             headers["anthropic-beta"] = ",".join(all_betas)
 
         return headers
@@ -1995,7 +1990,6 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         pdf_used: Final = self.is_pdf_used(messages=messages)
         file_id_used: Final = self.is_file_id_used(messages=messages)
         is_mid_conversation_output_config_used: Final = self.is_mid_conversation_output_config_used(messages=messages)
-        web_search_tool_used: Final = self.is_web_search_tool_used(tools=tools)
         tool_search_used: Final = self.is_tool_search_used(tools=tools)
         programmatic_tool_calling_used: Final = self.is_programmatic_tool_calling_used(tools=tools)
         input_examples_used: Final = self.is_input_examples_used(tools=tools)
@@ -2016,7 +2010,6 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             is_mid_conversation_output_config_used=is_mid_conversation_output_config_used,
             thinking=optional_params.get("thinking"),
             is_mid_conversation_tool_change_used=self.is_mid_conversation_tool_change_used(messages),
-            web_search_tool_used=web_search_tool_used,
             is_vertex_request=optional_params.get("is_vertex_request", False),
             user_anthropic_beta_headers=user_anthropic_beta_headers,
             mcp_server_used=mcp_server_used,

@@ -114,49 +114,6 @@ def test_get_supported_params_thinking():
     assert "thinking" in params
 
 
-def test_vertex_ai_anthropic_web_search_header_in_completion():
-    """Test that web search tool adds the required beta header for Vertex AI completion requests"""
-
-    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
-
-    # Create the config instance
-    model_info = AnthropicModelInfo()
-
-    # Test the header generation directly
-    tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}]
-
-    # Check if web search tool is detected
-    web_search_detected = model_info.is_web_search_tool_used(tools=tools)
-    assert web_search_detected is True, "Web search tool should be detected"
-
-    # Generate headers with is_vertex_request=True
-    headers = model_info.get_anthropic_headers(
-        api_key="test-key",
-        web_search_tool_used=web_search_detected,
-        is_vertex_request=True,
-    )
-
-    # Assert that the anthropic-beta header with web-search is present
-    assert "anthropic-beta" in headers, "anthropic-beta header should be present"
-    assert (
-        headers["anthropic-beta"] == "web-search-2025-03-05"
-    ), f"anthropic-beta should be 'web-search-2025-03-05', got: {headers['anthropic-beta']}"
-
-    # Test that header is NOT added for non-Vertex requests
-    headers_non_vertex = model_info.get_anthropic_headers(
-        api_key="test-key",
-        web_search_tool_used=web_search_detected,
-        is_vertex_request=False,
-    )
-
-    # For non-Vertex (Anthropic-hosted), the web search header should NOT be in anthropic-beta
-    # because Anthropic doesn't require it
-    assert (
-        "anthropic-beta" not in headers_non_vertex
-        or "web-search" not in headers_non_vertex.get("anthropic-beta", "")
-    ), "anthropic-beta with web-search should not be present for non-Vertex requests"
-
-
 def test_vertex_ai_anthropic_chat_adds_the_betas_for_bound_thinking_with_display_updates() -> None:
     thinking: Final = {
         "type": "adaptive",
@@ -638,6 +595,97 @@ async def test_vertex_ai_anthropic_prompt_caching_does_not_add_beta_header(
     assert json.loads(request.content)["messages"] == [{"role": "user", "content": [cached_block]}]
     assert "anthropic-beta" not in request.headers
     assert "anthropic_beta" not in json.loads(request.content)
+
+
+_COMPUTER_20250124_TOOL: Final = {
+    "type": "computer_20250124",
+    "function": {"name": "computer", "parameters": {"display_width_px": 1024, "display_height_px": 768}},
+}
+
+
+def _mock_vertex_web_search_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    from litellm.main import vertex_partner_models_chat_completion
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        vertex_partner_models_chat_completion._credentials_project_mapping,
+        ("test-vertex-credentials", "test-project"),
+        (Credentials(token="test-vertex-token"), "test-project"),
+    )
+    return respx_mock.post(
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/test-project/locations/us-east5/"
+        "publishers/anthropic/models/claude-sonnet-4-6:rawPredict"
+    ).mock(return_value=httpx.Response(200, json=_VERTEX_MESSAGE_RESPONSE))
+
+
+def _vertex_web_search_call(extra_tools: tuple[dict[str, object], ...], **overrides: object) -> dict[str, object]:
+    return {
+        "model": "vertex_ai/claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "What is the population of Lyon?"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}, *extra_tools],
+        "vertex_project": "test-project",
+        "vertex_location": "us-east5",
+        "vertex_credentials": "test-vertex-credentials",
+        "max_retries": 0,
+        **overrides,
+    }
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("caller_beta", "caller_betas_sent"),
+    [
+        ("interleaved-thinking-2025-05-14, files-api-2025-04-14", {"interleaved-thinking-2025-05-14"}),
+        (["interleaved-thinking-2025-05-14", "files-api-2025-04-14"], {"interleaved-thinking-2025-05-14"}),
+        (None, set()),
+    ],
+    ids=["string", "list", "absent"],
+)
+@pytest.mark.parametrize(
+    ("extra_tools", "auto_betas"),
+    [((), set()), ((_COMPUTER_20250124_TOOL,), {"computer-use-2025-01-24"})],
+    ids=["web_search_only", "web_search_and_computer"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_ai_anthropic_web_search_keeps_the_callers_anthropic_beta_on_the_wire(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    extra_tools: tuple[dict[str, object], ...],
+    auto_betas: set[str],
+    caller_beta: str | list[str] | None,
+    caller_betas_sent: set[str],
+) -> None:
+    route: Final = _mock_vertex_web_search_route(respx_mock, monkeypatch)
+    call_params: Final = _vertex_web_search_call(
+        extra_tools, **({} if caller_beta is None else {"extra_headers": {"anthropic-beta": caller_beta}})
+    )
+
+    if sync_mode:
+        litellm.completion(**call_params)
+    else:
+        await litellm.acompletion(**call_params)
+
+    assert route.call_count == 1
+    sent_betas: Final = set(route.calls[0].request.headers["anthropic-beta"].split(","))
+    assert sent_betas == {"web-search-2025-03-05", *caller_betas_sent, *auto_betas}
+    assert "web-search-2025-03-05" not in json.loads(route.calls[0].request.content).get("anthropic_beta", [])
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+def test_vertex_ai_anthropic_web_search_rejects_a_malformed_anthropic_beta_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route: Final = _mock_vertex_web_search_route(respx_mock, monkeypatch)
+
+    with pytest.raises(litellm.BadRequestError, match="anthropic-beta header must be a string or a list of strings"):
+        litellm.completion(**_vertex_web_search_call((), extra_headers={"anthropic-beta": 5}))
+
+    litellm.completion(**_vertex_web_search_call((), extra_headers={"anthropic-beta": 5}, drop_params=True))
+
+    assert route.call_count == 1
+    assert route.calls[0].request.headers["anthropic-beta"] == "web-search-2025-03-05"
 
 
 def test_vertex_ai_partner_models_anthropic_forwards_prompt_caching_scope_beta_header(
