@@ -491,7 +491,13 @@ class RouterBudgetLimiting(CustomLogger):
         await self.dual_cache.async_set_cache(key=start_time_key, value=current_time, ttl=ttl_seconds)
         return current_time
 
-    async def _increment_spend_in_current_window(self, spend_key: str, response_cost: float, ttl: int):
+    async def _increment_spend_in_current_window(
+        self,
+        spend_key: str,
+        response_cost: float,
+        ttl: int,
+        claimed_job: ChargeOnceJob | None = None,
+    ):
         """
         Increment spend within existing budget window
 
@@ -506,7 +512,14 @@ class RouterBudgetLimiting(CustomLogger):
             increment_value=response_cost,
             ttl=ttl,
         )
-        async with self._get_redis_increment_queue_lock():
+        lock: Final = self._get_redis_increment_queue_lock()
+        try:
+            await lock.acquire()
+        except BaseException:
+            if claimed_job is not None:
+                await self._release_job_charge(spend_key=spend_key, job=claimed_job)
+            raise
+        try:
             await self.dual_cache.in_memory_cache.async_increment(
                 key=spend_key,
                 value=response_cost,
@@ -517,6 +530,8 @@ class RouterBudgetLimiting(CustomLogger):
             self.redis_increment_operation_queue.append(increment_op)
             if self._retired:
                 self._schedule_flush_after_retire()
+        finally:
+            lock.release()
 
     def _get_redis_increment_queue_lock(self) -> asyncio.Lock:
         return self._redis_increment_queue_lock
@@ -687,6 +702,12 @@ class RouterBudgetLimiting(CustomLogger):
 
         current_time: Final = self._clock()
         new_window_seconds: Final = budget_window_seconds(current_time, budget_config.budget_duration)
+        await self._reopen_provider_budget(start_time_key)
+        budget_start: Final = await self._get_or_set_budget_start_time(
+            start_time_key=start_time_key,
+            current_time=current_time,
+            ttl_seconds=new_window_seconds,
+        )
         if job is not None and not await self._claim_job_charge(spend_key, job, new_window_seconds):
             if job.repeat_poll_cost > 0:
                 await self._increment_spend_for_key(
@@ -697,12 +718,6 @@ class RouterBudgetLimiting(CustomLogger):
                 )
             return
 
-        await self._reopen_provider_budget(start_time_key)
-        budget_start: Final = await self._get_or_set_budget_start_time(
-            start_time_key=start_time_key,
-            current_time=current_time,
-            ttl_seconds=new_window_seconds,
-        )
         open_window_seconds: Final = budget_window_seconds(budget_start, budget_config.budget_duration)
         elapsed: Final = current_time - budget_start
 
@@ -717,7 +732,10 @@ class RouterBudgetLimiting(CustomLogger):
             )
         else:
             await self._increment_spend_in_current_window(
-                spend_key=spend_key, response_cost=response_cost, ttl=int(open_window_seconds - elapsed)
+                spend_key=spend_key,
+                response_cost=response_cost,
+                ttl=int(open_window_seconds - elapsed),
+                claimed_job=job,
             )
 
         verbose_router_logger.debug("Incremented spend for %s by %s", spend_key, response_cost)
@@ -732,6 +750,14 @@ class RouterBudgetLimiting(CustomLogger):
             key=marker_key, value=1, ttl=ttl_seconds, refresh_ttl=True
         )
         return local_polls == 1
+
+    async def _release_job_charge(self, spend_key: str, job: ChargeOnceJob) -> None:
+        marker_key: Final = job_charged_once_marker_key(spend_key=spend_key, job=job)
+        redis_cache: Final = self.dual_cache.redis_cache
+        if redis_cache is not None:
+            await redis_cache.async_delete_cache(key=marker_key)
+        else:
+            self.dual_cache.in_memory_cache.delete_cache(key=marker_key)
 
     @with_service_target("router_budgets")
     async def periodic_sync_in_memory_spend_with_redis(self):
