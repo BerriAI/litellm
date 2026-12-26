@@ -18,7 +18,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.compression.compress import compress, get_protected_indices
-from litellm.compression.message_stubbing import NON_TEXT_REMOVED_NOTE
+from litellm.compression.message_stubbing import NON_TEXT_REMOVED_NOTE, stub_tool_result_text
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.compression import CompressedResult
@@ -1286,3 +1286,72 @@ def test_a_route_compressed_as_before_drops_a_left_out_tool_exchange_whole_and_o
     assert result["tools"] == []
     assert result.get("compression_skipped_reason") is None
 
+
+
+def test_tool_calls_that_fill_the_target_leave_the_opening_request_whole() -> None:
+    opening: Final = {"role": "user", "content": "Migrate every billing table. Standing rule: end each reply with ZEBRA."}
+    exchanges: Final = [
+        message
+        for call in range(40)
+        for message in (
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{call}",
+                        "name": "write_rows",
+                        "input": {"rows": f"{call} 48213 77120 90411 " * 40},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": f"toolu_{call}", "content": f"Wrote table {call}.\n" * 60}
+                ],
+            },
+        )
+    ]
+    messages: Final = [opening, *exchanges, {"role": "user", "content": "Continue with the next table."}]
+
+    result: Final = _compress_anthropic(messages, trigger=10_000, target=7_000)
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][0] == opening
+
+
+def test_a_left_out_search_result_is_stubbed_with_text_the_model_can_read_back() -> None:
+    finding: Final = "The harbour bridge closes for repairs on 14 March.\n" * 300
+    search_call, search_result = _tool_exchange(
+        "toolu_search",
+        "search",
+        [
+            {
+                "type": "search_result",
+                "source": "https://example.com/bridge",
+                "title": "Bridge works",
+                "content": [{"type": "text", "text": finding}],
+            }
+        ],
+    )
+    messages: Final = [
+        {"role": "user", "content": "Search for the bridge works."},
+        search_call,
+        search_result,
+        {"role": "assistant", "content": "Found them."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        stub_attachments_past_tokens=1000,
+    )
+
+    sent: Final = _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    assert list(result["cache"].values()) == [finding]
+    assert sent == stub_tool_result_text(finding, next(iter(result["cache"])))
