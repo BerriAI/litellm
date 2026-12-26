@@ -17410,6 +17410,37 @@ def test_cache_invalidation_evicts_byok_credentials_cached_by_this_worker(
     assert not fake.started
 
 
+def test_cache_invalidation_evicts_model_answers_cached_by_this_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A /cache/delete handled by another worker must reach the answers this worker holds in memory."""
+    from litellm.caching.caching_handler import in_memory_cache_obj
+    from litellm.redis.stores.cache_invalidation import CacheInvalidation, PythonCaches
+    from tests.unit.redis.stores.cache_invalidation_double import FakeChannel, Worker
+
+    fake: Final = FakeChannel()
+
+    def connect_fake(
+        redis: object, namespace: object, auth_cache: object, spend_counters: object, python_caches: PythonCaches
+    ) -> CacheInvalidation:
+        fake.workers.append(Worker(UserApiKeyCache(), python_caches))
+        return CacheInvalidation(fake)
+
+    monkeypatch.setattr(proxy_server_module, "connect_invalidation", connect_fake)
+    in_memory_cache_obj.set_cache("deleted-elsewhere", "stale answer")
+    in_memory_cache_obj.set_cache("kept", "answer")
+    proxy_config: Final = proxy_server_module.ProxyConfig()
+    proxy_config.start_cache_invalidation_subscriber(
+        redis_cache=RedisCache(host="127.0.0.1", port=1), user_api_key_cache=UserApiKeyCache()
+    )
+    try:
+        _ = fake.publish("deleted-elsewhere")
+        served: Final = tuple(in_memory_cache_obj.get_cache(key) for key in ("deleted-elsewhere", "kept"))
+    finally:
+        proxy_config.stop_cache_invalidation_subscriber()
+        in_memory_cache_obj.flush_cache()
+
+    assert served == (None, "answer")
+
+
 @pytest.mark.asyncio
 async def test_delete_config_general_settings_refuses_a_key_the_config_file_owns(monkeypatch):
     from litellm.proxy._types import ConfigFieldDelete

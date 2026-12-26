@@ -402,6 +402,7 @@ from litellm._logging import (
     verbose_router_logger,
 )
 from litellm.caching.caching import DualCache, RedisCache
+from litellm.caching.caching_handler import in_memory_cache_obj
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError, is_redis_timeout_failure
@@ -10454,6 +10455,7 @@ class ProxyConfig:
                     mcp_state_cache.in_memory_cache,
                     jwks_cache.in_memory_cache,
                     ui_settings_cache.in_memory_cache,
+                    in_memory_cache_obj,
                 ),
                 on_eviction=(user_api_key_cache.void_lease,),
             ),
