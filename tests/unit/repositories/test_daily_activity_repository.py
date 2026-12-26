@@ -616,19 +616,34 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     }
 
 
+class _PooledTransaction:
+    """Postgres behind Prisma's pgbouncer mode: a statement has already run in the transaction Prisma opened."""
+
+    def __init__(self) -> None:
+        self._statements_since_begin = 1
+
+    async def execute_raw(self, query: str, /, *args: object) -> int:
+        if query.startswith("SET TRANSACTION") and self._statements_since_begin:
+            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+        self._statements_since_begin = 0 if query.startswith("BEGIN") else self._statements_since_begin + 1
+        return 0
+
+    async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
+        return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
+
+
 @pytest.mark.asyncio
-async def test_report_snapshot_opens_its_snapshot_without_set_transaction() -> None:
-    transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(return_value=None)
-    transaction.execute_raw = AsyncMock(return_value=0)
+async def test_report_snapshot_reads_rows_when_a_statement_already_ran_in_the_transaction() -> None:
     client: Final = MagicMock()
-    client.read_db.tx.return_value.__aenter__.return_value = transaction
+    client.read_db.tx.return_value.__aenter__.return_value = _PooledTransaction()
     repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
 
-    await repository.report_snapshot(_scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False)
+    snapshot: Final = await repository.report_snapshot(
+        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+    )
 
-    statements: Final = tuple(call.args[0] for call in transaction.execute_raw.await_args_list)
-    assert statements[:2] == ("ROLLBACK", "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
+    assert snapshot.groups.api_keys == frozenset(("pooled-key",))
 
 
 @pytest.mark.asyncio
