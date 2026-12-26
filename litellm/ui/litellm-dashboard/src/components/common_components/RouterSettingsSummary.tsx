@@ -3,16 +3,17 @@ import { Badge } from "@/components/ui/badge";
 import i18n from "@/i18n/i18n";
 import { hasRouterSettings } from "./routerSettingsPayload";
 import { routerWeightsFrom, savedRouterWeights } from "./routerWeights";
+import { fallbackTargetModel, type FallbackTarget } from "../Settings/RouterSettings/Fallbacks/mapper";
 
 interface RouterSettingsSummaryProps {
   routerSettings: Record<string, unknown> | null | undefined;
   emptyText?: string;
 }
 
-const fallbackEntries = (fallbacks: unknown): Array<[string, string[]]> => {
+const fallbackEntries = (fallbacks: unknown): Array<[string, FallbackTarget[]]> => {
   if (!Array.isArray(fallbacks)) return [];
   return fallbacks.flatMap((entry) =>
-    entry && typeof entry === "object" ? (Object.entries(entry) as Array<[string, string[]]>) : [],
+    entry && typeof entry === "object" ? (Object.entries(entry) as Array<[string, FallbackTarget[]]>) : [],
   );
 };
 
@@ -80,7 +81,7 @@ export default function RouterSettingsSummary({
               <div key={model} className="text-xs text-muted-foreground">
                 <span className="font-medium">{model}</span>
                 <span className="mx-1 text-muted-foreground">-&gt;</span>
-                {Array.isArray(targets) ? targets.join(", ") : String(targets)}
+                {Array.isArray(targets) ? targets.map(fallbackTargetModel).join(", ") : String(targets)}
               </div>
             ))}
           </div>

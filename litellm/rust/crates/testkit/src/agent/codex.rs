@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use super::{
     Configure, Drive, Install, LaunchSpec, Outcome, Prompt, Settings, Usage, Wire, env, json_lines,
-    path_string, quoted, v1,
+    json_quote, path_string, v1,
 };
 use crate::install::release::github_release;
 use crate::install::{Packaging, Release};
@@ -68,8 +68,8 @@ impl Configure for Codex {
         }
         let config = format!(
             "model = {model}\nmodel_provider = \"litellm\"\n\n[model_providers.litellm]\nname = \"LiteLLM\"\nbase_url = {base_url}\nenv_key = \"LITELLM_API_KEY\"\nwire_api = \"responses\"\n",
-            model = quoted(&settings.model),
-            base_url = quoted(&v1(settings)),
+            model = json_quote(&settings.model),
+            base_url = json_quote(&v1(settings)),
         );
         Ok(LaunchSpec {
             env: env([

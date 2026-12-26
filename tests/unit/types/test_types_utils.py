@@ -1,10 +1,12 @@
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, Protocol, cast
 
 import pytest
+from openai.types.completion_choice import CompletionChoice
 
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.types.agents import (
@@ -24,6 +26,7 @@ from litellm.types.interactions.generated import (
 )
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.utils import (
+    Delta,
     EmbeddingResponse,
     HiddenParams,
     ImageObject,
@@ -31,9 +34,12 @@ from litellm.types.utils import (
     LiteLLMBatch,
     ModelResponse,
     ModelResponseStream,
+    StreamingChoices,
+    TextChoices,
     TextCompletionResponse,
     all_litellm_params,
     is_decisions_model_mode,
+    normalize_legacy_decisions_mode,
     Usage,
     text_tokens_without_nested_reasoning,
 )
@@ -49,10 +55,18 @@ class _DictHiddenParamsAccessor(Protocol):
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
-    (("decisions", True), ("evaluation", True), ("chat", False), (None, False)),
+    (("decisions", True), ("evaluation", False), ("chat", False), (None, False)),
 )
 def test_is_decisions_model_mode(mode: str | None, expected: bool) -> None:
     assert is_decisions_model_mode(mode) is expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    (("evaluation", "decisions"), ("decisions", "decisions"), ("chat", "chat"), (None, None)),
+)
+def test_normalize_legacy_decisions_mode(mode: str | None, expected: str | None) -> None:
+    assert normalize_legacy_decisions_mode(mode) == expected
 
 
 def test_rust_is_a_known_litellm_param():
@@ -94,6 +108,85 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
 
     assert response._hidden_params is replacement
     assert response.hidden_params["model_id"] == "replacement"
+
+
+@pytest.mark.parametrize(
+    "supplied, expected",
+    (
+        ([TextChoices(index=2, text="Hello", finish_reason="length")], [(2, "Hello", "length")]),
+        ([{"index": 2, "text": "Hello", "finish_reason": "length"}], [(2, "Hello", "length")]),
+        (
+            [TextChoices(index=0, text="Hi"), {"index": 1, "text": "Hey", "finish_reason": "stop"}],
+            [(0, "Hi", None), (1, "Hey", "stop")],
+        ),
+        ([], []),
+        (None, [(0, None, None)]),
+    ),
+    ids=("instance", "dict", "several", "empty", "omitted"),
+)
+@pytest.mark.parametrize("stream", (False, True))
+def test_text_completion_response_keeps_supplied_choices(
+    stream: bool,
+    supplied: list[TextChoices | dict[str, object]] | None,
+    expected: list[tuple[int, str | None, str | None]],
+) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=stream)
+
+    assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == expected
+    assert response.object == ("text_completion.chunk" if stream else "text_completion")
+
+
+@pytest.mark.parametrize(
+    "supplied",
+    (
+        [CompletionChoice(index=2, text="Hello", finish_reason="length")],
+        (TextChoices(index=2, text="Hello", finish_reason="length"),),
+        [{"index": 2, "text": "Hello", "finish_reason": "length", "logprobs": {"tokens": ["Hello"]}}],
+    ),
+    ids=("openai_choice", "tuple", "partial_logprobs"),
+)
+def test_text_completion_chunk_keeps_text_of_other_choice_shapes(supplied: Sequence[object]) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=True)
+
+    assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [
+        {"index": 2, "text": "Hello", "finish_reason": "length"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "supplied",
+    (
+        [StreamingChoices(index=0, delta=Delta(content="Hi")), StreamingChoices(index=1, delta=Delta(content="Hey"))],
+        [StreamingChoices(index=0, delta=Delta(content="Hi")).model_dump()],
+        [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+        [None],
+    ),
+    ids=("chat_choices", "chat_choice_dict", "chat_message_dict", "none"),
+)
+def test_text_completion_chunk_without_text_choices_has_one_blank_choice(supplied: Sequence[object]) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=True)
+
+    assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [{"index": 0}]
+
+
+@pytest.mark.parametrize("chat_field", ("delta", "message"))
+def test_text_completion_chunk_keeps_text_of_a_dict_with_a_chat_field(chat_field: str) -> None:
+    supplied: Final = {"index": 2, "text": "Hello", "finish_reason": "length", chat_field: None}
+
+    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+
+    assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == [
+        (2, "Hello", "length")
+    ]
+
+
+def test_editing_a_text_completion_chunk_leaves_the_supplied_choice_alone() -> None:
+    supplied: Final = TextChoices(text="Hello")
+    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+
+    response.choices[0].text = "edited"
+
+    assert supplied.text == "Hello"
 
 
 def test_image_response_hidden_params_setter_preserves_identity() -> None:
@@ -157,6 +250,32 @@ def test_empty_choices():
     Choices()
 
 
+@pytest.mark.parametrize("single_choice_form", ("streaming_choice", "dict", "openai_chunk_choice"))
+def test_model_response_stream_keeps_a_single_choice_passed_without_a_list(single_choice_form: str) -> None:
+    from openai.types.chat.chat_completion_chunk import Choice as OpenAIChunkChoice
+    from openai.types.chat.chat_completion_chunk import ChoiceDelta
+
+    from litellm.types.utils import Delta, StreamingChoices
+
+    streaming_choice: Final = StreamingChoices(
+        index=3, delta=Delta(role="assistant", content="Hello"), finish_reason="stop"
+    )
+    single_choice: Final = {
+        "streaming_choice": streaming_choice,
+        "dict": streaming_choice.model_dump(),
+        "openai_chunk_choice": OpenAIChunkChoice(
+            index=3, delta=ChoiceDelta(role="assistant", content="Hello"), finish_reason="stop"
+        ),
+    }[single_choice_form]
+
+    chunk: Final = ModelResponseStream(choices=single_choice)
+
+    assert chunk.model_dump()["choices"] == ModelResponseStream(choices=[single_choice]).model_dump()["choices"]
+    assert [(c.index, c.delta.role, c.delta.content, c.finish_reason) for c in chunk.choices] == [
+        (3, "assistant", "Hello", "stop")
+    ]
+
+
 def test_usage_dump():
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
@@ -198,15 +317,11 @@ def test_prompt_tokens_details_maps_nested_cache_creation_input_tokens():
     overriding an explicitly provided canonical value."""
     from litellm.types.utils import PromptTokensDetailsWrapper
 
-    nested: Final = PromptTokensDetailsWrapper(
-        cached_tokens=0, text_tokens=2059, cache_creation_input_tokens=2048
-    )
+    nested: Final = PromptTokensDetailsWrapper(cached_tokens=0, text_tokens=2059, cache_creation_input_tokens=2048)
     assert nested.cache_write_tokens == 2048
     assert nested.cache_creation_tokens == 2048
 
-    explicit: Final = PromptTokensDetailsWrapper(
-        cache_write_tokens=100, cache_creation_input_tokens=2048
-    )
+    explicit: Final = PromptTokensDetailsWrapper(cache_write_tokens=100, cache_creation_input_tokens=2048)
     assert explicit.cache_write_tokens == 100
     assert explicit.cache_creation_tokens == 100
 
@@ -383,9 +498,7 @@ def test_chat_completion_token_logprob_valid_top_logprobs():
         bytes=[72, 101, 108, 108, 111],
         logprob=-0.31725305,
         top_logprobs=[
-            TopLogprob(
-                token="Hello", logprob=-0.31725305, bytes=[72, 101, 108, 108, 111]
-            ),
+            TopLogprob(token="Hello", logprob=-0.31725305, bytes=[72, 101, 108, 108, 111]),
             TopLogprob(token="Hi", logprob=-1.3190403, bytes=[72, 105]),
         ],
     )
@@ -478,9 +591,7 @@ class TestNativeFinishReason:
         )
         assert choice.finish_reason == "length"
         assert choice.provider_specific_fields["native_finish_reason"] == "max_tokens"
-        assert choice.provider_specific_fields["citations"] == [
-            {"url": "http://example.com"}
-        ]
+        assert choice.provider_specific_fields["citations"] == [{"url": "http://example.com"}]
 
     def test_gemini_safety_reason_exposed(self):
         from litellm.types.utils import Choices
@@ -516,9 +627,7 @@ def test_delta_maps_reasoning_to_reasoning_content():
     # When provider sends 'reasoning' (e.g., Cerebras gpt-oss streaming)
     delta = Delta(content=None, role="assistant", reasoning="thinking step by step")
     assert delta.reasoning_content == "thinking step by step"
-    assert not hasattr(
-        delta, "reasoning"
-    ), "reasoning should not leak as an extra attribute"
+    assert not hasattr(delta, "reasoning"), "reasoning should not leak as an extra attribute"
 
     # When provider sends 'reasoning_content' directly (e.g., NIM), it still works
     delta2 = Delta(content="hello", reasoning_content="direct reasoning")
@@ -541,13 +650,9 @@ def test_message_accepts_thinking_block_with_null_signature():
     """
     from litellm.types.utils import Choices, Message
 
-    thinking_blocks = [
-        {"type": "thinking", "thinking": "step by step reasoning", "signature": None}
-    ]
+    thinking_blocks = [{"type": "thinking", "thinking": "step by step reasoning", "signature": None}]
 
-    message = Message(
-        content="the answer is 4", role="assistant", thinking_blocks=thinking_blocks
-    )
+    message = Message(content="the answer is 4", role="assistant", thinking_blocks=thinking_blocks)
     assert message.thinking_blocks is not None
     assert message.thinking_blocks[0]["signature"] is None
     assert message.thinking_blocks[0]["thinking"] == "step by step reasoning"
@@ -630,11 +735,7 @@ def test_delta_serialization_contract():
     for kwargs, expected_extra in [
         ({"reasoning_content": "t"}, "reasoning_content"),
         (
-            {
-                "thinking_blocks": [
-                    {"type": "thinking", "thinking": "a", "signature": "s"}
-                ]
-            },
+            {"thinking_blocks": [{"type": "thinking", "thinking": "a", "signature": "s"}]},
             "thinking_blocks",
         ),
         ({"reasoning_items": []}, "reasoning_items"),
@@ -666,9 +767,7 @@ def test_delta_serialization_contract():
         assert not hasattr(absent, expected_extra)
 
     # tool_calls dicts are coerced and back-filled with index/type
-    tc_delta = Delta(
-        tool_calls=[{"id": "1", "function": {"name": "f", "arguments": "{}"}}]
-    )
+    tc_delta = Delta(tool_calls=[{"id": "1", "function": {"name": "f", "arguments": "{}"}}])
     dumped = tc_delta.model_dump(exclude_unset=True)["tool_calls"]
     assert dumped == [
         {
@@ -786,6 +885,8 @@ def test_delattr_fast_path_missing_attribute_is_noop():
 
     del racy.x
     del racy.x
+
+
 def test_chat_completion_tool_call_from_dict_custom():
     from litellm.types.utils import (
         ChatCompletionMessageCustomToolCall,
@@ -924,6 +1025,24 @@ def test_image_response_keeps_background():
     response = ImageResponse(created=1, data=[{"b64_json": "aGk="}], background="transparent", output_format="png")
     assert response.background == "transparent"
     assert response.model_dump()["background"] == "transparent"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("output_format", "png"), ("size", "1024x1024"), ("quality", "high"), ("background", "transparent")),
+)
+def test_image_response_serializes_only_known_render_settings(field: str, value: str) -> None:
+    response: Final = ImageResponse(created=1, data=[ImageObject(b64_json="aGk=")])
+
+    assert getattr(response, field) is None
+    assert field not in response.model_dump()
+    assert field not in json.loads(response.model_dump_json())
+
+    setattr(response, field, value)
+
+    assert getattr(response, field) == value
+    assert response.model_dump(include={field}) == {field: value}
+    assert json.loads(response.model_dump_json(include={field})) == {field: value}
 
 
 def test_image_response_serialization_honors_dump_options():

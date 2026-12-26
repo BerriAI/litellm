@@ -1,16 +1,18 @@
 # stdlib imports
+import functools
+import inspect
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
 import rich
 import yaml
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import (
@@ -140,15 +142,23 @@ def models() -> None:
     default="table",
     help="Output format (table or json)",
 )
+@click.option(
+    "--sort/--no-sort", default=True, help="Sort alphabetically by ID (case-insensitive). Enabled by default."
+)
 @click.pass_context
-def list_models(ctx: click.Context, output_format: Literal["table", "json"]) -> None:
-    """List all available models"""
+def list_models(ctx: click.Context, output_format: Literal["table", "json"], sort: bool) -> None:
+    """List all available models alphabetically, or use --no-sort for proxy order."""
     client: Final = create_client(ctx)
-    models_list: Final = client.models.list()
-    assert as_object_list(models_list) is not None
+    models_list: Final = as_object_list(client.models.list())
+    assert models_list is not None
+    ordered_models: Final = (
+        sorted(models_list, key=lambda model: _str_field(require_get(model), "id", "").casefold())
+        if sort
+        else models_list
+    )
 
     if output_format == "json":
-        rich.print_json(data=models_list)
+        rich.print_json(data=ordered_models)
     else:  # table format
         table: Final = rich.table.Table(title="Available Models")
 
@@ -159,7 +169,7 @@ def list_models(ctx: click.Context, output_format: Literal["table", "json"]) -> 
         table.add_column("Owned By", style="yellow")
 
         # Add rows
-        for model in iter_items(models_list):
+        for model in ordered_models:
             entry = require_get(model)
             created = entry.get("created")
             # Convert string timestamp to integer if needed
@@ -331,13 +341,77 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
         rich.print(table)
 
 
+def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | None:
+    kinds: Final = [kind for kind in get_args(annotation) if kind is not type(None)]
+    return kinds[0] if len(kinds) == 1 and kinds[0] in (int, float, bool) else None
+
+
+@functools.cache
+def _chat_params() -> Mapping[str, TypeAdapter[int | float | bool] | None]:
+    """Read on first use, since importing litellm.completion starts the whole SDK"""
+    import litellm
+
+    return {
+        name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
+        if (kind := _scalar_type(parameter.annotation)) is not None
+        else None
+        for name, parameter in inspect.signature(litellm.completion).parameters.items()
+    }
+
+
+_ROUTER_TEXT_PARAMS: Final = frozenset(
+    {
+        "vertex_ai_project",
+        "vertex_ai_location",
+        "vertex_ai_credentials",
+        "azure_authority_host",
+        "azure_credential",
+        "azure_federated_token_file",
+        "azure_ad_token_provider",
+        "req_format",
+    }
+)
+_INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
+_DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
+_PARAM_HELP: Final = (
+    "Model parameters in key=value format (can be specified multiple times). "
+    "A number or true/false is sent as that type unless the parameter takes text. "
+    "Digits with a leading zero, like 0042, stay text, "
+    """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
+)
+
+
+def _typed_param_value(name: str, value: str) -> str | int | float | bool:
+    """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
+    if len(value) > 1 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    from litellm.types.router import updateLiteLLMParams
+
+    if name in updateLiteLLMParams.model_fields or name in _ROUTER_TEXT_PARAMS:
+        return value
+    chat_params: Final = _chat_params()
+    if name not in chat_params:
+        if value in ("true", "false"):
+            return value == "true"
+        if _INTEGER.fullmatch(value):
+            return int(value)
+        return float(value) if _DECIMAL.fullmatch(value) else value
+    adapter: Final = chat_params[name]
+    if adapter is None:
+        return value
+    try:
+        return adapter.validate_python(value)
+    except ValidationError:
+        raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
+
+
 @models.command("update")
 @click.argument("model-id")
 @click.option(
     "--param",
     "-p",
     multiple=True,
-    help="Model parameters in key=value format (can be specified multiple times)",
+    help=_PARAM_HELP,
 )
 @click.option(
     "--info",
@@ -348,9 +422,12 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    # Convert parameters from key=value format to dict
-    model_params: Final = dict(p.split("=", 1) for p in param)
+    model_params: Final = {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+
+    info_id: Final = (model_info or {}).get("id")
+    if info_id is not None and info_id != model_id:
+        raise click.UsageError(f"--info id={info_id} does not match MODEL_ID {model_id}")
 
     client: Final = create_client(ctx)
     result: Final = client.models.update(

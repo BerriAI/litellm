@@ -1,4 +1,4 @@
-"""Turns on LiteLLM's general_settings.fips_mode for the fixture scripts, on an OpenSSL with no FIPS provider.
+"""Turns on LiteLLM's fips_mode for the fixture scripts, on an OpenSSL with no FIPS provider.
 
 With fips_mode on, Python runs KBKDF and AES-256-GCM through OpenSSL's EVP_KDF and EVP_CIPHER, fetched with the
 properties fips=yes from the libcrypto that _hashlib loaded. Here the same ctypes code is pointed at the system

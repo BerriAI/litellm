@@ -24,6 +24,8 @@ general_settings:
 
 The endpoint must be reachable from the gateway. A customer's laptop works while it is reachable through their network, VPN or authenticated HTTPS tunnel. `localhost` refers to the gateway machine, not the admin's browser. HTTP is accepted only for loopback development
 
+In the Skills Hub form, choose a skill ZIP or import a copy from GitHub or skills.sh, then click **Scan for threats**. You can inspect the report, change the source, and scan again before submitting or publishing. The preview only returns the report to the caller. A URL import fetches the selected skill again at publication time, so pin its Git revision if you need the same files
+
 Open Skills, Submissions, and Review as a proxy admin. Click **Scan for threats**, inspect the report, then independently approve or reject the proposal. Scanning is optional and never changes approval permissions or blocks publication. The report shows findings, locations, remediation, risk score, scanner version and whether semantic analysis actually ran. Incomplete reports do not establish safety
 
 Uploaded ZIPs are sent privately to the scanner with their exact stored bytes. Metadata-only edits reuse the matching stored archive. If that archive is missing or changed, submit a new ZIP before scanning. The displayed SHA-256 identifies that archive, and the scan examines its files rather than proposed catalog metadata. Remote URL reports describe the source at scan time and do not freeze its contents. GitHub branch/tag refs and explicit-ref subdirectories are supported. Commit-pinned sources and other ref/subdirectory combinations require a ZIP so the adapter does not silently scan the wrong revision

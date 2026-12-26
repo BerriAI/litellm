@@ -1,7 +1,7 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
@@ -23,6 +23,10 @@ vi.mock("@/components/networking", () => ({
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({ useMCPToolsets: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({ useMCPServers: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "sk-test" }) }));
+const held = vi.hoisted(() => ({ permissions: [] as string[] }));
+const addableServers = vi.hoisted(() => ({ POST: vi.fn() }));
+vi.mock("@/lib/http/api", () => ({ backgroundFetchClient: addableServers }));
+vi.mock("@/app/(dashboard)/hooks/roles/useMyPermissions", () => ({ useMyPermissions: () => held }));
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 
@@ -489,5 +493,167 @@ describe("MCPToolsetsTab table URL state", () => {
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("toolset_page")).toBe("2");
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("page")).toBe(false);
     expect(shownToolsetNames()).toEqual(["ts-05", "ts-04", "ts-03", "ts-02", "ts-01"]);
+  });
+});
+
+describe("MCPToolsetsTab with roles", () => {
+  afterEach(() => {
+    held.permissions = [];
+    addableServers.POST.mockReset();
+  });
+
+  it.each([
+    { permissions: [], offered: false },
+    { permissions: ["mcp.toolset.write"], offered: true },
+  ])("offers an internal user holding $permissions a new toolset: $offered", ({ permissions, offered }) => {
+    held.permissions = permissions;
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useMCPServers>);
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+
+    expect(screen.queryByRole("button", { name: /new toolset/i }) !== null).toBe(offered);
+  });
+
+  it.each([
+    { userRole: "Internal User", addable: { server_ids: ["remote"] }, offered: ["docs"] },
+    { userRole: "Admin", addable: { server_ids: ["remote"] }, offered: ["docs", "LiteLLM Artifacts"] },
+    { userRole: "Internal User", addable: new Error("list unavailable"), offered: ["docs", "LiteLLM Artifacts"] },
+  ])("offers $userRole with addable servers $addable the tools of $offered", async ({ userRole, addable, offered }) => {
+    held.permissions = ["mcp.toolset.write"];
+    addableServers.POST.mockImplementation(async () =>
+      addable instanceof Error ? Promise.reject(addable) : { data: addable },
+    );
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({
+      data: [
+        { server_id: "remote", alias: "docs" },
+        { server_id: "artifacts", alias: "LiteLLM Artifacts" },
+      ],
+      isSuccess: true,
+    } as unknown as ReturnType<typeof useMCPServers>);
+    const user = setup();
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole={userRole} />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+    await openCreate(user);
+
+    await screen.findByText("docs");
+    await waitFor(() => {
+      expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
+    });
+    expect(addableServers.POST.mock.calls).toEqual(
+      userRole === "Admin"
+        ? []
+        : [["/v1/mcp/toolset/addable_servers", { body: { server_ids: ["remote", "artifacts"] } }]],
+    );
+  });
+
+  const roleServers = [
+    { server_id: "remote", alias: "docs" },
+    { server_id: "artifacts", alias: "LiteLLM Artifacts" },
+    { server_id: "broken", alias: "flaky" },
+  ];
+  const roleCatalogs: Record<string, { name: string; description: string }[]> = {
+    remote: [{ name: "search_docs", description: "Search the docs" }],
+    artifacts: [
+      { name: "read_artifact", description: "Read an artifact" },
+      { name: "delete_artifact", description: "Delete an artifact" },
+    ],
+  };
+
+  const renderAsRoleHolder = (tools: MCPToolset["tools"] | null) => {
+    held.permissions = ["mcp.toolset.write"];
+    vi.mocked(networking.listMCPTools).mockImplementation(async (_token, serverId) =>
+      serverId in roleCatalogs
+        ? { tools: roleCatalogs[serverId], error: null }
+        : { tools: [], error: "http_502", message: "upstream down" },
+    );
+    vi.mocked(networking.updateMCPToolset).mockResolvedValue(
+      {} as Awaited<ReturnType<typeof networking.updateMCPToolset>>,
+    );
+    vi.mocked(useMCPToolsets).mockReturnValue({
+      data: tools === null ? [] : [{ toolset_id: "ts-1", toolset_name: "triage", description: "", tools }],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useMCPToolsets>);
+    vi.mocked(useMCPServers).mockReturnValue({ data: roleServers, isSuccess: true } as unknown as ReturnType<
+      typeof useMCPServers
+    >);
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+  };
+
+  it("lets a role put back a saved tool of a server it may not add, and offers no other tool of it", async () => {
+    addableServers.POST.mockResolvedValue({ data: { server_ids: ["remote"] } });
+    const saved = [{ server_id: "artifacts", tool_name: "read_artifact" }];
+    const user = setup();
+    renderAsRoleHolder(saved);
+
+    await openEditFor(user);
+    await user.click(await screen.findByRole("button", { name: /^Remove .*read_artifact$/ }));
+    await user.click(await screen.findByRole("button", { name: /LiteLLM Artifacts/ }));
+    await user.click(await screen.findByText("read_artifact"));
+
+    expect(screen.queryByText("delete_artifact")).not.toBeInTheDocument();
+    expect(screen.queryByText("flaky")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    const unchanged = { toolset_id: "ts-1", toolset_name: "triage", description: "", tools: saved };
+    await waitFor(() => {
+      expect(networking.updateMCPToolset).toHaveBeenCalledWith("sk-test", unchanged);
+    });
+  });
+
+  it("flags a role's saved tools that are gone or unreachable on a server it may not add", async () => {
+    addableServers.POST.mockResolvedValue({ data: { server_ids: ["remote"] } });
+    const user = setup();
+    renderAsRoleHolder([
+      { server_id: "artifacts", tool_name: "renamed_artifact_tool" },
+      { server_id: "broken", tool_name: "flaky_tool" },
+    ]);
+
+    await openEditFor(user);
+    await user.type(screen.getByRole("textbox", { name: "Search tools or servers" }), "artifact");
+
+    expect(await screen.findByText("tool not found")).toBeInTheDocument();
+    expect(await screen.findByText("server unreachable")).toBeInTheDocument();
+  });
+
+  it("does not tell a role there are no servers while it is still asking which ones it may add", async () => {
+    let answer: (response: { data: { server_ids: string[] } }) => void = () => undefined;
+    addableServers.POST.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const user = setup();
+    renderAsRoleHolder(null);
+
+    await openCreate(user);
+    await waitFor(() => expect(addableServers.POST).toHaveBeenCalled());
+    expect(screen.queryByText("No MCP servers configured")).not.toBeInTheDocument();
+
+    await act(async () => answer({ data: { server_ids: [] } }));
+    expect(await screen.findByText("No MCP servers configured")).toBeInTheDocument();
   });
 });

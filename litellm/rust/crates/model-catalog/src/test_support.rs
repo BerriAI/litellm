@@ -64,7 +64,7 @@ impl Rows for TestRows {
 
 /// The bundled document as Python's `litellm.model_cost`, every alias sharing its owner's row object
 pub(crate) fn bundled_rows() -> TestRows {
-    let cost_map = CostMap::bundled();
+    let cost_map = CostMap::from_bundled();
     let catalog = cost_map.catalog();
     let owners: IndexMap<&str, TestRow> = catalog
         .model_names()
@@ -75,7 +75,7 @@ pub(crate) fn bundled_rows() -> TestRows {
         .collect();
     TestRows(
         catalog
-            .served()
+            .served_entries()
             .map(|(name, _)| {
                 let owner = catalog.aliases().get(name).map_or(name, String::as_str);
                 (name.to_owned(), owners[owner].clone())
@@ -111,7 +111,7 @@ pub(crate) fn context(names: KnownNames) -> PricingContext {
 }
 
 pub(crate) fn bundled_rules() -> CapabilityRules {
-    CostMap::bundled().catalog().capability_rules().clone()
+    CostMap::from_bundled().catalog().capability_rules().clone()
 }
 
 pub(crate) fn names(providers: &[&str]) -> KnownNames {

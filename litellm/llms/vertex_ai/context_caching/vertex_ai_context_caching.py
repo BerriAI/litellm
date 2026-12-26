@@ -30,6 +30,7 @@ from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_p
 from ..common_utils import (
     GEMINI_FILES_API_URI_PREFIXES,
     VertexAIError,
+    gemini_creates_explicit_context_caches,
     get_supports_system_message,
     get_vertex_base_url,
 )
@@ -234,6 +235,9 @@ def _context_caching_skip_reason(
     cache_model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
 ) -> str | None:
+    for model in (cache_model, deployment_model):
+        if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
+            return f"Vertex AI context caching: {model} caches implicitly and rejects cachedContents."
     if not cached_messages_end_on_supported_turn(cached_messages):
         return (
             "Vertex AI context caching: cached message block ends on a model turn once "

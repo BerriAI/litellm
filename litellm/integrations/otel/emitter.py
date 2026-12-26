@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Final
 
@@ -12,7 +13,11 @@ from opentelemetry.trace.status import Status, StatusCode
 
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.mappers.base import AttributeMapper, AttrValue, SpanData
-from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
+from litellm.integrations.otel.mappers.langfuse import (
+    LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
+    LangfuseMapper,
+    masked_observations,
+)
 from litellm.integrations.otel.mappers.openinference import fit_indexed_messages
 from litellm.integrations.otel.model.config import ExporterOwner, OpenTelemetryV2Config
 from litellm.integrations.otel.model.payloads import (
@@ -27,13 +32,18 @@ from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteL
 from litellm.integrations.otel.model.spans import (
     SPAN_REGISTRY,
     SpanRole,
+    db_system,
     guardrail_span_name,
     llm_call_span_name,
     mcp_list_tools_span_name,
     mcp_tool_call_span_name,
     service_span_name,
 )
-from litellm.integrations.otel.plumbing.context import destination_backends
+from litellm.integrations.otel.plumbing.context import (
+    destination_backends,
+    ending_with_datastore,
+    ending_with_masked_observations,
+)
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.providers import span_limits, to_otel_span_kind
 
@@ -81,6 +91,7 @@ def error_attributes(error: SpanError) -> Mapping[str, AttrValue]:
         (LiteLLMError.CODE, error.code),
         (LiteLLMError.STACK_TRACE, error.stack_trace),
         (LiteLLMError.LLM_PROVIDER, error.llm_provider),
+        (LiteLLMError.PROVIDER_SPECIFIC_FIELDS, error.provider_specific_fields),
     )
     return MappingProxyType({key: value for key, value in pairs if value})
 
@@ -164,7 +175,7 @@ class SpanEmitter:
         # The mapper chain is the sole source of span attributes. When not
         # passed in, resolve it from the config so there's one source of truth.
         self._mappers: list[AttributeMapper] = (
-            list(mappers) if mappers is not None else resolve_mappers(config.mapper_names)
+            list(mappers) if mappers is not None else resolve_mappers(config.mapper_names, config.semconv_message_parts)
         )
         self._langfuse: Final = (
             None if any(isinstance(mapper, LangfuseMapper) for mapper in self._mappers) else LangfuseMapper()
@@ -337,4 +348,7 @@ class SpanEmitter:
         # forcing OK — that matches the FastAPI server span and avoids implying a
         # span-level health signal litellm doesn't actually evaluate. Only a
         # genuine error sets a status.
-        span.end(end_time=end_time_ns)
+        system: Final = db_system(data.service_name) if isinstance(data, ServiceSpanData) else None
+        datastore: Final = ending_with_datastore(span.get_span_context(), system) if system else nullcontext()
+        with ending_with_masked_observations(masked_observations(mapped)), datastore:
+            span.end(end_time=end_time_ns)

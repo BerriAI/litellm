@@ -40,7 +40,7 @@ use crate::{
         transformation::{
             BaseOcrConfig, DROP_PARAMS_PARAM, DecodedOcrResponse, OCR_INLINE_MAX_BYTES,
             OCR_POLL_RETRY_SECS, OcrConnection, OcrRequestContext, OcrResponseContext,
-            PreparedOcrRequest, decode_and_normalize_response, decode_response,
+            PreparedOcrRequest, decode_and_normalize_response, decode_response, drop_if_invalid,
             drops_unsupported_params,
         },
     },
@@ -85,6 +85,10 @@ const SUPPORTED_PARAMS: &[&str] = &[
 ];
 const IMAGES_REASON: &str =
     "Nace returns images only as links that need the Nace API key and are deleted with the job";
+const PAGES_REASON: &str = "expected a list of non-negative page indexes";
+const PAGE_RANGES_REASON: &str =
+    "expected a list of {\"start\", \"end\"} integers with 1 <= start <= end";
+const OUTPUT_REASON: &str = "expected an object";
 const URL_SOURCE_EXTENSIONS: &[&str] = &[
     "avi", "csv", "doc", "docm", "docx", "eml", "flac", "htm", "html", "jpeg", "jpg", "json",
     "log", "m4a", "md", "mdx", "mkv", "mov", "mp3", "mp4", "mpga", "msg", "oft", "oga", "ogg",
@@ -152,14 +156,10 @@ pub struct NaceParseRequest {
 enum Refusal {
     #[error("`{0}` is set by LiteLLM from the model and the document")]
     ReservedParam(String),
-    #[error("`output` must be an object")]
-    OutputShape,
     #[error(
         "`page_ranges` must be a list of {{\"start\", \"end\"}} integers with 1 <= start <= end"
     )]
     PageRanges,
-    #[error("`pages` must be a list of non-negative integers")]
-    Pages,
     #[error("pass either `pages` or `page_ranges`, not both")]
     PagesConflict,
     #[error(
@@ -341,11 +341,7 @@ impl BaseOcrConfig for NaceParseConfig {
         }
         compose_body(non_default_params, &Map::new(), SUPPORTED_PARAMS)?;
         requested_page_ranges(non_default_params)?;
-        let output = match non_default_params.get(OUTPUT_PARAM) {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(output)) => output.clone(),
-            Some(_) => return Err(Error::request_field(OUTPUT_PARAM, Refusal::OutputShape)),
-        };
+        let output = requested_output(non_default_params)?;
         if output.get(INCLUDE_IMAGES_OUTPUT) == Some(&Value::Bool(true))
             && !drops_unsupported_params(non_default_params)
         {
@@ -354,7 +350,8 @@ impl BaseOcrConfig for NaceParseConfig {
                 reason: IMAGES_REASON,
             });
         }
-        let mapped_pages = pages_to_ranges(non_default_params.get(PAGES_PARAM))?;
+        let mapped_pages = top_level_pages(non_default_params)?.filter(|ranges| !ranges.is_empty());
+        let keeps_page_ranges = top_level_page_ranges(non_default_params)?.is_some();
         Ok(NaceParseParams {
             parse_mode,
             output: page_split_output(
@@ -368,11 +365,12 @@ impl BaseOcrConfig for NaceParseConfig {
             options: non_default_params
                 .select(SUPPORTED_PARAMS)
                 .into_iter()
-                .filter(|(name, _)| {
-                    !matches!(
-                        name.as_str(),
-                        OUTPUT_PARAM | INCLUDE_IMAGE_BASE64_PARAM | PAGES_PARAM | DROP_PARAMS_PARAM
-                    )
+                .filter(|(name, value)| match name.as_str() {
+                    OUTPUT_PARAM | INCLUDE_IMAGE_BASE64_PARAM | PAGES_PARAM | DROP_PARAMS_PARAM => {
+                        false
+                    }
+                    PAGE_RANGES_PARAM => keeps_page_ranges || value.is_null(),
+                    _ => true,
                 })
                 .chain(mapped_pages.map(|ranges| (PAGE_RANGES_PARAM.to_owned(), json!(ranges))))
                 .collect(),
@@ -1189,46 +1187,75 @@ fn truncated_content(job: &ParseJob) -> Result<Option<&str>, Error> {
         })
 }
 
+fn requested_output(params: &CallArguments) -> Result<Map<String, Value>, Error> {
+    let output = match params.get(OUTPUT_PARAM) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(output)) => Ok(Some(output.clone())),
+        Some(_) => Err(Error::UnsupportedParam {
+            param: OUTPUT_PARAM.to_owned(),
+            reason: OUTPUT_REASON,
+        }),
+    };
+    Ok(drop_if_invalid(params, output)?.unwrap_or_default())
+}
+
+fn present<'a>(params: &'a CallArguments, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|value| !value.is_null())
+}
+
+fn top_level_pages(params: &CallArguments) -> Result<Option<Vec<PageRange>>, Error> {
+    drop_if_invalid(
+        params,
+        present(params, PAGES_PARAM)
+            .map(pages_to_ranges)
+            .transpose(),
+    )
+}
+
+fn top_level_page_ranges(params: &CallArguments) -> Result<Option<Vec<PageRange>>, Error> {
+    let parsed = present(params, PAGE_RANGES_PARAM)
+        .map(|value| {
+            parse_page_ranges(value).ok_or_else(|| Error::UnsupportedParam {
+                param: PAGE_RANGES_PARAM.to_owned(),
+                reason: PAGE_RANGES_REASON,
+            })
+        })
+        .transpose();
+    drop_if_invalid(params, parsed)
+}
+
 fn requested_page_ranges(params: &CallArguments) -> Result<Vec<PageRange>, Error> {
-    let pages = params.get(PAGES_PARAM).filter(|value| !value.is_null());
-    let ranges = params
-        .get(PAGE_RANGES_PARAM)
-        .filter(|value| !value.is_null());
+    let pages = top_level_pages(params)?;
+    let ranges = top_level_page_ranges(params)?;
     if pages.is_some() && ranges.is_some() {
         return Err(Error::request_field(PAGES_PARAM, Refusal::PagesConflict));
     }
-    let mapped_pages = pages_to_ranges(pages)?;
-    let top_level_ranges = ranges.map(parse_page_ranges).transpose()?;
-    if let Some(overrides) = params
+    match params
         .get("extra_body")
         .and_then(|body| body.get(PAGE_RANGES_PARAM))
     {
-        return parse_page_ranges(overrides);
+        Some(Value::Null) => Ok(Vec::new()),
+        Some(overrides) => parse_page_ranges(overrides)
+            .ok_or_else(|| Error::request_field(PAGE_RANGES_PARAM, Refusal::PageRanges)),
+        None => Ok(ranges.or(pages).unwrap_or_default()),
     }
-    Ok(top_level_ranges.or(mapped_pages).unwrap_or_default())
 }
 
-fn parse_page_ranges(value: &Value) -> Result<Vec<PageRange>, Error> {
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    Vec::<PageRange>::deserialize(value)
-        .ok()
-        .filter(|ranges| {
-            ranges
-                .iter()
-                .all(|range| 1 <= range.start && range.start <= range.end)
-        })
-        .ok_or_else(|| Error::request_field(PAGE_RANGES_PARAM, Refusal::PageRanges))
+fn parse_page_ranges(value: &Value) -> Option<Vec<PageRange>> {
+    Vec::<PageRange>::deserialize(value).ok().filter(|ranges| {
+        ranges
+            .iter()
+            .all(|range| 1 <= range.start && range.start <= range.end)
+    })
 }
 
-fn pages_to_ranges(value: Option<&Value>) -> Result<Option<Vec<PageRange>>, Error> {
-    let invalid = || Error::request_field(PAGES_PARAM, Refusal::Pages);
-    let pages = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(pages)) if pages.is_empty() => return Ok(None),
-        Some(Value::Array(pages)) => pages,
-        Some(_) => return Err(invalid()),
+fn pages_to_ranges(value: &Value) -> Result<Vec<PageRange>, Error> {
+    let invalid = || Error::UnsupportedParam {
+        param: PAGES_PARAM.to_owned(),
+        reason: PAGES_REASON,
+    };
+    let Value::Array(pages) = value else {
+        return Err(invalid());
     };
     let pages = pages
         .iter()
@@ -1249,7 +1276,7 @@ fn pages_to_ranges(value: Option<&Value>) -> Result<Option<Vec<PageRange>>, Erro
             }),
         }
     }
-    Ok(Some(ranges))
+    Ok(ranges)
 }
 
 /// The page numbers Nace parses for `ranges`: in page order and once each, as Nace sorts and
@@ -1586,9 +1613,17 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::base_llm::ocr::error::DROP_PARAMS_HINT;
 
     fn arguments(value: Value) -> CallArguments {
         serde_json::from_value(value).unwrap()
+    }
+
+    fn merged(base: Value, extra: Value) -> Value {
+        let (Value::Object(base), Value::Object(extra)) = (base, extra) else {
+            panic!("only objects merge");
+        };
+        Value::Object(base.into_iter().chain(extra).collect())
     }
 
     fn document(source: &str, document_name: Option<&str>) -> OcrDocument {
@@ -1684,16 +1719,16 @@ mod tests {
     #[case::page_zero(json!({"page_ranges": [{"start": 0, "end": 1}]}))]
     #[case::reversed(json!({"page_ranges": [{"start": 3, "end": 2}]}))]
     #[case::one_bad_entry(json!({"page_ranges": [{"start": 1, "end": 1}, {"start": "4", "end": 5}]}))]
-    #[case::extra_body(json!({"extra_body": {"page_ranges": [{"start": 1, "end": "x"}]}}))]
     fn page_ranges_that_do_not_decode_are_refused_before_the_upload(#[case] options: Value) {
         let error = NaceParseConfig
             .map_ocr_params(&arguments(options), "parse-low")
             .unwrap_err();
         assert!(
-            matches!(&error, Error::RequestField { path, .. } if path == "page_ranges"),
+            matches!(&error, Error::UnsupportedParam { param, .. } if param == PAGE_RANGES_PARAM),
             "{error}"
         );
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
@@ -1769,15 +1804,119 @@ mod tests {
     #[case::overflow(json!({"pages": [i64::MAX]}))]
     #[case::unsigned_overflow(json!({"pages": [u64::MAX]}))]
     #[case::number(json!({"pages": 0}))]
-    #[case::conflict(json!({"pages": [0], "page_ranges": [{"start": 1, "end": 1}]}))]
-    #[case::empty_conflict(json!({"pages": [], "page_ranges": []}))]
     #[case::invalid_with_override(json!({"pages": [-1], "extra_body": {"page_ranges": null}}))]
+    #[case::invalid_with_page_ranges(
+        json!({"pages": [-1], "page_ranges": [{"start": 1, "end": 1}]})
+    )]
     fn invalid_pages_are_refused_before_the_upload(#[case] options: Value) {
         let error = NaceParseConfig
             .map_ocr_params(&arguments(options), "parse-low")
             .unwrap_err();
-        assert!(matches!(&error, Error::RequestField { path, .. } if path == "pages"));
+        assert!(
+            matches!(&error, Error::UnsupportedParam { param, .. } if param == PAGES_PARAM),
+            "{error}"
+        );
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
+    }
+
+    #[rstest]
+    #[case::conflict(json!({"pages": [0], "page_ranges": [{"start": 1, "end": 1}]}), PAGES_PARAM)]
+    #[case::empty_conflict(json!({"pages": [], "page_ranges": []}), PAGES_PARAM)]
+    #[case::extra_body_page_ranges(
+        json!({"extra_body": {"page_ranges": [{"start": 1, "end": "x"}]}}),
+        PAGE_RANGES_PARAM
+    )]
+    fn page_selections_drop_params_cannot_fix_are_refused_before_the_upload(
+        #[case] options: Value,
+        #[case] field: &str,
+        #[values(false, true)] drop_params: bool,
+    ) {
+        let options = merged(options, json!({"drop_params": drop_params}));
+        let error = NaceParseConfig
+            .map_ocr_params(&arguments(options), "parse-low")
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::RequestField { path, .. } if path == field),
+            "{error}"
+        );
+        assert_eq!(error.http_status_code(), Some(400));
+    }
+
+    #[rstest]
+    #[case::text(json!("figures"))]
+    #[case::list(json!([{"include_page_markers": false}]))]
+    #[case::boolean(json!(true))]
+    fn an_output_that_is_not_an_object_is_refused_before_the_upload(#[case] output: Value) {
+        let error = NaceParseConfig
+            .map_ocr_params(&arguments(json!({"output": output})), "parse-low")
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::UnsupportedParam { param, .. } if param == OUTPUT_PARAM),
+            "{error}"
+        );
+        assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
+    }
+
+    #[rstest]
+    #[case::negative_page(json!({"pages": [-1]}), json!({}), Vec::new())]
+    #[case::page_zero_range(json!({"page_ranges": [{"start": 0, "end": 1}]}), json!({}), Vec::new())]
+    #[case::output_text(json!({"output": "figures"}), json!({}), Vec::new())]
+    #[case::invalid_pages_keep_valid_page_ranges(
+        json!({"pages": [-1], "page_ranges": [{"start": 2, "end": 3}]}),
+        json!({"page_ranges": [{"start": 2, "end": 3}]}),
+        vec![PageRange { start: 2, end: 3 }]
+    )]
+    #[case::invalid_page_ranges_keep_valid_pages(
+        json!({"pages": [0], "page_ranges": "1-2"}),
+        json!({"page_ranges": [{"start": 1, "end": 1}]}),
+        vec![PageRange { start: 1, end: 1 }]
+    )]
+    #[case::extra_body_page_ranges_still_apply(
+        json!({"pages": ["0"], "extra_body": {"page_ranges": [{"start": 4, "end": 5}]}}),
+        json!({"page_ranges": [{"start": 4, "end": 5}]}),
+        vec![PageRange { start: 4, end: 5 }]
+    )]
+    fn drop_params_drops_only_the_invalid_page_or_output_option(
+        #[case] invalid: Value,
+        #[case] kept: Value,
+        #[case] expected_ranges: Vec<PageRange>,
+    ) {
+        let call = arguments(merged(
+            invalid,
+            json!({"name": "report", "drop_params": true}),
+        ));
+        let params = NaceParseConfig.map_ocr_params(&call, "parse-low").unwrap();
+        let request = params.request(NaceSource::Url {
+            url: "https://example.com/report.pdf".into(),
+            file_name: "report.pdf".into(),
+        });
+
+        let body = compose_body(
+            &call,
+            &request,
+            NaceParseConfig.get_supported_ocr_params("parse-low"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            body,
+            merged(
+                json!({
+                    "source": {
+                        "type": "url",
+                        "url": "https://example.com/report.pdf",
+                        "file_name": "report.pdf"
+                    },
+                    "parse_mode": "low",
+                    "output": {"include_page_markers": true},
+                    "name": "report"
+                }),
+                kept
+            )
+        );
+        assert_eq!(requested_page_ranges(&call).unwrap(), expected_ranges);
     }
 
     #[rstest]
@@ -1811,6 +1950,10 @@ mod tests {
     #[case::image_links_off(
         json!({"output": {"include_images": false}}),
         json!({"include_images": false, "include_page_markers": true})
+    )]
+    #[case::invalid_output_dropped(
+        json!({"output": "figures", "drop_params": true}),
+        json!({"include_page_markers": true})
     )]
     fn output_always_keeps_markdown_and_page_markers(
         #[case] options: Value,
@@ -2750,12 +2893,12 @@ mod tests {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
-                    let answer = {
+                    let outcome = {
                         let mut seen = recorder.lock().unwrap();
                         seen.push(line);
                         bodies.get(seen.len() - 1)
                     };
-                    let response = match answer {
+                    let response = match outcome {
                         Some(body) => format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -2861,10 +3004,10 @@ mod tests {
         #[case::poll(&[RUNNING, FAILED_WITH_KEY], 2)]
         #[tokio::test]
         async fn the_response_hook_gets_job_errors_with_the_api_key_masked(
-            #[case] answers: &'static [&'static str],
+            #[case] replies: &'static [&'static str],
             #[case] hook_calls: usize,
         ) {
-            let (base, _) = local_nace(answers).await;
+            let (base, _) = local_nace(replies).await;
             let client = OcrClient::for_test();
             let created = client
                 .polling_http()

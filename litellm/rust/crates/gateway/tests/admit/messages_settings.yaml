@@ -1,5 +1,5 @@
 # The messages settings a request, its deployment and litellm_settings set, each read by the
-# native call as Python reads it. A deployment timeout Python keeps and the native call does not
+# Rust call as Python reads it. A deployment timeout Python keeps and the Rust call does not
 # sends its group to Python.
 config:
   model_list:
@@ -16,6 +16,7 @@ config:
         request_timeout: 0
   litellm_settings:
     reasoning_auto_summary: "false"
+    include_cost_in_streaming_usage: true
     request_timeout: 60
   general_settings:
     master_key: gateway-key
@@ -34,6 +35,11 @@ requests:
   - name: the request's additional_drop_params
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: [], additional_drop_params: [temperature]}
+    expect: rust
+
+  - name: the request's stream cost header
+    headers: {authorization: Bearer gateway-key, x-litellm-include-cost-in-streaming-usage: "true"}
+    body: {model: claude, max_tokens: 16, messages: [], stream: true}
     expect: rust
 
   - name: a deployment with no timeout at all
