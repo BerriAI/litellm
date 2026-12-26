@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::fallback::CapabilityRules;
 use crate::view::CatalogView;
-use crate::{Catalog, wire::Fields};
+use crate::{Catalog, row_configs::with_row_configs, wire::Fields};
 
 const BACKFILL_MODES: [&str; 2] = ["chat", "responses"];
 
@@ -90,7 +90,7 @@ impl Catalog {
         } else {
             Fields::new()
         };
-        missing.into_iter().chain(fields.clone()).collect()
+        with_row_configs(fields, missing)
     }
 }
 

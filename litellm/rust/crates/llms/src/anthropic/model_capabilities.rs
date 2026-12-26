@@ -12,7 +12,7 @@ use litellm_llms_types::formats::messages::EffortLevel;
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
 };
-use litellm_model_catalog::{Catalog, wire::Fields};
+use litellm_model_catalog::{Catalog, wire::Fields, with_row_configs};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
 use serde_json::Value;
@@ -295,7 +295,7 @@ struct Probe<'a> {
     declared: &'a dyn Fn(&str) -> Option<bool>,
     fallbacks: Vec<String>,
     info: Option<Fields>,
-    bare: Option<&'a Fields>,
+    bare: Option<Fields>,
 }
 
 impl<'a> Probe<'a> {
@@ -316,7 +316,9 @@ impl<'a> Probe<'a> {
                     .map(String::as_str),
                 provider,
             ),
-            bare: catalog.lookup(name).map(|found| found.entry.fields()),
+            bare: catalog
+                .lookup(name)
+                .map(|found| with_row_configs(found.entry.fields(), Fields::new())),
         }
     }
 
@@ -341,7 +343,7 @@ impl<'a> Probe<'a> {
     }
 
     fn bare_supports(&self, capability: &str) -> bool {
-        self.info.is_some() && flag(self.bare, capability) == Some(true)
+        self.info.is_some() && flag(self.bare.as_ref(), capability) == Some(true)
     }
 }
 
