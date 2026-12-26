@@ -9690,6 +9690,7 @@ def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_acc
         "x-cost-center": "sk-learn-team",
         "x-trace": "eyJunk.part.two",
         "x-auth-hint": "Basic not-base64!",
+        "x-title": "Basic Café Assistant",
     }
 
     redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", **plain})

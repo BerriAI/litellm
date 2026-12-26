@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import binascii
 import copy
 import functools
 import hashlib
@@ -2516,7 +2515,7 @@ def _basic_credential(value: str) -> str:
     encoded: Final = parts[1]
     try:
         return base64.b64decode(encoded.strip(), validate=True).decode()
-    except (binascii.Error, UnicodeDecodeError):
+    except ValueError:
         return ""
 
 
