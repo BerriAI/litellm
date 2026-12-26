@@ -3067,10 +3067,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     ]
 
                     if finish_reasons:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps(finish_reasons),
+                        span.set_attribute(
+                            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
+                            [str(reason) for reason in finish_reasons],
                         )
 
                     for choice in choice_views:
@@ -3128,10 +3127,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     # Extract finish reason from ResponsesAPIResponse.status
                     status: Final = response_view.get("status")
                     if status:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps([status]),
+                        span.set_attribute(
+                            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
+                            [str(status)],
                         )
 
         except Exception as e:
