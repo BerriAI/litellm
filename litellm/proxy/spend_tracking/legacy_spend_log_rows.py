@@ -74,6 +74,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _TRUNCATION_MARKER,
     _adapter_route_call_type,
     _block_type,
+    _cache_hit_saved_cost,
     _compaction_summary_for_db,
     _content_block_text,
     _error_information_without_ip_addresses,
@@ -1040,6 +1041,7 @@ def logging_payload(
         ),
         kubernetes_pod_routing=kubernetes_pod_routing,
         route_call_type=route_call_type,
+        saved_cache_cost=_cache_hit_saved_cost(standard_logging_payload, cache_hit=cache_hit is True),
         azure_spillover=azure_spillover(
             response_headers=kwargs.get("response_headers")
             if isinstance(kwargs.get("response_headers"), Mapping)

@@ -7299,6 +7299,37 @@ def test_caller_forged_autorouter_savings_is_discarded(bucket):
     assert metadata["autorouter_savings"] is None
 
 
+def _saved_cache_cost_metadata(cache_hit: bool, request_metadata: Mapping[str, object]) -> dict:
+    payload = get_logging_payload(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "cache_hit": cache_hit,
+            "litellm_params": {"metadata": {"user_api_key": "test-key", **request_metadata}},
+            "standard_logging_object": {"saved_cache_cost": 0.05, "metadata": {}, "model_map_information": None},
+        },
+        response_obj=litellm.ModelResponse(id="chatcmpl-saved-cache-cost", choices=[], usage=litellm.Usage()),
+        start_time=datetime.datetime.now(timezone.utc),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+    return json.loads(payload["metadata"])
+
+
+def test_cache_hit_row_stores_the_saved_cache_cost_from_the_logging_payload():
+    assert _saved_cache_cost_metadata(cache_hit=True, request_metadata={})["saved_cache_cost"] == 0.05
+
+
+@pytest.mark.parametrize("request_metadata", [{}, {"saved_cache_cost": 999.0}], ids=["plain", "caller_supplied_value"])
+def test_row_that_is_not_a_cache_hit_stores_no_saved_cache_cost(request_metadata):
+    assert "saved_cache_cost" not in _saved_cache_cost_metadata(cache_hit=False, request_metadata=request_metadata)
+
+
+def test_caller_supplied_saved_cache_cost_cannot_replace_the_computed_one():
+    assert (
+        _saved_cache_cost_metadata(cache_hit=True, request_metadata={"saved_cache_cost": 999.0})["saved_cache_cost"]
+        == 0.05
+    )
+
+
 def test_get_logging_payload_includes_fallback_info_in_spend_logs_metadata():
     """
     Test that fallback info (attempted_fallbacks, original_model_group) from metadata
@@ -8551,6 +8582,7 @@ def test_spend_logs_payload(model_id: str | None):
     expected_metadata_keys: Final = SpendLogsMetadata.__annotations__.keys() - {
         "is_silent_experiment",
         "upstream_provider",
+        "saved_cache_cost",
         "route_call_type",
         "user_api_key_customer_org_id",
         "user_api_key_customer_org_alias",
