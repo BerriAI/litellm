@@ -1803,6 +1803,34 @@
     "default_model_placeholder": "fal_ai/fal-ai/flux-pro/v1.1-ultra"
   },
   {
+    "provider": "FASTRUN",
+    "provider_display_name": "fastrun",
+    "litellm_provider": "fastrun",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.fastrun.si/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "fastrun/z-ai/glm-5.3-flash"
+  },
+  {
     "provider": "FEATHERLESS_AI",
     "provider_display_name": "Featherless Ai",
     "litellm_provider": "featherless_ai",
