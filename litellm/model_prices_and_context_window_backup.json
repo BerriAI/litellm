@@ -30858,6 +30858,96 @@
             "/v1/audio/transcriptions"
         ]
     },
+    "deepgram/streaming/flux-general-en": {
+        "input_cost_per_second": 0.00012833,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0077/60 seconds = $0.00012833 per second",
+            "note": "Flux STT English streaming (/v2/listen), pay as you go list price. deepgram.com/pricing showed a $0.0065/min promotional rate through 2027-02-13 when this was added",
+            "original_pricing_per_minute": 0.0077
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
+    "deepgram/streaming/flux-general-en-v1.0": {
+        "input_cost_per_second": 0.00012833,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0077/60 seconds = $0.00012833 per second",
+            "note": "Flux STT English streaming (/v2/listen), pay as you go list price. deepgram.com/pricing showed a $0.0065/min promotional rate through 2027-02-13 when this was added, pinned to v1.0, same price as the alias",
+            "original_pricing_per_minute": 0.0077
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
+    "deepgram/streaming/flux-general-en-v1.5": {
+        "input_cost_per_second": 0.00012833,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0077/60 seconds = $0.00012833 per second",
+            "note": "Flux STT English streaming (/v2/listen), pay as you go list price. deepgram.com/pricing showed a $0.0065/min promotional rate through 2027-02-13 when this was added, pinned to v1.5, same price as the alias",
+            "original_pricing_per_minute": 0.0077
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
+    "deepgram/streaming/flux-general-multi": {
+        "input_cost_per_second": 0.00013,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0078/60 seconds = $0.00013 per second",
+            "note": "Flux STT Multilingual streaming (/v2/listen), pay as you go",
+            "original_pricing_per_minute": 0.0078
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
+    "deepgram/streaming/flux-general-multi-v1.0": {
+        "input_cost_per_second": 0.00013,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0078/60 seconds = $0.00013 per second",
+            "note": "Flux STT Multilingual streaming (/v2/listen), pay as you go, pinned to v1.0, same price as the alias",
+            "original_pricing_per_minute": 0.0078
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
+    "deepgram/streaming/flux-general-multi-v1.5": {
+        "input_cost_per_second": 0.00013,
+        "litellm_provider": "deepgram",
+        "metadata": {
+            "calculation": "$0.0078/60 seconds = $0.00013 per second",
+            "note": "Flux STT Multilingual streaming (/v2/listen), pay as you go, pinned to v1.5, same price as the alias",
+            "original_pricing_per_minute": 0.0078
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://deepgram.com/pricing",
+        "supported_endpoints": [
+            "/v2/listen"
+        ]
+    },
     "deepgram/streaming/nova-3": {
         "input_cost_per_second": 0.00012833,
         "litellm_provider": "deepgram",

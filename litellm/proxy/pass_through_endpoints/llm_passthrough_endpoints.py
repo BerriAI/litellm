@@ -95,6 +95,8 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_listen_is_priced,
     deepgram_listen_registry_key,
     deepgram_listen_requested_model,
+    deepgram_listen_v2_requested_model,
+    deepgram_listen_v2_websocket_target,
     deepgram_listen_websocket_target,
     deepgram_speak_character_rate,
     deepgram_speak_registry_key,
@@ -4596,12 +4598,36 @@ async def deepgram_listen_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyA
     )
 
 
+async def deepgram_listen_v2_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
+    return await user_api_key_auth_websocket_for_model(
+        websocket, model=deepgram_listen_v2_requested_model(websocket.url.query)
+    )
+
+
 @router.websocket("/deepgram/v1/listen")
 @router.websocket("/deepgram/listen")
 async def deepgram_listen_websocket_route(
     websocket: WebSocket,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(deepgram_listen_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
+) -> None:
+    await _relay_deepgram_listen(websocket, user_api_key_dict, relay, deepgram_listen_websocket_target)
+
+
+@router.websocket("/deepgram/v2/listen")
+async def deepgram_listen_v2_websocket_route(
+    websocket: WebSocket,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(deepgram_listen_v2_user_api_key_auth)],
+    relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
+) -> None:
+    await _relay_deepgram_listen(websocket, user_api_key_dict, relay, deepgram_listen_v2_websocket_target)
+
+
+async def _relay_deepgram_listen(
+    websocket: WebSocket,
+    user_api_key_dict: UserAPIKeyAuth,
+    relay: _WebsocketRelay,
+    websocket_target: Callable[[str | None, str], str],
 ) -> None:
     deepgram_api_key: Final = passthrough_endpoint_router.get_credentials(
         custom_llm_provider=litellm.LlmProviders.DEEPGRAM.value,
@@ -4620,10 +4646,7 @@ async def deepgram_listen_websocket_route(
         )
         return
 
-    target: Final = deepgram_listen_websocket_target(
-        api_base=get_secret_str("DEEPGRAM_API_BASE"),
-        query_string=websocket.url.query,
-    )
+    target: Final = websocket_target(get_secret_str("DEEPGRAM_API_BASE"), websocket.url.query)
     if not deepgram_listen_is_priced(target):
         await websocket.close(
             code=1008,
