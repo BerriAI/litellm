@@ -288,6 +288,27 @@ async def test_a_per_call_query_price_replaces_the_catalog_price(
     await GLOBAL_LOGGING_WORKER.clear_queue()
 
 
+@pytest.mark.asyncio
+async def test_a_per_call_output_price_alone_keeps_the_query_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.parallel.ai/v1/decisions").respond(json=PAYLOAD)
+
+    response: Final = await litellm.adecisions(
+        model="parallel_ai/decision",
+        input="Example",
+        questions=[{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        api_key="test-key",
+        output_cost_per_token=0.0004,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    )
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
 _PROXIED_PAYLOAD: Final = {
     "model": "decision",
     "answers": [{"type": "predicate", "name": "available", "probability": 0.9}],
