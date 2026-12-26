@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.sandbox.transformation import (
+    SANDBOX_EXPIRES_AT_KEY,
     SANDBOX_MAX_OUTPUT_BYTES,
     BaseSandboxConfig,
     CodeExecutionResult,
@@ -140,6 +141,7 @@ class OpenSandboxSandboxConfig(BaseSandboxConfig):
             "execd_endpoint": endpoint,
             "execd_headers": endpoint_headers,
             "use_server_proxy": use_server_proxy,
+            SANDBOX_EXPIRES_AT_KEY: time.time() + (timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT),
         }
         return handle
 

@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.e2b.sandbox import transformation as e2b_transformation
 from litellm.llms.e2b.sandbox.transformation import E2BSandboxConfig
 
 
@@ -14,6 +15,11 @@ def _client_answering(body: bytes) -> AsyncHTTPHandler:
 
 def _lines(*messages: object) -> list[str]:
     return [json.dumps(message) for message in messages]
+
+
+@pytest.fixture(autouse=True)
+def _fixed_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(e2b_transformation.time, "time", lambda: 1_000.0)
 
 
 @pytest.mark.asyncio
@@ -43,7 +49,17 @@ async def test_acreate_sandbox_builds_the_handle_from_the_create_response(
         "traffic_access_token": expected_tokens[1],
         "api_key": "e2b_key",
         "api_base": "https://api.e2b.app",
+        "expires_at": 1_300.0,
     }
+
+
+@pytest.mark.asyncio
+async def test_acreate_sandbox_records_when_the_requested_lifetime_ends():
+    handle = await E2BSandboxConfig().acreate_sandbox(
+        api_key="e2b_key", timeout=45, client=_client_answering(b'{"sandboxID": "sbx_1"}')
+    )
+
+    assert handle.hidden_params["expires_at"] == 1_045.0
 
 
 @pytest.mark.asyncio
