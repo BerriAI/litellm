@@ -654,10 +654,17 @@ def _intersect_key_and_team_models(
     )
     base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
     team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
+    # An alias left pointing at a deleted team model rewrites nothing, so chat sends its name to the deployed model
+    leftover_aliases_named_like_a_model: Final = tuple(
+        alias
+        for alias in team_model_aliases or ()
+        if alias not in (str_team_aliases or ()) and alias in deployed_model_names
+    )
     team_model_set: Final = frozenset(
         (
             *base_team_model_set,
             *(alias for alias in team_alias_names if effective_team_models or alias not in deployed_model_names),
+            *leftover_aliases_named_like_a_model,
         )
     )
 
