@@ -2559,6 +2559,34 @@ async def test_apply_to_output_chat_response_masks_reasoning_and_every_copy_of_i
     assert message.provider_specific_fields == {"thinking_blocks": [masked_block, redacted_block]}
 
 
+@pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_and_leaves_provider_thinking_blocks_of_another_shape():
+    provider_blocks: Final = {"unexpected": f"Restating it: {_PHONE}."}
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content="Saved.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    provider_specific_fields={"thinking_blocks": provider_blocks},
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    message: Final = result.choices[0].message
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.provider_specific_fields == {"thinking_blocks": provider_blocks}
+
+
 def _messages_reply_with_thinking(number: str) -> dict[str, object]:
     return {
         "type": "message",

@@ -3324,6 +3324,22 @@ class _TextCallRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
 
 
+class _ResponseRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
+    def __init__(self):
+        super().__init__(guardrail_name="email-response-recorder")
+        self.responses_seen: list[object] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.responses_seen.append(request_data.get("response"))
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
 _REDACTED_THINKING_BLOCK: Final = {"type": "redacted_thinking", "data": "opaque"}
 
 
@@ -3401,6 +3417,20 @@ class TestReasoningText:
         )
 
         assert guardrail.text_calls == text_calls
+
+    @pytest.mark.asyncio
+    async def test_a_reasoning_only_reply_hands_the_guardrail_the_response_in_the_callers_request_data(self):
+        response: Final = _reply_with_reasoning(None, "The user wants alice@example.com")
+        request_data: Final[dict[str, object]] = {"metadata": {}}
+        guardrail: Final = _ResponseRecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=guardrail, request_data=request_data
+        )
+
+        assert [seen is response for seen in guardrail.responses_seen] == [True]
+        assert request_data["response"] is response
+        assert response.choices[0].message.reasoning_content == "The user wants <EMAIL>"
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_raises_on_reasoning_text_blocks_the_response(self):
