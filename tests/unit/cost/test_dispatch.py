@@ -865,6 +865,26 @@ def test_completion_cost_keeps_the_served_fireworks_row_unless_a_priced_router_w
     assert cost == pytest.approx(1000 * 3e-7 + 100 * 1.2e-6)
 
 
+def test_completion_cost_bills_the_model_that_answered_a_custom_firerouter_name_not_the_last_model_in_it(
+    _local_model_cost_map: None,
+) -> None:
+    answered: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/kimi-k3"]
+    last_in_name: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/glm-5p3-flash"]
+    response: Final = ModelResponse(
+        model="accounts/fireworks/models/kimi-k3",
+        usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="firerouter/kimi-k3/glm-5p3-flash",
+        custom_llm_provider="fireworks_ai",
+    )
+
+    assert answered["input_cost_per_token"] != last_in_name["input_cost_per_token"]
+    assert cost == pytest.approx(1000 * answered["input_cost_per_token"] + 100 * answered["output_cost_per_token"])
+
+
 def _served_fireworks_cost(model: str) -> float:
     response: Final = ModelResponse(
         model=f"fireworks_ai/{_FIREWORKS_SERVED_MODEL}",
