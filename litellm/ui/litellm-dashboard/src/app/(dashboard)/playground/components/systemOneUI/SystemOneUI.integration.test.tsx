@@ -19,6 +19,10 @@ import { curlPayload } from "./lib/curlCommand";
 interface ModelGroupInfo {
   model_group: string;
   mode: string;
+  providers?: string[];
+  supports_vision?: boolean;
+  supports_audio_input?: boolean;
+  supports_video_input?: boolean;
 }
 
 const DECISION_AND_CHAT_MODELS: ModelGroupInfo[] = [
@@ -1007,6 +1011,164 @@ describe("SystemOneUI integration", () => {
       await user.click(screen.getByRole("button", { name: "Add question" }));
       const json = (await readCurlPayload()) as { questions: Record<string, unknown> };
       expect(Object.keys(json.questions)).toEqual(["area", "has_repro_steps", "impact", "question_1", "question_2"]);
+    });
+
+    it("attaches and removes images on /v1/decisions as input_image parts and keeps cURL in sync", async () => {
+      const user = userEvent.setup();
+      await renderPopulated(<SystemOneUI accessToken="session-key" />);
+      await selectEndpoint("/v1/decisions");
+      await selectPreset("Triage a bug report");
+
+      const urlInput = screen.getByLabelText("Image URL");
+      fireEvent.change(urlInput, { target: { value: "https://example.com/screenshot.png" } });
+      await user.click(screen.getByRole("button", { name: "Add URL" }));
+
+      expect(screen.getByAltText("Attached image 1")).toHaveAttribute("src", "https://example.com/screenshot.png");
+
+      const withImage = (await readCurlPayload()) as {
+        input: Array<{ role: string; type: string; content: Array<Record<string, unknown>> }>;
+      };
+      expect(Array.isArray(withImage.input)).toBe(true);
+      expect(withImage.input[0]?.content).toEqual([
+        { type: "input_text", text: expect.any(String) },
+        { type: "input_image", image_url: "https://example.com/screenshot.png" },
+      ]);
+
+      await user.click(screen.getByRole("button", { name: "Remove image 1" }));
+      expect(screen.queryByAltText("Attached image 1")).not.toBeInTheDocument();
+
+      const withoutImage = (await readCurlPayload()) as { input: unknown };
+      expect(typeof withoutImage.input).toBe("string");
+    });
+
+    it("shows audio and video uploaders only for models that support them on /v1/systemone and syncs cURL", async () => {
+      const user = userEvent.setup();
+      mockModelLookup.mockResolvedValue(
+        modelGroupInfoResponse([
+          {
+            model_group: "clef-omni",
+            mode: "evaluation",
+            providers: ["cloudflare"],
+            supports_vision: true,
+            supports_audio_input: true,
+            supports_video_input: true,
+          },
+          {
+            model_group: "jev-latest",
+            mode: "evaluation",
+            providers: ["typesafe"],
+            supports_vision: true,
+            supports_audio_input: false,
+            supports_video_input: false,
+          },
+        ]),
+      );
+
+      await renderPopulated(<SystemOneUI accessToken="session-key" />);
+
+      expect(await screen.findByLabelText("Upload audio")).toBeInTheDocument();
+      expect(screen.getByLabelText("Upload video")).toBeInTheDocument();
+
+      const audioFile = new File(["RIFF"], "clip.wav", { type: "audio/wav" });
+      await user.upload(screen.getByLabelText("Upload audio"), audioFile);
+      const videoFile = new File(["ftyp"], "clip.mp4", { type: "video/mp4" });
+      await user.upload(screen.getByLabelText("Upload video"), videoFile);
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Remove audio clip 1" })).toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Remove video clip 1" })).toBeInTheDocument();
+      });
+
+      const payload = (await readCurlPayload()) as { audio?: string[]; videos?: string[] };
+      expect(payload.audio?.[0]).toMatch(/^data:audio\/wav;base64,/);
+      expect(payload.videos?.[0]).toMatch(/^data:video\/mp4;base64,/);
+
+      await user.click(screen.getByRole("button", { name: "Remove audio clip 1" }));
+      await user.click(screen.getByRole("button", { name: "Remove video clip 1" }));
+
+      const modelPicker = screen.getByRole("combobox", { name: "Decision model" });
+      await user.click(modelPicker);
+      await user.click(await screen.findByRole("option", { name: "jev-latest" }));
+
+      expect(screen.queryByLabelText("Upload audio")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Upload video")).not.toBeInTheDocument();
+    });
+
+    it("preserves text edits made while a file upload is still reading", async () => {
+      const user = userEvent.setup();
+      let finishRead: (() => void) | undefined;
+      const originalFileReader = globalThis.FileReader;
+      class DeferredFileReader {
+        result: string | null = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          finishRead = () => {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            this.onload?.();
+          };
+        }
+      }
+      globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+      try {
+        await renderPopulated(<SystemOneUI accessToken="session-key" />);
+        const file = new File(["png"], "slow.png", { type: "image/png" });
+        await user.upload(screen.getByLabelText("Upload image"), file);
+
+        const stateBox = screen.getByLabelText("Input");
+        fireEvent.change(stateBox, { target: { value: "Edited while uploading" } });
+
+        await act(async () => {
+          finishRead?.();
+        });
+
+        expect(await screen.findByAltText("Attached image 1")).toBeInTheDocument();
+        expect(stateBox).toHaveValue("Edited while uploading");
+        const payload = (await readCurlPayload()) as { state?: string; images?: string[] };
+        expect(payload.state).toBe("Edited while uploading");
+        expect(payload.images).toEqual(["data:image/png;base64,iVBORw0KGgo="]);
+      } finally {
+        globalThis.FileReader = originalFileReader;
+      }
+    });
+
+    it("cancels an in-flight upload when the form is cleared", async () => {
+      const user = userEvent.setup();
+      let finishRead: (() => void) | undefined;
+      const originalFileReader = globalThis.FileReader;
+      class DeferredFileReader {
+        result: string | null = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          finishRead = () => {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            this.onload?.();
+          };
+        }
+      }
+      globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+      try {
+        await renderPopulated(<SystemOneUI accessToken="session-key" />);
+        const file = new File(["png"], "slow.png", { type: "image/png" });
+        await user.upload(screen.getByLabelText("Upload image"), file);
+
+        await user.click(screen.getByRole("button", { name: "Clear form" }));
+
+        await act(async () => {
+          finishRead?.();
+        });
+
+        expect(screen.queryByAltText("Attached image 1")).not.toBeInTheDocument();
+        const payload = (await readCurlPayload()) as { images?: string[] };
+        expect(payload.images).toBeUndefined();
+      } finally {
+        globalThis.FileReader = originalFileReader;
+      }
     });
   });
 });

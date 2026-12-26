@@ -21,10 +21,14 @@ const scoreQuestion = z.looseObject({
 
 const formQuestion = z.discriminatedUnion("type", [choiceQuestion, noulQuestion, scoreQuestion]);
 
-const formPayload = z.looseObject({
+const formPayloadShape = {
   state: z.string().optional(),
+  images: z.array(z.string()).nullish(),
+  audio: z.array(z.string()).nullish(),
+  videos: z.array(z.string()).nullish(),
   questions: z.record(z.string(), formQuestion).optional(),
-});
+};
+const formPayload = z.looseObject(formPayloadShape);
 
 export type FormPayload = z.infer<typeof formPayload>;
 export type FormQuestion = z.infer<typeof formQuestion>;
@@ -80,6 +84,19 @@ export const retype = (question: FormQuestion, type: QuestionType): FormQuestion
     case "score":
       return { type, ...rest, criteria: ["", ""] };
   }
+};
+
+export const withMediaField = (
+  payload: FormPayload,
+  field: "images" | "audio" | "videos",
+  items: readonly string[],
+): FormPayload => {
+  if (items.length === 0) {
+    const next = { ...payload };
+    delete next[field];
+    return next;
+  }
+  return { ...payload, [field]: [...items] };
 };
 
 export const withNoulCriterion = (question: NoulQuestion, side: NoulSide, text: string): NoulQuestion => {

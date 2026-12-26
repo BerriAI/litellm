@@ -80,29 +80,44 @@ function getCustomProxyBaseUrl(): string | undefined {
   return typeof window === "undefined" ? undefined : window.sessionStorage.getItem("customProxyBaseUrl") || undefined;
 }
 
+type PayloadUpdate = string | ((current: string) => string);
+
+function applyPayloadUpdate(
+  drafts: Partial<Record<PlaygroundDecisionRequest["endpoint"], string>>,
+  endpoint: PlaygroundDecisionRequest["endpoint"],
+  fallback: string,
+  next: PayloadUpdate,
+): Partial<Record<PlaygroundDecisionRequest["endpoint"], string>> {
+  const prev = drafts[endpoint] ?? fallback;
+  const resolved = typeof next === "function" ? next(prev) : next;
+  return resolved === prev ? drafts : { ...drafts, [endpoint]: resolved };
+}
+
 export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation = false }: SystemOneUIProps) {
   const { t } = useTranslation();
   const [apiKeySource, setApiKeySource] = useState<ApiKeySource>(disabledPersonalKeyCreation ? "custom" : "session");
   const [customApiKey, setCustomApiKey] = useState("");
   const effectiveApiKey = apiKeySource === "session" ? accessToken || "" : customApiKey.trim();
-  const { decisionModels, isLoaded: decisionModelsLoaded } = useDecisionModels(
-    apiKeySource,
-    effectiveApiKey,
-    getCustomProxyBaseUrl(),
-  );
+  const {
+    decisionModels,
+    decisionModelInfo,
+    isLoaded: decisionModelsLoaded,
+  } = useDecisionModels(apiKeySource, effectiveApiKey, getCustomProxyBaseUrl());
   const [endpoint, setEndpoint] = useState<PlaygroundDecisionRequest["endpoint"]>("/v1/systemone");
   const [drafts, setDrafts] = useState<Partial<Record<PlaygroundDecisionRequest["endpoint"], string>>>({});
+  const [draftRevision, setDraftRevision] = useState(0);
   const [view, setView] = useState<EditorView>("form");
   const rawPayload = drafts[endpoint] ?? emptyPayload(endpoint, decisionModels[0]);
   const draftModel = drafts[endpoint] === undefined ? decisionModels[0] : payloadModel(rawPayload);
+  const selectedModelInfo = draftModel ? decisionModelInfo[draftModel] : undefined;
   const clearedPayload = emptyPayload(endpoint, draftModel);
   const activeController = useRef<AbortController | null>(null);
   const validated = useMemo(
     () =>
       endpoint === "/v1/decisions"
-        ? ({ endpoint, validation: validateOpenAIDecisionsPayload(rawPayload, t) } as const)
-        : ({ endpoint, validation: validateSystemOnePayload(rawPayload, endpoint, t) } as const),
-    [rawPayload, endpoint, t],
+        ? ({ endpoint, validation: validateOpenAIDecisionsPayload(rawPayload, t, selectedModelInfo) } as const)
+        : ({ endpoint, validation: validateSystemOnePayload(rawPayload, endpoint, t, selectedModelInfo) } as const),
+    [rawPayload, endpoint, t, selectedModelInfo],
   );
   const validation = validated.validation;
 
@@ -127,21 +142,29 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
     systemOne.reset();
   }
 
-  function handleReset() {
-    handlePayloadChange(presetPayload(DECISION_PRESETS[0], endpoint, draftModel ?? decisionModels[0]));
+  function replacePayload(value: string) {
+    setDraftRevision((revision) => revision + 1);
+    handlePayloadChange(value);
   }
 
-  function handlePayloadChange(value: string) {
-    if (value !== rawPayload) {
-      clearRequestState();
-      setDrafts((current) => ({ ...current, [endpoint]: value }));
+  function handleReset() {
+    replacePayload(presetPayload(DECISION_PRESETS[0], endpoint, draftModel ?? decisionModels[0]));
+  }
+
+  function handlePayloadChange(value: PayloadUpdate) {
+    if (value === rawPayload) {
+      return;
     }
+    const targetEndpoint = endpoint;
+    const fallback = emptyPayload(targetEndpoint, decisionModels[0]);
+    clearRequestState();
+    setDrafts((current) => applyPayloadUpdate(current, targetEndpoint, fallback, value));
   }
 
   function handlePresetPick(id: string) {
     const preset = DECISION_PRESETS.find((candidate) => candidate.id === id);
     if (preset !== undefined) {
-      handlePayloadChange(presetPayload(preset, endpoint, draftModel));
+      replacePayload(presetPayload(preset, endpoint, draftModel));
     }
   }
 
@@ -283,7 +306,7 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
                     size="icon"
                     aria-label={t("playground.systemOne.systemOneUi.clearForm")}
                     className="hover:text-destructive"
-                    onClick={() => handlePayloadChange(clearedPayload)}
+                    onClick={() => replacePayload(clearedPayload)}
                     disabled={rawPayload === clearedPayload || isLoading}
                   >
                     <Eraser />
@@ -305,17 +328,21 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
             <TabsContent value="form" className="flex min-h-0 flex-1 flex-col">
               {validated.endpoint === "/v1/decisions" ? (
                 <OpenAIDecisionsForm
+                  key={draftRevision}
                   value={rawPayload}
                   onChange={handlePayloadChange}
                   validation={validated.validation}
                   onReset={handleReset}
+                  modelInfo={selectedModelInfo}
                 />
               ) : (
                 <SystemOneForm
+                  key={draftRevision}
                   value={rawPayload}
                   onChange={handlePayloadChange}
                   validation={validated.validation}
                   onReset={handleReset}
+                  modelInfo={selectedModelInfo}
                 />
               )}
             </TabsContent>
