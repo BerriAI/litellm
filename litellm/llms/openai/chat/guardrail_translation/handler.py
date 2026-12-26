@@ -18,7 +18,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
 
@@ -71,6 +71,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantToolCall,
+    ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
     ChatCompletionToolParam,
 )
@@ -105,6 +106,81 @@ _JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
 
 
+_MAX_FOLDS: Final = 8
+
+
+class _StreamFold:
+    """What a sampled round needs from the chunks the stream has delivered so far.
+
+    A round reads the accumulated texts, the argument text each tool call has streamed and
+    whether any call has appeared at all. Reading those back from the first chunk every round
+    costs the length of the stream each time, so a stream of n chunks costs n squared over its
+    rounds. The fold keeps the answers and advances over the chunks that arrived since the last
+    round, which only a round on the same unmutated chunk list may reuse.
+    """
+
+    def __init__(self, source: Sequence[object]) -> None:
+        self.source: Final = source
+        self.folded = 0
+        self.carries_tool_calls = False
+        self.ended = False
+        self.texts_by_choice: Final[dict[int, str]] = {}  # mutable-ok: the fold grows as chunks arrive
+        self.texts_by_content: Final[dict[tuple[int, int | None], str]] = {}  # mutable-ok: grows per chunk
+        self.arguments: Final[dict[tuple[int, int], str]] = {}  # mutable-ok: grows per chunk
+        self.call_ids: Final[dict[tuple[int, int], str]] = {}  # mutable-ok: grows per chunk
+        self.choices: Final[set[int]] = set()  # mutable-ok: grows per chunk
+
+    def advance(self) -> "_StreamFold":
+        arrived: Final = tuple(self.source)[self.folded :]
+        for chunk in arrived:
+            keys_content = isinstance(chunk, ModelResponseStream)
+            choices = _stream_chunk_choices(chunk)
+            if choices and stream_item_field(choices[0], "finish_reason") is not None:
+                self.ended = True
+            for choice in choices:
+                self._fold_choice(choice, keys_content=keys_content)
+        self.folded += len(arrived)
+        return self
+
+    def _fold_choice(self, choice: object, *, keys_content: bool) -> None:
+        index: Final = cast(int, stream_item_field(choice, "index") or 0)  # cast-ok: a choice index is an int
+        self.choices.add(index)
+        self._fold_tool_calls(choice, index=index)
+        holder: Final = (
+            stream_item_field(choice, "delta")
+            if isinstance(choice, litellm.StreamingChoices)
+            else stream_item_field(choice, "message")
+            if isinstance(choice, litellm.Choices)
+            else None
+        )
+        if holder is None:
+            return
+        content: Final = stream_item_field(holder, "content")
+        if isinstance(content, str):
+            if content:
+                self.texts_by_choice[index] = self.texts_by_choice.get(index, "") + content
+            if keys_content:
+                self._add_content_text((index, None), content)
+        elif isinstance(content, list) and keys_content:
+            for position, item in enumerate(cast("list[object]", content)):  # cast-ok: checked just above
+                text = stream_item_field(item, "text")
+                if isinstance(text, str) and text:
+                    self._add_content_text((index, position), text)
+
+    def _add_content_text(self, key: tuple[int, int | None], text: str) -> None:
+        self.texts_by_content[key] = self.texts_by_content.get(key, "") + text
+
+    def _fold_tool_calls(self, choice: object, *, index: int) -> None:
+        for call in _streamed_delta_tool_calls(stream_item_field(choice, "delta")):
+            self.carries_tool_calls = True
+            key = (index, cast(int, stream_item_field(call, "index") or 0))  # cast-ok: a call index is an int
+            arguments = stream_item_field(stream_item_field(call, "function"), "arguments")
+            self.arguments[key] = self.arguments.get(key, "") + (arguments if isinstance(arguments, str) else "")
+            call_id = stream_item_field(call, "id")
+            if isinstance(call_id, str) and call_id:
+                self.call_ids[key] = call_id
+
+
 class OpenAIChatCompletionsHandler(BaseTranslation):
     """
     Handler for processing OpenAI chat completions messages with guardrails.
@@ -118,6 +194,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     delivers_ended_stream_rewrites = True
     assembles_streamed_response = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._folds: Final[dict[int, _StreamFold]] = {}  # mutable-ok: one fold per chunk list this handler has read
 
     def get_structured_messages(
         self, data: Mapping[str, object], *, keep_tool_errors: bool = False
@@ -557,9 +637,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             # create a standalone dict (SDK / direct-call path).
             if request_data is None:
                 request_data = {"response": response}
-            else:
-                if "response" not in request_data:
-                    request_data["response"] = response
+            request_data.setdefault("response", response)
 
             self.merge_user_api_key_metadata_into_request(request_data, user_api_key_dict)
 
@@ -579,7 +657,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
 
-            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+            guardrailed_texts: Final = guardrailed_inputs.get("texts", ())
             returned_tool_calls: Final = guardrailed_inputs.get("tool_calls")
             guardrailed_tool_calls: Final[list[dict[str, object]]] = (
                 cast(list[dict[str, object]], returned_tool_calls)
@@ -663,6 +741,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
             return responses_so_far
 
+        self._folds.clear()
         return await self._process_streaming_block_only(
             responses_so_far=responses_so_far,
             guardrail_to_apply=guardrail_to_apply,
@@ -686,7 +765,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         terminate the stream. Text rewrites are not propagated to the client here
         (see ``_process_streaming_transform`` for the incremental_diff path) unless
         ``deliver_ended_stream_rewrites`` opts the ended-stream branch in."""
-        has_stream_ended: Final = self._first_choice_has_finished(responses_so_far)
+        has_stream_ended: Final = deliver_ended_stream_rewrites or self._first_choice_has_finished(responses_so_far)
 
         if has_stream_ended:
             await self._process_ended_stream(
@@ -727,8 +806,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             # create a standalone dict (SDK / direct-call path).
             if request_data is None:
                 request_data = {"responses": responses_so_far}
+                owes_responses = False  # rebind-ok: the standalone dict is ours to keep
             else:
-                if "responses" not in request_data:
+                owes_responses = "responses" not in request_data  # rebind-ok: tracks the key this scan adds
+                if owes_responses:
                     request_data["responses"] = responses_so_far
 
             self.merge_user_api_key_metadata_into_request(request_data, user_api_key_dict)
@@ -739,14 +820,18 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             # Include model information from the first response if available
             if responses_so_far and hasattr(responses_so_far[0], "model") and responses_so_far[0].model:
                 inputs["model"] = responses_so_far[0].model
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=request_data,
-                input_type="response",
-                logging_obj=litellm_logging_obj,
-            )
+            try:
+                guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                )
+            finally:
+                if owes_responses:
+                    request_data.pop("responses", None)
 
-            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+            guardrailed_texts: Final = guardrailed_inputs.get("texts", ())
 
             # Step 4: Apply guardrailed text back to all streaming chunks
             # For each choice, replace the combined text across all chunks
@@ -779,13 +864,65 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         model_response: Final = self._rebuild_ended_stream_per_choice(responses_so_far, litellm_logging_obj)
         pre_guardrail_texts: Final = self._rewritable_choice_texts(model_response)
         pre_guardrail_tool_calls: Final = self._function_tool_call_shapes(model_response)
-        await self.process_output_response(
-            response=model_response,
-            guardrail_to_apply=guardrail_to_apply,
-            litellm_logging_obj=litellm_logging_obj,
-            user_api_key_dict=user_api_key_dict,
-            request_data=request_data,
+        inspection_responses: Final = (
+            tuple(
+                model_response.model_copy(update=MappingProxyType({"choices": [choice]}))
+                for choice in model_response.choices
+            )
+            if pre_guardrail_tool_calls
+            and len(model_response.choices) > 1
+            and guardrail_to_apply.inspects_choices_separately()
+            else (model_response,)
         )
+        from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
+
+        inspection_request_data: Final = request_data if request_data is not None else {}
+        missing: Final = object()
+        prior_response: Final = inspection_request_data.get("response", missing)
+        prior_responses: Final = inspection_request_data.get("responses", missing)
+        prior_choice_index: Final = inspection_request_data.get("guardrail_choice_index", missing)
+        inspection_request_data.pop("guardrail_choice_index", None)
+        undeliverable: UndeliverableStreamRewrite | None = None  # rebind-ok: keeps the first failure
+        try:
+            for inspection_response in inspection_responses:
+                inspection_request_data["response"] = inspection_response
+                inspection_request_data["guardrail_choice_index"] = (
+                    inspection_response.choices[0].index if len(inspection_response.choices) == 1 else None
+                )
+                inspection_request_data["responses"] = (
+                    [
+                        self._narrowed_to_choice(chunk, inspection_response.choices[0].index)
+                        for chunk in responses_so_far
+                    ]
+                    if len(inspection_response.choices) == 1
+                    else responses_so_far
+                )
+                try:
+                    await self.process_output_response(
+                        response=inspection_response,
+                        guardrail_to_apply=guardrail_to_apply,
+                        litellm_logging_obj=litellm_logging_obj,
+                        user_api_key_dict=user_api_key_dict,
+                        request_data=inspection_request_data,
+                    )
+                except UndeliverableStreamRewrite as exc:
+                    if undeliverable is None:
+                        undeliverable = exc
+        finally:
+            if prior_response is missing:
+                inspection_request_data.pop("response", None)
+            else:
+                inspection_request_data["response"] = prior_response
+            if prior_responses is missing:
+                inspection_request_data.pop("responses", None)
+            else:
+                inspection_request_data["responses"] = prior_responses
+            if prior_choice_index is missing:
+                inspection_request_data.pop("guardrail_choice_index", None)
+            else:
+                inspection_request_data["guardrail_choice_index"] = prior_choice_index
+        if undeliverable is not None:
+            raise undeliverable
         if not deliver_ended_stream_rewrites:
             return
         await self._write_ended_stream_text_rewrites(
@@ -803,6 +940,84 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             responses_so_far=responses_so_far,
             guardrailed_response=model_response,
         )
+
+    @staticmethod
+    def _streamed_argument_fragments(
+        responses_so_far: Sequence["ModelResponseStream"],
+    ) -> Iterator[tuple[tuple[int, int], str]]:
+        for chunk in responses_so_far:
+            for choice in chunk.choices:
+                for call in choice.delta.tool_calls or ():
+                    arguments = getattr(getattr(call, "function", None), "arguments", None)
+                    yield (choice.index, call.index or 0), arguments if isinstance(arguments, str) else ""
+
+    @staticmethod
+    def _parses_as_json(arguments: str) -> bool:
+        if not arguments:
+            return False
+        try:
+            json.loads(arguments)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _joined_streamed_arguments(
+        responses_so_far: Sequence["ModelResponseStream"],
+    ) -> Mapping[tuple[int, int], str]:
+        """The argument text streamed so far per (choice index, tool call index).
+
+        Grouped in one pass. Rescanning every fragment once per distinct call made a sampled
+        round cost the number of calls times the length of the stream, which at n=2 grows with
+        the square of the streamed arguments.
+        """
+        fragments: Final = sorted(
+            OpenAIChatCompletionsHandler._streamed_argument_fragments(responses_so_far),
+            key=lambda fragment: fragment[0],
+        )
+        return MappingProxyType(
+            {call: "".join(text for _, text in group) for call, group in groupby(fragments, key=lambda f: f[0])}
+        )
+
+    @staticmethod
+    def _streamed_call_ids(responses_so_far: Sequence["ModelResponseStream"]) -> Mapping[tuple[int, int], str]:
+        """The id each (choice index, tool call index) announced itself with."""
+        choices: Final = chain.from_iterable(chunk.choices for chunk in responses_so_far)
+        calls: Final = chain.from_iterable(
+            ((choice.index, call) for call in choice.delta.tool_calls or ()) for choice in choices
+        )
+        return MappingProxyType({(index, call.index or 0): call.id for index, call in calls if call.id})
+
+    @staticmethod
+    def _choice_without(choice: "Choices", unfinished: frozenset[tuple[int, str]]) -> "Choices":
+        kept: Final = [call for call in choice.message.tool_calls or () if (choice.index, call.id) not in unfinished]
+        message: Final = choice.message.model_copy(update=MappingProxyType({"tool_calls": kept or None}))
+        return choice.model_copy(update=MappingProxyType({"message": message}))
+
+    @staticmethod
+    def _without_unfinished_tool_calls(
+        assembled: "ModelResponse", responses_so_far: Sequence["ModelResponseStream"]
+    ) -> "ModelResponse":
+        """Copy of the rebuilt response without the calls still in flight when the stream ended.
+
+        Rebuilding gives a call that never streamed complete arguments an empty JSON object, which
+        reads to a guardrail as a real call taking no arguments rather than an unfinished one. The
+        calls are matched by the choice they belong to and the id they announced, since the rebuilt
+        order need not follow the order the stream gave them, and providers number tool calls per
+        choice, so the same id on another choice is another call.
+        """
+        joined: Final = OpenAIChatCompletionsHandler._joined_streamed_arguments(responses_so_far)
+        unfinished: Final = frozenset(
+            (key[0], call_id)
+            for key, call_id in OpenAIChatCompletionsHandler._streamed_call_ids(responses_so_far).items()
+            if not OpenAIChatCompletionsHandler._parses_as_json(joined.get(key, ""))
+        )
+        if not unfinished:
+            return assembled
+        pruned: Final = [
+            OpenAIChatCompletionsHandler._choice_without(choice, unfinished) for choice in assembled.choices
+        ]
+        return assembled.model_copy(update=MappingProxyType({"choices": pruned}))
 
     @staticmethod
     def _rebuild_ended_stream_per_choice(
@@ -828,6 +1043,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
             for index in choice_indices
         )
+        if not rebuilt_by_index:
+            whole: Final = stream_chunk_builder(chunks=list(responses_so_far), logging_obj=litellm_logging_obj)
+            return cast(ModelResponse, whole) if whole is not None else ModelResponse(choices=[])
         (_, base_response), *_ = rebuilt_by_index
         stitched_choices: Final = [
             rebuilt.choices[0].model_copy(update=MappingProxyType({"index": index}))
@@ -851,6 +1069,29 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         _, error_obj = sse_error_payload(exc)
         return (f'data: {{"error": {json.dumps(error_obj)}}}\n\n'.encode(),)
+
+    def _folded(self, responses_so_far: Sequence[object]) -> "_StreamFold":
+        """The fold for these chunks, advanced over the ones that arrived since the last round.
+
+        Kept per chunk list, so the rounds of one stream share a fold while a list this handler
+        has not folded before starts a new one. A path that rewrites chunks in place drops the
+        folds first, since a fold only describes the chunks as it read them.
+        """
+        cached: Final = self._folds.get(id(responses_so_far))
+        if cached is not None and cached.source is responses_so_far:
+            return cached.advance()
+        if len(self._folds) >= _MAX_FOLDS:
+            self._folds.clear()
+        fresh: Final = _StreamFold(responses_so_far).advance()
+        self._folds[id(responses_so_far)] = fresh
+        return fresh
+
+    @staticmethod
+    def _arguments_are_complete(arguments: Mapping[tuple[int, int], str]) -> bool:
+        """Whether every tool call the stream announced now carries arguments that parse."""
+        if not arguments:
+            return False
+        return all(OpenAIChatCompletionsHandler._parses_as_json(text) for text in arguments.values())
 
     @staticmethod
     def _accumulate_string_content_by_choice_index(
@@ -887,6 +1128,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         user_api_key_dict: "UserAPIKeyAuth | None",
         request_data: dict[str, object] | None,
         sink: StreamTransformSink,
+        inspecting_one_choice: bool = False,
     ) -> None:
         """Run the guardrail over the raw accumulated text and report the
         guardrailed text plus requested holdback per choice on ``sink``.
@@ -895,10 +1137,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         re-derives the raw accumulated text every round (so a rewrite guardrail
         always sees consistent input) and hands the result back out of band.
         """
-        raw_by_index: Final = self._accumulate_string_content_by_choice_index(responses_so_far)
+        fold: Final = self._folded(responses_so_far)
+        raw_by_index: Final = fold.texts_by_choice
         if not raw_by_index:
-            sink.mutated_text_per_choice = {}
-            sink.holdback_per_choice = {}
+            sink.record(MappingProxyType({}), MappingProxyType({}))
             return
 
         # Fix #2 — sort by StreamingChoices.index so an n>1 stream that emits
@@ -910,54 +1152,219 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         indices: Final = sorted(raw_by_index.keys())
         texts_to_check: Final = [raw_by_index[i] for i in indices]
 
-        if request_data is None:
-            request_data = {"responses": responses_so_far}
-        elif "responses" not in request_data:
-            request_data["responses"] = responses_so_far
-        self.merge_user_api_key_metadata_into_request(request_data, user_api_key_dict)
-
-        inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
-        if responses_so_far and getattr(responses_so_far[0], "model", None):
-            inputs["model"] = responses_so_far[0].model
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=inputs,
-            request_data=request_data,
-            input_type="response",
-            logging_obj=litellm_logging_obj,
+        resolved_request_data: Final[dict[str, object]] = (
+            request_data if request_data is not None else {"responses": responses_so_far}
         )
+        missing: Final = object()
+        prior_response: Final = resolved_request_data.get("response", missing)
+        prior_responses: Final = resolved_request_data.get("responses", missing)
+        prior_choice_index: Final = resolved_request_data.get("guardrail_choice_index", missing)
+        resolved_request_data.pop("guardrail_choice_index", None)
+        if len(indices) == 1:
+            resolved_request_data["guardrail_choice_index"] = indices[0]
+        if "responses" not in resolved_request_data:
+            resolved_request_data["responses"] = responses_so_far
+        self.merge_user_api_key_metadata_into_request(resolved_request_data, user_api_key_dict)
+        try:
+            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
+            stream_ended: Final = fold.ended
+            inspects_tool_calls: Final = (inspecting_one_choice or len(fold.choices) > 1) and fold.carries_tool_calls
+            if inspects_tool_calls:
+                tool_arguments_complete: Final = self._arguments_are_complete(fold.arguments)
+                assembled, inspected = self._ended_stream_views(
+                    responses_so_far,
+                    litellm_logging_obj,
+                    stream_ended=stream_ended,
+                    tool_arguments_complete=tool_arguments_complete,
+                )
+                if inspected is not None:
+                    resolved_request_data["response"] = inspected
+                if (
+                    inspected is not None
+                    and len(inspected.choices) > 1
+                    and guardrail_to_apply.inspects_choices_separately()
+                ):
+                    await self._transform_each_choice_apart(
+                        responses_so_far=responses_so_far,
+                        guardrail_to_apply=guardrail_to_apply,
+                        litellm_logging_obj=litellm_logging_obj,
+                        user_api_key_dict=user_api_key_dict,
+                        request_data=resolved_request_data,
+                        sink=sink,
+                        inspected=inspected,
+                        assembled=assembled,
+                    )
+                    return
+                if assembled is not None and tool_arguments_complete:
+                    inputs["tool_calls"] = self._assembled_tool_call_chunks(assembled)
+            if responses_so_far and getattr(responses_so_far[0], "model", None):
+                inputs["model"] = responses_so_far[0].model
+            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+                inputs=inputs,
+                request_data=resolved_request_data,
+                input_type="response",
+                logging_obj=litellm_logging_obj,
+            )
 
-        returned_texts = guardrailed_inputs.get("texts")
-        # No "texts" key means the guardrail made no change (action NONE): the raw
-        # accumulated text is the guardrailed text. A present-but-shorter list is a
-        # guardrail contract violation; those choices are omitted below (withheld,
-        # not emitted raw) so a malformed response fails closed instead of leaking.
-        if returned_texts is None:
-            returned_texts = texts_to_check
-        elif len(returned_texts) < len(texts_to_check):
+            returned_texts: Final = self._texts_the_guardrail_returned(guardrailed_inputs.get("texts"), texts_to_check)
+
+            holdback: Final = guardrailed_inputs.get("stream_holdback_chars") or ()
+            transformed_texts: Final = MappingProxyType(
+                {idx: returned_texts[i] for i, idx in enumerate(indices) if i < len(returned_texts)}
+            )
+            transformed_holdback: Final = MappingProxyType(
+                {
+                    indices[i]: coerce_stream_holdback_value(holdback[i])
+                    for i in range(len(indices))
+                    if i < len(holdback)
+                }
+            )
+            sink.record(transformed_texts, transformed_holdback)
+        finally:
+            self._restore_inspection_keys(
+                resolved_request_data,
+                (
+                    ("response", prior_response),
+                    ("responses", prior_responses),
+                    ("guardrail_choice_index", prior_choice_index),
+                ),
+                missing,
+            )
+
+    @staticmethod
+    def _texts_the_guardrail_returned(returned: "Sequence[str] | None", texts_to_check: Sequence[str]) -> Sequence[str]:
+        """The texts to write back: the raw ones when the guardrail changed nothing.
+
+        A list shorter than the input breaks the guardrail's contract, so the choices it leaves
+        unmatched are withheld by the caller rather than delivered raw.
+        """
+        if returned is None:
+            return texts_to_check
+        if len(returned) < len(texts_to_check):
             verbose_proxy_logger.warning(
                 "OpenAI Chat Completions: guardrail returned %s transformed texts for %s inputs on the "
                 "streaming transform path; withholding the unmatched choices to fail closed.",
-                len(returned_texts),
+                len(returned),
                 len(texts_to_check),
             )
+        return returned
 
-        holdback: Final = guardrailed_inputs.get("stream_holdback_chars") or []
-        sink.mutated_text_per_choice = {
-            idx: returned_texts[i] for i, idx in enumerate(indices) if i < len(returned_texts)
-        }
-        sink.holdback_per_choice = {
-            indices[i]: coerce_stream_holdback_value(holdback[i]) for i in range(len(indices)) if i < len(holdback)
-        }
+    @staticmethod
+    def _restore_inspection_keys(
+        request_data: dict[str, object],  # mutable-ok: puts back the keys on the caller's own request body
+        priors: Sequence[tuple[str, object]],
+        missing: object,
+    ) -> None:
+        for key, prior in priors:
+            if prior is missing:
+                request_data.pop(key, None)
+            else:
+                request_data[key] = prior
+
+    def _assembled_tool_call_chunks(
+        self, assembled: "ModelResponse"
+    ) -> list[ChatCompletionToolCallChunk]:  # mutable-ok: the guardrail inputs mapping takes this list
+        tool_calls: Final = chain.from_iterable(choice.message.tool_calls or () for choice in assembled.choices)
+        return TypeAdapter(list[ChatCompletionToolCallChunk]).validate_python(
+            tuple(
+                MappingProxyType({"index": index, **converted})
+                for index, tool_call in enumerate(tool_calls)
+                if (converted := self._convert_tool_call_to_dict(tool_call)) is not None
+            )
+        )
+
+    def _ended_stream_views(
+        self,
+        responses_so_far: Sequence["ModelResponseStream"],
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        *,
+        stream_ended: bool,
+        tool_arguments_complete: bool,
+    ) -> tuple["ModelResponse | None", "ModelResponse | None"]:
+        """The rebuilt response and the view of it a guardrail may read, or a pair of None.
+
+        A stream that has neither ended nor finished its arguments is rebuilt from nothing, and
+        one whose arguments are still arriving is read without the calls that are incomplete.
+        """
+        if not stream_ended and not tool_arguments_complete:
+            return None, None
+        assembled: Final = self._rebuild_ended_stream_per_choice(responses_so_far, litellm_logging_obj)
+        if tool_arguments_complete:
+            return assembled, assembled
+        return assembled, self._without_unfinished_tool_calls(assembled, responses_so_far)
+
+    async def _transform_each_choice_apart(
+        self,
+        *,
+        responses_so_far: Sequence["ModelResponseStream"],
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        request_data: dict[str, object],  # mutable-ok: labels each round on the caller's own request body
+        sink: StreamTransformSink,
+        inspected: "ModelResponse",
+        assembled: "ModelResponse | None",
+    ) -> None:
+        """Run one transform round per choice and report every choice's result together on ``sink``.
+
+        The first undeliverable rewrite is raised only once every choice has been inspected, so a
+        request that pairs a redactable choice with a prohibited one still has both of them read.
+        """
+        choice_rounds: Final = tuple(
+            (
+                choice,
+                StreamTransformSink(),
+                [self._narrowed_to_choice(chunk, choice.index) for chunk in responses_so_far],
+            )
+            for choice in inspected.choices
+        )
+        from litellm.proxy.policy_engine.pipeline_executor import (
+            UndeliverableStreamRewrite,
+        )
+
+        transform_undeliverable: UndeliverableStreamRewrite | None = None  # rebind-ok: first failure
+        try:
+            for choice, choice_sink, choice_chunks in choice_rounds:
+                request_data["response"] = inspected.model_copy(update=MappingProxyType({"choices": [choice]}))
+                request_data["responses"] = choice_chunks
+                request_data["guardrail_choice_index"] = choice.index
+                try:
+                    await self._process_streaming_transform(
+                        responses_so_far=choice_chunks,
+                        guardrail_to_apply=guardrail_to_apply,
+                        litellm_logging_obj=litellm_logging_obj,
+                        user_api_key_dict=user_api_key_dict,
+                        request_data=request_data,
+                        sink=choice_sink,
+                        inspecting_one_choice=True,
+                    )
+                except UndeliverableStreamRewrite as exc:
+                    if transform_undeliverable is None:
+                        transform_undeliverable = exc
+        finally:
+            request_data["response"] = assembled
+            request_data["responses"] = responses_so_far
+            request_data.pop("guardrail_choice_index", None)
+        if transform_undeliverable is not None:
+            raise transform_undeliverable
+        merged_texts: Final = MappingProxyType(
+            dict(
+                chain.from_iterable(choice_sink.mutated_text_per_choice.items() for _, choice_sink, _ in choice_rounds)
+            )
+        )
+        merged_holdback: Final = MappingProxyType(
+            dict(chain.from_iterable(choice_sink.holdback_per_choice.items() for _, choice_sink, _ in choice_rounds))
+        )
+        sink.record(merged_texts, merged_holdback)
 
     def get_streaming_scan_key(self, responses_so_far: Sequence[object]) -> StreamingScanKey | None:
-        chunks: Final = tuple(chunk for chunk in responses_so_far if isinstance(chunk, ModelResponseStream))
-        stream_ended: Final = self._first_choice_has_finished(responses_so_far)
-        tool_call_fingerprints: Final = self._streamed_tool_call_fingerprints(responses_so_far)
+        fold: Final = self._folded(responses_so_far)
+        stream_ended: Final = fold.ended
         return StreamingScanKey(
-            texts=tuple(self._combine_streaming_texts(chunks).values()),
-            tool_calls=tool_call_fingerprints if stream_ended else (),
+            texts=tuple(fold.texts_by_content.values()),
+            tool_calls=self._streamed_tool_call_fingerprints(responses_so_far) if stream_ended else (),
             stream_ended=stream_ended,
-            tool_calls_in_flight=bool(tool_call_fingerprints) and not stream_ended,
+            tool_calls_in_flight=fold.carries_tool_calls and not stream_ended,
         )
 
     def released_stream_as_ended(self, responses_so_far: Sequence[object]) -> tuple[object, ...]:
@@ -1101,7 +1508,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             for content_idx, content_item in enumerate(content):
                 # Extract text
                 content_text = content_item.get("text")
-                if content_text:
+                if isinstance(content_text, str) and content_text:
                     texts_to_check.append(content_text)
                     text_task_mappings.append((choice_idx, int(content_idx)))
 
@@ -1379,7 +1786,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     async def _apply_guardrail_responses_to_output_streaming(
         self,
         responses: Sequence["ModelResponseStream"],
-        guardrailed_texts: list[str],
+        guardrailed_texts: Sequence[str],
         task_mappings: list[tuple[int, int | None]],
     ) -> None:
         """
@@ -1397,12 +1804,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         Override this method to customize how responses are applied to streaming responses.
         """
         # Build a mapping of what guardrailed text to use for each (choice_idx, content_idx)
-        guardrail_map: Final[dict[tuple[int, int | None], str]] = {}
-        for task_idx, guardrail_response in enumerate(guardrailed_texts):
-            mapping = task_mappings[task_idx]
-            choice_idx = cast(int, mapping[0])
-            content_idx_optional = cast(int | None, mapping[1])
-            guardrail_map[(choice_idx, content_idx_optional)] = guardrail_response
+        guardrail_map: Final = MappingProxyType(
+            {task_mappings[index]: text for index, text in enumerate(guardrailed_texts)}
+        )
 
         # Track which choices we've already set the guardrailed text for
         # Key: (choice_idx, content_idx), Value: boolean (True if already set)
@@ -1416,12 +1820,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             for choice in response.choices:
                 if choice.index in rewritten_choice_indices and attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = None
-                if isinstance(choice, litellm.StreamingChoices):
-                    content = choice.delta.content
-                elif isinstance(choice, litellm.Choices):
-                    content = choice.message.content
+                if isinstance(choice, StreamingChoices):
+                    message = choice.delta
+                elif isinstance(choice, Choices):
+                    message = choice.message
                 else:
                     continue
+                content = message.content
 
                 refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                 if refusal_key in guardrail_map and choice_refusal(choice) is not None:
@@ -1439,22 +1844,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     continue
 
                 if isinstance(content, str):
-                    # String content
                     str_key: tuple[int, int | None] = (choice.index, None)
                     if str_key in guardrail_map:
-                        if str_key not in already_set:
-                            # First chunk - set the complete guardrailed text
-                            if isinstance(choice, litellm.StreamingChoices):
-                                choice.delta.content = guardrail_map[str_key]
-                            elif isinstance(choice, litellm.Choices):
-                                choice.message.content = guardrail_map[str_key]
-                            already_set[str_key] = True
-                        else:
-                            # Subsequent chunks - clear the content
-                            if isinstance(choice, litellm.StreamingChoices):
-                                choice.delta.content = ""
-                            elif isinstance(choice, litellm.Choices):
-                                choice.message.content = ""
+                        message.content = guardrail_map[str_key] if str_key not in already_set else ""
+                        already_set[str_key] = True
 
                 elif isinstance(content, list):
                     # List content - handle each content item

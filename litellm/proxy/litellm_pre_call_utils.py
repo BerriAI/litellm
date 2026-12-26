@@ -1238,6 +1238,23 @@ def strip_client_guardrail_information(data: dict[str, object]) -> None:  # muta
             verbose_proxy_logger.debug(
                 "Stripped client-supplied guardrail information from request body: %s", metadata_key
             )
+    _strip_guardrail_reserved_fields(data)
+
+
+_GUARDRAIL_RESERVED_REQUEST_FIELDS: Final = frozenset({"guardrail_choice_index"})
+
+
+def _strip_guardrail_reserved_fields(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    stripped: Final = tuple(sorted(field for field in _GUARDRAIL_RESERVED_REQUEST_FIELDS if field in data))
+    for field in stripped:
+        data.pop(field, None)
+    if stripped:
+        verbose_proxy_logger.debug(
+            "Stripped guardrail-owned fields from request body: %s. The proxy writes these per round.",
+            ", ".join(stripped),
+        )
 
 
 def _strip_router_reserved_metadata(
