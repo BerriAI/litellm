@@ -5184,9 +5184,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if cache_hit is None and _served_from_cache_at_no_charge(logging_result):
                 self.model_call_details["cache_hit"] = True
 
-            if isinstance(result, Response) and isinstance(
-                logging_result, (ModelResponse, EmbeddingResponse, TextCompletionResponse)
-            ):
+            if isinstance(result, Response) and isinstance(logging_result, BaseModel):
                 result = logging_result
 
             standard_logging_payload: Final = self._resolve_success_logging_payload(

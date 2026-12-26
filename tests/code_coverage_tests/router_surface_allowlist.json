@@ -19,7 +19,6 @@
     "aget_responses",
     "alist_batches",
     "alist_fine_tuning_jobs",
-    "allm_passthrough_route",
     "amoderation",
     "aocr",
     "apply",

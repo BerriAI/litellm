@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from functools import lru_cache, partial, reduce
 from http import HTTPStatus
 from itertools import chain
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -166,6 +166,7 @@ from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, d
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -1902,6 +1903,43 @@ async def _close_upstream_and_log_its_spend(upstream: object) -> bool:
         upstream, "wait_for_spend_flush", None
     )
     return wait_for_spend_flush is not None and await wait_for_spend_flush() is True
+
+
+class _SettledPassthroughStream(AsyncGenerator[bytes, None]):
+    """``upstream`` that runs ``settle`` when it is closed, also when no chunk was ever read from it."""
+
+    def __init__(self, upstream: AsyncIterator[bytes], settle: Callable[[], Awaitable[None]]) -> None:
+        self._upstream: Final = upstream
+        self._settle: Final = settle
+
+    async def asend(self, value: None) -> bytes:
+        return await anext(self._upstream)
+
+    async def athrow(
+        self,
+        typ: BaseException | type[BaseException],
+        val: BaseException | object = None,
+        tb: TracebackType | None = None,
+    ) -> bytes:
+        await self.aclose()
+        raise typ
+
+    async def aclose(self) -> None:
+        await self._settle()
+
+
+async def _settle_passthrough_stream(
+    upstream: object, proxy_logging_obj: ProxyLogging, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    """Close ``upstream`` and give back what the request holds, which only a spend log does otherwise and a stream
+    may end without one."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
+
+    try:
+        if not await _close_upstream_and_log_its_spend(upstream):
+            await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
+    finally:
+        await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
 
 
 class _UpstreamClosingStreamingResponse(StreamingResponse):
@@ -3767,6 +3805,9 @@ class ProxyBaseLLMRequestProcessing:
         excluded_headers: Final = {
             "transfer-encoding",
             "content-encoding",
+            "content-length",
+            "server",
+            "date",
             "set-cookie",
             "connection",
             "keep-alive",
@@ -4655,13 +4696,15 @@ class ProxyBaseLLMRequestProcessing:
         read_stream_on_after_disconnect: bool = True,
         sse_framing: SseFraming = OPENAI_SSE_FRAMING,
         on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
+        sends_keepalives: bool = True,
     ) -> object:
         """Run the request, sending SSE keepalives while the upstream is still silent.
 
         Everything below this point, the upstream call included, happens before the
         proxy can write a byte, so a slow time-to-first-token leaves the response
         idle. See ``open_sse_before_first_byte``; unwrapped unless an operator sets
-        ``litellm_settings.sse_keepalive_ping_interval_seconds``.
+        ``litellm_settings.sse_keepalive_ping_interval_seconds``. A route that sends its own keepalives, or
+        wants none, passes ``sends_keepalives=False``.
         """
         self.route_type = route_type
         answers_as_anthropic: Final = route_type == "anthropic_messages"
@@ -4676,6 +4719,11 @@ class ProxyBaseLLMRequestProcessing:
                 dispatched_call_type=self.route_type,
             )
 
+        ping_interval_seconds: Final = (
+            ttft_keepalive_interval(_REQUEST_FIELDS.validate_python(self.data), llm_router)
+            if sends_keepalives
+            else None
+        )
         return await open_sse_before_first_byte(
             self._within_total_timeout(
                 request=request,
@@ -4705,7 +4753,7 @@ class ProxyBaseLLMRequestProcessing:
                     first_chunk_framing=sse_framing.first_chunk,
                 ),
             ),
-            ping_interval_seconds=ttft_keepalive_interval(self.data, llm_router),
+            ping_interval_seconds=ping_interval_seconds,
             on_late_failure=_audit_late_failure,
             late_framing=ANTHROPIC_LATE_SSE_FRAMING if answers_as_anthropic else sse_framing.late,
             on_passthrough_block=on_passthrough_block,
@@ -4828,6 +4876,12 @@ class ProxyBaseLLMRequestProcessing:
                 llm_router=llm_router,
             )
             phase_event("litellm.request.pre_call_completed")
+            routed: Final = cast(  # cast-ok: the request dict later steps read, so not re-validated into a copy
+                dict[str, object], self.data
+            )
+            endpoint: Final = routed.get("endpoint")
+            if route_type == "allm_passthrough_route" and model is not None and isinstance(endpoint, str):
+                routed["endpoint"] = replace_path_segment(endpoint, model, str(routed["model"]))
 
         await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
 
@@ -5033,11 +5087,16 @@ class ProxyBaseLLMRequestProcessing:
 
                         # For passthrough routes, stream directly without error parsing
                         # since we're dealing with raw binary data (e.g., AWS event streams)
+                        settled: Final = _SettledPassthroughStream(
+                            generator,  # pyright: ignore[reportUnknownArgumentType]  # raw upstream byte stream
+                            partial(_settle_passthrough_stream, generator, proxy_logging_obj, user_api_key_dict),
+                        )
                         return _UpstreamClosingStreamingResponse(
-                            content=generator,  # pyright: ignore[reportArgumentType]  # generator-configured StreamingResponse
+                            content=settled,
                             status_code=getattr(response, "status_code", status.HTTP_200_OK),
                             media_type=self._passthrough_event_stream_media_type(),
                             headers=streaming_headers,
+                            upstream_generator=settled,
                         )
                     else:
                         _early = await self._handle_non_streaming_allm_passthrough_route(
@@ -5405,9 +5464,9 @@ class ProxyBaseLLMRequestProcessing:
         fastapi_response: Response,
         user_api_key_dict: UserAPIKeyAuth,
         proxy_logging_obj: ProxyLogging,
-        general_settings: dict,
+        general_settings: dict[str, object],
         proxy_config: ProxyConfig,
-        select_data_generator: Callable,
+        select_data_generator: Callable[..., object],
         llm_router: Router | None = None,
         model: str | None = None,
         user_model: str | None = None,
@@ -5416,7 +5475,8 @@ class ProxyBaseLLMRequestProcessing:
         user_max_tokens: int | None = None,
         user_api_base: str | None = None,
         version: str | None = None,
-    ):
+        sends_keepalives: bool = True,
+    ) -> Response:
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
             HttpPassThroughEndpointHelpers,
         )
@@ -5438,6 +5498,7 @@ class ProxyBaseLLMRequestProcessing:
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
+            sends_keepalives=sends_keepalives,
         )
 
         # Check if result is actually a streaming response by inspecting its type
@@ -6266,7 +6327,7 @@ class ProxyBaseLLMRequestProcessing:
             # This matches the original behavior before the refactor in commit 511d435f6f
             http_status_error: Final[httpx.HTTPStatusError] = failure
             error_body: Final = await http_status_error.response.aread()
-            error_text: Final = error_body.decode("utf-8")
+            error_text: Final = error_body.decode("utf-8", errors="replace")
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
