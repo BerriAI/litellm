@@ -13,6 +13,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
+from litellm.types.utils import TokenCountResponse
 from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE
 
 
@@ -293,22 +294,23 @@ def test_acount_tokens_adds_the_tool_framing_to_an_xai_count_that_carries_tools(
     ],
     ids=["xai-counts", "xai-refuses"],
 )
+@pytest.mark.usefixtures("httpx_transport_clients")
 def test_acount_tokens_counts_a_retired_xai_name_like_the_grok_4_3_xai_serves(
-    httpx_transport_clients, tools, xai_reply
-):
-    def count(model):
+    tools: list[dict[str, object]] | None, xai_reply: httpx.Response
+) -> None:
+    def count(model: str) -> tuple[TokenCountResponse, bytes]:
         with respx.mock(assert_all_called=True) as router:
-            route = router.post("https://api.x.ai/v1/tokenize-text").mock(return_value=xai_reply)
-            result = asyncio.run(
+            route: Final = router.post("https://api.x.ai/v1/tokenize-text").mock(return_value=xai_reply)
+            result: Final = asyncio.run(
                 litellm.acount_tokens(model=model, messages=[{"role": "user", "content": "hi"}], tools=tools, api_key="k")
             )
-        return result, json.loads(route.calls.last.request.content)
+        return result, route.calls.last.request.content
 
     retired, retired_sent = count("xai/grok-4-1-fast-reasoning")
     served, served_sent = count("xai/grok-4.3")
 
     assert (retired.total_tokens, retired.tokenizer_type) == (served.total_tokens, served.tokenizer_type)
-    assert retired_sent == {**served_sent, "model": "grok-4-1-fast-reasoning"}
+    assert json.loads(retired_sent) == {**json.loads(served_sent), "model": "grok-4-1-fast-reasoning"}
 
 
 def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transport_clients, monkeypatch):
