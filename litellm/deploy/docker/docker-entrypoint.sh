@@ -105,10 +105,10 @@ os.execvp("litellm", ["litellm", *sys.argv[1:]])' "$@"
             ui_hook="$(dirname "$0")/../../ui/docker-entrypoint.d/40-litellm-runtime-config.sh"
         fi
         sh "$ui_hook"
-        if [ "$#" -eq 0 ] && nginx -t 2>&1 | grep -q '"server_tokens" directive is duplicate'; then
-            mkdir -p /tmp/litellm-ui
-            sed '/litellm-default-server-tokens/d' /etc/nginx/nginx.conf > /tmp/litellm-ui/nginx.conf
-            set -- -c /tmp/litellm-ui/nginx.conf
+        mkdir -p /tmp/litellm-ui
+        echo 'server_tokens off;' > /tmp/litellm-ui/server-tokens.conf
+        if nginx -t -g 'daemon off;' "$@" 2>&1 | grep -q '"server_tokens" directive is duplicate'; then
+            : > /tmp/litellm-ui/server-tokens.conf
         fi
         exec nginx -g 'daemon off;' "$@"
         ;;

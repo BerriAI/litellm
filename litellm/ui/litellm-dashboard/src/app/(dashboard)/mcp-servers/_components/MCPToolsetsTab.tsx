@@ -6,6 +6,7 @@ import { Inbox, Plus, X } from "lucide-react";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
+import { useToolsetAddableServers } from "@/app/(dashboard)/hooks/mcpServers/useToolsetAddableServers";
 import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
 import { mcpPageAccess } from "./mcpAccess";
 import { useQueryClient } from "@tanstack/react-query";
@@ -34,6 +35,7 @@ import {
   filterServerTools,
   isToolSelected,
   matchesServerName,
+  pickableServers,
   selectTools,
   selectionState,
   toggleTool,
@@ -265,6 +267,7 @@ interface CreateToolsetModalProps {
   onClose: () => void;
   onSave: (name: string, description: string | undefined, tools: MCPToolsetTool[]) => Promise<void>;
   initialToolset?: MCPToolset;
+  limitedToRoleServers: boolean;
 }
 
 const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
@@ -272,7 +275,7 @@ const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
   description: toolset?.description || "",
 });
 
-function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToolsetModalProps) {
+function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRoleServers }: CreateToolsetModalProps) {
   const { t } = useTranslation();
   const toolsetSchema = React.useMemo(() => buildToolsetSchema(t), [t]);
   const form = useZodForm(toolsetSchema, { defaultValues: toolsetFormDefaults(initialToolset) });
@@ -281,7 +284,13 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, { wait: SEARCH_DEBOUNCE_WAIT_MS });
   const [expandedServerIds, setExpandedServerIds] = useState<ReadonlySet<string>>(() => new Set());
-  const { data: mcpServers = [], isSuccess: serversLoaded } = useMCPServers();
+  const { data: listedServers = [], isSuccess: serversLoaded } = useMCPServers();
+  const listedServerIds = React.useMemo(() => listedServers.map((s) => s.server_id), [listedServers]);
+  const addableServerIds = useToolsetAddableServers(limitedToRoleServers && open, listedServerIds);
+  const mcpServers = React.useMemo(
+    () => pickableServers(listedServers, addableServerIds),
+    [listedServers, addableServerIds],
+  );
   const serverIds = React.useMemo(() => mcpServers.map((s) => s.server_id), [mcpServers]);
   const searching = search.trim() !== "" && debouncedSearch.trim() !== "";
   const fetchServerIds = React.useMemo(
@@ -291,8 +300,8 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
   const { permissions } = useMyPermissions();
   const toolsByServer = useMCPServerTools(serverIds, fetchServerIds, hasPermission(permissions, "mcp.server.read"));
   const serverPrefixById = React.useMemo(
-    () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
-    [mcpServers],
+    () => new Map(listedServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
+    [listedServers],
   );
 
   React.useEffect(() => {
@@ -603,7 +612,9 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleting, setDeleting] = useState(false);
 
   const { permissions } = useMyPermissions();
-  const canWrite = !controlPlane && mcpPageAccess(userRole, permissions).canWriteToolsets;
+  const { canWriteToolsets, isFullAdmin } = mcpPageAccess(userRole, permissions);
+  const canWrite = !controlPlane && canWriteToolsets;
+  const limitedToRoleServers = !controlPlane && !isFullAdmin;
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;
@@ -682,7 +693,12 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
         size="compact"
       />
 
-      <CreateToolsetModal open={createOpen} onClose={() => setCreateOpen(false)} onSave={handleCreate} />
+      <CreateToolsetModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onSave={handleCreate}
+        limitedToRoleServers={limitedToRoleServers}
+      />
 
       {editToolset && (
         <CreateToolsetModal
@@ -690,6 +706,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           onClose={() => setEditToolset(null)}
           onSave={handleUpdate}
           initialToolset={editToolset}
+          limitedToRoleServers={limitedToRoleServers}
         />
       )}
 

@@ -24,7 +24,7 @@ from datetime import date
 from typing import Final
 
 import pytest
-from e2e_config import STREAM_MIN_LEAD_SECONDS, provider_paces_stream, unique_marker
+from e2e_config import STREAM_MIN_LEAD_SHARE, provider_paces_stream, unique_marker
 from e2e_http import StreamingResponse, require_successful_call, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
@@ -909,8 +909,9 @@ class TestTogetherMessages:
         first_delta_at: Final = result.stream_event_arrivals[delta_positions[0]]
         stop_at: Final = result.stream_event_arrivals[stop_position]
         if provider_paces_stream():
-            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SECONDS, (
+            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SHARE * stop_at, (
                 f"first content delta reached the client {first_delta_at:.2f}s after the request "
                 f"and message_stop {stop_at:.2f}s after it; a relayed stream shows the first delta "
-                f"at least {STREAM_MIN_LEAD_SECONDS}s before the end, so the response was buffered"
+                f"with at least {STREAM_MIN_LEAD_SHARE:.0%} of that time still to come, so the "
+                f"response was buffered"
             )
