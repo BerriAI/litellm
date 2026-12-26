@@ -2,6 +2,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
+from pydantic import TypeAdapter, ValidationError
+
 import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
@@ -34,7 +36,7 @@ def _initialize_config_guardrail(
     guardrail: Mapping[str, object],
     config_file_path: str | None,
     llm_router: Router | None,
-    fail_on_invalid_guardrail: bool,
+    fail_on_invalid_guardrail: bool | None,
 ) -> Guardrail | _GuardrailInitFailure | None:
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
@@ -46,10 +48,10 @@ def _initialize_config_guardrail(
             config_file_path=config_file_path,
             llm_router=llm_router,
             source="config",
-            reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
+            reject_invalid_logging_only_scope=bool(fail_on_invalid_guardrail),
         )
     except Exception as init_error:
-        if fail_on_invalid_guardrail:
+        if fail_on_invalid_guardrail or (fail_on_invalid_guardrail is None and _is_default_on(guardrail)):
             return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
         if not isinstance(init_error, (ValueError, TypeError)):
             raise
@@ -59,6 +61,21 @@ def _initialize_config_guardrail(
             init_error,
         )
         return None
+
+
+_CONFIG_BOOL: Final = TypeAdapter(bool)
+
+
+def _is_default_on(guardrail: Mapping[str, object]) -> bool:
+    litellm_params: Final = guardrail.get("litellm_params")
+    params: Final = as_str_mapping(litellm_params)
+    default_on: Final[object] = (
+        getattr(litellm_params, "default_on", None) if params is None else params.get("default_on")
+    )
+    try:
+        return _CONFIG_BOOL.validate_python(default_on)
+    except ValidationError:
+        return False
 
 
 def _reject_invalid_stream_scope(guardrail: Mapping[str, object]) -> None:
@@ -73,8 +90,13 @@ def init_guardrails_v2(
     config_file_path: str | None = None,
     llm_router: Router | None = None,
     *,
-    fail_on_invalid_guardrail: bool = False,
+    fail_on_invalid_guardrail: bool | None = None,
 ):
+    """Load the guardrails of the config file.
+
+    A guardrail that fails to initialize stops startup when `fail_on_invalid_guardrail` is true, is logged
+    and skipped when it is false, and stops startup only if it is `default_on` when it is None.
+    """
     outcomes: Final = tuple(
         _initialize_config_guardrail(guardrail, config_file_path, llm_router, fail_on_invalid_guardrail)
         for guardrail in all_guardrails
@@ -86,9 +108,15 @@ def init_guardrails_v2(
             str(first.error),
             *(f"Guardrail '{other.guardrail_name}' also failed to initialize: {other.error}" for other in others),
         )
+        refusal: Final = (
+            "failed to initialize and general_settings.fail_startup_on_invalid_guardrail is true, "
+            "so the proxy will not start: "
+            if fail_on_invalid_guardrail
+            else "is default_on and failed to initialize, so the proxy will not start without it. "
+            "Set general_settings.fail_startup_on_invalid_guardrail to false to start anyway: "
+        )
         raise GuardrailInitializationError(
-            f"Guardrail '{first.guardrail_name}' failed to initialize and "
-            "general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: "
+            f"Guardrail '{first.guardrail_name}' {refusal}"
             + " ".join(reason if reason.endswith(".") else f"{reason}." for reason in reasons)
         ) from first.error
 

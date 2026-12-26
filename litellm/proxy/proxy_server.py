@@ -8367,7 +8367,11 @@ class ProxyConfig:
                 all_guardrails=guardrails_v2,
                 config_file_path=config_file_path,
                 llm_router=router,
-                fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
+                fail_on_invalid_guardrail=(
+                    validated_general_settings.fail_startup_on_invalid_guardrail
+                    if "fail_startup_on_invalid_guardrail" in validated_general_settings.model_fields_set
+                    else None
+                ),
             )
 
         # Policy Engine settings

@@ -5741,6 +5741,28 @@ async def test_load_config_refuses_to_start_when_a_configured_guardrail_fails_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("general_settings_yaml", "starts"),
+    [("", False), ("general_settings:\n  fail_startup_on_invalid_guardrail: false\n", True)],
+    ids=["unset", "false"],
+)
+async def test_load_config_starts_without_a_broken_default_on_guardrail_only_when_told_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, general_settings_yaml: str, starts: bool
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(
+        _PANW_GUARDRAIL_WITHOUT_API_KEY_YAML + "      default_on: true\n" + general_settings_yaml
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+
+    with nullcontext() if starts else pytest.raises(GuardrailInitializationError, match="'panw-airs' is default_on"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+@pytest.mark.asyncio
 async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wrong_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

@@ -540,6 +540,83 @@ def test_init_guardrails_v2_skips_invalid_guardrail_instead_of_crashing_boot():
     assert "healthy_presidio" in guardrail_names
 
 
+def _unknown_guardrail(default_on: object) -> dict[str, object]:
+    return {
+        "guardrail_name": "pii-redaction",
+        "litellm_params": {
+            "guardrail": "a_guardrail_type_this_release_does_not_know",
+            "mode": "pre_call",
+            "default_on": default_on,
+        },
+    }
+
+
+@pytest.mark.parametrize("default_on", [True, "true", "True", 1, "1", "yes"])
+def test_init_guardrails_v2_stops_startup_when_a_default_on_guardrail_cannot_be_initialized(default_on: object):
+    """Skipping it would send every request to the provider with nothing blocked or redacted (#45028)."""
+    with pytest.raises(GuardrailInitializationError, match="'pii-redaction' is default_on and failed") as refused:
+        init_guardrails_v2(all_guardrails=[_unknown_guardrail(default_on)])
+
+    assert "fail_startup_on_invalid_guardrail to false" in str(refused.value)
+
+
+@pytest.mark.parametrize("default_on", [False, None, "false", 0, "sometimes"])
+def test_init_guardrails_v2_skips_a_broken_guardrail_that_is_not_default_on(
+    default_on: object, caplog: pytest.LogCaptureFixture
+):
+    init_guardrails_v2(all_guardrails=[_unknown_guardrail(default_on)])
+
+    assert "Skipping guardrail 'pii-redaction'" in caplog.text
+
+
+def test_init_guardrails_v2_skips_a_broken_default_on_guardrail_when_the_setting_is_false(
+    caplog: pytest.LogCaptureFixture,
+):
+    init_guardrails_v2(all_guardrails=[_unknown_guardrail(True)], fail_on_invalid_guardrail=False)
+
+    assert "Skipping guardrail 'pii-redaction'" in caplog.text
+
+
+def test_init_guardrails_v2_still_skips_an_optional_guardrail_it_cannot_initialize():
+    """
+    The skip (#34940) stays for guardrails that are not default_on: nothing runs them
+    unless a request names them, so starting without one withholds nothing by default.
+    The healthy guardrail beside it is still registered.
+    """
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.clear()
+    IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.clear()
+
+    all_guardrails = [
+        {
+            "guardrail_name": "optional-unknown",
+            "litellm_params": {
+                "guardrail": "a_guardrail_type_this_release_does_not_know",
+                "mode": "pre_call",
+                "default_on": False,
+            },
+        },
+        {
+            "guardrail_name": "healthy_presidio",
+            "litellm_params": {
+                "guardrail": SupportedGuardrailIntegrations.PRESIDIO.value,
+                "mode": "pre_call",
+                "presidio_analyzer_api_base": "https://fakelink.com/v1/presidio/analyze",
+                "presidio_anonymizer_api_base": "https://fakelink.com/v1/presidio/anonymize",
+            },
+        },
+    ]
+
+    init_guardrails_v2(all_guardrails=all_guardrails)
+
+    guardrail_names = {
+        guardrail["guardrail_name"] for guardrail in IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.values()
+    }
+    assert "optional-unknown" not in guardrail_names
+    assert "healthy_presidio" in guardrail_names
+
+
 def test_init_guardrails_v2_keeps_guardrail_whose_env_values_are_blank():
     """
     Regression: a config.yaml guardrail with `default_on: os.environ/GUARDRAIL_DEFAULT_ON` and
