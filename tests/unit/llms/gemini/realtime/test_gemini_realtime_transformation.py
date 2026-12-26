@@ -3100,6 +3100,56 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert item_done["item"]["id"] == first["current_output_item_id"]
 
 
+def _state(**overrides: object) -> dict:
+    base = {
+        "session_configuration_request": json.dumps(
+            {"setup": {"model": "gemini-3.8-live", "generationConfig": {"responseModalities": ["AUDIO"]}}}
+        ),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_gemini_response_done_lists_the_output_items_of_the_turn():
+    """OpenAI's response.done carries the items it produced; Gemini never lists them,
+    so the bridge must remember the output_item.done events it emitted since the
+    previous response.done, across frames."""
+    config = GeminiRealtimeConfig()
+    state = _state()
+    for frame in (
+        {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AA=="}}]}}},
+        {"serverContent": {"generationComplete": True}},
+    ):
+        result = config.transform_realtime_response(
+            json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=state
+        )
+        state = _state(
+            current_output_item_id=result["current_output_item_id"],
+            current_response_id=result["current_response_id"],
+            current_conversation_id=result["current_conversation_id"],
+            current_delta_type=result["current_delta_type"],
+            current_item_chunks=result["current_item_chunks"] or [],
+        )
+    item_id = state["current_output_item_id"]
+    result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"turnComplete": True}}),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=state,
+    )
+    done = next(e for e in result["response"] if e["type"] == "response.done")
+    assert [item["id"] for item in done["response"]["output"]] == [item_id]
+    assert done["response"]["output"][0]["type"] == "message"
+    # consumed: the next turn starts empty
+    assert config._pending_output_items == ()
+
+
 _THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
 
 
@@ -3599,7 +3649,7 @@ def test_gemini_tool_call_during_a_spoken_holding_line_closes_that_line_and_bill
     ]
 
     tool_done, answer_done = _of_type(events, "response.done")
-    assert [item["type"] for item in tool_done["response"]["output"]] == ["function_call"]
+    assert [item["type"] for item in tool_done["response"]["output"]] == ["message", "function_call"]
     tool_response_events: Final = [event for event in events if event.get("response_id") == tool_done["response"]["id"]]
     tool_response_items: Final = _output_items(tool_response_events, "response.output_item.done")
     assert [(item_type, index) for _, item_type, index in tool_response_items] == [("message", 0), ("function_call", 1)]
@@ -3651,6 +3701,57 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def _flat(frame_events: Sequence[list[OpenAIRealtimeEvents]]) -> list[OpenAIRealtimeEvents]:
+    return [event for events in frame_events for event in events]
+
+
+def _done_output_ids(response_done: OpenAIRealtimeEvents) -> list[str]:
+    return [item["id"] for item in response_done["response"]["output"]]
+
+
+def test_gemini_thinking_turn_left_in_progress_lists_both_turns_items_in_its_one_response_done() -> None:
+    events: Final = _flat(
+        _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+    )
+
+    (done,) = _of_type(events, "response.done")
+    assert _done_output_ids(done) == [item_id for item_id, _, _ in _output_items(events, "response.output_item.done")]
+    assert len(_done_output_ids(done)) == 2
+
+
+def test_gemini_line_spoken_before_a_tool_call_is_listed_by_that_response_not_the_next() -> None:
+    per_frame: Final = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _spoken_turn("Let me check the weather."),
+            {"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"location": "SF"}}]}},
+            {"serverContent": {"turnComplete": True}},
+            _spoken_turn("It is sunny in San Francisco."),
+            _GENERATION_COMPLETE,
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+    events: Final = _flat(per_frame)
+
+    tool_done, answer_done = _of_type(events, "response.done")
+    item_types: Final = {
+        item_id: item_type for item_id, item_type, _ in _output_items(events, "response.output_item.done")
+    }
+    assert [item_types[item_id] for item_id in _done_output_ids(tool_done)] == ["message", "function_call"]
+    assert [item_types[item_id] for item_id in _done_output_ids(answer_done)] == ["message"]
+    assert not set(_done_output_ids(tool_done)) & set(_done_output_ids(answer_done))
 
 
 _LIVE_TRANSLATE_MODEL: Final = "gemini-4-live-translate"
