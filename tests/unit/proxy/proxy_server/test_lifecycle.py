@@ -18,6 +18,7 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import json
 import logging
@@ -37,6 +38,7 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import litellm.proxy.proxy_server as ps
+from litellm.proxy.common_utils import debug_utils
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
     ProxyStartupEvent,
@@ -1064,6 +1066,32 @@ async def test_a_proxy_without_a_database_on_a_dst_host_sleeps_exactly_until_its
         tzlocal.reload_localzone()
 
     assert fire.astimezone(scheduler.timezone) - now == fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_proxy_startup_event_freezes_gc_before_serving(enabled: bool) -> None:
+    """With LITELLM_GC_FREEZE_AFTER_STARTUP (#46517) the startup heap is already frozen
+    when the proxy starts serving."""
+    scheduler = AsyncIOScheduler()
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")} | {
+        "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY": "true"
+    }
+    gc.unfreeze()
+    with (
+        patch.dict(os.environ, clean_env, clear=True),
+        patch.object(ps, "scheduler", scheduler),
+        patch.object(debug_utils, "LITELLM_GC_FREEZE_AFTER_STARTUP", enabled),
+    ):
+        try:
+            async with proxy_startup_event(app=None):
+                frozen_while_serving = gc.get_freeze_count()
+        finally:
+            gc.unfreeze()
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
+
+    assert (frozen_while_serving > 0) is enabled
 
 
 @pytest.mark.asyncio
