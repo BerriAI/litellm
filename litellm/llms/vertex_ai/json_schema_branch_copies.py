@@ -764,7 +764,11 @@ def _with_subschemas_declared(
 
 
 def _google_checks(keyword: str, schema: Mapping[str, JsonValue]) -> bool:
-    return keyword != "allOf" and (keyword not in _ALTERNATIVES_KEYWORDS_SET or _keeps_alternatives(schema))
+    if keyword == "allOf":
+        return False
+    if keyword in _ALTERNATIVES_KEYWORDS_SET:
+        return _keeps_alternatives(schema)
+    return keyword in _DEFINITIONS_KEYWORDS or not _follows_only_its_alternatives(schema)
 
 
 def _with_branch_required_names_declared(
@@ -871,35 +875,36 @@ def declare_branch_required_names(
     """
     Google answers 400 on a node whose `required` names are defined only in its anyOf, oneOf or allOf branches. It
     reads a node's anyOf or oneOf only while the node has no `type`, or has an object `type` and no `properties`,
-    and never reads inside allOf, so once a typed node declares a name Gemini enforces only that node's own
-    `properties` and `required`, ignoring every rule inside the branches. So those definitions are copied up to the
-    node, along with every optional name the branches define, since Gemini fills only names the node declares, with
-    `const` as a one-value `enum` because Gemini ignores `const`, and only when the copy allows exactly what the
-    branches allow: every alternative that can match an object must define the name, only those alternatives'
-    definitions are copied, several definitions merge only when they are alternatives (into one `enum` when each is
-    a single value of one type, else into their `anyOf`), and no alternative defines it beside another declared name
-    whose definition also differs between branches. A node gets no copy at all when it has alternatives but no
-    `type`, since Gemini then follows only the alternatives, when its alternatives admit no object, when a
-    non-object value the node allows matches two alternatives of a `oneOf`, when a branch sets a copied name to a
-    boolean schema such as `false`, when a branch carries a rule the copy cannot carry (`not`, `maxProperties`, a
-    closed `additionalProperties`, a `required` name the node does not require, or anything else outside
-    _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
-    object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
-    tells apart. Gemini enforces only the keywords https://ai.google.dev/gemini-api/docs/structured-output lists,
-    here _KEYWORDS_GEMINI_ENFORCES, so the node may carry nothing else but annotations and `allOf`, and a copy is
-    skipped when anything in it or in a `$defs` entry it reaches carries any other keyword (a `const` left after
-    pinning, `pattern`, `not`), a boolean, null, object or array `enum`, or a typed union on a node that needs no
-    copy of its own, since Gemini enforces only string and number enums. Copies follow the order of `required`. Only
-    places Google reads get copies, so the alternatives of a typed node that declares a name or gets a copy, every
-    allOf part, and every `$defs` or `definitions` entry no `$ref` in a place Google reads reaches stay as sent. The
-    google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref` points anywhere but a `$defs` or
-    `definitions` entry gets the node no copy. A node whose `additionalProperties` is `false` or a non-empty schema,
-    or whose `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH,
-    past which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent,
-    since a copy would move a reference or an identifier into another resource. A path stops copying after
-    _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
-    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size, a node it declines still
-    spending the bytes it merged.
+    reads nothing else under a node with anyOf or oneOf but no `type`, and never reads inside allOf, so once a typed
+    node declares a name Gemini enforces only that node's own `properties` and `required`, ignoring every rule
+    inside the branches. So those definitions are copied up to the node, along with every optional name the branches
+    define, since Gemini fills only names the node declares, with `const` as a one-value `enum` because Gemini
+    ignores `const`, and only when the copy allows exactly what the branches allow: every alternative that can match
+    an object must define the name, only those alternatives' definitions are copied, several definitions merge only
+    when they are alternatives (into one `enum` when each is a single value of one type, else into their `anyOf`),
+    and no alternative defines it beside another declared name whose definition also differs between branches. A
+    node gets no copy at all when it has alternatives but no `type`, since Gemini then follows only the
+    alternatives, when its alternatives admit no object, when a non-object value the node allows matches two
+    alternatives of a `oneOf`, when a branch sets a copied name to a boolean schema such as `false`, when a branch
+    carries a rule the copy cannot carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name
+    the node does not require, or anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node
+    declares, takes fewer types than the node (an object-only branch under a nullable node), or sits in a `oneOf`
+    whose alternatives no copied name's single value tells apart. Gemini enforces only the keywords
+    https://ai.google.dev/gemini-api/docs/structured-output lists, here _KEYWORDS_GEMINI_ENFORCES, so the node may
+    carry nothing else but annotations and `allOf`, and a copy is skipped when anything in it or in a `$defs` entry
+    it reaches carries any other keyword (a `const` left after pinning, `pattern`, `not`), a boolean, null, object
+    or array `enum`, or a typed union on a node that needs no copy of its own, since Gemini enforces only string and
+    number enums. Copies follow the order of `required`. Only places Google reads get copies, so the alternatives of
+    a typed node that declares a name or gets a copy, everything but the alternatives of a node with alternatives
+    and no `type`, every allOf part, and every `$defs` or `definitions` entry no `$ref` in a place Google reads
+    reaches stay as sent. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref` points
+    anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose `additionalProperties` is
+    `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and so does a node deeper than
+    _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema with `$id` or `$anchor`
+    below its root stays as sent, since a copy would move a reference or an identifier into another resource. A path
+    stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET
+    branch entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size, a node it
+    declines still spending the bytes it merged.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):

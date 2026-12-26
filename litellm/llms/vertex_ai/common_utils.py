@@ -1571,8 +1571,8 @@ def build_json_schema(
     Parameters:
         parameters: the JSON schema to process, left unchanged
         pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
-        copy_branch_names: whether to declare required names defined only in branches, kept only while this
-            schema's own enum values still fit Gemini's budget
+        copy_branch_names: whether to declare required names defined only in branches, dropped when their enum
+            values push this schema past Gemini's budget
 
     Returns:
         a new schema in standard JSON Schema format
@@ -1581,11 +1581,15 @@ def build_json_schema(
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
-    schema: Final = _with_pinned_consts(parameters) if pin_consts else dict(parameters)
+    schema: Final = _with_pinned_consts(parameters) if pin_consts else deepcopy(dict(parameters))
     if not copy_branch_names:
         return schema
     declared: Final = declare_branch_required_names(schema, _pinned_copy)
-    return declared if enums_fit(declared) else schema
+    return declared if enums_fit(declared) or not _adds_enum_values(schema, declared) else schema
+
+
+def _adds_enum_values(schema: JsonValue, declared: JsonValue) -> bool:
+    return sum(map(_enum_bytes, _json_nodes(declared))) > sum(map(_enum_bytes, _json_nodes(schema)))
 
 
 _build_json_schema = build_json_schema

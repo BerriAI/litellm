@@ -4335,6 +4335,7 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
 _NAME_BRANCHES: Final = ({"properties": {"name": {"const": "People"}}}, {"properties": {"name": {"const": "Email"}}})
 _NAME_AS_ENUMS: Final = {"enum": ["People", "Email"], "type": "string"}
 _UNION: Final = {"type": ["object", "null"], "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
+_OTHER_FIELD_BRANCHES: Final = ({"properties": {"y": {"type": "string"}}}, {"properties": {"z": {"type": "string"}}})
 
 
 @pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
@@ -4415,6 +4416,7 @@ def test_build_json_schema_declares_a_one_of_name_on_a_nullable_node_when_null_m
         ({"anyOf": [_UNION]}, ("anyOf", 0)),
         ({"oneOf": [_UNION]}, ("oneOf", 0)),
         ({"type": "object", "anyOf": [_UNION]}, ("anyOf", 0)),
+        ({"$defs": {"Item": _UNION}, "anyOf": [{"properties": {"x": {"$ref": "#/$defs/Item"}}}]}, ("$defs", "Item")),
         ({"properties": {"name": {"type": "string"}}, "anyOf": [_UNION]}, ("anyOf", 0)),
         (
             {"properties": {"a": {"items": {"properties": {"b": _UNION}}}}},
@@ -5251,6 +5253,22 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
             for keyword in ("anyOf", "oneOf", "any_of")
         ),
         pytest.param({"type": "object", "allOf": [_UNION]}, id="all-of-part"),
+        *(
+            pytest.param({"anyOf": list(_OTHER_FIELD_BRANCHES), keyword: value}, id=f"{keyword}-of-an-untyped-union")
+            for keyword, value in (
+                ("properties", {"x": _UNION}),
+                ("items", _UNION),
+                ("additionalProperties", _UNION),
+            )
+        ),
+        pytest.param(
+            {
+                "$defs": {"Item": _UNION},
+                "anyOf": list(_OTHER_FIELD_BRANCHES),
+                "properties": {"x": {"$ref": "#/$defs/Item"}},
+            },
+            id="def-used-only-under-an-untyped-union",
+        ),
         pytest.param({"type": "object", "properties": {"item": {"allOf": [_UNION]}}}, id="all-of-part-of-a-property"),
         pytest.param(
             {
@@ -5369,6 +5387,34 @@ def test_build_json_schema_declares_names_beside_open_additional_properties(addi
 
     assert built["properties"] == {"name": _NAME_AS_ENUMS}
     assert built["additionalProperties"] == additional_properties
+
+
+def test_build_json_schema_returns_a_schema_that_shares_nothing_with_its_input() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"item": {"type": "object", "properties": {"a": {"type": "string"}}}},
+    }
+    sent: Final = copy.deepcopy(schema)
+
+    built: Final = build_json_schema(schema, pin_consts=False)
+    built["properties"]["item"]["properties"]["a"]["type"] = "integer"
+
+    assert schema == sent
+
+
+def test_build_json_schema_keeps_copies_that_add_no_enum_values_beside_a_large_enum_of_its_own() -> None:
+    countries: Final = {"type": "string", "enum": [f"country-{index:03d}-" + "x" * 20 for index in range(100)]}
+    item: Final = {
+        "type": "object",
+        "anyOf": [{"properties": {"name": {"type": "string"}}}, {"properties": {"name": {"type": "string"}}}],
+        "required": ["name"],
+    }
+    schema: Final = {"type": "object", "properties": {"country": countries, "item": item}}
+
+    built: Final = build_json_schema(schema)
+
+    assert not enums_fit(schema)
+    assert built["properties"]["item"]["properties"] == {"name": {"type": "string"}}
 
 
 def test_build_json_schema_does_not_change_its_input() -> None:
