@@ -230,7 +230,8 @@ class OptionalChecks:
             if model_group is None or self._is_priority_group(model_group):
                 return
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
-                model=model_group, team_id=get_request_team_id(litellm_params)
+                model=model_group,
+                team_id=callback.get_served_team_id(litellm_params) or get_request_team_id(litellm_params),
             )
             cooldown_ids: Final = frozenset(
                 model_id

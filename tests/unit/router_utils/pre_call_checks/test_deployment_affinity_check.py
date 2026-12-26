@@ -1742,3 +1742,21 @@ async def test_one_caller_keeps_a_separate_pin_per_team_for_the_same_public_name
 
     assert (first.split("-")[1], second.split("-")[1]) == ("1", "2")
     assert set(await _served_by(router, team_id="team-1")) == {first}
+
+
+@pytest.mark.asyncio
+async def test_caller_affinity_holds_when_shared_and_team_deployments_serve_one_model_group():
+    router: Final = litellm.Router(
+        model_list=[
+            _mock_deployment("shared"),
+            {
+                **_mock_deployment("team"),
+                "model_info": {"id": "team", "team_id": "team-1", "team_public_model_name": "public-g"},
+            },
+        ],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+
+    served: Final = await _served_by(router, team_id="team-1")
+
+    assert set(served) == {served[0]}
