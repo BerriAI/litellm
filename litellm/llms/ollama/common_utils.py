@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     published,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -164,8 +165,15 @@ def reject_input_audio(route: str, messages: Iterable[object], litellm_params: M
 _JPEG_AND_PNG_SIGNATURES: Final = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")
 
 
+def _data_uri_payload(image: str) -> str:
+    if not image.startswith("data:"):
+        return image
+    data_uri: Final = parse_data_uri_leniently(image)
+    return image.split(",")[-1] if data_uri is None else data_uri.data
+
+
 def convert_image(image: str) -> str:
-    payload: Final = image.split(",")[-1] if image.startswith("data:") else image
+    payload: Final = _data_uri_payload(image)
     try:
         raw_image: Final = base64.b64decode(payload)
     except ValueError:

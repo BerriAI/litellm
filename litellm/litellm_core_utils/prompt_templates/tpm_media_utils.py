@@ -22,15 +22,26 @@ def _tpm_blank_fields(fields: Mapping[str, object], names: tuple[str, ...]) -> M
     return {key: "" if key in names and isinstance(value, str) else value for key, value in fields.items()}
 
 
-def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
+def _data_uri_media_type(data: str) -> str:
+    """The media type the request adapters read: the strict spelling's normalized type, else the type as written."""
     from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
+    from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_header
+
+    header: Final = parse_data_uri_header(data)
+    if header is not None and header.is_base64:
+        return header.media_type
+    return parse_mime_type(data[:256]) or ""
+
+
+def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
+    from litellm.litellm_core_utils.prompt_templates.image_handling import unpadded_base64_data_uri
 
     nested: Final = part.get("type") == "file"
     fields: Final = as_str_mapping(part.get("file")) if nested else part
     if fields is None:
         return _TPMMediaProjection(part)
     raw_data: Final = fields.get("file_data")
-    data: Final = raw_data if isinstance(raw_data, str) else ""
+    data: Final = (unpadded_base64_data_uri(raw_data) or raw_data) if isinstance(raw_data, str) else ""
     declared: Final = next(
         (
             value
@@ -39,7 +50,7 @@ def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
         ),
         "",
     )
-    mime: Final = (declared or parse_mime_type(data[:256]) or "").split(";", 1)[0].strip().lower()
+    mime: Final = (declared or _data_uri_media_type(data)).split(";", 1)[0].strip().lower()
     if not mime.startswith(("image/", "audio/")):
         return _TPMMediaProjection(part)
     raw_url: Final = fields.get("file_url") or fields.get("file_id")
@@ -162,14 +173,10 @@ def split_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, objec
     return projection.content, projection.media
 
 
-_TPM_EMBEDDING_FILE_MIME_PREFIXES: Final = ("application/pdf", "video/")
-
-
 def _tpm_embedding_file(data_uri: str) -> tuple[Mapping[str, object], ...]:
-    from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
-
-    mime: Final = (parse_mime_type(data_uri[:256]) or "").strip().lower()
-    if not mime.startswith(_TPM_EMBEDDING_FILE_MIME_PREFIXES):
+    mime: Final = _data_uri_media_type(data_uri).strip().lower()
+    bare_mime: Final = mime.split(";", 1)[0].strip()
+    if bare_mime != "application/pdf" and not bare_mime.startswith("video/"):
         return ()
     return ({"type": "file", "file": {"file_data": data_uri, "format": mime}},)
 
@@ -189,9 +196,13 @@ def _is_base64_data_uri(value: str) -> bool:
 
 
 def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection:
-    projection: Final = _tpm_file_media(part)
+    from litellm.litellm_core_utils.prompt_templates.image_handling import has_data_scheme
+
     fields: Final = as_str_mapping(part.get("file"))
     data: Final = fields.get("file_data") if fields is not None else None
+    if isinstance(data, str) and has_data_scheme(data) and not data.startswith("data:"):
+        return _TPMMediaProjection(part)
+    projection: Final = _tpm_file_media(part)
     if projection.media or fields is None or not isinstance(data, str) or not _is_base64_data_uri(data):
         return projection
     media: Final = _tpm_embedding_file(data)
