@@ -9201,6 +9201,60 @@ def test_base_model_prices_an_image_on_a_deployment_whose_provider_has_no_row_fo
     assert cost == pytest.approx(base_model_cost)
 
 
+@pytest.mark.parametrize(
+    "deployment_model, deployment_provider, base_model",
+    [
+        ("gemini/image-alias-sol", "gemini", "vertex_ai/gemini-image-base-model-sol"),
+        ("openai/image-alias-sol", "openai", "gemini-image-base-model-sol"),
+    ],
+)
+@pytest.mark.parametrize("call_type", ["aimage_generation", "aimage_edit"])
+def test_base_model_on_a_vertex_ai_row_prices_an_image_like_a_vertex_ai_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_model: str,
+    deployment_provider: str,
+    base_model: str,
+    call_type: str,
+) -> None:
+    vertex_row: Final = {
+        "input_cost_per_token": 3e-7,
+        "output_cost_per_image": 0.5,
+        "output_cost_per_image_token": 3e-5,
+        "output_cost_per_token": 2.5e-6,
+        "litellm_provider": "vertex_ai-language-models",
+        "mode": "image_generation",
+    }
+    monkeypatch.setitem(litellm.model_cost, "gemini-image-base-model-sol", vertex_row)
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-image-base-model-sol", vertex_row)
+    response: Final = ImageResponse(
+        created=1000,
+        data=[ImageObject(b64_json="aW1hZ2U=")],
+        usage=ImageUsage(
+            input_tokens=25,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=25),
+            output_tokens=1_000,
+            total_tokens=1_025,
+        ),
+    )
+    vertex_deployment_cost: Final = completion_cost(
+        completion_response=response,
+        model="vertex_ai/gemini-image-base-model-sol",
+        custom_llm_provider="vertex_ai",
+        call_type=call_type,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=deployment_model,
+        custom_llm_provider=deployment_provider,
+        call_type=call_type,
+        base_model=base_model,
+    )
+
+    assert vertex_deployment_cost > 0
+    assert cost == pytest.approx(vertex_deployment_cost)
+
+
 def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_provider_prices_it_at_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9231,7 +9285,9 @@ def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_prov
         size="1024-x-1024",
     )
 
-    assert cost == pytest.approx(litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"])
+    assert cost == pytest.approx(
+        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"]
+    )
 
 
 @pytest.mark.parametrize(
