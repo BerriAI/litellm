@@ -192,7 +192,14 @@ _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _RATE_TIERS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _BACKEND_NEUTRAL_PARAMS: Final = frozenset(
-    {"tpm", "rpm", "max_parallel_requests", "input_cost_per_token", "output_cost_per_token"}
+    {
+        "tpm",
+        "rpm",
+        "max_parallel_requests",
+        "distributed_max_parallel_requests",
+        "input_cost_per_token",
+        "output_cost_per_token",
+    }
 )
 
 

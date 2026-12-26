@@ -23,7 +23,7 @@ import inspect
 import itertools
 import json
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import date, datetime, time
 from functools import partial
@@ -115,6 +115,7 @@ from litellm.router_rust.invoke.cache_controls import (
     strictest_cache_lock,
     with_cache_lock,
 )
+from litellm.router_rust.invoke.distributed_slots import DeploymentLease
 from litellm.router_rust.invoke.endpoints import (
     AttemptCall,
     Plan,
@@ -150,7 +151,7 @@ from litellm.router_rust.invoke.shaping import (
     serves_caller_credentials,
     sole_provider,
 )
-from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
+from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit, shared_slot
 from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
     StreamAttempt,
@@ -5637,7 +5638,7 @@ class _Driver:
         step: Mapping[str, object],
         kwargs: Mapping[str, object],
         slot: "contextlib.ExitStack | None" = None,
-        pod_lease: PodAttemptLease | None = None,
+        pod_lease: PodAttemptLease | DeploymentLease | None = None,
     ) -> StreamAttempt:
         def number(key: str) -> int:
             value: Final = step.get(key)
@@ -6047,15 +6048,32 @@ class _Driver:
             return ()
         return self._core.registry().deployments(model_name=model, source="group") or ()
 
+    @contextlib.asynccontextmanager
     async def _slot_or_turn_back(
-        self, port: "_EndpointPort", deployment: Mapping[str, object], call: "AttemptCall", admission: Admission | None
-    ) -> contextlib.AbstractContextManager[contextlib.ExitStack | None]:
-        """A full ``max_parallel_requests`` slot never reached the provider: its queue turn goes back uncounted."""
+        self,
+        port: "_EndpointPort",
+        deployment: Mapping[str, object],
+        call: "AttemptCall",
+        admission: Admission | None,
+        owner: str,
+        pod: PodAttemptLease | None,
+    ) -> AsyncGenerator[tuple[contextlib.ExitStack | None, PodAttemptLease | DeploymentLease | None]]:
         try:
-            return enter_deployment_slot(port, self._plan, deployment, call.kwargs)
+            local: Final = enter_deployment_slot(port, self._plan, deployment, call.kwargs)
         except Exception:
             await self._give_turn_back(admission)
             raise
+        with local as slot:
+            try:
+                shared: Final = await shared_slot(port, self._plan, deployment, owner, pod)
+            except Exception:
+                await self._give_turn_back(admission)
+                raise
+            try:
+                yield slot, shared or pod
+            finally:
+                if shared is not None and not shared.transferred:
+                    await shared.aclose()
 
     @staticmethod
     async def _give_turn_back(admission: Admission | None) -> None:
@@ -6135,7 +6153,10 @@ class _Driver:
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
-            with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
+            async with self._slot_or_turn_back(port, deployment, call, admission, attempt.attempt_id, lease) as (
+                slot,
+                active_lease,
+            ):
                 refused_pick: Final = await self._routing_refusal(step)
                 if refused_pick is not None:
                     await self._give_turn_back(admission)
@@ -6166,7 +6187,7 @@ class _Driver:
                     step,
                     call.kwargs,
                     slot,
-                    None if lease is not None and is_cached_stream_response(answered) else lease,
+                    None if active_lease is not None and is_cached_stream_response(answered) else active_lease,
                 )
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above

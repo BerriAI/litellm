@@ -249,6 +249,7 @@ class DeploymentOptions:
     default_api_key_rpm_limit: int | None = None
     default_api_key_tpm_limit: int | None = None
     max_parallel_requests: int | None = None
+    distributed_max_parallel_requests: int | None = None
     weight: int | None = None
     order: int | None = None
     tag_regex: Sequence[str] | None = None

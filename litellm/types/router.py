@@ -662,6 +662,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         def __init__(self, /, **data: object) -> None: ...  # kwargs-ok: provider parameters vary by deployment
 
     custom_llm_provider: str | None = None
+    distributed_max_parallel_requests: int | None = Field(default=None, gt=0, strict=True)
     oauth_client_credentials: bool | None = None
     oauth_token_url: str | None = None
     oauth_client_id: str | None = None
@@ -913,6 +914,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     order: int | None
     weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
+    distributed_max_parallel_requests: ReadOnly[int | None]
     api_key: str | None
     api_base: str | None
     api_version: str | None
