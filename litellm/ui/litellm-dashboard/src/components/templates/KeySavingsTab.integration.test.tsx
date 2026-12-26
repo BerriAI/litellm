@@ -99,7 +99,10 @@ describe("KeySavingsTab", () => {
 
     renderTab();
 
-    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("$5.40");
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("—");
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent(
+      "Auto-router and caching overlap",
+    );
     expect(screen.getByTestId("summary-card-compression-savings")).toHaveTextContent("$2.00");
     expect(screen.getByTestId("summary-card-compression-savings")).toHaveTextContent("1,000 tokens compressed");
     // the card leads with what LiteLLM's own injection earned and carries the total beneath it,

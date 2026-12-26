@@ -42,6 +42,16 @@ export const gatewayAttributedCachingOf = (m: SpendMetrics): number => m.gateway
 export const autorouterOf = (m: SpendMetrics): number => m.autorouter_savings_spend ?? 0;
 export const savedTokensOf = (m: SpendMetrics): number => m.compression_saved_tokens ?? 0;
 
+/**
+ * LiteLLM-injected caching and auto-router savings use different counterfactuals
+ * (disabling caching on the selected model vs. a cache-aware baseline route), so
+ * adding them double-counts caching effects.
+ */
+export const hasOverlappingSavingsDrivers = (totals: {
+  gatewayAttributedCaching: number;
+  autorouter: number;
+}): boolean => totals.gatewayAttributedCaching !== 0 && totals.autorouter !== 0;
+
 export type CacheLeakageDimension = "key" | "model";
 
 export interface CacheLeakageRow {
