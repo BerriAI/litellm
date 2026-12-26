@@ -21,32 +21,32 @@ describe("OutputCard", () => {
   });
 
   it("should render the OutputCard component", () => {
-    render(<OutputCard message={mockMessage} />);
+    render(<OutputCard messages={[mockMessage]} />);
     expect(screen.getByText("Output")).toBeInTheDocument();
   });
 
-  it("should display 'No response data available' when message is null", () => {
-    render(<OutputCard message={null} />);
+  it("should display 'No response data available' when there are no messages", () => {
+    render(<OutputCard messages={[]} />);
     expect(screen.getByText("No response data available")).toBeInTheDocument();
   });
 
   it("should display message content when message is present", () => {
-    render(<OutputCard message={mockMessage} />);
+    render(<OutputCard messages={[mockMessage]} />);
     expect(screen.getByText("This is a test response")).toBeInTheDocument();
   });
 
   it("should display ASSISTANT label when message is present", () => {
-    render(<OutputCard message={mockMessage} />);
+    render(<OutputCard messages={[mockMessage]} />);
     expect(screen.getByText("ASSISTANT")).toBeInTheDocument();
   });
 
   it("should display token count when provided", () => {
-    render(<OutputCard message={mockMessage} completionTokens={250} />);
+    render(<OutputCard messages={[mockMessage]} completionTokens={250} />);
     expect(screen.getByText(/Tokens: 250/)).toBeInTheDocument();
   });
 
   it("should display cost when provided", () => {
-    render(<OutputCard message={mockMessage} outputCost={0.0025} />);
+    render(<OutputCard messages={[mockMessage]} outputCost={0.0025} />);
     expect(screen.getByText(/Cost: \$0\.002500/)).toBeInTheDocument();
   });
 
@@ -54,7 +54,7 @@ describe("OutputCard", () => {
     const user = userEvent.setup();
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
     vi.mocked(copyToClipboard).mockResolvedValue(success);
-    render(<OutputCard message={mockMessage} />);
+    render(<OutputCard messages={[mockMessage]} />);
 
     await user.click(screen.getByRole("button", { name: /copy/i }));
 
@@ -62,10 +62,19 @@ describe("OutputCard", () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
-  it("should not copy when message is null and copy button is clicked", async () => {
+  it("copies multiple WebSocket turns in order with a blank line between replies", async () => {
+    const user = userEvent.setup();
+    render(<OutputCard messages={[mockMessage, { role: "assistant", content: "Second" }]} />);
+
+    await user.click(screen.getByRole("button", { name: /copy/i }));
+
+    expect(copyToClipboard).toHaveBeenCalledWith("This is a test response\n\nSecond", "Output copied");
+  });
+
+  it("should not copy when there are no messages and copy button is clicked", async () => {
     const user = userEvent.setup();
 
-    render(<OutputCard message={null} />);
+    render(<OutputCard messages={[]} />);
 
     const copyButton = screen.getByRole("button", { name: /copy/i });
 
@@ -79,7 +88,7 @@ describe("OutputCard", () => {
 
   it("should toggle collapse state when header is clicked", async () => {
     const user = userEvent.setup();
-    render(<OutputCard message={mockMessage} />);
+    render(<OutputCard messages={[mockMessage]} />);
 
     const header = screen.getByText("Output").closest("div");
     expect(header).toBeInTheDocument();
@@ -101,7 +110,7 @@ describe("OutputCard", () => {
       role: "assistant",
       content: "",
     };
-    render(<OutputCard message={messageWithEmptyContent} />);
+    render(<OutputCard messages={[messageWithEmptyContent]} />);
     expect(screen.getByText("Output")).toBeInTheDocument();
   });
 
@@ -117,19 +126,19 @@ describe("OutputCard", () => {
         },
       ],
     };
-    render(<OutputCard message={messageWithToolCalls} />);
+    render(<OutputCard messages={[messageWithToolCalls]} />);
     expect(screen.getByText("I'll call a function")).toBeInTheDocument();
   });
 
   it("should display both token count and cost when both are provided", () => {
-    render(<OutputCard message={mockMessage} completionTokens={300} outputCost={0.003} />);
+    render(<OutputCard messages={[mockMessage]} completionTokens={300} outputCost={0.003} />);
     expect(screen.getByText(/Tokens: 300/)).toBeInTheDocument();
     expect(screen.getByText(/Cost: \$0\.003000/)).toBeInTheDocument();
   });
 
-  it("should handle collapse toggle when message is null", async () => {
+  it("should handle collapse toggle when there are no messages", async () => {
     const user = userEvent.setup();
-    render(<OutputCard message={null} />);
+    render(<OutputCard messages={[]} />);
 
     const header = screen.getByText("Output").closest("div");
     expect(header).toBeInTheDocument();
