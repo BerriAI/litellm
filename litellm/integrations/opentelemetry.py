@@ -166,6 +166,8 @@ _MAX_DYNAMIC_TRACER_PROVIDERS: Final = 256
 
 _A2A_MESSAGE_CALL_TYPES: Final = frozenset({"send_message", "asend_message", "asend_message_streaming"})
 
+RECORD_ERROR_MESSAGE_ENV: Final = "LITELLM_OTEL_RECORD_ERROR_MESSAGE"
+
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
@@ -487,6 +489,9 @@ class OpenTelemetryConfig:
     # on emitted metrics, to cap metric cardinality.
     attributes: OTELMetricAttributeFilter | None = None
     always_create_request_span: bool = False
+    # False leaves the error text out of failed spans, since a provider error can quote the prompt.
+    # None reads LITELLM_OTEL_RECORD_ERROR_MESSAGE. litellm.turn_off_message_logging also turns it off.
+    record_error_message: bool | None = None
 
     def __post_init__(self) -> None:
         # If endpoint is specified but exporter is still the default "console",
@@ -504,6 +509,8 @@ class OpenTelemetryConfig:
             self.model_id = os.getenv("OTEL_MODEL_ID", self.service_name)
         if self.ignore_context_propagation is None:
             self.ignore_context_propagation = str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION"))
+        if self.record_error_message is None:
+            self.record_error_message = str_to_bool(os.getenv(RECORD_ERROR_MESSAGE_ENV)) is not False
         # Resolve the env opt-in once here so self.semconv_stability_opt_in is the
         # single source of truth: the union of programmatic and env categories.
         self.semconv_stability_opt_in |= parse_semconv_opt_in(os.getenv(OTEL_SEMCONV_STABILITY_OPT_IN_ENV))
@@ -829,6 +836,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return self._capture_mode_cached
         return CAPTURE_MODE_SPAN_AND_EVENT if self.message_logging else CAPTURE_MODE_NO_CONTENT
 
+    def _records_error_message(self) -> bool:
+        return not litellm.turn_off_message_logging and self.config.record_error_message is not False
+
     def _capture_in_span(self) -> bool:
         return self._resolve_capture_mode() in (
             CAPTURE_MODE_SPAN_ONLY,
@@ -1119,7 +1129,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 key="service",
                 value=payload.service.value,
             )
-            if error:
+            records_error_message: Final = self._records_error_message()
+            if error and records_error_message:
                 self.safe_set_attribute(
                     span=service_logging_span,
                     key="error",
@@ -1140,7 +1151,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             service_logging_span.set_status(
                 Status(
-                    StatusCode.ERROR, _text_as_stored_on_span(service_logging_span, "error", error) if error else None
+                    StatusCode.ERROR,
+                    _text_as_stored_on_span(service_logging_span, "error", error)
+                    if error and records_error_message
+                    else None,
                 )
             )
             service_logging_span.end(end_time=_end_time_ns)
@@ -1207,7 +1221,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 name=_span_name,
                 context=trace.set_span_in_context(parent_otel_span),
             )
-            if self._capture_proxy_failure_exception_text():
+            if self._capture_proxy_failure_exception_text() and self._records_error_message():
                 self.safe_set_attribute(
                     span=exception_logging_span,
                     key="exception",
@@ -2550,17 +2564,20 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         2. Sets structured error attributes from StandardLoggingPayloadErrorInformation
 
         Returns the error message it recorded, if any, for the span status description.
+        With ``_records_error_message()`` off, only the error code, type, and provider are recorded.
         """
         try:
             from litellm.integrations._types.open_inference import (
                 ErrorAttributes,
             )
 
+            records_error_message: Final = self._records_error_message()
+
             # Get the exception object if available
             exception: Final = kwargs.get("exception")
 
             # Record the exception using OTEL's standard method
-            if exception is not None:
+            if exception is not None and records_error_message:
                 span.record_exception(exception)
 
             # Get StandardLoggingPayload for structured error information
@@ -2574,7 +2591,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             if error_information is None:
                 # Fallback to error_str if error_information is not available
-                error_str: Final = standard_logging_payload.get("error_str")
+                error_str: Final = standard_logging_payload.get("error_str") if records_error_message else None
                 if error_str:
                     self.safe_set_attribute(
                         span=span,
@@ -2611,7 +2628,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=error_class,
                 )
 
-            error_message: Final = error_information.get("error_message")
+            error_message: Final = error_information.get("error_message") if records_error_message else None
             if error_message:
                 self.safe_set_attribute(
                     span=span,
@@ -2627,7 +2644,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=llm_provider,
                 )
 
-            traceback_text: Final = error_information.get("traceback")
+            traceback_text: Final = error_information.get("traceback") if records_error_message else None
             if traceback_text:
                 self.safe_set_attribute(
                     span=span,
@@ -2635,7 +2652,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=traceback_text,
                 )
 
-            provider_specific_fields: Final = error_information.get("provider_specific_fields")
+            provider_specific_fields: Final = (
+                error_information.get("provider_specific_fields") if records_error_message else None
+            )
             if provider_specific_fields:
                 from litellm.litellm_core_utils.provider_error_fields import (
                     redact_prompt_fields_from_provider_error,
@@ -2658,7 +2677,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         else:
             if error_message:
                 return _text_as_stored_on_span(span, ErrorAttributes.ERROR_MESSAGE, error_message)
-            return error_class or None
+            return error_class if error_class and records_error_message else None
 
     def set_tools_attributes(self, span: Span, tools):
         import json
@@ -3905,11 +3924,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
             _exception: Final = logging_payload.exception
-            self.safe_set_attribute(
-                span=management_endpoint_span,
-                key="exception",
-                value=str(_exception),
-            )
+            if self._records_error_message():
+                self.safe_set_attribute(
+                    span=management_endpoint_span,
+                    key="exception",
+                    value=str(_exception),
+                )
 
             # The management wrapper has no other hook that closes the SERVER span.
             from litellm.litellm_core_utils.litellm_logging import (

@@ -58,6 +58,7 @@ from litellm.integrations.opentelemetry import (
     OTELMetricAttributeFilter,
     OTELSemconvCategory,
     RAW_REQUEST_SPAN_NAME,
+    RECORD_ERROR_MESSAGE_ENV,
     _normalize_team_metadata_keys,
 )
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
@@ -66,7 +67,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -6109,6 +6110,98 @@ def test_error_status_is_cut_to_the_span_attribute_length_limit(
     provider: Final = TracerProvider(span_limits=SpanLimits(max_attribute_length=limit))
 
     assert _error_status_descriptions(fail, provider) == {expected_description[:limit]}
+
+
+_PROMPT_ECHO_ERROR: Final = "Invalid value for 'content': 'my secret prompt' is not allowed"
+
+
+def _fail_llm_call(provider: TracerProvider) -> None:
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    otel.log_failure_event(
+        kwargs={
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "standard_logging_object": {
+                "id": "test-id",
+                "call_type": "completion",
+                "metadata": {},
+                "error_str": f"litellm.BadRequestError: {_PROMPT_ECHO_ERROR}",
+                "error_information": {
+                    "error_code": "400",
+                    "error_class": "BadRequestError",
+                    "llm_provider": "openai",
+                    "error_message": _PROMPT_ECHO_ERROR,
+                    "traceback": f"litellm.BadRequestError: {_PROMPT_ECHO_ERROR}",
+                    "provider_specific_fields": {"error": {"message": _PROMPT_ECHO_ERROR}},
+                },
+            },
+            "exception": Exception(_PROMPT_ECHO_ERROR),
+        },
+        response_obj=None,
+        start_time=_FIXED_START,
+        end_time=_FIXED_START + timedelta(seconds=1),
+    )
+
+
+def _recorded_texts(spans: Iterable[ReadableSpan]) -> Iterator[str]:
+    for span in spans:
+        yield span.status.description or ""
+        yield from (str(value) for value in (span.attributes or {}).values())
+        for event in span.events:
+            yield event.name
+            yield from (str(value) for value in (event.attributes or {}).values())
+
+
+@pytest.mark.parametrize(
+    "error_messages_off",
+    [
+        lambda: patch("litellm.turn_off_message_logging", True),
+        lambda: patch.dict(os.environ, {RECORD_ERROR_MESSAGE_ENV: "false"}),
+    ],
+    ids=["turn_off_message_logging", "record_error_message_env_false"],
+)
+@pytest.mark.parametrize(
+    ("fail", "error_text"),
+    [
+        (_fail_llm_call, _PROMPT_ECHO_ERROR),
+        (_fail_proxy_request, _PROXY_KEY_ERROR),
+        (_fail_management_request, _PROXY_KEY_ERROR),
+        (_fail_service_call, "redis connection refused"),
+    ],
+    ids=["llm_call", "proxy_request", "management_request", "service_call"],
+)
+def test_failed_spans_leave_out_the_error_text_when_error_messages_are_off(
+    fail: Callable[[TracerProvider], None],
+    error_text: str,
+    error_messages_off: Callable[[], contextlib.AbstractContextManager[object]],
+) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    with error_messages_off():
+        fail(provider)
+
+    spans: Final = exporter.get_finished_spans()
+    error_spans: Final = [s for s in spans if s.status.status_code == trace.StatusCode.ERROR]
+    assert error_spans
+    assert {s.status.description for s in error_spans} == {None}
+    assert [text for text in _recorded_texts(spans) if error_text in text or text == "exception"] == []
+
+
+def test_failed_llm_span_keeps_the_error_code_and_type_when_error_messages_are_off() -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    with patch("litellm.turn_off_message_logging", True):
+        _fail_llm_call(provider)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert (span.attributes["error.code"], span.attributes["error.type"]) == ("400", "BadRequestError")
 
 
 class TestOpenTelemetrySetProxyRequestRouteAttributes(unittest.TestCase):
