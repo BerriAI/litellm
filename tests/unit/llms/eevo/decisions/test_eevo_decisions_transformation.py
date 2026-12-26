@@ -259,6 +259,8 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
         ("写真litellm_image_2のへこみ", "写真{second}のへこみ"),
         ("litellm_image_2.次の写真は無視", "{second}.次の写真は無視"),
         ("litellm_image_2_最終版はログにあるか", "litellm_image_2_最終版はログにあるか"),
+        ("Did Bob upload litellm_image_2.๒.png?", "Did Bob upload litellm_image_2.๒.png?"),
+        ("Is litellm_image_2๒ in the log?", "Is litellm_image_2๒ in the log?"),
     ],
     ids=(
         "text",
@@ -286,6 +288,8 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
         "japanese-text-on-both-sides",
         "sentence-end-before-japanese-text",
         "file-name-with-japanese-suffix",
+        "file-name-with-thai-digit-part",
+        "longer-number-ending-in-thai-digit",
     ),
 )
 @pytest.mark.asyncio

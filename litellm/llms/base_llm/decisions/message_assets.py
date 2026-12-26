@@ -115,7 +115,7 @@ _SCRIPTS_WRITTEN_WITHOUT_SPACES: Final = (
     r"\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u2e80-\u9fff"
     r"\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\uff66-\uffdc\U00020000-\U0003ffff"
 )
-_NAME_CHARACTER: Final = rf"[^\W{_SCRIPTS_WRITTEN_WITHOUT_SPACES}]"
+_NAME_CHARACTER: Final = rf"(?:\d|[^\W{_SCRIPTS_WRITTEN_WITHOUT_SPACES}])"
 _NOT_INSIDE_A_LONGER_NAME: Final = (
     rf"(?<!(?<!\\)(?:{_NAME_CHARACTER}|[./-])){{name}}(?!{_NAME_CHARACTER}|[.-]{_NAME_CHARACTER})"
 )
