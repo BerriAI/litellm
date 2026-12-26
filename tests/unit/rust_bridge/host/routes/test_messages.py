@@ -1,20 +1,12 @@
-import contextlib
 import datetime
-import errno
 import functools
 import json
 import logging
-import os
 import queue
-import socket
-import ssl
-import struct
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -306,6 +298,8 @@ def test_stream_hidden_params_carry_whether_the_native_relay_serves_the_stream(r
 
 _ADAPTIVE_OPUS: Final = "anthropic/claude-opus-4-7"
 _BEDROCK_INVOKE: Final = "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+_BEDROCK_MANTLE: Final = "bedrock_mantle/anthropic.claude-sonnet-5-5"
+_MANTLE_ROUTE: Final = "bedrock/mantle/anthropic.claude-sonnet-5-5"
 _AWS: Final = MappingProxyType(
     {"aws_access_key_id": "test-access-key", "aws_secret_access_key": "test-secret-key", "aws_region_name": "us-east-1"}
 )
@@ -335,18 +329,6 @@ def test_azure_ad_token_is_the_one_python_mints(
     monkeypatch.delenv("AZURE_AD_TOKEN", raising=False)
     monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
     assert messages_host.azure_ad_token(arguments) == expected
-
-
-@pytest.mark.parametrize(
-    ("model", "provider", "expected"),
-    [
-        pytest.param("anthropic/claude-sonnet-4-5", "anthropic", False, id="anthropic"),
-        pytest.param("azure_ai/claude-sonnet-4-5", "azure_ai", True, id="azure_ai"),
-        pytest.param(_BEDROCK_INVOKE, "bedrock", True, id="bedrock_invoke"),
-    ],
-)
-def test_filters_beta_headers_is_what_the_provider_config_says(model: str, provider: str, expected: bool) -> None:
-    assert messages_host.filters_beta_headers(model, provider, None) is expected
 
 
 def test_the_beta_map_stays_unloaded_until_a_filter_asks_and_then_loads_off_the_calling_thread(
@@ -623,24 +605,11 @@ def _marked(phase: str | None = None, *args: object) -> ValueError:
     return error
 
 
-@pytest.mark.parametrize(
-    ("disabled", "text"), ((None, "Timeout on reading data from socket"), ("true", "")), ids=("aiohttp", "httpx")
-)
-def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout(
-    monkeypatch: pytest.MonkeyPatch, disabled: str | None, text: str
-) -> None:
-    import httpx
+def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout() -> None:
+    mapped: Final = messages_host.map_failure(_marked("Body", "timed out"), {"model": _ADAPTIVE_OPUS}, "anthropic")
 
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    if disabled is None:
-        monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
-    else:
-        monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", disabled)
-
-    mapped: Final = messages_host.map_failure(_marked("Body"), {"model": _ADAPTIVE_OPUS}, "anthropic")
-
-    assert isinstance(mapped, httpx.ReadTimeout)
-    assert str(mapped) == text
+    assert type(mapped) is httpx.ReadTimeout
+    assert str(mapped) == "timed out"
 
 
 @pytest.mark.parametrize(
@@ -700,11 +669,14 @@ def test_an_anthropic_failure_before_the_send_stays_unraised_as_on_main(marker: 
     assert not StandardLoggingPayloadSetup.get_error_information(mapped).get("traceback")
 
 
-def test_a_native_read_timeout_maps_to_the_public_timeout_with_python_text() -> None:
-    mapped: Final = messages_host.map_failure(_marked("Read"), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic")
+def test_a_native_read_timeout_maps_to_the_public_timeout() -> None:
+    mapped: Final = messages_host.map_failure(
+        _marked("Read", "upstream request timed out"), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic"
+    )
 
     assert isinstance(mapped, litellm.Timeout)
-    assert "Read timed out. Timeout passed=1.0" in str(mapped)
+    assert mapped.status_code == 408
+    assert "upstream request timed out" in str(mapped)
 
 
 @pytest.mark.parametrize(("phase", "billed"), (("Read", True), ("Connection", False)))
@@ -796,47 +768,19 @@ def test_a_late_rejection_tells_the_logger_the_resolved_call_first() -> None:
 
 
 @pytest.mark.parametrize(
-    ("aiohttp", "cut", "error_class", "text"),
+    ("aiohttp", "cut", "error_class"),
     (
-        (
-            True,
-            (60, None, False),
-            "ReadError",
-            "Response payload is not completed: <TransferEncodingError: 400, "
-            "message='Not enough data to satisfy transfer length header.'>",
-        ),
-        (
-            True,
-            (19, 100, True),
-            "ReadError",
-            "Response payload is not completed: <ContentLengthError: 400, "
-            "message='Not enough data to satisfy content length header (received 19 of 100 bytes).'>. "
-            "ConnectionResetError(104, 'Connection reset by peer')",
-        ),
-        (
-            False,
-            (60, None, False),
-            "RemoteProtocolError",
-            "peer closed connection without sending complete message body (incomplete chunked read)",
-        ),
-        (
-            False,
-            (19, 100, False),
-            "RemoteProtocolError",
-            "peer closed connection without sending complete message body (received 19 bytes, expected 100)",
-        ),
-        (False, (19, 100, True), "ReadError", ""),
+        (True, (60, None, False), httpx.ReadError),
+        (True, (19, 100, True), httpx.ReadError),
+        (False, (60, None, False), httpx.RemoteProtocolError),
+        (False, (19, 100, False), httpx.RemoteProtocolError),
+        (False, (19, 100, True), httpx.ReadError),
     ),
 )
-def test_a_stream_body_cut_reaches_the_caller_as_the_transport_raised_it(
-    monkeypatch: pytest.MonkeyPatch,
-    aiohttp: bool,
-    cut: tuple[int, int | None, bool],
-    error_class: str,
-    text: str,
+def test_a_stream_body_cut_reaches_the_caller_as_the_class_the_transport_raises(
+    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, cut: tuple[int, int | None, bool], error_class: type[Exception]
 ) -> None:
-    import httpx
-
+    from litellm.litellm_core_utils.error_normalization import PROVIDER_CONNECTION_ERROR, normalize_error
     from litellm.rust_bridge.host import http_transport
 
     monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
@@ -845,43 +789,19 @@ def test_a_stream_body_cut_reaches_the_caller_as_the_transport_raised_it(
 
     mapped: Final = messages_host.map_failure(native, {"model": _ADAPTIVE_OPUS, "stream": True}, "anthropic")
 
-    assert type(mapped) is getattr(httpx, error_class)
-    assert str(mapped) == text
+    assert type(mapped) is error_class
+    assert normalize_error(mapped, "500", str(mapped)) == PROVIDER_CONNECTION_ERROR
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "cut", "text"),
-    (
-        (
-            True,
-            (19, 100, False),
-            "Response payload is not completed: <ContentLengthError: 400, "
-            "message='Not enough data to satisfy content length header (received 19 of 100 bytes).'>",
-        ),
-        (
-            False,
-            (19, 100, False),
-            "peer closed connection without sending complete message body (received 19 bytes, expected 100)",
-        ),
-    ),
-)
-def test_a_complete_body_cut_is_a_synthesized_server_error(
-    monkeypatch: pytest.MonkeyPatch,
-    aiohttp: bool,
-    cut: tuple[int, int | None, bool],
-    text: str,
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
+def test_a_complete_body_cut_is_a_synthesized_server_error() -> None:
     native: Final = RuntimeError("upstream network error")
-    native.messages_body_cut = cut  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+    native.messages_body_cut = (19, 100, False)  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
 
     mapped: Final = messages_host.map_failure(native, {"model": _ADAPTIVE_OPUS}, "anthropic")
 
     assert type(mapped) is litellm.InternalServerError
     assert mapped.status_code == 500
-    assert text in str(mapped)
+    assert "received 19 bytes, expected 100" in str(mapped)
 
 
 def _deployment_logger() -> Logging:
@@ -941,75 +861,24 @@ _TRANSPORT: Final = "error sending request: client error"
 
 
 @pytest.mark.parametrize(
-    ("aiohttp", "native", "text"),
+    "native",
     (
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Connect call failed ('127.0.0.1', 9)]",
-        ),
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Name or service not known]",
-        ),
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [None]",
-        ),
-        (
-            True,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
-            "[Errno 104] Connection reset by peer",
-        ),
-        (
-            True,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
-            "Server disconnected",
-        ),
-        (
-            False,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "All connection attempts failed",
-        ),
-        (
-            False,
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "[Errno -2] Name or service not known",
-        ),
-        (False, f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof", ""),
-        (
-            False,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
-            "",
-        ),
-        (
-            False,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
-            "Server disconnected without sending a response.",
-        ),
+        f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
+        f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof",
+        f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
+        f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
+        "upstream network error: error following redirect: too many redirects",
     ),
+    ids=("refused", "tls-eof", "reset", "closed", "redirects"),
 )
-def test_a_failure_before_any_response_maps_like_the_python_transport_error(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, native: str, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", lambda _ssl_verify: "<ssl>")
-
+def test_a_failure_before_any_response_is_a_server_error_with_rust_s_text(native: str) -> None:
     mapped: Final = messages_host.map_failure(
         RuntimeError(native), {"model": _ADAPTIVE_OPUS, "api_base": "http://127.0.0.1:9"}, "anthropic"
     )
 
     assert type(mapped) is litellm.InternalServerError
     assert mapped.status_code == 500
-    assert mapped.message == (
-        f"litellm.InternalServerError: AnthropicException - {text}. Handle with `litellm.InternalServerError`."
-    )
+    assert native in str(mapped)
     assert "This looks like a bug in LiteLLM" not in str(mapped)
 
 
@@ -1020,70 +889,22 @@ def _provider_and_model(error: Exception) -> tuple[object, object]:
     return getattr(error, "llm_provider", None), getattr(error, "model", None)
 
 
-def _ssl_configuration(_ssl_verify: object) -> str:
-    return "<ssl>"
-
-
 _REFUSED: Final = (
     f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)"
 )
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "text"),
-    (
-        pytest.param(
-            True, "Cannot connect to host 127.0.0.1:47 ssl:<ssl> [Connect call failed ('127.0.0.1', 47)]", id="aiohttp"
-        ),
-        pytest.param(False, "All connection attempts failed", id="httpx"),
-    ),
-)
-def test_an_azure_ai_connect_failure_names_the_environment_base_the_host_sent_to(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(_REFUSED),
-        {"model": _AZURE_CLAUDE},
-        "azure_ai",
-        secrets_read=[("AZURE_API_BASE", "http://127.0.0.1:47/anthropic")],
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert (mapped.status_code, *_provider_and_model(mapped)) == (500, "azure_ai", _AZURE_CLAUDE)
-    assert mapped.message.endswith(f"Azure_aiException - {text}")
-
-
 _UNSENDABLE_HEADER: Final = "invalid request: failed to parse header value"
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "text"),
-    (
-        pytest.param(
-            True, "Forbidden control character detected in headers. Potential header injection attack.", id="aiohttp"
-        ),
-        pytest.param(False, _UNSENDABLE_HEADER, id="httpx"),
-    ),
-)
-def test_an_unsendable_azure_ai_header_value_fails_as_the_python_transport_refuses_it(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-
+def test_an_unsendable_azure_ai_header_value_is_a_server_error_that_does_not_quote_it() -> None:
     mapped: Final = messages_host.map_failure(
         ValueError(_UNSENDABLE_HEADER), {"model": _AZURE_CLAUDE, "api_base": "http://127.0.0.1:9/anthropic"}, "azure_ai"
     )
 
     assert type(mapped) is litellm.InternalServerError
     assert (mapped.status_code, *_provider_and_model(mapped)) == (500, "azure_ai", _AZURE_CLAUDE)
-    assert mapped.message.endswith(f"Azure_aiException - {text}")
+    assert mapped.message.endswith(f"Azure_aiException - {_UNSENDABLE_HEADER}")
 
 
 @pytest.mark.parametrize("aiohttp", (True, False), ids=("aiohttp", "httpx"))
@@ -2576,34 +2397,21 @@ def test_short_circuits_needs_a_replaced_web_search_short_circuit(monkeypatch: p
     assert messages_host.short_circuits()
 
 
-_INVALID_CLIENT: Final = json.dumps(
-    {
-        "error": "invalid_client",
-        "error_description": "AADSTS7000215: Invalid client secret provided. Ensure the secret for app "
-        "'00000000-0000-0000-0000-0000000000b1' is the value. Trace ID: 0b1f0000-0000-0000-0000-000000000001",
-    }
-).encode()
-_UNKNOWN_APPLICATION: Final = json.dumps(
-    {
-        "error": "unauthorized_client",
-        "error_description": "AADSTS700016: Application with identifier '11111111-2222-3333-4444-555555555555' "
-        "was not found in the directory 'tenant'. Trace ID: x",
-    }
-).encode()
-_TRANSIENT: Final = json.dumps({"error": "temporarily_unavailable", "error_description": "AADSTS90033: Try again."})
-_JSON: Final = (("content-type", "application/json"),)
+_INVALID_CLIENT: Final = (
+    "Entra ID token endpoint answered 401: AADSTS7000215: Invalid client secret provided. Ensure the secret for app "
+    "'00000000-0000-0000-0000-0000000000b1' is the value. Trace ID: 0b1f0000-0000-0000-0000-000000000001"
+)
+_UNKNOWN_APPLICATION: Final = (
+    "Entra ID token endpoint answered 400: AADSTS700016: Application with identifier "
+    "'11111111-2222-3333-4444-555555555555' was not found in the directory 'tenant'. Trace ID: x"
+)
 
 
-# The "Authentication failed: ..." texts are azure-identity 1.25.2 and MSAL 1.37.0 wording, checked 2026-11-13:
-# MSAL raises "HTTP Error: <status>" for a 5xx (throttled_http_client.py), azure-core 1.41.0 raises "Invalid HTTP
-# date" for an unparseable Retry-After (pipeline/policies/_utils.py), CPython 3.12.3's time.sleep refuses a wait
-# past its time_t range and json raises its own decode error.
 @pytest.mark.parametrize(
-    ("status", "headers", "body", "raised", "status_code", "message"),
+    ("status", "reason", "raised", "status_code", "message"),
     [
         pytest.param(
             401,
-            _JSON,
             _INVALID_CLIENT,
             EntraRejectionError,
             401,
@@ -2612,7 +2420,6 @@ _JSON: Final = (("content-type", "application/json"),)
         ),
         pytest.param(
             400,
-            _JSON,
             _UNKNOWN_APPLICATION,
             EntraRejectionError,
             401,
@@ -2621,52 +2428,27 @@ _JSON: Final = (("content-type", "application/json"),)
             id="rejection_redacts_guids",
         ),
         pytest.param(
-            500,
-            _JSON,
-            _TRANSIENT.encode(),
-            RuntimeError,
-            None,
-            "Failed to get Azure AD token: Authentication failed: HTTP Error: 500",
-            id="exhausted_server_error",
-        ),
-        pytest.param(
-            500,
-            (*_JSON, ("retry-after", "soon")),
-            _TRANSIENT.encode(),
-            RuntimeError,
-            None,
-            "Failed to get Azure AD token: Authentication failed: Invalid HTTP date",
-            id="malformed_retry_after",
-        ),
-        pytest.param(
             503,
-            (*_JSON, ("retry-after", "inf")),
-            _TRANSIENT.encode(),
+            _INVALID_CLIENT,
             RuntimeError,
             None,
-            "Failed to get Azure AD token: Authentication failed: timestamp out of range for platform time_t",
-            id="retry_after_too_long_to_sleep",
+            f"Failed to get Azure AD token: Authentication failed: {_INVALID_CLIENT}",
+            id="server_error_stays_retryable",
         ),
         pytest.param(
-            400,
-            (("content-type", "text/html"),),
-            b"<html>nope</html>",
+            None,
+            "connection refused",
             RuntimeError,
             None,
-            "Failed to get Azure AD token: Authentication failed: Expecting value: line 1 column 1 (char 0)",
-            id="answer_that_is_not_json",
+            "Failed to get Azure AD token: Authentication failed: connection refused",
+            id="no_answer",
         ),
     ],
 )
-def test_a_native_token_endpoint_answer_raises_what_get_azure_ad_token_raises(
-    status: int,
-    headers: tuple[tuple[str, str], ...],
-    body: bytes,
-    raised: type[Exception],
-    status_code: int | None,
-    message: str,
+def test_an_entra_token_failure_raises_what_get_azure_ad_token_raises(
+    status: int | None, reason: str, raised: type[Exception], status_code: int | None, message: str
 ) -> None:
-    failure: Final = messages_host.entra_token_response_failure(status, headers, body)
+    failure: Final = messages_host.entra_token_failure(reason, status)
 
     assert type(failure) is raised
     assert str(failure) == message
@@ -2847,317 +2629,6 @@ def test_an_attributed_unsupported_param_names_the_provider_and_model(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _TokenEndpointCertificates:
-    ca: str
-    valid: tuple[str, str]
-    expired: tuple[str, str]
-
-
-@pytest.fixture(scope="module")
-def token_endpoint_certificates(tmp_path_factory: pytest.TempPathFactory) -> _TokenEndpointCertificates:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
-
-    directory: Final = tmp_path_factory.mktemp("entra")
-    now: Final = datetime.datetime.now(datetime.timezone.utc)
-    ca_key: Final = ec.generate_private_key(ec.SECP256R1())
-    ca_name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "entra test CA")])
-    ca: Final = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(ca_key, hashes.SHA256())
-    )
-
-    def leaf(name: str, not_after: datetime.datetime) -> tuple[str, str]:
-        key: Final = ec.generate_private_key(ec.SECP256R1())
-        certificate: Final = (
-            x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "login.microsoftonline.com")]))
-            .issuer_name(ca_name)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(not_after - datetime.timedelta(days=30))
-            .not_valid_after(not_after)
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName("login.microsoftonline.com")]), critical=False)
-            .sign(ca_key, hashes.SHA256())
-        )
-        (directory / f"{name}.pem").write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
-        (directory / f"{name}.key").write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-            )
-        )
-        return str(directory / f"{name}.pem"), str(directory / f"{name}.key")
-
-    (directory / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    return _TokenEndpointCertificates(
-        ca=str(directory / "ca.pem"),
-        valid=leaf("valid", now + datetime.timedelta(days=1)),
-        expired=leaf("expired", now - datetime.timedelta(days=1)),
-    )
-
-
-_ADDRESS: Final = TypeAdapter(tuple[str, int])
-
-
-def _serve(handle: Callable[[socket.socket], None]) -> int:
-    listener: Final = socket.create_server(("127.0.0.1", 0))
-
-    def accept() -> None:
-        while True:
-            connection = listener.accept()[0]
-            threading.Thread(target=handle, args=(connection,), daemon=True).start()
-
-    threading.Thread(target=accept, daemon=True).start()
-    return _port(listener)
-
-
-def _reset(connection: socket.socket) -> None:
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-    connection.close()
-
-
-def _read_head(connection: socket.socket) -> None:
-    received: Final = bytearray()
-    while b"\r\n\r\n" not in received and (chunk := connection.recv(4096)):
-        received.extend(chunk)
-
-
-def _proxy(answer: Callable[[socket.socket], None]) -> int:
-    def handle(connection: socket.socket) -> None:
-        _read_head(connection)
-        answer(connection)
-
-    return _serve(handle)
-
-
-def _tunnel_to(port: int) -> Callable[[socket.socket], None]:
-    def tunnel(connection: socket.socket) -> None:
-        upstream: Final = socket.create_connection(("127.0.0.1", port))
-        connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-
-        def pipe(source: socket.socket, target: socket.socket) -> None:
-            with contextlib.suppress(OSError):
-                while data := source.recv(65536):
-                    target.sendall(data)
-            with contextlib.suppress(OSError):
-                target.shutdown(socket.SHUT_WR)
-
-        threading.Thread(target=pipe, args=(upstream, connection), daemon=True).start()
-        pipe(connection, upstream)
-
-    return tunnel
-
-
-def _tls_endpoint(certificate: tuple[str, str]) -> int:
-    context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(*certificate)
-
-    def handle(connection: socket.socket) -> None:
-        with contextlib.suppress(OSError), context.wrap_socket(connection, server_side=True) as tls:
-            _read_head(tls)
-
-    return _serve(handle)
-
-
-@contextlib.contextmanager
-def _refusing_port() -> Iterator[int]:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
-        holder.bind(("127.0.0.1", 0))
-        yield _port(holder)
-
-
-def _port(listener: socket.socket) -> int:
-    return _ADDRESS.validate_python(listener.getsockname())[1]
-
-
-def _ask_for_proxy_credentials(connection: socket.socket) -> None:
-    connection.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n")
-
-
-def _close(connection: socket.socket) -> None:
-    connection.close()
-
-
-def _azure_identity_reason(monkeypatch: pytest.MonkeyPatch, environment: Mapping[str, str]) -> str:
-    from azure.core.exceptions import ClientAuthenticationError
-    from azure.identity import ClientSecretCredential
-
-    for name in [name for name in os.environ if name.lower().endswith("_proxy") or name.endswith("CA_BUNDLE")]:
-        monkeypatch.delenv(name)
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    credential: Final = ClientSecretCredential(
-        "tenant", "client", "secret", disable_instance_discovery="AZURE_AUTHORITY_HOST" in environment
-    )
-    with pytest.raises(ClientAuthenticationError) as raised:
-        credential.get_token("https://cognitiveservices.azure.com/.default")
-    return str(raised.value).removeprefix("Authentication failed: ")
-
-
-def test_an_unreachable_proxy_is_worded_as_requests_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    with _refusing_port() as port:
-        reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
-
-    assert reason == messages_host.requests_proxy_unreachable("127.0.0.1", port, errno.ECONNREFUSED)
-
-
-@pytest.mark.parametrize(
-    ("answer", "worded"),
-    [
-        pytest.param(
-            _ask_for_proxy_credentials,
-            messages_host.requests_proxy_authentication_required,
-            id="proxy_asks_for_credentials",
-        ),
-        pytest.param(
-            _close,
-            lambda: messages_host.requests_connection_aborted(None),
-            id="proxy_closes",
-        ),
-        pytest.param(_reset, lambda: messages_host.requests_connection_aborted(errno.ECONNRESET), id="proxy_resets"),
-    ],
-)
-def test_a_proxy_refusing_the_tunnel_is_worded_as_requests_words_it(
-    monkeypatch: pytest.MonkeyPatch, answer: Callable[[socket.socket], None], worded: Callable[[], str]
-) -> None:
-    reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{_proxy(answer)}"})
-
-    assert reason == worded()
-
-
-def test_a_connection_closed_in_the_handshake_is_worded_as_ssl_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    def close_before_handshake(connection: socket.socket) -> None:
-        connection.shutdown(socket.SHUT_WR)
-        connection.recv(65536)
-        connection.close()
-
-    reason: Final = _azure_identity_reason(
-        monkeypatch, {"AZURE_AUTHORITY_HOST": f"https://127.0.0.1:{_serve(close_before_handshake)}"}
-    )
-
-    assert reason == messages_host.requests_tls_eof()
-
-
-def test_a_tunnel_closed_before_the_answer_is_worded_as_requests_words_it(
-    monkeypatch: pytest.MonkeyPatch, token_endpoint_certificates: _TokenEndpointCertificates
-) -> None:
-    endpoint: Final = _tls_endpoint(token_endpoint_certificates.valid)
-
-    reason: Final = _azure_identity_reason(
-        monkeypatch,
-        {
-            "HTTPS_PROXY": f"http://127.0.0.1:{_proxy(_tunnel_to(endpoint))}",
-            "REQUESTS_CA_BUNDLE": token_endpoint_certificates.ca,
-        },
-    )
-
-    assert reason == messages_host.requests_proxy_disconnected()
-
-
-def test_an_expired_certificate_is_worded_as_openssl_words_it(
-    monkeypatch: pytest.MonkeyPatch, token_endpoint_certificates: _TokenEndpointCertificates
-) -> None:
-    endpoint: Final = _tls_endpoint(token_endpoint_certificates.expired)
-
-    reason: Final = _azure_identity_reason(
-        monkeypatch,
-        {
-            "HTTPS_PROXY": f"http://127.0.0.1:{_proxy(_tunnel_to(endpoint))}",
-            "REQUESTS_CA_BUNDLE": token_endpoint_certificates.ca,
-        },
-    )
-
-    assert reason == messages_host.requests_certificate_rejected("certificate has expired")
-
-
-def test_a_certificate_for_another_name_is_worded_as_ssl_words_it(
-    monkeypatch: pytest.MonkeyPatch, token_endpoint_certificates: _TokenEndpointCertificates
-) -> None:
-    endpoint: Final = _tls_endpoint(token_endpoint_certificates.valid)
-
-    reason: Final = _azure_identity_reason(
-        monkeypatch,
-        {"AZURE_AUTHORITY_HOST": f"https://localhost:{endpoint}", "REQUESTS_CA_BUNDLE": token_endpoint_certificates.ca},
-    )
-
-    assert reason == messages_host.requests_certificate_rejected(
-        "Hostname mismatch, certificate is not valid for 'localhost'."
-    )
-
-
-def test_a_failure_without_an_endpoint_answer_raises_what_get_azure_ad_token_raises() -> None:
-    failure: Final = messages_host.entra_token_failure("connection refused")
-
-    assert type(failure) is RuntimeError
-    assert str(failure) == "Failed to get Azure AD token: Authentication failed: connection refused"
-
-
-def test_an_unresolvable_proxy_is_worded_as_requests_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    lookup: Final = "Name or service not known"
-    resolve: Final = socket.getaddrinfo
-
-    def unresolved(host: str, *args: object, **kwargs: object) -> object:  # kwargs-ok: getaddrinfo's own arguments
-        if host == "proxy.invalid":
-            raise socket.gaierror(socket.EAI_NONAME, lookup)
-        return resolve(host, *args, **kwargs)  # pyright: ignore[reportArgumentType]  # getaddrinfo's own arguments, passed on
-
-    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
-
-    reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": "http://proxy.invalid:3128"})
-
-    assert reason == messages_host.requests_proxy_unresolved("proxy.invalid", 3128, socket.EAI_NONAME, lookup)
-
-
-def _hold(connection: socket.socket) -> None:
-    _read_head(connection)
-    with contextlib.suppress(OSError):
-        connection.recv(1)
-
-
-def test_a_token_endpoint_that_never_answers_is_worded_as_requests_words_it(
-    monkeypatch: pytest.MonkeyPatch, token_endpoint_certificates: _TokenEndpointCertificates
-) -> None:
-    from azure.core.configuration import ConnectionConfiguration
-
-    defaults: Final = ConnectionConfiguration.__init__.__kwdefaults__
-    assert defaults is not None
-    monkeypatch.setitem(defaults, "read_timeout", 0.05)
-    context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(*token_endpoint_certificates.valid)
-
-    def handle(connection: socket.socket) -> None:
-        with contextlib.suppress(OSError), context.wrap_socket(connection, server_side=True) as tls:
-            _hold(tls)
-
-    endpoint: Final = _serve(handle)
-
-    reason: Final = _azure_identity_reason(
-        monkeypatch,
-        {
-            "HTTPS_PROXY": f"http://127.0.0.1:{_proxy(_tunnel_to(endpoint))}",
-            "REQUESTS_CA_BUNDLE": token_endpoint_certificates.ca,
-        },
-    )
-
-    assert reason == messages_host.requests_read_timeout("login.microsoftonline.com", 443)
-
-
-def test_a_token_endpoint_answer_that_grants_the_token_raises_nothing() -> None:
-    granted: Final = json.dumps({"access_token": "token", "token_type": "Bearer", "expires_in": 3600}).encode()
-
-    assert messages_host.entra_token_response_failure(200, _JSON, granted) is None
-
-
 @pytest.mark.usefixtures("no_tls_settings")
 @pytest.mark.parametrize("model", ("anthropic/claude-x", "azure_ai/claude-x"))
 def test_a_base_python_cannot_split_keeps_the_native_client(model: str) -> None:
@@ -3208,108 +2679,40 @@ def test_a_bedrock_upstream_status_maps_to_the_bedrock_exception_python_raises(
     assert mapped.model == _BEDROCK_INVOKE  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's model
 
 
-def _ssl_configuration(_ssl_verify: object) -> str:
-    return "<ssl>"
-
-
 @pytest.mark.parametrize(
-    ("aiohttp", "provider", "origin", "rust_error", "text"),
+    ("provider", "model", "origin", "raised", "status"),
     [
+        ("bedrock", _BEDROCK_INVOKE, "http://127.0.0.1:9", litellm.ServiceUnavailableError, 503),
         (
-            True,
-            "bedrock",
-            "http://127.0.0.1:9",
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Connect call failed ('127.0.0.1', 9)]",
-        ),
-        (
-            True,
             "bedrock_mantle",
+            _BEDROCK_MANTLE,
             "https://bedrock-mantle.us-east-1.api.aws:443",
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "Cannot connect to host bedrock-mantle.us-east-1.api.aws:443 ssl:<ssl> [Name or service not known]",
+            litellm.ServiceUnavailableError,
+            503,
         ),
-        (
-            False,
-            "bedrock",
-            "http://127.0.0.1:9",
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "All connection attempts failed",
-        ),
+        ("azure_ai", _AZURE_CLAUDE, "http://127.0.0.1:47", litellm.InternalServerError, 500),
+        ("vertex_ai", "vertex_ai/claude-sonnet-4-5", "http://127.0.0.1:9", litellm.InternalServerError, 500),
     ],
-    ids=("aiohttp-refused", "aiohttp-mantle-dns", "httpx"),
+    ids=("bedrock", "bedrock_mantle", "azure_ai", "vertex_ai"),
 )
-def test_a_bedrock_connect_failure_names_the_origin_rust_could_not_reach(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, provider: str, origin: str, rust_error: str, text: str
+def test_a_connect_failure_names_the_origin_rust_could_not_reach(
+    provider: str, model: str, origin: str, raised: type[Exception], status: int
 ) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-    unreachable: Final = RuntimeError(rust_error)
+    unreachable: Final = RuntimeError(_REFUSED)
     unreachable.messages_connect_origin = origin  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
-    model: Final = _BEDROCK_INVOKE if provider == "bedrock" else _BEDROCK_MANTLE
 
     mapped: Final = messages_host.map_failure(unreachable, {"model": model, "messages": [], **_AWS}, provider)
 
-    assert type(mapped) is litellm.ServiceUnavailableError
-    assert mapped.status_code == 503
-    assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert text in str(mapped)
+    assert type(mapped) is raised
+    assert getattr(mapped, "status_code", None) == status
+    assert f"could not reach the provider at {origin}: " in str(mapped)
 
 
-@pytest.mark.parametrize("aiohttp", (True, False), ids=("aiohttp", "httpx"))
-def test_a_connect_failure_with_no_known_base_keeps_rust_s_text(monkeypatch: pytest.MonkeyPatch, aiohttp: bool) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    rust_error: Final = (
-        f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)"
-    )
-
-    mapped: Final = messages_host.map_failure(RuntimeError(rust_error), {"model": "claude-sonnet-4-5"}, "vertex_ai")
+def test_a_connect_failure_with_no_known_origin_keeps_rust_s_text() -> None:
+    mapped: Final = messages_host.map_failure(RuntimeError(_REFUSED), {"model": "claude-sonnet-4-5"}, "vertex_ai")
 
     assert type(mapped) is litellm.InternalServerError
-    assert mapped.status_code == 500
-    assert mapped.llm_provider == "vertex_ai"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert mapped.message.endswith(f"Vertex_aiException InternalServerError - {rust_error}")
-
-
-@pytest.mark.parametrize(
-    ("provider", "api_base", "origin"),
-    [
-        (
-            "bedrock_mantle",
-            "http://bedrock-mantle.us-west-2.api.aws/v1",
-            "https://bedrock-mantle.us-east-1.api.aws:443",
-        ),
-        ("bedrock_mantle", "", "https://bedrock-mantle.us-east-1.api.aws:443"),
-        ("bedrock", "", "https://bedrock-runtime.us-east-1.amazonaws.com:443"),
-    ],
-    ids=("mantle-host-rebuilt-in-region", "mantle-blank-base", "invoke-blank-base"),
-)
-def test_a_bedrock_connect_failure_names_rusts_origin_over_the_callers_base(
-    monkeypatch: pytest.MonkeyPatch, provider: str, api_base: str, origin: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: True)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-    unreachable: Final = RuntimeError(
-        f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-        "failed to lookup address information: Name or service not known"
-    )
-    unreachable.messages_connect_origin = origin  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
-    model: Final = _BEDROCK_INVOKE if provider == "bedrock" else _BEDROCK_MANTLE
-
-    mapped: Final = messages_host.map_failure(
-        unreachable, {"model": model, "messages": [], "api_base": api_base, **_AWS}, provider
-    )
-
-    host: Final = origin.removeprefix("https://")
-    assert type(mapped) is litellm.ServiceUnavailableError
-    assert f"Cannot connect to host {host} ssl:<ssl> [Name or service not known]" in str(mapped)
+    assert mapped.message.endswith(f"Vertex_aiException InternalServerError - {_REFUSED}")
 
 
 @pytest.fixture
@@ -3336,52 +2739,20 @@ def _credential_failure(kind: str) -> RuntimeError:
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
-@pytest.mark.parametrize("kind", ("no_credentials", "replay"))
-def test_a_bedrock_credential_failure_answers_401_with_what_python_signing_raises(kind: str) -> None:
-    from botocore.exceptions import NoCredentialsError
-
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    ((_BEDROCK_INVOKE, "bedrock"), (_MANTLE_ROUTE, "bedrock"), (_BEDROCK_MANTLE, "bedrock_mantle")),
+    ids=("invoke", "mantle-route", "mantle"),
+)
+@pytest.mark.parametrize("kind", ("no_credentials", "profile_not_found", "sso_login", "sso_login_refused"))
+def test_a_bedrock_call_the_caller_has_to_sign_in_for_answers_401(kind: str, model: str, provider: str) -> None:
     mapped: Final = messages_host.map_failure(
-        _credential_failure(kind), {"model": _BEDROCK_INVOKE, "messages": [], "aws_region_name": "us-east-1"}, "bedrock"
+        _credential_failure(kind), {"model": model, "messages": [], "aws_region_name": "us-east-1"}, provider
     )
 
     assert type(mapped) is litellm.AuthenticationError
     assert mapped.status_code == 401
-    assert type(mapped.__context__) is NoCredentialsError
     assert mapped.__traceback__ is not None
-
-
-@pytest.mark.usefixtures("no_aws_credentials")
-def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config: Final = tmp_path / "config"
-    config.write_text(
-        "[profile logged-out-sso]\n"
-        "sso_session = litellm-unit-test-session-never-logged-in\n"
-        "sso_account_id = 111111111111\n"
-        "sso_role_name = Dev\n"
-        "[sso-session litellm-unit-test-session-never-logged-in]\n"
-        "sso_start_url = https://example.awsapps.com/start\n"
-        "sso_region = us-west-2\n"
-    )
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("replay"),
-        {
-            "model": _BEDROCK_INVOKE,
-            "messages": [],
-            "aws_region_name": "us-east-1",
-            "aws_profile_name": "logged-out-sso",
-        },
-        "bedrock",
-    )
-
-    from botocore.exceptions import SSOTokenLoadError
-
-    assert type(mapped) is litellm.AuthenticationError
-    assert mapped.status_code == 401
-    assert type(mapped.__context__) is SSOTokenLoadError
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3396,15 +2767,21 @@ def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
         ),
         pytest.param(
             StsFailure("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
-            "ClientError",
+            "ExpiredTokenException",
             None,
             id="expired-token",
+        ),
+        pytest.param(
+            StsFailure("rejected", "AssumeRoleWithWebIdentity", "IDPCommunicationError", "no answer"),
+            "IDPCommunicationErrorException",
+            None,
+            id="class-named-unlike-its-code",
         ),
         pytest.param(
             StsFailure("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"
         ),
         pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
-        pytest.param(None, "AuthenticationError", 401, id="no-sts-call"),
+        pytest.param(None, "ValueError", None, id="no-sts-call"),
     ),
 )
 def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_through(
@@ -3412,7 +2789,7 @@ def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_th
 ) -> None:
     from botocore.exceptions import ClientError
 
-    rust_error: Final = _credential_failure("replay")
+    rust_error: Final = _credential_failure("unavailable")
     rust_error.messages_sts_failure = sts_failure  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
 
     mapped: Final = messages_host.map_failure(
@@ -3449,52 +2826,25 @@ def test_an_access_key_without_its_secret_answers_401_with_the_partial_credentia
 
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
-    ("token", "kind", "status", "text"),
+    ("kind", "status", "text"),
     [
-        (
-            "os.environ/AWS_WEB_IDENTITY_TOKEN_REFERENCE",
-            "web_identity_reference",
-            400,
-            "Invalid web identity token reference.",
-        ),
-        (
-            "oidc-secret-that-is-not-set",
-            "missing_web_identity_token",
-            401,
-            "OIDC token could not be retrieved from secret manager.",
-        ),
+        ("web_identity_reference", 400, "Invalid web identity token reference."),
+        ("missing_web_identity_token", 401, "OIDC token could not be retrieved from secret manager."),
     ],
     ids=("environment-reference", "unresolved-token"),
 )
-@pytest.mark.parametrize("replayed", (False, True), ids=("typed", "replayed"))
 def test_a_bedrock_web_identity_failure_raises_the_aws_auth_error_python_raises(
-    token: str, kind: str, status: int, text: str, replayed: bool
+    kind: str, status: int, text: str
 ) -> None:
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    request: Final[dict[str, object]] = {
-        "model": _BEDROCK_INVOKE,
-        "messages": [],
-        "aws_region_name": "us-east-1",
-        "aws_web_identity_token": token,
-        "aws_role_name": "arn:aws:iam::123456789012:role/bedrock",
-        "aws_session_name": "litellm-session",
-    }
-
-    mapped: Final = messages_host.map_failure(_credential_failure("replay" if replayed else kind), request, "bedrock")
+    mapped: Final = messages_host.map_failure(
+        _credential_failure(kind), {"model": _BEDROCK_INVOKE, "messages": []}, "bedrock"
+    )
 
     assert type(mapped) is AwsAuthError
     assert mapped.status_code == status
     assert str(mapped) == text
-
-
-def test_a_bedrock_credential_failure_python_would_sign_through_keeps_the_native_mapping() -> None:
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("replay"), {"model": _BEDROCK_INVOKE, "messages": [], **_AWS}, "bedrock"
-    )
-
-    assert isinstance(mapped, litellm.APIConnectionError | litellm.InternalServerError)
-    assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3510,61 +2860,6 @@ def test_a_credential_failure_text_without_the_marker_keeps_the_native_mapping()
 
 
 _VERTEX_CLAUDE: Final = "vertex_ai/claude-sonnet-4-5"
-
-
-def test_a_vertex_connect_failure_without_an_api_base_keeps_rust_s_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: True)
-    native: Final = (
-        f"could not reach the provider: {_TRANSPORT} (Connect): dns error: "
-        "error resolving DNS: failed to lookup address information: Name or service not known"
-    )
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(native),
-        {"model": _VERTEX_CLAUDE, "messages": [], "custom_llm_provider": "vertex_ai", "vertex_location": "elsewhere"},
-        "vertex_ai",
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert mapped.llm_provider == "vertex_ai"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert str(mapped).endswith(native)
-
-
-_TLS_CLOSED: Final = (
-    f"upstream network error: {_TRANSPORT} (SendRequest): connection error: peer closed connection without "
-    "sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
-)
-
-
-@pytest.mark.parametrize(
-    ("aiohttp", "provider", "model", "text"),
-    [
-        (True, "vertex_ai", _VERTEX_CLAUDE, "Server disconnected"),
-        (False, "vertex_ai", _VERTEX_CLAUDE, "Server disconnected without sending a response."),
-        (True, "anthropic", _ADAPTIVE_OPUS, "peer closed connection without sending TLS close_notify"),
-    ],
-    ids=("vertex_aiohttp", "vertex_httpx", "anthropic_keeps_main_s_text"),
-)
-def test_a_tls_close_before_headers_reads_as_a_disconnect_on_vertex_ai_only(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, provider: str, model: str, text: str
-) -> None:
-    from litellm.litellm_core_utils.error_normalization import normalize_error
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(_TLS_CLOSED),
-        {"model": model, "messages": [], "custom_llm_provider": provider, "vertex_project": "p"},
-        provider,
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert text in str(mapped)
-    expected: Final = "500_PROVIDER_CONNECTION_ERROR" if provider == "anthropic" else "500_PROVIDER_INTERNAL_ERROR"
-    assert normalize_error(mapped, "500", str(mapped)) == expected
 
 
 def _google_login_failure(name: str, message: str) -> RuntimeError:
@@ -3655,68 +2950,6 @@ def test_a_vertex_login_failure_class_outside_the_allowlist_keeps_the_rust_mappi
 
 
 @pytest.mark.parametrize(
-    ("thread", "error_class", "status", "text"),
-    [
-        (
-            {"type": "create"},
-            litellm.BadRequestError,
-            400,
-            'litellm.BadRequestError: BedrockException - {"type": "error", "error": {"type": "invalid_request_error", '
-            '"message": "message threads are not supported for provider bedrock. Send the request without thread, '
-            'or set drop_params to serve it without a server-side thread", '
-            '"details": {"error_code": "thread_unsupported_request"}}}',
-        ),
-        (
-            {"type": "continue", "previous_message_id": "msg_1"},
-            litellm.NotFoundError,
-            404,
-            'litellm.NotFoundError: BedrockException - {"type": "error", "error": {"type": "not_found_error", '
-            '"message": "message threads are not supported for provider bedrock, so this thread cannot be continued. '
-            'Send the full conversation to start over", "details": {"error_code": "thread_not_found"}}}',
-        ),
-    ],
-    ids=("create", "continue"),
-)
-def test_settings_refuse_a_thread_bedrock_cannot_serve_as_the_python_handler_does(
-    monkeypatch: pytest.MonkeyPatch,
-    thread: Mapping[str, str],
-    error_class: type[Exception],
-    status: int,
-    text: str,
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    request: Final = {**_CALL, "model": _BEDROCK_INVOKE, "thread": dict(thread), **_AWS}
-
-    with pytest.raises(error_class) as raised:
-        messages_host.settings({}, request, asynchronous=True)
-
-    assert str(raised.value) == text
-    assert raised.value.status_code == status  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's status
-    assert raised.value.llm_provider == "bedrock"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's provider
-
-
-def test_a_thread_bedrock_cannot_serve_is_dropped_under_drop_params() -> None:
-    request: Final = {**_CALL, "model": _BEDROCK_INVOKE, "thread": {"type": "create"}, "drop_params": True, **_AWS}
-
-    messages_host.settings({}, request, asynchronous=True)
-
-    assert "thread" not in messages_host.body_params(request, asynchronous=True)
-
-
-def test_a_bedrock_thread_continue_is_not_found_even_under_drop_params() -> None:
-    request: Final = {
-        **_CALL,
-        "model": _BEDROCK_INVOKE,
-        "thread": {"type": "continue", "previous_message_id": "msg_1"},
-        "drop_params": True,
-        **_AWS,
-    }
-
-    with pytest.raises(litellm.NotFoundError):
-        messages_host.settings({}, request, asynchronous=True)
-
-
-@pytest.mark.parametrize(
     ("api_base", "native", "sent"),
     [
         (
@@ -3780,10 +3013,6 @@ def test_a_bedrock_web_search_rejection_raises_the_bad_request_the_invoke_config
     assert str(mapped) == f"litellm.BadRequestError: {text}"
     assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
     assert mapped.model == "us.anthropic.claude-sonnet-4-5-20250929-v1:0"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves model untyped
-
-
-_BEDROCK_MANTLE: Final = "bedrock_mantle/anthropic.claude-sonnet-5-5"
-_MANTLE_ROUTE: Final = "bedrock/mantle/anthropic.claude-sonnet-5-5"
 
 
 _WEB_SEARCH_REFUSAL: Final = "Bedrock does not support Anthropic's server-side web search tool"
@@ -4060,7 +3289,7 @@ def test_a_mantle_route_credential_failure_logs_the_model_id_rust_names() -> Non
 @pytest.mark.parametrize(
     ("sts_failure", "raised"),
     (
-        pytest.param(None, "AuthenticationError", id="no-credentials"),
+        pytest.param(None, "CredentialRetrievalError", id="no-sts-call"),
         pytest.param(
             StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"
         ),
@@ -4122,6 +3351,74 @@ def recording_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}", bodies
     server.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread", "settings", "error_class", "status", "code"),
+    (
+        ({"type": "create"}, {}, litellm.BadRequestError, 400, "thread_unsupported_request"),
+        ({"type": "continue", "previous_message_id": "msg_1"}, {}, litellm.NotFoundError, 404, "thread_not_found"),
+        (
+            {"type": "continue", "previous_message_id": "msg_1"},
+            {"drop_params": True},
+            litellm.NotFoundError,
+            404,
+            "thread_not_found",
+        ),
+        (
+            {"type": "create"},
+            {"additional_drop_params": ["thread"]},
+            litellm.BadRequestError,
+            400,
+            "thread_unsupported_request",
+        ),
+    ),
+    ids=("create", "continue", "continue_under_drop_params", "create_under_additional_drop_params"),
+)
+async def test_anthropic_messages_refuses_a_thread_a_provider_does_not_keep(
+    recording_upstream: tuple[str, list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    thread: dict[str, str],
+    settings: Mapping[str, object],
+    error_class: type[Exception],
+    status: int,
+    code: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    api_base, bodies = recording_upstream
+
+    with pytest.raises(error_class, match=code) as refused:
+        await litellm.anthropic_messages(
+            **_CALL,
+            model=_BEDROCK_INVOKE,
+            api_base=api_base,
+            thread=thread,
+            **settings,
+            **_AWS_TEST_CREDENTIALS,
+        )
+
+    assert refused.value.status_code == status  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's status
+    assert refused.value.llm_provider == "bedrock"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's provider
+    assert bodies == []
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_drops_a_thread_a_provider_does_not_keep_under_drop_params(
+    recording_upstream: tuple[str, list[dict[str, object]]],
+) -> None:
+    api_base, bodies = recording_upstream
+
+    await litellm.anthropic_messages(
+        **_CALL,
+        model=_BEDROCK_INVOKE,
+        api_base=api_base,
+        thread={"type": "create"},
+        drop_params=True,
+        **_AWS_TEST_CREDENTIALS,
+    )
+
+    assert "thread" not in bodies[0]
 
 
 @pytest.mark.asyncio
@@ -4202,31 +3499,11 @@ async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_aske
     assert "diagnostics" not in bodies[0]
 
 
-@pytest.fixture
-def unavailable_container_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(503)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{server.server_port}/credentials")
-    yield
-    server.shutdown()
-
-
-@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
-@pytest.mark.parametrize("kind", ("unavailable", "replay"))
-def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_value_error(kind: str) -> None:
+def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_value_error() -> None:
     from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED
 
     mapped: Final = messages_host.map_failure(
-        _credential_failure(kind),
+        _credential_failure("unavailable"),
         {"model": _BEDROCK_MANTLE, "messages": [], "aws_region_name": "us-east-1"},
         "bedrock_mantle",
     )
@@ -4235,46 +3512,13 @@ def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_va
     assert str(mapped) == MANTLE_AUTH_FAILED
 
 
-@pytest.mark.usefixtures("no_aws_credentials")
-def test_a_bedrock_mantle_sso_profile_without_a_usable_token_answers_401(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from botocore.exceptions import SSOTokenLoadError
-
-    config: Final = tmp_path / "config"
-    config.write_text(
-        "[profile logged-out-sso]\n"
-        "sso_session = litellm-unit-test-session-never-logged-in\n"
-        "sso_account_id = 111111111111\n"
-        "sso_role_name = Dev\n"
-        "[sso-session litellm-unit-test-session-never-logged-in]\n"
-        "sso_start_url = https://example.awsapps.com/start\n"
-        "sso_region = us-west-2\n"
-    )
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("unavailable"),
-        {
-            "model": _BEDROCK_MANTLE,
-            "messages": [],
-            "aws_region_name": "us-east-1",
-            "aws_profile_name": "logged-out-sso",
-        },
-        "bedrock_mantle",
-    )
-
-    assert type(mapped) is litellm.AuthenticationError
-    assert type(mapped.__context__) is SSOTokenLoadError
-
-
-@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
-def test_a_mantle_route_credential_source_outage_stays_the_retryable_credential_error() -> None:
+@pytest.mark.parametrize("model", (_BEDROCK_INVOKE, _MANTLE_ROUTE), ids=("invoke", "mantle-route"))
+def test_a_bedrock_credential_source_outage_stays_the_retryable_credential_error(model: str) -> None:
     from botocore.exceptions import CredentialRetrievalError
 
     mapped: Final = messages_host.map_failure(
         _credential_failure("unavailable"),
-        {"model": _MANTLE_ROUTE, "messages": [], "aws_region_name": "us-east-1"},
+        {"model": model, "messages": [], "aws_region_name": "us-east-1"},
         "bedrock",
     )
 

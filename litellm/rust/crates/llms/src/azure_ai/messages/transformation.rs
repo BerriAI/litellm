@@ -166,6 +166,10 @@ impl MessagesAuth for AzureAiMessagesConfig {
 }
 
 impl MessagesDialect for AzureAiMessagesConfig {
+    fn supports_message_threads(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

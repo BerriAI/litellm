@@ -211,6 +211,15 @@ pub enum ErrorDetail {
         value: String,
         hint: String,
     },
+    /// A Messages field `provider` rejects whatever the model.
+    #[error(
+        "{field} is not supported for provider {provider}. Send the request without {field}, or set drop_params to drop it"
+    )]
+    UnservedMessagesField {
+        field: &'static str,
+        provider: &'static str,
+        model: String,
+    },
     /// Python's Vertex config attributes this refusal to `vertex_ai` and the model.
     #[error(
         "{model} does not support anthropic-version={value}. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."

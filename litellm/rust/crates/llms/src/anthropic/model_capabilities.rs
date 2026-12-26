@@ -12,7 +12,7 @@ use litellm_llms_types::formats::messages::EffortLevel;
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
 };
-use litellm_model_catalog::{Catalog, wire::Fields};
+use litellm_model_catalog::{Catalog, wire::Fields, with_row_configs};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
 use serde_json::Value;
@@ -127,6 +127,19 @@ pub fn anthropic_model_capabilities(
         },
         ..capabilities
     }
+}
+
+/// The model map keys `anthropic_model_capabilities` reads for `model`, so a host can tell when one of their rows changed.
+pub fn capability_row_names(model: &str, custom_llm_provider: Option<&str>) -> Vec<String> {
+    let (name, provider) = get_custom_llm_provider(model, custom_llm_provider)
+        .map_or((model, "anthropic"), |resolved| {
+            (resolved.model, resolved.custom_llm_provider)
+        });
+    candidate_names(name, provider)
+        .into_iter()
+        .chain(backstop_candidates(model))
+        .chain(backstop_candidates(name))
+        .collect()
 }
 
 /// `bedrock` with the flags the Bedrock Invoke helpers read off `invoke`, the capabilities probed
@@ -295,7 +308,7 @@ struct Probe<'a> {
     declared: &'a dyn Fn(&str) -> Option<bool>,
     fallbacks: Vec<String>,
     info: Option<Fields>,
-    bare: Option<&'a Fields>,
+    bare: Option<Fields>,
 }
 
 impl<'a> Probe<'a> {
@@ -316,7 +329,9 @@ impl<'a> Probe<'a> {
                     .map(String::as_str),
                 provider,
             ),
-            bare: catalog.lookup(name).map(|found| found.entry.fields()),
+            bare: catalog
+                .lookup(name)
+                .map(|found| with_row_configs(found.entry.fields(), Fields::new())),
         }
     }
 
@@ -341,7 +356,7 @@ impl<'a> Probe<'a> {
     }
 
     fn bare_supports(&self, capability: &str) -> bool {
-        self.info.is_some() && flag(self.bare, capability) == Some(true)
+        self.info.is_some() && flag(self.bare.as_ref(), capability) == Some(true)
     }
 }
 

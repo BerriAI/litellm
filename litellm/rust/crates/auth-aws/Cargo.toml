@@ -27,6 +27,7 @@ url.workspace = true
 veil.workspace = true
 
 aws-config = { version = "1.9.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-sso = { version = "1.111.0", default-features = false }
 aws-credential-types = { version = "1.3.0", features = ["hardcoded-credentials"] }
 aws-sdk-sts = { version = "1.108.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sigv4 = "1.7.0"

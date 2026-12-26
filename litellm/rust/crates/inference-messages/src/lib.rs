@@ -14,6 +14,7 @@ pub mod route;
 mod safeguards;
 mod transport;
 mod types;
+mod unserved_fields;
 mod usage;
 mod workload_identity;
 
@@ -202,6 +203,7 @@ impl MessagesRoute {
         context: CallContext<'_, impl Interceptors<Error>>,
     ) -> Result<MessagesCallResponse, Error> {
         litellm_inference::diagnostic::call(async {
+            let call = unserved_fields::settle(call)?;
             let requested_stream = call.body.params.streams();
             let client_streams = call.body.params.stream == Some(Recognized::Known(true));
             let call = match &self.pre_request_hooks {
@@ -213,7 +215,7 @@ impl MessagesRoute {
                     {
                         return Ok(output);
                     }
-                    hooks.run(call).await?
+                    unserved_fields::settle(hooks.run(call).await?)?
                 }
             };
             let ResolvedProvider {
@@ -304,6 +306,14 @@ pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
         .is_some()
 }
 
+/// Whether `custom_llm_provider` filters the caller's `anthropic-beta` values down to the ones it takes.
+pub fn filters_beta_headers(model: &str, custom_llm_provider: Option<&str>) -> bool {
+    resolve_llm_provider(model, custom_llm_provider, "messages")
+        .ok()
+        .and_then(|provider| messages_provider(provider.provider, provider.model))
+        .is_some_and(|provider| provider.config().filters_beta_headers())
+}
+
 /// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
 /// identifies it when it prices the answer. A call it holds none for is left `Deferred`. A request offering web search
 /// needs a search price too, since a row without one leaves a call that searched `Deferred`
@@ -374,6 +384,28 @@ mod tests {
         #[case] served: bool,
     ) {
         assert_eq!(super::serves(model, custom_llm_provider), served);
+    }
+
+    #[rstest]
+    #[case::anthropic("claude-opus-5-5", Some("anthropic"), false)]
+    #[case::azure_ai("azure_ai/claude-opus-5-5", None, true)]
+    #[case::bedrock_invoke("bedrock/anthropic.claude-opus-5-5-v1:0", None, true)]
+    #[case::bedrock_claude_platform("bedrock/claude_platform/claude-opus-5-5", None, false)]
+    #[case::bedrock_mantle_route("bedrock/mantle/anthropic.claude-opus-5-5", None, false)]
+    #[case::bedrock_mantle("bedrock_mantle/anthropic.claude-opus-5-5", None, false)]
+    #[case::vertex_ai("vertex_ai/claude-opus-5-5", None, true)]
+    #[case::deepseek("deepseek/deepseek-chat", None, true)]
+    #[case::edenai("edenai/anthropic/claude-opus-5-5", None, false)]
+    #[case::a_model_the_route_does_not_serve("openai/gpt-5.5", None, false)]
+    fn a_provider_that_takes_only_listed_betas_filters_them(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            super::filters_beta_headers(model, custom_llm_provider),
+            expected
+        );
     }
 
     struct PricesOnly(&'static str, &'static str);
