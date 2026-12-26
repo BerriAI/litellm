@@ -6,8 +6,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
-from itertools import chain, islice
+from itertools import accumulate, chain, islice, pairwise, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
@@ -130,24 +129,32 @@ def _configured_fallbacks(router: Router) -> list[dict[str, list[str]]]:  # muta
     ]
 
 
-def _reachable_groups(router: Router, name: str, seen: frozenset[str]) -> frozenset[str]:
+def _next_groups(
+    router: Router,
+    fallbacks: list[dict[str, list[str]]],  # mutable-ok: fallback_chain's input shape
+    name: str,
+) -> frozenset[str]:
     from litellm.router_api import fallback_chain
 
-    if name in seen:
-        return seen
-    targets: Final = fallback_chain(_configured_fallbacks(router), name)[0] or ()
-    following: Final = (router.registry().resolve(name, kind="alias"), *targets)
-    return reduce(
-        lambda reached, group: _reachable_groups(router, group, reached),
-        (group for group in following if isinstance(group, str)),
-        seen | {name},
+    alias: Final = router.registry().resolve(name, kind="alias")
+    return frozenset((*(fallback_chain(fallbacks, name)[0] or ()), *((alias,) if isinstance(alias, str) else ())))
+
+
+def _reachable_groups(router: Router, model: str) -> frozenset[str]:
+    """`model` plus every group reached from it through an alias or a configured fallback, however many hops away."""
+    fallbacks: Final = _configured_fallbacks(router)
+    widening: Final = accumulate(
+        repeat(None),
+        lambda reached, _: reached.union(*(_next_groups(router, fallbacks, name) for name in reached)),
+        initial=frozenset({model}),
     )
+    return next(reached for reached, wider in pairwise(widening) if reached == wider)
 
 
 def _reachable_deployments(router: Router, model: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:
     """The deployments an embedding call for `model` can reach: its own, its alias target's (which may match only a
     wildcard deployment), and those of every group the router falls back to from them."""
-    groups: Final = _reachable_groups(router, model, frozenset())
+    groups: Final = _reachable_groups(router, model)
     return tuple(chain.from_iterable(router.registry().deployments(group, team_id=team_id) or () for group in groups))
 
 
