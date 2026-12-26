@@ -24,7 +24,10 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
+from starlette.routing import Match
+from starlette.types import Scope
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -3445,6 +3448,15 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
         ) from error
 
 
+class _NoTrailingSlashRoute(APIRoute):
+    """Leaves a URL ending in a slash unmatched, so the router still redirects it to the URL without one."""
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] == "http" and scope["path"].endswith("/"):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 @router.get(
     "/spend/logs/ui/{request_id}",
     tags=["Budget & Spend Tracking"],
@@ -3534,6 +3546,17 @@ async def ui_view_request_response_for_request_id(
 
     resolved: Final = await _resolve_request_response_payload(spend_log_row, cold_storage_handler=ColdStorageHandler())
     return resolved._asdict()
+
+
+router.add_api_route(
+    "/spend/logs/ui/{request_id:path}",
+    ui_view_request_response_for_request_id,
+    methods=["GET"],
+    tags=["Budget & Spend Tracking"],
+    dependencies=[Depends(user_api_key_auth)],
+    include_in_schema=False,
+    route_class_override=_NoTrailingSlashRoute,
+)
 
 
 @router.get(
