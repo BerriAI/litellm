@@ -11,6 +11,7 @@ from packaging.version import Version
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.rate_keys import get_service_tier_cost_key
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provider
 from litellm.proxy.common_utils.codex_model_catalog import (
@@ -1256,6 +1257,52 @@ def test_model_list_body_offers_what_model_group_info_reports_for_each_listed_mo
         "hidden-declared": (["low", "high", "max"], "low"),
     }
     assert offered("0.137.0")["declared"] == (["low", "high"], "low")
+
+
+def test_catalog_reuses_unchanged_rows_until_the_router_replaces_a_deployment() -> None:
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "coding", "litellm_params": {"model": "openai/first"}}]
+    )
+    listing: Final[ModelInfoResponse] = {"id": "coding", "object": "model", "created": 0, "owned_by": "x"}
+    (first,) = codex_catalog_rows((listing,), (), router)
+    (repeat,) = codex_catalog_rows(({**listing, "created": 1},), (("coding", "coding"),), router)
+    assert repeat is first
+    router.set_model_list([{"model_name": "coding", "litellm_params": {"model": "openai/second"}}])
+    (updated,) = codex_catalog_rows((listing,), (), router)
+    assert (first.upstream_model, updated.upstream_model) == ("openai/first", "openai/second")
+
+
+def test_catalog_reuses_only_rows_with_the_same_listing_and_alias_targets() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}"}, "model_info": {"display_name": name}}
+            for name in ("first", "second")
+        ]
+    )
+    listing: Final[ModelInfoResponse] = {"id": "public", "object": "model", "created": 0, "owned_by": "x"}
+    first: Final = (("public", "first"),)
+    second: Final = (("public", "second"),)
+    (original,) = codex_catalog_rows((listing,), first, router)
+    (relabeled,) = codex_catalog_rows((listing,), first, router, label_entries=second)
+    (rerouted,) = codex_catalog_rows((listing,), second, router, label_entries=first)
+    (limited,) = codex_catalog_rows(({**listing, "max_input_tokens": 1},), first, router)
+    (embedding,) = codex_catalog_rows(({**listing, "mode": "embedding"},), first, router)
+    assert relabeled == replace(original, display_name="second")
+    assert rerouted.upstream_model == "openai/second"
+    assert limited == replace(original, max_input_tokens=1)
+    assert embedding.mode == "embedding"
+
+
+def test_catalog_keeps_routers_separate_and_refreshes_after_cost_map_changes() -> None:
+    first: Final = litellm.Router(model_list=[{"model_name": "coding", "litellm_params": {"model": "openai/one"}}])
+    second: Final = litellm.Router(model_list=[{"model_name": "coding", "litellm_params": {"model": "openai/two"}}])
+    listing: Final[ModelInfoResponse] = {"id": "coding", "object": "model", "created": 0, "owned_by": "x"}
+    (one,) = codex_catalog_rows((listing,), (), first)
+    (two,) = codex_catalog_rows((listing,), (), second)
+    assert (one.upstream_model, two.upstream_model) == ("openai/one", "openai/two")
+    model_cost_table.changed_in_place()
+    (refreshed,) = codex_catalog_rows((listing,), (), first)
+    assert refreshed is not one
 
 
 def test_catalog_rows_without_a_router_carry_only_the_listing():
