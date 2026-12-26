@@ -3622,9 +3622,10 @@ class ParallelRequestLimiter:
         request: RequestRedis | None = None,
         inputs: Mapping[str, object] | None = None,
     ) -> Future[object]: ...
-    def start(
+    def post_call_changes_nothing(self, state: ParallelRequestLimiterState) -> bool: ...
+    # None when the request has no limit to check, its pre-call done already.
+    def start_pre_call(
         self,
-        hook: str,
         fields: Mapping[str, object],
         call: Mapping[str, object] | None,
         state: ParallelRequestLimiterState,
@@ -3633,7 +3634,7 @@ class ParallelRequestLimiter:
         request: RequestRedis | None = None,
         inputs: Mapping[str, object] | None = None,
         body: object = None,
-    ) -> Execution: ...
+    ) -> Execution | None: ...
     def lock_memory(self) -> None: ...
     def unlock_memory(self) -> None: ...
     def should_rate_limit(
