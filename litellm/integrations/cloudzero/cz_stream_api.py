@@ -18,14 +18,44 @@
 
 """Output modules for writing CBF data to various destinations."""
 
+import json
+import threading
 import zoneinfo
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final, Literal, Protocol
 
 import httpx
 import polars as pl
 from rich.console import Console
+from typing_extensions import ReadOnly, TypedDict
+
+# https://docs.cloudzero.com/docs/anycost-send-stream-data: 5MB of uncompressed JSON per request
+CLOUDZERO_MAX_REQUEST_BYTES: Final = 5_000_000
+
+_ONE_EXPORT_AT_A_TIME: Final = threading.Lock()
+
+
+class _BillingDrop(TypedDict):
+    month: ReadOnly[str]
+    operation: ReadOnly[str]
+    data: ReadOnly[Sequence[Mapping[str, object]]]
+
+
+def _split_to_request_size(drop: _BillingDrop) -> Iterator[_BillingDrop]:
+    """Yield drops small enough for one request each: the first keeps the operation, the rest append to it."""
+    first: Final[_BillingDrop] = {**drop, "data": ()}
+    following: Final[_BillingDrop] = {**first, "operation": "sum"}
+    envelope_size: Final = len(json.dumps(first))
+    sent = 0
+    size = envelope_size
+    for index, record in enumerate(drop["data"]):
+        record_size = len(json.dumps(record)) + len(", ")
+        if index > sent and size + record_size > CLOUDZERO_MAX_REQUEST_BYTES:
+            yield {**(following if sent else first), "data": drop["data"][sent:index]}
+            sent, size = index, envelope_size
+        size += record_size
+    yield {**(following if sent else first), "data": drop["data"][sent:]}
 
 
 class _ConsolePrinter(Protocol):
@@ -76,8 +106,9 @@ class CloudZeroStreamer:
 
         self.console.print(f"[blue]Sending {len(daily_batches)} daily batch(es) with operation '{operation}'[/blue]")
 
-        for batch_date, batch_data in daily_batches.items():
-            self._send_daily_batch(batch_date, batch_data, operation)
+        with _ONE_EXPORT_AT_A_TIME:
+            for batch_date, batch_data in daily_batches.items():
+                self._send_daily_batch(batch_date, batch_data, operation)
 
     def _group_by_date(self, data: pl.DataFrame) -> dict[str, pl.DataFrame]:
         """Group data by date, converting to UTC and validating dates."""
@@ -179,14 +210,15 @@ class CloudZeroStreamer:
         url: Final = f"{self.base_url}/v2/connections/billing/anycost/{self.connection_id}/billing_drops"
 
         # Prepare the batch payload according to AnyCost API format
-        payload: Final = self._prepare_batch_payload(batch_date, batch_data, operation)
+        drop: Final = self._prepare_batch_payload(batch_date, batch_data, operation)
 
         try:
             with httpx.Client(timeout=30.0) as client:
                 self.console.print(f"[blue]Sending batch for {batch_date} ({len(batch_data)} records)[/blue]")
 
-                response: Final = client.post(url, headers=headers, json=payload)
-                response.raise_for_status()
+                for request_body in _split_to_request_size(drop):
+                    response = client.post(url, headers=headers, json=request_body)
+                    response.raise_for_status()
 
                 self.console.print(
                     f"[green]✓ Successfully sent batch for {batch_date} ({len(batch_data)} records)[/green]"
@@ -201,7 +233,7 @@ class CloudZeroStreamer:
             )
             raise
 
-    def _prepare_batch_payload(self, batch_date: str, batch_data: _CBFFrame, operation: str) -> Mapping[str, object]:
+    def _prepare_batch_payload(self, batch_date: str, batch_data: _CBFFrame, operation: str) -> _BillingDrop:
         """Prepare batch payload according to CloudZero AnyCost API format."""
         # Convert batch_date to month for the API (YYYY-MM format)
         try:
@@ -218,9 +250,7 @@ class CloudZeroStreamer:
             if record:
                 data_records.append(record)
 
-        payload: Final[Mapping[str, object]] = {"month": month_str, "operation": operation, "data": data_records}
-
-        return payload
+        return {"month": month_str, "operation": operation, "data": data_records}
 
     def _convert_cbf_to_api_format(self, row: dict[str, object]) -> dict[str, object] | None:
         """Convert CBF row to CloudZero API format - keeping CBF field names as CloudZero expects them."""

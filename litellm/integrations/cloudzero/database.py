@@ -49,13 +49,21 @@ class LiteLLMDatabase:
         limit: int | None = None,
         start_time_utc: datetime | None = None,
         end_time_utc: datetime | None = None,
+        whole_days: bool = False,
     ) -> pl.DataFrame:
-        """Retrieve usage data from LiteLLM daily user spend table."""
+        """Return the rows updated in the requested window, or with whole_days every row of each date they touch."""
         client: Final = self._ensure_prisma_client()
 
         # Query to get user spend data with team information. Use parameter binding to
         # avoid SQL injection from user-supplied timestamps or limits.
-        query = """
+        updated_in_window: Final = """($1::timestamptz IS NULL OR dus.updated_at >= $1::timestamptz)
+          AND ($2::timestamptz IS NULL OR dus.updated_at <= $2::timestamptz)"""
+        row_filter: Final = (
+            f'dus.date IN (SELECT dus.date FROM "LiteLLM_DailyUserSpend" dus WHERE {updated_in_window})'
+            if whole_days
+            else updated_in_window
+        )
+        query: Final = f"""
         SELECT
             dus.id,
             dus.date,
@@ -82,8 +90,7 @@ class LiteLLMDatabase:
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dus.api_key = vt.token
         LEFT JOIN "LiteLLM_TeamTable" tt ON vt.team_id = tt.team_id
         LEFT JOIN "LiteLLM_UserTable" ut ON dus.user_id = ut.user_id
-        WHERE ($1::timestamptz IS NULL OR dus.updated_at >= $1::timestamptz)
-          AND ($2::timestamptz IS NULL OR dus.updated_at <= $2::timestamptz)
+        WHERE {row_filter}
         ORDER BY dus.date DESC, dus.created_at DESC
         """
 
@@ -97,12 +104,13 @@ class LiteLLMDatabase:
                 params.append(int(limit))
             except (TypeError, ValueError):
                 raise ValueError("limit must be an integer")
-            query += " LIMIT $3"
 
         try:
             from litellm.proxy.utils import query_raw_rows
 
-            db_response: Final = await query_raw_rows(client.db, query, *params)
+            db_response: Final = await query_raw_rows(
+                client.db, query if limit is None else f"{query} LIMIT $3", *params
+            )
             from litellm.proxy.spend_tracking.key_metadata_recovery import (
                 fill_missing_api_key_aliases,
             )
