@@ -1250,7 +1250,7 @@ class PassThroughEndpointLogging:
             if normalized_response_object is None
             else normalized_response_object
         )
-        kwargs: Final = self._set_cost_per_request(
+        kwargs: Final = self.set_cost_per_request(
             logging_obj=logging_obj,
             passthrough_logging_payload=passthrough_logging_payload,
             kwargs=normalized_llm_passthrough_logging_payload["kwargs"] or {},
@@ -1405,7 +1405,7 @@ class PassThroughEndpointLogging:
 
         return OpenAIPassthroughLoggingHandler.handles_route(url_route)
 
-    def _set_cost_per_request(
+    def set_cost_per_request(
         self,
         logging_obj: LiteLLMLoggingObj,
         passthrough_logging_payload: PassthroughStandardLoggingPayload,
