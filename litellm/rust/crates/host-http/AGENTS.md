@@ -6,4 +6,4 @@ Keep endpoint paths, request parsing, deployment selection, and API-specific res
 
 Depend on the neutral host protocol, never on core routes, Python, or gateway crates
 
-Do not spawn producer tasks or buffer chunks ahead of HTTP body demand
+Do not spawn producer tasks or buffer chunks ahead of HTTP body demand. The one read without demand is after the client left: `render` wraps a stream in `litellm_host::detached::ReadOn`, which reads it on and discards it when the protocol's `detached_drain` asks for that, so a stream its observers report as cancelled was closed before its end
