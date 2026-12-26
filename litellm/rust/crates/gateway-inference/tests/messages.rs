@@ -811,6 +811,35 @@ async fn a_requests_additional_drop_params_replace_the_deployments(
 
 #[rstest]
 #[tokio::test]
+async fn the_keys_that_name_the_end_user_never_reach_the_provider(
+    #[values(
+        json!({"user": "eu-1"}),
+        json!({"litellm_metadata": {"user": "eu-1"}}),
+        json!({"safety_identifier": "eu-1"})
+    )]
+    named: Value,
+) {
+    let client = json!({"max_tokens": 16, "metadata": {"user_id": "eu-2"}})
+        .as_object()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .chain(named.as_object().unwrap().clone())
+        .collect();
+
+    let sent = sent_under(json!({}), json!({}), None, Value::Object(client)).await;
+
+    assert_eq!(
+        sent,
+        Ok(messages_request(
+            "test-model",
+            json!({"max_tokens": 16, "metadata": {"user_id": "eu-2"}})
+        ))
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, true)] on: bool) {
     let thinking = json!({"type": "enabled", "budget_tokens": 1024});
 

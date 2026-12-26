@@ -56,6 +56,8 @@ const VERTEX_AI: &str = "vertex_ai";
 /// The keys a request sets its own messages settings by. Python reads them from the call's kwargs
 /// and never sends them on.
 pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "additional_drop_params"];
+/// The keys a request names its end user by that the proxy reads and never sends on.
+pub const END_USER_KEYS: [&str; 3] = ["user", "litellm_metadata", "safety_identifier"];
 /// Python's `INCLUDE_COST_IN_STREAMING_USAGE_HEADER`, which asks for `usage.cost` on the call's stream.
 pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage";
 
@@ -328,7 +330,9 @@ fn project(
     let params = &deployment.params;
     let client_params = body
         .into_iter()
-        .filter(|(name, _)| !REQUEST_SETTINGS.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            !REQUEST_SETTINGS.contains(&name.as_str()) && !END_USER_KEYS.contains(&name.as_str())
+        })
         .map(|(name, value)| match name.as_str() {
             "model" => (name, Value::from(params.model.as_str())),
             _ => (name, value),
