@@ -946,3 +946,42 @@ def test_openai_api_base_from_secrets_reads_the_env_on_every_call_when_no_manage
 
     assert (first, openai_api_base_from_secrets()) == ("https://old.example/v1", "https://new.example/v1")
     assert manager.reads == []
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_cold_read_on_the_event_loop_answers_from_the_env_and_reads_the_manager_in_the_background(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    monkeypatch.setenv("OPENAI_API_BASE", "https://env.example/v1")
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True
+    )
+
+    before_the_manager_answers: Final = stored_base.read()
+    reads_on_the_calling_thread: Final = list(manager.reads)
+    refreshes.run_all()
+
+    assert (before_the_manager_answers, reads_on_the_calling_thread) == ("https://env.example/v1", [])
+    assert stored_base.read() == "https://gateway.example/v1"
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_background_read_started_ahead_of_requests_is_served_without_a_manager_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True
+    )
+    stored_base.refresh_in_background()
+    refreshes.run_all()
+
+    assert (stored_base.read(), manager.reads, refreshes.pending) == (
+        "https://gateway.example/v1",
+        ["OPENAI_BASE_URL"],
+        [],
+    )
+

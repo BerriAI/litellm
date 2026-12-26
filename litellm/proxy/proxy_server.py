@@ -496,6 +496,7 @@ from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
+from litellm.llms.openai.common_utils import start_reading_openai_api_base_from_secrets
 from litellm.llms.openai.live import parse_live_session_start
 from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -7339,6 +7340,7 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
+        start_reading_openai_api_base_from_secrets()
         if environment_first:
             self._reload_bucket_environment(self._bucket_config_read)
 

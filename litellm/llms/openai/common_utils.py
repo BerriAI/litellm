@@ -802,6 +802,18 @@ class _StoredOpenAIApiBase:
     read_at: float
 
 
+def _event_loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _openai_api_base_from_env() -> str | None:
+    return next((value for value in map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES) if value), None)
+
+
 def _start_daemon_thread(target: Callable[[], None]) -> None:
     threading.Thread(target=target, name="openai-api-base-secret-refresh", daemon=True).start()
 
@@ -809,18 +821,20 @@ def _start_daemon_thread(target: Callable[[], None]) -> None:
 class SecretManagerOpenAIApiBase:
     """
     The OPENAI_BASE_URL, else OPENAI_API_BASE, a secret manager answers. Several host checks run per request and a
-    manager read can block, so a request waits on the manager only for the first read and after the manager or
-    either environment variable changes. A value older than ten seconds is still served while a background thread
-    reads it again.
+    manager read can block, so the event loop never waits on one: a value older than ten seconds is still served
+    while a background thread reads it again, and before the first answer, or after the manager or either
+    environment variable changes, the checks get what the environment says until the background read lands.
     """
 
     def __init__(
         self,
         clock: Callable[[], float] = time.monotonic,
         start_refresh: Callable[[Callable[[], None]], None] = _start_daemon_thread,
+        event_loop_running: Callable[[], bool] = _event_loop_running,
     ) -> None:
         self._clock: Final = clock
         self._start_refresh: Final = start_refresh
+        self._event_loop_running: Final = event_loop_running
         self._refreshing: Final = threading.Lock()
         self._stored: _StoredOpenAIApiBase | None = None
 
@@ -829,11 +843,19 @@ class SecretManagerOpenAIApiBase:
             litellm.secret_manager_client, tuple(map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES))
         )
         stored: Final = self._stored
-        if stored is None or stored.source != source:
+        if (stored is None or stored.source != source) and not self._event_loop_running():
             return self._store(source)
+        if stored is None or stored.source != source:
+            self._refresh_in_background(source)
+            return _openai_api_base_from_env()
         if self._clock() - stored.read_at >= _SECRET_MANAGER_REFRESH_SECONDS:
             self._refresh_in_background(source)
         return stored.value
+
+    def refresh_in_background(self) -> None:
+        self._refresh_in_background(
+            _SecretSource(litellm.secret_manager_client, tuple(map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES)))
+        )
 
     def _store(self, source: _SecretSource) -> str | None:
         value: Final = _first_openai_api_base_secret()
@@ -861,6 +883,12 @@ def openai_api_base_from_secrets() -> str | None:
     if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
         return _first_openai_api_base_secret()
     return _SECRET_MANAGER_OPENAI_API_BASE.read()
+
+
+def start_reading_openai_api_base_from_secrets() -> None:
+    """Start the secret-manager read of OPENAI_BASE_URL in the background, so the first request finds it stored."""
+    if any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        _SECRET_MANAGER_OPENAI_API_BASE.refresh_in_background()
 
 
 def _first_openai_api_base_secret() -> str | None:
