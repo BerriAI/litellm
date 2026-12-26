@@ -2973,6 +2973,24 @@ async def _load_team_member_default_model_budget(
             proxy_logging_obj=proxy_logging_obj,
         )
         member_budget_row: Final = membership.litellm_budget_table if membership is not None else None
+        if membership is not None:
+            user_api_key_auth_obj.team_member_spend = (  # rebind-ok: auth context carries member spend downstream
+                membership.spend
+            )
+            if member_budget_row is not None:
+                now: Final = datetime.now(timezone.utc)
+                member_budget: Final[float | None] = (
+                    membership.effective_budget_with_rollover(now)
+                    if isinstance(membership, LiteLLM_TeamMembership)
+                    else member_budget_row.effective_max_budget(now)
+                )
+                if member_budget is not None:
+                    user_api_key_auth_obj.max_budget_in_team = (  # rebind-ok: auth context carries member cap downstream
+                        member_budget
+                    )
+                    user_api_key_auth_obj.team_member_max_budget = (  # rebind-ok: auth context carries member cap downstream
+                        member_budget
+                    )
         member_budget_value: Final[object] = (
             getattr(member_budget_row, "model_max_budget", None) if member_budget_row is not None else None
         )
@@ -2995,6 +3013,26 @@ async def _load_team_member_default_model_budget(
             user_api_key_cache=user_api_key_cache,
             raise_on_lookup_error=True,
         )
+        default_budget_cap: Final = (
+            team_member_default_budget.max_budget if team_member_default_budget is not None else None
+        )
+        # Team-level default budget of 0 denotes unset / no cap (individual membership row can explicitly set 0.0 to block).
+        if (
+            user_api_key_auth_obj.max_budget_in_team is None
+            and default_budget_cap is not None
+            and default_budget_cap > 0
+        ):
+            default_max: Final = default_budget_cap + (
+                member_budget_row.active_temp_budget_increase(datetime.now(timezone.utc))
+                if member_budget_row is not None
+                else 0.0
+            )
+            user_api_key_auth_obj.max_budget_in_team = (  # rebind-ok: auth context carries default member cap downstream
+                default_max
+            )
+            user_api_key_auth_obj.team_member_max_budget = (  # rebind-ok: auth context carries default member cap downstream
+                default_max
+            )
     except Exception:
         if not skip_budget_checks:
             raise

@@ -141,6 +141,9 @@ class BudgetChecks:
         if membership is None or membership.litellm_budget_table is None:
             return
         max_budget: Final = membership.effective_budget_with_rollover(now=datetime.now(timezone.utc))
+        if max_budget is not None:
+            token.max_budget_in_team = max_budget  # rebind-ok: auth context carries resolved member cap downstream
+            token.team_member_max_budget = max_budget  # rebind-ok: auth context carries resolved member cap downstream
         if max_budget is None or max_budget <= 0:
             return
         from litellm.proxy.proxy_server import get_current_spend  # noqa: PLC0415  # proxy global

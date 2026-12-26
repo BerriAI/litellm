@@ -7825,6 +7825,13 @@ async def _check_team_member_budget(
         if team_member_budget is not None:
             from litellm.proxy.proxy_server import fail_closed_budget_enforcement_enabled, get_current_spend
 
+            valid_token.max_budget_in_team = (  # rebind-ok: auth context carries resolved member cap downstream
+                team_member_budget
+            )
+            valid_token.team_member_max_budget = (  # rebind-ok: auth context carries resolved member cap downstream
+                team_member_budget
+            )
+
             if loaded_membership is None and fail_closed_budget_enforcement_enabled():
                 _raise_team_member_without_membership(user_id=valid_token.user_id, team_id=team_object.team_id)
 
