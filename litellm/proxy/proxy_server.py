@@ -2281,12 +2281,17 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             prisma_client, router=lambda: llm_router, spend_logs_kept=lambda: disable_spend_logs is False
         )
         from litellm.cost.image.providers.fal_ai import fal_ai_queue_base
+        from litellm.proxy.pass_through_endpoints.background_response_polling import sweep_periodically
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
             fal_ai_passthrough_poll_headers,
             openai_passthrough_base_url,
             openai_passthrough_poll_headers,
         )
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_endpoint_logging
+        from litellm.proxy.pass_through_endpoints.pass_through_ownership import (
+            OWNER_PRUNE_INTERVAL_SECONDS,
+            pass_through_ownership,
+        )
 
         await resources.enter_async_context(
             database_runtime.background_task(
@@ -2300,6 +2305,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 pass_through_endpoint_logging.sweep_fal_ai_jobs_periodically(
                     api_base=fal_ai_queue_base(), poll_headers=fal_ai_passthrough_poll_headers
                 )
+            )
+        )
+        await resources.enter_async_context(
+            database_runtime.background_task(
+                sweep_periodically(pass_through_ownership.prune, OWNER_PRUNE_INTERVAL_SECONDS)
             )
         )
 
