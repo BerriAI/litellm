@@ -28,7 +28,6 @@ from litellm.litellm_core_utils.exception_mapping_utils import (
     extract_and_raise_litellm_exception,
     get_error_message,
     provider_origin_status,
-    with_deployment_debug_info,
 )
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
@@ -4965,25 +4964,3 @@ def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
 
     assert excinfo.value.status_code == 401
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
-
-
-@pytest.mark.parametrize(
-    "litellm_params",
-    [
-        {"api_base": "https://relay.example"},
-        {"api_base": "https://relay.example", "metadata": {"model_group": "relay-alias"}},
-    ],
-    ids=["api-base-last", "labelled-line-last"],
-)
-def test_deployment_debug_info_ends_on_a_line_break_so_the_alert_closes_its_code_span_cleanly(
-    litellm_params: dict[str, object],
-) -> None:
-    error: Final = with_deployment_debug_info(
-        httpx.ReadError("Response payload is not completed"), "gemini-3.8-flash", "gemini", litellm_params
-    )
-
-    debug_info: Final = getattr(error, "litellm_debug_info", None)
-    assert isinstance(debug_info, str)
-    assert "API Base: `https://relay.example`\n" in debug_info
-    assert debug_info.endswith("\n") and not debug_info.endswith("\n\n\n"), repr(debug_info)
-

@@ -2903,9 +2903,7 @@ def _request_debug_info(model: object, extra_kwargs: object, completion_kwargs: 
             ("vertex_project", params.get("vertex_project")),
             ("vertex_location", params.get("vertex_location")),
         )
-        tail: Final = (
-            "".join(f"\n{label}: `{value}`\n" for label, value in labelled_values if value is not None) or "\n"
-        )
+        tail: Final = "".join(f"\n{label}: `{value}`\n" for label, value in labelled_values if value is not None)
         call_id: Final = params.get("litellm_call_id")
         return _RequestDebugInfo(
             with_prompt=add_key_name_and_team_to_alert(request_info=head + prompt + tail, metadata=metadata),

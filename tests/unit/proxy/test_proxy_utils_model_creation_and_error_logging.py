@@ -2828,6 +2828,21 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         return alerting_handler
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "debug_info",
+        ["\nModel: m\nAPI Base: `https://relay.example`", "\nModel: m\nmodel_group: `relay-alias`\n"],
+        ids=["ends-on-a-value", "ends-on-a-line-break"],
+    )
+    async def test_alert_closes_its_code_span_on_its_own_line(self, debug_info: str):
+        exc = litellm.InternalServerError(message="stream cut", model="m", llm_provider="gemini")
+        exc.litellm_debug_info = debug_info
+
+        message = (await self._alerted(exc)).call_args.kwargs["message"]
+        closed_on_its_own_line = debug_info if debug_info.endswith("\n") else f"{debug_info}\n"
+
+        assert message.endswith(f"{closed_on_its_own_line}`"), repr(message)
+
+    @pytest.mark.asyncio
     async def test_proxy_exception_does_not_alert(self):
         from litellm.proxy._types import ProxyException
 

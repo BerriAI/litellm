@@ -5431,7 +5431,11 @@ class ProxyLogging:
             litellm_debug_info: Final[str | None] = getattr(original_exception, "litellm_debug_info", None)
             exception_str = str(original_exception)
             if litellm_debug_info is not None:
-                exception_str += litellm_debug_info
+                exception_str += (
+                    litellm_debug_info
+                    if not litellm_debug_info or litellm_debug_info.endswith("\n")
+                    else f"{litellm_debug_info}\n"
+                )
 
             asyncio.create_task(
                 self.alerting_handler(
