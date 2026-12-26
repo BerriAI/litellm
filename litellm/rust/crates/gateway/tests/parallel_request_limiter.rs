@@ -439,11 +439,8 @@ async fn the_master_key_is_charged_as_the_proxy_names_it(
     assert_eq!(settled(&limiter, descriptor, value, 27.0).await, Some(27.0));
 }
 
-#[rstest]
-#[case::a_dropped_stream(streamed())]
-#[case::a_failed_call(failing())]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_tells_no_usage_charges_nothing(#[case] body: Value) {
+async fn a_failed_call_charges_nothing() {
     let Served { app, limiter, .. } = served(KeyLimits {
         rpm: Some(5),
         max_parallel_requests: Some(1),
@@ -451,7 +448,7 @@ async fn a_call_that_tells_no_usage_charges_nothing(#[case] body: Value) {
     })
     .await;
 
-    drop(send(&app, body).await);
+    drop(send(&app, failing()).await);
 
     assert!(served_once_released(&app).await);
     assert_eq!(
@@ -459,6 +456,25 @@ async fn a_call_that_tells_no_usage_charges_nothing(#[case] body: Value) {
         Some(27.0),
         "the call that told no usage was charged too"
     );
+}
+
+/// A stream its client leaves before reading any of it charges the 13 tokens of its input, which
+/// its first event tells, and not the 14 of its output, which its last one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_dropped_unread_charges_its_input() {
+    let Served { app, limiter, .. } = served(KeyLimits {
+        rpm: Some(5),
+        max_parallel_requests: Some(1),
+        ..KeyLimits::default()
+    })
+    .await;
+    let hash = hash_token(KEY);
+
+    drop(send(&app, streamed()).await);
+
+    assert_eq!(settled(&limiter, "api_key", &hash, 13.0).await, Some(13.0));
+    assert!(served_once_released(&app).await);
+    assert_eq!(settled(&limiter, "api_key", &hash, 40.0).await, Some(40.0));
 }
 
 #[rstest]

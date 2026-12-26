@@ -1,7 +1,7 @@
 # With a user claim configured, the user a JWT names is read in Rust, with its membership of the
 # team the JWT chooses, and its caller is served, in its team when it also chooses one. A user
 # with no SSO id is linked to the sign-in, but only once the request is served: one that goes to
-# Python for its model, or whose user holds a budget, is left as it was for Python to link. A user
+# Python for its model, or whose user holds a budget Python reserves against, is left as it was for Python to link. A user
 # the database does not hold is the core's to refuse, a proxy admin that names one is the admin
 # all the same, and a team Python adds the user to needs Python. `users_after` is what the
 # database holds for each user once every request was answered.
@@ -82,8 +82,8 @@ requests:
     jwt: {claims: {sub: user-capped}}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: a user JWT naming a user its sign-in is not linked to yet
     jwt: {claims: {sub: user-unlinked}}
@@ -101,8 +101,8 @@ requests:
     jwt: {claims: {sub: user-capped-unlinked}}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: a user JWT naming a user the database does not hold
     jwt: {claims: {sub: user-gone}}
