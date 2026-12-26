@@ -1654,12 +1654,13 @@ def test_object_permission_dict_mirrors_pydantic_model():
     )
 
 
-def _stored_apps_prisma(stored_apps: tuple[str, ...]) -> MagicMock:
-    """Prisma double whose one object permission row grants the given customer management apps."""
+def _stored_apps_prisma(stored_apps: tuple[str, ...], stored_services: tuple[str, ...] = ()) -> MagicMock:
+    """Prisma double whose one object permission row grants the given customer management apps and services."""
     prisma: Final = MagicMock()
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
-    row: Final = MagicMock(apps=list(stored_apps))
-    row.model_dump.return_value = {"object_permission_id": "perm-id", "apps": list(stored_apps)}
+    grants: Final = {"apps": list(stored_apps), "services": list(stored_services)}
+    row: Final = MagicMock(**grants)
+    row.model_dump.return_value = {"object_permission_id": "perm-id", **grants}
     prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=row)
     return prisma
 
@@ -1706,3 +1707,21 @@ async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps()
     await reject_clearing_app_grants("perm-id", True, _stored_apps_prisma(("chat",)))
     await reject_clearing_app_grants("perm-id", False, _stored_apps_prisma(()))
     await reject_clearing_app_grants(None, False, _stored_apps_prisma(("chat",)))
+
+
+@pytest.mark.asyncio
+async def test_only_a_proxy_admin_changes_or_unlinks_service_grants() -> None:
+    granted: Final = _stored_apps_prisma((), ("stripe",))
+    for requested in (["stripe", "datadog"], []):
+        with pytest.raises(HTTPException) as denied:
+            await prepare_object_permission_upsert({"services": requested}, "perm-id", granted)
+        assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as denied:
+        await set_object_permission({"object_permission": {"services": ["stripe"]}}, _stored_apps_prisma(()))
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as denied:
+        await reject_clearing_app_grants("perm-id", False, granted)
+    assert denied.value.status_code == 403
+    await prepare_object_permission_upsert({"services": ["stripe"]}, "perm-id", granted)
+    await prepare_object_permission_upsert({"services": ["datadog"]}, "perm-id", granted, can_grant_apps=True)
+    await reject_clearing_app_grants("perm-id", True, granted)

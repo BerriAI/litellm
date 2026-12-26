@@ -1074,7 +1074,7 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
-from litellm.proxy.agent_sessions.endpoints import router as agent_sessions_router
+from litellm.proxy.agent_sessions.endpoints import agent_sessions_router
 from litellm.proxy.agent_sessions.gate import AdmittedSession
 from litellm.proxy.agent_sessions.model_access import callable_session_models
 from litellm.proxy.agent_sessions.request_auth import admitted_session
@@ -1132,6 +1132,9 @@ from litellm.proxy.response_api_endpoints.endpoints import router as response_ro
 from litellm.proxy.route_llm_request import per_request_router_settings, route_request
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
+from litellm.proxy.services.configured import load_configured_services, refuse_names_in_config_and_database
+from litellm.proxy.services.endpoints import router as services_router
+from litellm.proxy.services.runtime import SERVICES, describe_session_services
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
     AwaitableAsyncIOExecutor,
@@ -2075,6 +2078,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             database, raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception
         )
     await _install_rust_spend_log_writer(resources, database)
+    if prisma_client is not None:
+        await refuse_names_in_config_and_database(SERVICES)
 
     for migrate_stored_values in (migrate_from_salt_key_if_requested, migrate_if_requested):
         await migrate_stored_values(
@@ -8436,6 +8441,8 @@ class ProxyConfig:
             )
 
             global_agent_registry.load_agents_from_config(agent_config)
+
+        load_configured_services(_RESOLVED_CONFIG.validate_python(config).get("services"))
 
         mcp_servers_config: Final = config.get("mcp_servers", None)
         if mcp_servers_config:
@@ -25298,7 +25305,8 @@ include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, moyai_router, RouteCategory.AUTH)
-include_router(app, agent_sessions_router, RouteCategory.AUTH)
+include_router(app, agent_sessions_router(describe_session_services), RouteCategory.AUTH)
+include_router(app, services_router, RouteCategory.MANAGEMENT)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)

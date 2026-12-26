@@ -74,6 +74,7 @@ record! {
         mcp_tool_search_embedding_model: Option<String>,
         skills: Option<Vec<String>>,
         apps: Option<Vec<String>>,
+        services: Option<Vec<String>>,
         mcp_auth_profiles: ProfileGrants,
     }
 }

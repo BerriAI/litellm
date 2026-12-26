@@ -52,8 +52,8 @@ impl ObjectPermissions {
 }
 
 /// What `LiteLLM_ObjectPermissionTable.model_dump(mode="json")` holds for `row`, or the column the
-/// model would refuse the row for. The repository reads leave out the `apps` column, so the model's
-/// default stands for it.
+/// model would refuse the row for. The repository reads leave out the `apps` and `services` columns,
+/// so the model's default stands for them.
 pub(crate) fn object_permission_entry(
     row: ObjectPermission,
 ) -> Result<ObjectPermissionEntry, Error> {
@@ -92,6 +92,7 @@ pub(crate) fn object_permission_entry(
         mcp_tool_search_embedding_model,
         skills: Some(skills),
         apps: None,
+        services: None,
         mcp_auth_profiles: grants(mcp_auth_profiles.as_ref()),
         unread: Vec::new(),
     })

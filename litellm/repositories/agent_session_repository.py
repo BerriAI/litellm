@@ -28,6 +28,7 @@ class AgentSessionRepository:
         user_id: str | None,
         models: tuple[str, ...],
         mcp_servers: tuple[str, ...],
+        services: tuple[str, ...],
         metadata: Mapping[str, JsonValue],
         lifetime: timedelta,
         max_lifetime: timedelta,
@@ -40,6 +41,7 @@ class AgentSessionRepository:
             user_id=user_id,
             models=models,
             mcp_servers=mcp_servers,
+            services=services,
             metadata=json.dumps(dict(metadata)),
             lifetime=lifetime,
             max_lifetime=max_lifetime,
@@ -61,10 +63,16 @@ class AgentSessionRepository:
         await _sessions().end_expired(agent_id, limit)
 
     async def find_standing(
-        self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None
+        self,
+        agent_id: str,
+        team_id: str,
+        user_id: str | None,
+        session_id: str | None,
+        services: tuple[str, ...] | None = (),
     ) -> SessionStanding:
+        """``services`` names the stored services to read along with it, or is ``None`` for every granted one."""
         return SessionStanding.model_validate_json(
-            await _sessions().find_standing(agent_id, team_id, user_id, session_id)
+            await _sessions().find_standing(agent_id, team_id, user_id, session_id, services)
         )
 
     async def find_up_to_two_people(

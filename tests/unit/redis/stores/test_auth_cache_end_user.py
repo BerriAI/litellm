@@ -60,7 +60,7 @@ FULL_ENTRY: Final = (
     r' "mcp_toolsets": ["toolset"], "blocked_tools": ["shell"], "search_tools": ["search"],'
     r' "mcp_tool_search_enabled": true,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": ["skill"], "apps": null}}'
+    r' "skills": ["skill"], "apps": null, "services": null}}'
 )
 BARE_PERMISSION_ROW: Final = (
     r'{"user_id":"bare_permission","alias":null,"spend":0.0,"allowed_model_region":null,'
@@ -80,7 +80,7 @@ BARE_PERMISSION_ENTRY: Final = (
     r' "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
     r' "skills": [],'
-    r' "apps": null}}'
+    r' "apps": null, "services": null}}'
 )
 MERGED_ENTRY: Final = (
     r'{"user_id": "created", "blocked": false, "alias": null, "spend": 0.0, "allowed_model_region": null,'

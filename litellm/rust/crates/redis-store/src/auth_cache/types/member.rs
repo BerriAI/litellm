@@ -64,7 +64,7 @@ mod tests {
                 json::dumps(&member.into_value()).unwrap().as_str(),
                 json::dumps(&permission.into_value())
                     .unwrap()
-                    .ends_with(r#""skills": null, "apps": null, "later": [1]}"#),
+                    .ends_with(r#""skills": null, "apps": null, "services": null, "later": [1]}"#),
             ),
             (
                 r#"{"user_id": "u", "user_email": null, "role": "user", "joined": "2026"}"#,

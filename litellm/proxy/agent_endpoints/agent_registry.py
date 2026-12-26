@@ -171,7 +171,7 @@ async def _permission_write(
     if raw is None:
         return None
     permission: Final = _AGENT_PARAMS_ADAPTER.validate_python(raw)
-    prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client)
+    prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client, can_grant_apps=True)
     if existing_id is None:
         created: Final[AgentPermissionWrite] = {"create": prepared.record}
         return created

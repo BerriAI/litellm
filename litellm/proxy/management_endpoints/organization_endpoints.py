@@ -65,8 +65,8 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 from litellm.proxy.management_helpers.object_permission_utils import (
     handle_update_object_permission_common,
     prepare_object_permission_upsert,
+    reject_admin_only_grant_change,
     reject_ambiguous_mcp_tool_permission_keys,
-    reject_app_grant_change,
     reject_clearing_app_grants,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
@@ -728,7 +728,7 @@ async def _set_object_permission(
         return None
 
     if data.object_permission is not None:
-        reject_app_grant_change(data.object_permission.apps, None, can_grant_apps)
+        reject_admin_only_grant_change(data.object_permission.model_dump(), {}, can_grant_apps)
         await reject_ambiguous_mcp_tool_permission_keys(
             new_mcp_tool_permissions=data.object_permission.mcp_tool_permissions,
             existing_mcp_tool_permissions=None,

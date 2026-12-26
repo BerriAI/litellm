@@ -925,6 +925,20 @@
               ],
               "title": "Access Model Names"
             },
+            "access_service_names": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Access Service Names"
+            },
             "access_skill_names": {
               "anyOf": [
                 {
@@ -1134,6 +1148,14 @@
               "title": "Access Model Names",
               "type": "array"
             },
+            "access_service_names": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Access Service Names",
+              "type": "array"
+            },
             "access_skill_names": {
               "default": [],
               "items": {
@@ -1319,6 +1341,20 @@
                 }
               ],
               "title": "Access Model Names"
+            },
+            "access_service_names": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Access Service Names"
             },
             "access_skill_names": {
               "anyOf": [
@@ -3651,6 +3687,20 @@
                 }
               ],
               "title": "Models"
+            },
+            "services": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Services"
             }
           },
           "title": "AgentObjectPermission",
