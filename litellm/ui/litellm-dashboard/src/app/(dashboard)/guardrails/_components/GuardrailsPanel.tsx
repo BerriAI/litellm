@@ -166,6 +166,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
                 <GuardrailInfoView
                   guardrailId={selectedGuardrailId}
                   onClose={closeGuardrailDetail}
+                  onModeUpdated={handleSuccess}
                   onDeleted={() => {
                     closeGuardrailDetail();
                     fetchGuardrails();

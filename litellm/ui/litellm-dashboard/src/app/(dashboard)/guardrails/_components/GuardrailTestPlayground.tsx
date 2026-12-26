@@ -49,24 +49,28 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
   onClose,
 }) => {
   const { t } = useTranslation();
-  const [selectedGuardrails, setSelectedGuardrails] = useState<Set<string>>(new Set());
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
   const [testResults, setTestResults] = useState<TestResult[]>([]);
   const [testErrors, setTestErrors] = useState<TestError[]>([]);
   const [isTesting, setIsTesting] = useState(false);
 
+  const namesById = new Map(
+    guardrailsList.map(({ guardrail_id, guardrail_name }) => [guardrail_id ?? guardrail_name, guardrail_name]),
+  );
+  const selectedNames = Array.from(selectedIds, (id) => namesById.get(id)).filter((name) => name != null);
   const filteredGuardrails = guardrailsList.filter((guardrail) =>
     guardrail.guardrail_name?.toLowerCase().includes(searchQuery.toLowerCase()),
   );
 
-  const toggleGuardrailSelection = (guardrailName: string) => {
-    const newSelection = new Set(selectedGuardrails);
-    if (newSelection.has(guardrailName)) {
-      newSelection.delete(guardrailName);
+  const toggleGuardrailSelection = (id: string) => {
+    const newSelection = new Set(selectedIds);
+    if (newSelection.has(id)) {
+      newSelection.delete(id);
     } else {
-      newSelection.add(guardrailName);
+      newSelection.add(id);
     }
-    setSelectedGuardrails(newSelection);
+    setSelectedIds(newSelection);
   };
 
   const handleTestGuardrails = async (
@@ -74,7 +78,7 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
     metadata?: Record<string, unknown> | null,
     image?: string | null,
   ) => {
-    if (selectedGuardrails.size === 0 || !accessToken) {
+    if (selectedNames.length === 0 || !accessToken) {
       return;
     }
 
@@ -86,7 +90,7 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
     const errors: TestError[] = [];
 
     await Promise.all(
-      Array.from(selectedGuardrails).map(async (guardrailName) => {
+      selectedNames.map(async (guardrailName) => {
         const startTime = Date.now();
         try {
           const result = await applyGuardrail(
@@ -169,11 +173,11 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
                         key={guardrail.guardrail_id ?? guardrail.guardrail_name}
                         onClick={() => {
                           if (guardrail.guardrail_name) {
-                            toggleGuardrailSelection(guardrail.guardrail_name);
+                            toggleGuardrailSelection(guardrail.guardrail_id ?? guardrail.guardrail_name);
                           }
                         }}
                         className={`cursor-pointer border-b border-border py-3 pr-4 pl-6 transition-colors hover:bg-muted/40 ${
-                          selectedGuardrails.has(guardrail.guardrail_name || "")
+                          selectedIds.has(guardrail.guardrail_id ?? guardrail.guardrail_name ?? "")
                             ? "border-l-4 border-l-primary bg-accent"
                             : "border-l-4 border-l-transparent"
                         }`}
@@ -205,7 +209,7 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
                   <Trans
                     i18nKey="guardrails.testPlayground.selectedCount"
                     components={{
-                      selected: <>{String(selectedGuardrails.size)}</>,
+                      selected: <>{String(selectedNames.length)}</>,
                       total: <>{String(filteredGuardrails.length)}</>,
                     }}
                   />
@@ -220,7 +224,7 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
               </div>
 
               <div className="flex-1 overflow-auto p-4">
-                {selectedGuardrails.size === 0 ? (
+                {selectedNames.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-muted-foreground">
                     <FlaskConical className="mb-4 size-12" />
                     <p className="mb-2 text-lg font-medium">{t("guardrails.testPlayground.emptyState.title")}</p>
@@ -229,12 +233,12 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
                 ) : (
                   <div className="h-full">
                     <GuardrailTestPanel
-                      guardrailNames={Array.from(selectedGuardrails)}
+                      guardrailNames={selectedNames}
                       onSubmit={handleTestGuardrails}
                       results={testResults.length > 0 ? testResults : null}
                       errors={testErrors.length > 0 ? testErrors : null}
                       isLoading={isTesting}
-                      onClose={() => setSelectedGuardrails(new Set())}
+                      onClose={() => setSelectedIds(new Set())}
                     />
                   </div>
                 )}

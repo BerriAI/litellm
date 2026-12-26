@@ -13,10 +13,12 @@ import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { ParseKeys } from "i18next";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { Logo } from "@/components/molecules/logo/Logo";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import { FieldGroup } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,11 +40,15 @@ import { GuardrailSettingsActions } from "./GuardrailSettingsActions";
 import { GuardrailModeCard } from "./GuardrailModeDisplay";
 import { GuardrailReadOnlyDetails } from "./GuardrailReadOnlyDetails";
 import {
+  formatGuardrailMode,
   getGuardrailLogoAndName,
+  getSupportedModesForProvider,
   guardrail_provider_map,
+  streamScopeByModeFromConfig,
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
 } from "./guardrail_info_helpers";
+import { isBlankGuardrailValue } from "./guardrailFormValidation";
 import {
   buildGuardrailUpdatePayload,
   guardrailInfoToFormValues,
@@ -71,27 +77,40 @@ export interface GuardrailInfoProps {
   guardrailId: string;
   onClose: () => void;
   onDeleted: () => void;
+  onModeUpdated?: () => void;
   accessToken: string | null;
   isAdmin: boolean;
 }
 
-const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose, onDeleted, accessToken, isAdmin }) => {
+const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({
+  guardrailId,
+  onClose,
+  onDeleted,
+  onModeUpdated,
+  accessToken,
+  isAdmin,
+}) => {
   const { t, i18n: locale } = useTranslation();
   const [guardrailData, setGuardrailData] = useState<any>(null);
   const [guardrailProviderSpecificParams, setGuardrailProviderSpecificParams] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
-  const schema = useMemo(
-    () =>
-      createGuardrailInfoSchema({
-        guardrailProvider,
-        providerParams: guardrailProviderSpecificParams,
-        t,
-      }),
-    [guardrailProvider, guardrailProviderSpecificParams, t],
-  );
+  const storedMode = guardrailData?.litellm_params?.mode;
+  const storedScope = guardrailData?.litellm_params?.stream_scope;
+  const modeRequired = !isBlankGuardrailValue(storedMode);
+  const schema = useMemo(() => {
+    const options = {
+      guardrailProvider,
+      modeRequired,
+      providerParams: guardrailProviderSpecificParams,
+      t,
+    };
+    return createGuardrailInfoSchema(options);
+  }, [guardrailProvider, modeRequired, guardrailProviderSpecificParams, t]);
   const form = useZodForm(schema, { defaultValues: {} });
+  const editedFields = React.useRef(new Set<string>());
+  const mode = useWatch({ control: form.control, name: "mode" });
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
   const [selectedPiiActions, setSelectedPiiActions] = useState<{ [key: string]: string }>({});
   const [guardrailSettings, setGuardrailSettings] = useState<{
@@ -102,6 +121,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       entities: string[];
     }>;
     supported_modes: string[];
+    supported_modes_by_provider?: Record<string, string[]>;
     providers_without_directional_logging_only_scope?: string[];
     content_filter_settings?: {
       prebuilt_patterns: Array<{
@@ -236,15 +256,20 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     fetchGuardrailUISettings();
   }, [guardrailId, accessToken]);
 
-  const { setValue } = form;
+  const { reset, subscribe } = form;
 
   useEffect(() => {
     if (!guardrailData) return;
-    const mapped = guardrailInfoToFormValues(guardrailData);
-    Object.entries(mapped).forEach(([key, value]) => {
-      setValue(key, value);
+    reset(guardrailInfoToFormValues(guardrailData));
+    editedFields.current.clear();
+    return subscribe({
+      formState: { values: true },
+      callback: ({ name, type }) => {
+        if (!name || type !== "change") return;
+        editedFields.current.add(name.startsWith("optional_params.") ? name.split(".")[1] : name);
+      },
     });
-  }, [guardrailData, setValue]);
+  }, [guardrailData, reset, subscribe]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -286,12 +311,31 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     }));
   };
 
+  const storedModes = toModeArray(storedMode);
+  const activeScope =
+    storedModes.length && storedScope && typeof storedScope === "object"
+      ? streamScopeByModeFromConfig(storedScope, storedModes)
+      : storedScope;
+  const supportedModes = getSupportedModesForProvider(guardrailSettings, guardrailProvider) ?? [];
+  const allSupported = storedModes.length > 0 && storedModes.every((item) => supportedModes.includes(item));
+  const showModePicker = modeRequired ? allSupported && supportedModes.length > 1 : supportedModes.length > 0;
+  const selectedModes = toModeArray(mode);
+
+  const resetModeFields = () => {
+    if (!showModePicker) return;
+    form.resetField("mode");
+    form.resetField("stream_scope_by_mode");
+    form.resetField("logging_only_scope_choice");
+    form.resetField("logging_only_continue_on_input_failure");
+  };
+
   const handleGuardrailUpdate = async (values: GuardrailFormValues) => {
     try {
       if (!accessToken) return;
 
       const updateParams = {
         values,
+        editedFields: editedFields.current,
         guardrailData,
         selectedPiiEntities,
         selectedPiiActions,
@@ -305,6 +349,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       if (!updateData) {
         toast.info(t("guardrails.info.toasts.noChanges"));
+        resetModeFields();
         setIsEditing(false);
         return;
       }
@@ -313,6 +358,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
         ? withLatestOptionalParams(updateParams, updateData, await getGuardrailInfo(accessToken, guardrailId))
         : updateData;
       await updateGuardrailCall(accessToken, guardrailId, payload);
+      if (updateData.litellm_params?.mode !== undefined) onModeUpdated?.();
       toast.success(t("guardrails.info.toasts.updated"));
       setHasUnsavedContentFilterChanges(false);
       fetchGuardrailInfo();
@@ -368,6 +414,13 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   };
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
+  const changeModes = (next: string[]) => {
+    form.setValue("stream_scope_by_mode", {
+      ...streamScopeByModeFromConfig(storedScope, next),
+      ...(form.getValues("stream_scope_by_mode") as Record<string, unknown>),
+    });
+    form.setValue("mode", next, { shouldValidate: true });
+  };
 
   return (
     <div className="p-4">
@@ -417,7 +470,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
               </Card>
 
               <GuardrailModeCard litellmParams={guardrailData.litellm_params} />
-              <GuardrailStreamScopeCaption raw={guardrailData.litellm_params?.stream_scope} />
+              <GuardrailStreamScopeCaption raw={activeScope} />
 
               <Card className="block p-6">
                 <p>{t("guardrails.info.overview.createdAt")}</p>
@@ -594,10 +647,33 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           )}
                         </GuardrailField>
 
-                        <StreamScopeFormField
-                          control={form.control}
-                          modes={toModeArray(guardrailData.litellm_params?.mode)}
-                        />
+                        {showModePicker ? (
+                          <GuardrailField
+                            control={form.control}
+                            name="mode"
+                            label={labelWithHint(
+                              t("guardrails.addForm.fields.mode.label"),
+                              t("guardrails.addForm.fields.mode.hint"),
+                            )}
+                          >
+                            {({ id }) => (
+                              <MultiSelect
+                                id={id}
+                                options={supportedModes.map((value) => ({ label: value, value }))}
+                                value={selectedModes}
+                                onValueChange={changeModes}
+                                placeholder=""
+                              />
+                            )}
+                          </GuardrailField>
+                        ) : (
+                          <div>
+                            <p className="font-medium">{t("guardrails.addForm.fields.mode.label")}</p>
+                            {formatGuardrailMode(storedMode)}
+                          </div>
+                        )}
+
+                        <StreamScopeFormField control={form.control} modes={selectedModes} />
 
                         <GuardrailField
                           control={form.control}
@@ -622,7 +698,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         </GuardrailField>
                         <LoggingOnlyScopeField
                           control={form.control}
-                          mode={guardrailData.litellm_params?.mode}
+                          mode={mode}
                           directionalScopeSupported={directionalScopeSupported}
                         />
                         {guardrailData.litellm_params?.guardrail === "presidio" && (
@@ -716,6 +792,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                             type="button"
                             variant="outline"
                             onClick={() => {
+                              resetModeFields();
                               setIsEditing(false);
                               setHasUnsavedContentFilterChanges(false);
                               resetToolPermissionEditor();
@@ -734,7 +811,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                     guardrailName={guardrailData.guardrail_name}
                     displayName={displayName}
                     litellmParams={guardrailData.litellm_params}
-                    streamScope={guardrailData.litellm_params?.stream_scope}
+                    streamScope={activeScope}
                     defaultOn={guardrailData.litellm_params?.default_on}
                     piiEntityCount={Object.keys(guardrailData.litellm_params?.pii_entities_config || {}).length}
                     createdAt={formatDate(guardrailData.created_at)}
