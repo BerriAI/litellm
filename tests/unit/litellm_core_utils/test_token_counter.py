@@ -3138,12 +3138,136 @@ def test_anthropic_image_block_with_empty_base64_data():
             },
             "",
         ),
+        (
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [
+                        {"type": "tool_reference", "tool_name": "get_weather"},
+                        {"type": "tool_reference", "tool_name": "lookup_order"},
+                    ],
+                },
+            },
+            "get_weatherlookup_order",
+        ),
+        (
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {
+                    "type": "tool_search_tool_result_error",
+                    "error_code": "invalid_tool_input",
+                    "error_message": "unbalanced parenthesis",
+                },
+            },
+            "invalid_tool_inputunbalanced parenthesis",
+        ),
+        ({"type": "container_upload", "file_id": "opaque-file-id", "cache_control": {"type": "ephemeral"}}, ""),
+        (
+            {
+                "type": "advisor_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {"type": "advisor_result", "text": "Use a hash map.", "stop_reason": "end_turn"},
+            },
+            "Use a hash map.",
+        ),
+        (
+            {
+                "type": "advisor_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {"type": "advisor_redacted_result", "encrypted_content": "opaque" * 1000},
+            },
+            "",
+        ),
     ),
 )
 def test_token_counter_counts_anthropic_tool_readable_content(block: Mapping[str, object], expected: str) -> None:
     from litellm.litellm_core_utils.token_counter import _count_content_list
 
     assert _count_content_list(len, [block], False, None) == len(expected)
+
+
+@pytest.mark.parametrize(
+    "block, expected",
+    (
+        (
+            {"type": "connector_text", "connector_text": "Checking the order.", "signature": "opaque" * 1000},
+            "Checking the order.",
+        ),
+        (
+            {"type": "mid_conv_system", "content": [{"type": "text", "text": "Answer in French."}]},
+            "Answer in French.",
+        ),
+        ({"type": "mid_conv_system", "text": "Answer in French."}, "Answer in French."),
+    ),
+)
+def test_token_counter_counts_the_text_of_connector_text_and_mid_conversation_system_blocks(
+    block: Mapping[str, object], expected: str
+) -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    assert _count_content_list(len, [block], False, None) == len(expected)
+
+
+def test_token_counter_counts_a_browser_state_by_its_tabs_and_state_changes() -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    tool_result: Final = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+            {"type": "text", "text": "Clicked."},
+            {
+                "type": "browser_state",
+                "tabs": [{"tab_id": "t1", "title": "Docs", "url": "https://example.invalid/docs", "active": True}],
+                "state_changes": [
+                    {"type": "tab_opened", "tab_id": "t2"},
+                    {
+                        "type": "download_completed",
+                        "download_id": "opaque-download-id",
+                        "url": "https://example.invalid/b.csv",
+                        "path": "/downloads/b.csv",
+                        "size_bytes": 10,
+                    },
+                    {
+                        "type": "download_failed",
+                        "download_id": "opaque-download-id",
+                        "url": "https://example.invalid/a.csv",
+                        "error": "disk full",
+                    },
+                ],
+                "cache_control": {"type": "ephemeral"},
+            },
+        ],
+    }
+
+    assert _count_content_list(len, [tool_result], False, None) == len(
+        "Clicked.t1Docshttps://example.invalid/docst2https://example.invalid/b.csv/downloads/b.csvhttps://example.invalid/a.csvdisk full"
+    )
+
+
+def test_token_counter_counts_an_mcp_tool_listing_as_the_tool_definitions_it_lists() -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    def counted(*tools: Mapping[str, object]) -> int:
+        listing: Final = {"type": "mcp_tool_listing", "mcp_server_name": "deepwiki", "tools": list(tools)}
+        return _count_content_list(len, [listing], False, None)
+
+    def tool(description: str) -> Mapping[str, object]:
+        return {
+            "name": "read_wiki_structure",
+            "description": description,
+            "input_schema": {"type": "object", "properties": {"repoName": {"type": "string"}}},
+        }
+
+    short: Final = "List topics."
+    long: Final = "List the documentation topics of a repository."
+
+    assert counted() == len("deepwiki")
+    assert counted(tool(short)) > len("deepwiki") + len("read_wiki_structure") + len(short) + len("repoName")
+    assert counted(tool(long)) - counted(tool(short)) == len(long) - len(short)
 
 
 def test_token_counter_bounds_nested_server_results_and_honors_the_fallback() -> None:
@@ -3164,7 +3288,16 @@ def test_token_counter_bounds_nested_server_results_and_honors_the_fallback() ->
 
 
 @pytest.mark.parametrize(
-    "tool", ("web_search", "web_fetch", "code_execution", "bash_code_execution", "text_editor_code_execution")
+    "tool",
+    (
+        "web_search",
+        "web_fetch",
+        "code_execution",
+        "bash_code_execution",
+        "text_editor_code_execution",
+        "tool_search",
+        "advisor",
+    ),
 )
 def test_token_counter_counts_server_tool_errors(tool: str) -> None:
     from litellm.litellm_core_utils.token_counter import _count_content_list

@@ -2494,6 +2494,8 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "code_execution_tool_result": ("content",),
         "bash_code_execution_tool_result": ("content",),
         "text_editor_code_execution_tool_result": ("content",),
+        "tool_search_tool_result": ("content",),
+        "advisor_tool_result": ("content",),
         "mcp_tool_result": ("content",),
         "web_search_result": ("url", "title", "snippet"),
         "web_fetch_result": ("url", "content"),
@@ -2502,14 +2504,22 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "text_editor_code_execution_view_result": ("content",),
         "text_editor_code_execution_str_replace_result": ("lines",),
         "text_editor_code_execution_create_result": (),
+        "tool_search_tool_search_result": ("tool_references",),
+        "advisor_result": ("text",),
+        "advisor_redacted_result": (),
         "encrypted_code_execution_result": ("stderr", "content"),
         "code_execution_output": (),
         "bash_code_execution_output": (),
+        "container_upload": (),
+        "mid_conv_system": ("content", "text"),
+        "connector_text": ("connector_text",),
         "web_search_tool_result_error": ("error_code",),
         "web_fetch_tool_result_error": ("error_code",),
         "code_execution_tool_result_error": ("error_code",),
         "bash_code_execution_tool_result_error": ("error_code",),
         "text_editor_code_execution_tool_result_error": ("error_code", "error_message"),
+        "tool_search_tool_result_error": ("error_code", "error_message"),
+        "advisor_tool_result_error": ("error_code",),
     }
 )
 _ANTHROPIC_CLIENT_TOOL_TYPES: Final = ("tool_use", "tool_result", "search_result")
@@ -2664,18 +2674,68 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     return count_function(tool_name) if tool_name else 0
 
 
+def _count_mcp_tool_listing(listing: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """An MCP server's tool listing, which Anthropic counts as the tool definitions it lists."""
+    server_name: Final = str(listing.get("mcp_server_name") or "")
+    tools: Final = as_object_list(listing.get("tools")) or ()
+    return (count_function(server_name) if server_name else 0) + (
+        count_function(_format_function_definitions(tools)) if tools else 0
+    )
+
+
+_BROWSER_STATE_TEXT_FIELDS: Final = ("tab_id", "title", "url", "path", "error")
+
+
+def _browser_state_entry_texts(entry: object) -> Iterator[str]:
+    fields: Final = as_str_mapping(entry) or MappingProxyType({})
+    return (value for value in map(fields.get, _BROWSER_STATE_TEXT_FIELDS) if isinstance(value, str) and value)
+
+
+def _count_browser_state(state: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """The open tabs and state changes Anthropic renders into text for the model, never their raw fields."""
+    entries: Final = (*(as_object_list(state.get("tabs")) or ()), *(as_object_list(state.get("state_changes")) or ()))
+    return sum(count_function(text) for text in chain.from_iterable(map(_browser_state_entry_texts, entries)))
+
+
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
     """Counts what the Responses bridge sends for the item, its ``text`` or else the whole item as a string."""
     return count_function(str(item.get("text", item)))
 
 
 _TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
-    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+    MappingProxyType(
+        {
+            "tool_reference": _count_tool_reference_block,
+            "reasoning": _count_reasoning_item,
+            "mcp_tool_listing": _count_mcp_tool_listing,
+            "browser_state": _count_browser_state,
+        }
+    )
 )
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
+
+
+_ANTHROPIC_BLOCKS_COUNTED_BELOW_THEIR_BILL: Final = frozenset(
+    {
+        "tool_search_tool_result",
+        "advisor_tool_result",
+        "mcp_tool_listing",
+        "container_upload",
+        "connector_text",
+        "mid_conv_system",
+        "browser_state",
+    }
+)
+
+
+def messages_contain_anthropic_blocks_counted_below_their_bill(messages: object) -> bool:
+    """Whether ``messages`` carries an Anthropic block whose bill holds what the local count cannot see, such as the
+    advice Anthropic decrypts or the prompt it renders around a browser state."""
+    blocks: Final = (block.get("type") for block in _counted_blocks(messages))
+    return any(block_type in _ANTHROPIC_BLOCKS_COUNTED_BELOW_THEIR_BILL for block_type in blocks)
 
 
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
