@@ -1,12 +1,19 @@
+import contextlib
 import json
+import os
+import queue
 import signal
 import socket
 import stat
+import threading
+from pathlib import Path
 from typing import Optional
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
+from filelock import FileLock, Timeout
 
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError
 from litellm.proxy.client.cli.commands.autoroute import commands as commands_module
@@ -15,6 +22,7 @@ from litellm.proxy.client.cli.commands.autoroute.commands import autoroute_group
 from litellm.proxy.client.cli.commands.autoroute.process import PidRecord, ProcessLaunchError, write_pid_record
 from litellm.proxy.client.cli.commands.up import BackupRecord as ClaudeBackupRecord
 from litellm.proxy.client.cli.commands.up import write_backup
+from litellm.proxy.client.cli.commands.update import upgrade_lock
 
 
 class FakeProcess:
@@ -49,6 +57,32 @@ def _restore_signal_handlers():
     yield
     for stop_signal, handler in zip(stop_signals, saved):
         signal.signal(stop_signal, handler)
+
+
+def _upgrade_lock_held(home: Path) -> bool:
+    try:
+        with FileLock(str(home / ".litellm" / "upgrade.lock"), timeout=0):
+            return False
+    except Timeout:
+        return True
+
+
+def _announced_upgrade_waits(monkeypatch) -> "queue.SimpleQueue[str]":
+    announcements: queue.SimpleQueue[str] = queue.SimpleQueue()
+    echo = click.echo
+
+    def echo_and_record(message=None, *args, **kwargs):
+        echo(message, *args, **kwargs)
+        if "Waiting for a lite upgrade" in str(message):
+            announcements.put(str(message))
+
+    monkeypatch.setattr(click, "echo", echo_and_record)
+    return announcements
+
+
+def _until_start_waits(announcements: "queue.SimpleQueue[str]") -> None:
+    with contextlib.suppress(queue.Empty):
+        announcements.get(timeout=30)
 
 
 def _silence_signal_handling(monkeypatch):
@@ -186,6 +220,176 @@ class TestStartCommand:
         written_config = yaml.safe_load(config_path.read_text())
         assert written_config["general_settings"]["master_key"] == "fixed-master-key"
         assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+
+    def test_no_upgrade_can_start_until_the_proxy_is_recorded_and_booted(self, monkeypatch, tmp_path):
+        config_path, _log_path, _claude_settings_path, _backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        held = {}
+
+        def launch(*args, **kwargs):
+            held["launch"] = _upgrade_lock_held(tmp_path)
+            return FakeProcess(pid=99999)
+
+        def booted(*args, **kwargs):
+            held["boot"] = _upgrade_lock_held(tmp_path) and pid_record_path.exists()
+
+        def serve(self, timeout=None):
+            held["serving"] = _upgrade_lock_held(tmp_path)
+            return True
+
+        monkeypatch.setattr(commands_module, "launch_proxy", launch)
+        monkeypatch.setattr(commands_module, "poll_liveliness", booted)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr("threading.Event.wait", serve)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert held == {"launch": True, "boot": True, "serving": False}
+
+    def test_waits_for_a_running_upgrade_to_finish_before_booting_the_proxy(self, monkeypatch, tmp_path):
+        config_path, *_ = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
+        upgrade_finished = []
+
+        def upgrade():
+            with upgrade_lock(tmp_path / ".litellm"):
+                upgrading.set()
+                _until_start_waits(announcements)
+                upgrade_finished.append(True)
+
+        upgrader = threading.Thread(target=upgrade)
+        upgrader.start()
+        upgrading.wait()
+        launched_after_upgrade = []
+
+        def launch(*args, **kwargs):
+            launched_after_upgrade.append(upgrade_finished == [True])
+            return FakeProcess(pid=99999)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", launch)
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr("threading.Event.wait", lambda self, timeout=None: True)
+
+        result = self.runner.invoke(start)
+        upgrader.join()
+
+        assert result.exit_code == 0, result.output
+        assert "Waiting for a lite upgrade to finish" in result.output
+        assert launched_after_upgrade == [True]
+
+    def test_a_start_that_waited_on_an_upgrade_refuses_when_another_start_took_over_claude_code_meanwhile(
+        self, monkeypatch, tmp_path
+    ):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4100"}}))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
+
+        def upgrade_then_another_start_boots():
+            with upgrade_lock(tmp_path / ".litellm"):
+                upgrading.set()
+                _until_start_waits(announcements)
+                write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+
+        other = threading.Thread(target=upgrade_then_another_start_boots)
+        other.start()
+        upgrading.wait()
+        launched = []
+
+        def launch(*args, **kwargs):
+            launched.append(True)
+            return FakeProcess(pid=99999)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", launch)
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr("threading.Event.wait", lambda self, timeout=None: True)
+
+        result = self.runner.invoke(start)
+        other.join()
+
+        assert result.exit_code != 0
+        assert "lite autoroute stop" in result.output
+        assert launched == []
+        assert json.loads(backup_path.read_text())["content"] == {"theme": "dark"}
+        assert _upgrade_lock_held(tmp_path) is False
+
+    def test_start_explains_an_upgrade_lock_it_cannot_open_and_leaves_claude_code_alone(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        lock_path = tmp_path / ".litellm" / "upgrade.lock"
+        lock_path.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        launched = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: launched.append(True))
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 1
+        assert str(lock_path) in result.output
+        assert launched == []
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+        assert not backup_path.exists()
+
+    def test_start_explains_an_upgrade_lock_that_becomes_unusable_while_it_waits(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        lock_path = tmp_path / ".litellm" / "upgrade.lock"
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
+        unusable_lock = tmp_path / ".litellm" / "unusable.lock"
+
+        def upgrade_that_leaves_an_unusable_lock():
+            with upgrade_lock(tmp_path / ".litellm"):
+                unusable_lock.symlink_to(tmp_path)
+                upgrading.set()
+                _until_start_waits(announcements)
+                os.replace(unusable_lock, lock_path)
+
+        upgrader = threading.Thread(target=upgrade_that_leaves_an_unusable_lock)
+        upgrader.start()
+        upgrading.wait()
+        launched = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: launched.append(True))
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+
+        result = self.runner.invoke(start)
+        upgrader.join()
+
+        assert result.exit_code == 1
+        assert "Waiting for a lite upgrade to finish" in result.output
+        assert str(lock_path) in result.output
+        assert launched == []
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+        assert not backup_path.exists()
 
     def test_teardown_reports_clean_error_when_backup_is_corrupt(self, monkeypatch, tmp_path):
         """A corrupt backup at teardown time (e.g. a concurrent process wrote garbage to it) must

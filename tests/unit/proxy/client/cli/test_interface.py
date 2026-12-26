@@ -5,6 +5,7 @@ import click
 import pytest
 from click.testing import CliRunner, Result
 
+from litellm._version import version as litellm_version
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.interface import run_shell_line
 from litellm.proxy.client.cli.presentation import _color_tool_marks, _split_menu_columns, show_next
@@ -158,6 +159,12 @@ def test_a_top_level_line_inside_a_group_leaves_the_group(leaving_line, requests
     assert credentials_endpoint.call_count == 0
 
 
+def test_the_shell_help_lists_the_update_command():
+    result: Final = _shell("help")
+
+    assert any(line.split()[:1] == ["update"] for line in result.output.splitlines())
+
+
 def test_help_inside_a_group_shows_that_group_and_keeps_it(credentials_endpoint):
     result: Final = _shell("credentials", "--help", "list")
 
@@ -234,3 +241,21 @@ def test_a_line_splits_on_spaces_and_unwraps_quotes_that_open_a_word_or_follow_a
         "it's",
         "issue#1",
     ]
+
+
+def test_update_in_the_console_says_to_start_lite_again_only_once_a_newer_lite_is_installed(capsys):
+    @click.group()
+    def root() -> None:
+        pass
+
+    @root.command()
+    def update() -> None:
+        raise SystemExit(0)
+
+    ctx: Final = click.Context(root, info_name="lite", obj={})
+
+    run_shell_line("update", (), ctx, root, installed=lambda: litellm_version)
+    assert "start lite again" not in capsys.readouterr().out
+
+    run_shell_line("update", (), ctx, root, installed=lambda: "99.0.0")
+    assert f"lite 99.0.0 is installed, and this console still runs {litellm_version}" in capsys.readouterr().out

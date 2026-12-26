@@ -364,6 +364,15 @@ def is_running(pid: int, port: int) -> bool:
     return _responds(pid, whole_group=_leads_proxy_session(pid, port))
 
 
+def recorded_proxy_is_running(path: Path | None = None) -> bool:
+    """A record that cannot be read counts as a running proxy, so an upgrade never replaces files one may run from"""
+    try:
+        record: Final = read_pid_record(path)
+        return record is not None and is_running(record.pid, record.port)
+    except (UpError, OSError, UnicodeDecodeError):
+        return True
+
+
 def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
     """Terminate the proxy serving port and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
     whole_group: Final = _leads_proxy_session(pid, port)
@@ -408,6 +417,7 @@ __all__ = [
     "missing_proxy_runtime_modules",
     "poll_liveliness",
     "read_pid_record",
+    "recorded_proxy_is_running",
     "secure_create",
     "stream_log",
     "terminate",

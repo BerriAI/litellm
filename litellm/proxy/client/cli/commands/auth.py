@@ -1284,6 +1284,9 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
     token renews itself here first, and once a token has expired for good,
     run the same `lite login` command again.
     """
+    from .update import key_helper_hook
+
+    key_helper_hook()
     vault: Final = context_secret_vault(ctx)
     token_data: Final = load_token(vault=vault)
     if not token_data:

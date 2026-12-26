@@ -24,6 +24,11 @@ def _current_bytes() -> bytes | None:
 
 
 @pytest.fixture(autouse=True)
+def _no_background_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CI", "true")
+
+
+@pytest.fixture(autouse=True)
 def _statusline_script_under_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(claude_settings, "STATUSLINE_SCRIPT_PATH", tmp_path / "litellm-home" / "statusline.py")
 

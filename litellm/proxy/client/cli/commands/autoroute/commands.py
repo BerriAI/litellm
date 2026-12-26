@@ -8,6 +8,7 @@ from typing import Final
 
 import click
 import yaml
+from filelock import BaseFileLock
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from ..claude_settings import (
@@ -22,6 +23,7 @@ from ..claude_settings import (
 )
 from ..up import BackupRecord as ClaudeBackupRecord
 from ..up import restore_claude_settings, write_backup
+from ..update import acquire_upgrade_lock, lite_state_dir, upgrade_lock
 from .config import AUTOROUTER_MODEL_NAME, master_key_from_config
 from .process import (
     CONFIG_PATH,
@@ -71,6 +73,44 @@ def _restore_claude_settings_or_report() -> bool:
 
 def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
+
+
+def _wait_out_upgrade() -> BaseFileLock:
+    """Keep the proxy from booting while an upgrade replaces the files it imports, and the next upgrade from
+    starting before the proxy is recorded as running"""
+    lock: Final = upgrade_lock(lite_state_dir())
+    acquire_upgrade_lock(lock, "Waiting for a lite upgrade to finish before starting the proxy")
+    return lock
+
+
+def _refuse_when_already_started(port: int) -> None:
+    try:
+        existing_pid: Final = read_pid_record()
+    except ClaudeSettingsError as e:
+        raise click.ClickException(str(e))
+    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
+        raise click.ClickException(
+            "An ephemeral proxy is already running (lite autoroute start looks already active). "
+            "Run `lite autoroute stop` first."
+        )
+
+    if AUTOROUTE_BACKUP_PATH.exists():
+        raise click.ClickException(
+            f"{AUTOROUTE_BACKUP_PATH} already exists -- `lite autoroute start` looks like it's already "
+            "running (or crashed without cleanup). Run `lite autoroute stop` first."
+        )
+
+    if port == 4000:
+        raise click.ClickException(
+            "Port 4000 is the litellm proxy's own default and its launcher silently rebinds it to a random "
+            "port when busy; pick a different --port."
+        )
+
+    if not is_port_available(port):
+        raise click.ClickException(
+            f"Port {port} on 127.0.0.1 is already in use. If a previous `lite autoroute start` is still "
+            "running or crashed, run `lite autoroute stop`; otherwise pick a different port with --port."
+        )
 
 
 def _ensure_master_key() -> str:
@@ -142,34 +182,7 @@ def start(port: int) -> None:
             "LITELLM_CLI_REF=<branch> sh`."
         )
 
-    try:
-        existing_pid: Final = read_pid_record()
-    except ClaudeSettingsError as e:
-        raise click.ClickException(str(e))
-    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
-        raise click.ClickException(
-            "An ephemeral proxy is already running (lite autoroute start looks already active). "
-            "Run `lite autoroute stop` first."
-        )
-
-    if AUTOROUTE_BACKUP_PATH.exists():
-        raise click.ClickException(
-            f"{AUTOROUTE_BACKUP_PATH} already exists -- `lite autoroute start` looks like it's already "
-            "running (or crashed without cleanup). Run `lite autoroute stop` first."
-        )
-
-    if port == 4000:
-        raise click.ClickException(
-            "Port 4000 is the litellm proxy's own default and its launcher silently rebinds it to a random "
-            "port when busy; pick a different --port."
-        )
-
-    if not is_port_available(port):
-        raise click.ClickException(
-            f"Port {port} on 127.0.0.1 is already in use. If a previous `lite autoroute start` is still "
-            "running or crashed, run `lite autoroute stop`; otherwise pick a different port with --port."
-        )
-
+    _refuse_when_already_started(port)
     master_key: Final = _ensure_master_key()
     base_url: Final = f"http://127.0.0.1:{port}"
     stop_event: Final = threading.Event()
@@ -177,6 +190,12 @@ def start(port: int) -> None:
     def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
 
+    upgrades_held_off: Final = _wait_out_upgrade()
+    try:
+        _refuse_when_already_started(port)
+    except click.ClickException:
+        upgrades_held_off.release()
+        raise
     _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
 
@@ -211,6 +230,8 @@ def start(port: int) -> None:
         clear_pid_record()
         _restore_claude_settings_or_report()
         raise
+    finally:
+        upgrades_held_off.release()
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")

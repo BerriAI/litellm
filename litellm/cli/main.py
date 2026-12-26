@@ -25,11 +25,13 @@ import gc
 import importlib
 import importlib.util
 import os
+import subprocess
 import sys
 import threading
 import types
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -206,7 +208,7 @@ def _install_sdk_until_first_use() -> None:
     importlib.import_module = _import_module_initializing_sdk
 
 
-def _trust_system_certificates() -> None:
+def trust_system_certificates() -> None:
     if importlib.util.find_spec("truststore") is None:
         return
     import truststore
@@ -229,7 +231,7 @@ def _reload_requests_ca_bundle_into_its_preloaded_truststore_context() -> None:
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     if SDK_PACKAGE not in sys.modules:
         _install_sdk_until_first_use()
-    _trust_system_certificates()
+    trust_system_certificates()
 
     from litellm.proxy.client.cli.main import cli as lite
     from litellm.proxy.client.cli.main import litellm_proxy_cli as deprecated_litellm_proxy
@@ -237,14 +239,87 @@ def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     return lite, deprecated_litellm_proxy
 
 
-def cli() -> None:
-    lite, _ = _entry_points()
+UPGRADE_LOCK: Final = Path(".litellm") / "upgrade.lock"
+UPGRADE_WAIT_SECONDS: Final = 600
+RERUN_AFTER_UPGRADE: Final = "LITE_RERUN_AFTER_UPGRADE"
+
+
+def waited_for_upgrade(lock_path: Path, timeout: float) -> bool:
+    """Wait out an upgrade that is replacing this install's files, True when one was running and has finished"""
+    from filelock import FileLock, Timeout
+
+    if not lock_path.exists():
+        return False
+    try:
+        with FileLock(str(lock_path), timeout=0):
+            return False
+    except Timeout:
+        pass
+    except OSError:
+        return False
+    try:
+        with FileLock(str(lock_path), timeout=timeout):
+            return True
+    except (Timeout, OSError):
+        return False
+
+
+def _rerun_lite() -> int:
+    return subprocess.run(
+        (sys.executable, *sys.orig_argv[1:]), env={**os.environ, RERUN_AFTER_UPGRADE: "1"}, check=False
+    ).returncode
+
+
+def run_lite(
+    load: Callable[[], Callable[[], None]],
+    *,
+    lock_path: Path,
+    may_rerun: bool,
+    rerun: Callable[[], int] = _rerun_lite,
+    timeout: float = UPGRADE_WAIT_SECONDS,
+) -> None:
+    """Load lite and run it, starting it once more when loading failed because a background upgrade was replacing
+    its files. A command that already started is never run again, since it may have changed saved state"""
+    try:
+        lite: Final = load()
+    except (ImportError, OSError):
+        if not may_rerun or not waited_for_upgrade(lock_path, timeout):
+            raise
+        sys.exit(rerun())
     lite()
 
 
+def _owned_by_another_user(path: Path) -> bool:
+    try:
+        return path.stat().st_uid != 0
+    except OSError:
+        return True
+
+
+def root_runs_another_users_install(prefix: Path) -> bool:
+    """Whether root runs a user's own lite, as `sudo lite` does wherever sudo keeps HOME. Any bytecode root or a
+    Python process it starts, like the autoroute proxy, writes there goes into `__pycache__` folders that the user's
+    later upgrades cannot remove"""
+    return sys.platform != "win32" and os.geteuid() == 0 and _owned_by_another_user(prefix)
+
+
+def _run_after_any_upgrade(load: Callable[[], Callable[[], None]]) -> None:
+    if root_runs_another_users_install(Path(sys.prefix)):
+        sys.dont_write_bytecode = True
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    run_lite(
+        load,
+        lock_path=Path.home() / UPGRADE_LOCK,
+        may_rerun=os.environ.pop(RERUN_AFTER_UPGRADE, None) is None,
+    )
+
+
+def cli() -> None:
+    _run_after_any_upgrade(lambda: _entry_points()[0])
+
+
 def litellm_proxy_cli() -> None:
-    _, deprecated_litellm_proxy = _entry_points()
-    deprecated_litellm_proxy()
+    _run_after_any_upgrade(lambda: _entry_points()[1])
 
 
 def proxy_server() -> None:

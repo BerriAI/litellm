@@ -1,12 +1,16 @@
 # stdlib imports
 import functools
 import re
+from collections.abc import Callable
 from typing import Final, TypeAlias
 
 # third party imports
 import click
 
+from litellm._version import version as litellm_version
+
 from .commands.auth import cli_context_obj, context_secret_vault
+from .commands.update import installed_version
 from .presentation import ACCENT, show_banner
 
 ShellScope: TypeAlias = tuple[str, ...]
@@ -40,6 +44,7 @@ def show_commands():
     ]
     commands += [(c.name, c.get_short_help_str()) for c in agent_commands()]
     commands += [
+        ("update", "Upgrade lite to the latest release"),
         ("version", "Show version information"),
         ("help", "Show this help message"),
         ("quit", "Exit the interactive session"),
@@ -145,7 +150,13 @@ def execute_command(path: ShellScope, ctx: click.Context, cli: click.Group) -> N
         click.echo(f"Error executing command: {e}")
 
 
-def run_shell_line(user_input: str, scope: ShellScope, ctx: click.Context, cli: click.Group) -> ShellScope:
+def run_shell_line(
+    user_input: str,
+    scope: ShellScope,
+    ctx: click.Context,
+    cli: click.Group,
+    installed: Callable[[], str | None] = installed_version,
+) -> ShellScope:
     """Run one line typed at the prompt and return the scope the next prompt starts in."""
     try:
         words: Final = split_shell_line(user_input)
@@ -165,6 +176,12 @@ def run_shell_line(user_input: str, scope: ShellScope, ctx: click.Context, cli: 
         return scope
 
     execute_command(path, ctx, cli)
+    upgraded_to: Final = installed() if path[0] == "update" else None
+    if upgraded_to not in (None, litellm_version):
+        click.echo(
+            f"lite {upgraded_to} is installed, and this console still runs {litellm_version}. "
+            "Type 'quit' and start lite again to use it."
+        )
     return scope_after(path, scope, cli)
 
 
