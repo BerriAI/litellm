@@ -150,10 +150,6 @@ const PREFIXES_THAT_FILL_IN_THE_ROOT: [&str; 4] =
 const PREFIXES_WITHOUT_A_MANAGEMENT_API: [&str; 1] = ["/bedrock"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
-/// A pass-through decodes an escape again, ends the path at a `?` or `#`, and resolves dot segments
-/// before it forwards, so a path with any of them may reach somewhere other than it reads. Such a
-/// path is never read as a management call, and it counts.
-const REINTERPRETED: [char; 4] = ['%', '?', '#', '\\'];
 /// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
 /// `/{provider}/v1/batches`, so its file and batch calls are pass-through calls, read like any other.
 const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
@@ -204,15 +200,25 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         })
 }
 
+fn is_plain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~')
+}
+
+/// A pass-through decodes escapes, cuts at a `?` or `#`, resolves dot segments, and parses a first
+/// segment with a `:` as a URL scheme and a leading `//` as a host before it forwards, so only a
+/// path made of plain characters, with a `:` only in a last segment that is not also the first
+/// (Vertex and Gemini methods), is read as a management call. Any other path may reach somewhere
+/// other than it reads, and counts.
 fn plain_parts(below_prefix: &str) -> Option<Vec<&str>> {
-    if below_prefix.contains(REINTERPRETED) {
-        return None;
-    }
-    let parts: Vec<&str> = below_prefix
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    (!parts.iter().any(|part| *part == "." || *part == "..")).then_some(parts)
+    let parts: Vec<&str> = below_prefix.split('/').collect();
+    let (last, leading) = parts.split_last()?;
+    let first = parts.first()?;
+    let plain = !first.is_empty()
+        && !first.contains(':')
+        && leading.iter().all(|part| part.chars().all(is_plain_char))
+        && last.chars().all(|c| c == ':' || is_plain_char(c))
+        && !parts.iter().any(|part| matches!(*part, "." | ".."));
+    plain.then(|| parts.into_iter().filter(|part| !part.is_empty()).collect())
 }
 
 /// `v1`, `v2`, `v3.2`, `v1beta`, `v1beta1`, `v1alpha`.
@@ -619,6 +625,30 @@ mod tests {
     #[case::openai_passthrough_batch_cancel_with_a_plain_id(
         "/openai_passthrough/v1/batches/batch_abc/cancel",
         None
+    )]
+    #[case::inference_after_a_scheme_like_first_segment(
+        "/openai_passthrough/files:responses/compact",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::vertex_inference_after_a_scheme_like_first_segment(
+        "/vertex_ai/cachedContents:publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::inference_after_a_host_like_leading_double_slash(
+        "/openai_passthrough//files/responses/compact",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::gemini_batch_cancel_keeps_its_method_colon(
+        "/gemini/v1beta/batches/batch_abc:cancel",
+        None
+    )]
+    #[case::inference_after_a_one_segment_scheme_shape(
+        "/openai_passthrough/files:responses",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::management_path_with_a_char_outside_the_plain_set_counts(
+        "/openai_passthrough/v1/files;x",
+        Some((Category::Llm, "/openai_passthrough"))
     )]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
