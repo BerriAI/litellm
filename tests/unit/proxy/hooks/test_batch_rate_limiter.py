@@ -1137,6 +1137,33 @@ async def test_a_model_routed_gemini_file_is_counted_from_its_upload(
 
 
 @pytest.mark.asyncio
+async def test_a_file_its_provider_serves_back_is_read_without_the_managed_file_table(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    content_route: Final = _serve_file(openai_files, "file-served-back", rows)
+    unreachable_table: Final = MagicMock()
+    unreachable_table.db.litellm_managedfiletable.find_first = AsyncMock(side_effect=RuntimeError("database down"))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.proxy_hook_mapping["managed_files"] = _PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache()), prisma_client=unreachable_table
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    _, _, batch_limiter = _make_limiters()
+
+    usage: Final = await batch_limiter.count_input_file_usage(file_id="file-served-back", custom_llm_provider="openai")
+
+    assert content_route.call_count == 1
+    assert usage.total_tokens == _token_counter_total(rows)
+    unreachable_table.db.litellm_managedfiletable.find_first.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider_status", "refusal_status"), [(400, 400), (404, 400), (429, 503), (500, 503), (503, 503)]
 )

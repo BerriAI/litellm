@@ -1286,13 +1286,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
     ) -> BatchInputFileSummary:
         if is_managed_file and user_api_key_dict is not None:
             return await self._managed_file_summary(file_id=file_id, user_api_key_dict=user_api_key_dict)
-        recorded: Final = _recorded_batch_input_summary(
-            file_id,
-            await _managed_file_row(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None),
-            decode_model_from_file_id(file_id),
-        )
-        if recorded is not None:
-            return recorded
         provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
             file_id=file_id,
             custom_llm_provider=custom_llm_provider,
@@ -1300,6 +1293,20 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             user_api_key_dict=user_api_key_dict,
         )
         fetch_provider: Final = fetch_kwargs.get("custom_llm_provider")
+        serves_uploads: Final = provider_serves_uploaded_file_content(
+            fetch_provider if isinstance(fetch_provider, str) else None
+        )
+        recorded: Final = (
+            None
+            if serves_uploads
+            else _recorded_batch_input_summary(
+                file_id,
+                await _managed_file_row(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None),
+                decode_model_from_file_id(file_id),
+            )
+        )
+        if recorded is not None:
+            return recorded
         try:
             file_content: Final = await litellm.afile_content(
                 file_id=provider_file_id,
@@ -1307,13 +1314,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 **_FileContentFetchKwargs(**fetch_kwargs),
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
-            raise _unreadable_batch_input_file(
-                file_id,
-                _refusal_status(e),
-                reupload=not provider_serves_uploaded_file_content(
-                    fetch_provider if isinstance(fetch_provider, str) else None
-                ),
-            ) from e
+            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=not serves_uploads) from e
         return _summary_of_content(file_id, file_content)
 
     async def _enforce_batch_file_model_access(
