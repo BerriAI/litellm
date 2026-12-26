@@ -65,6 +65,8 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+    bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -368,6 +370,7 @@ provider_config! {
         supports_chat_completions_minimal_reasoning_effort: bool,
         supports_compaction: bool,
         supports_converse_cache_point: bool,
+        supports_converse_cache_point_after_non_pdf_document: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,

@@ -28,6 +28,7 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
     supports_chat_completions_minimal_reasoning_effort: StrictBool | None = None
     supports_compaction: StrictBool | None = None
     supports_converse_cache_point: StrictBool | None = None
+    supports_converse_cache_point_after_non_pdf_document: StrictBool | None = None
     supports_converse_reasoning_effort_block: StrictBool | None = None
     supports_converse_tool_result_images: StrictBool | None = None
     supports_converse_ultrafast_service_tier: StrictBool | None = None

@@ -1563,6 +1563,38 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
+BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
+
+
+def bedrock_converse_supports_cache_point_after_non_pdf_document(
+    model: str, model_info: Mapping[str, object] | None = None
+) -> bool:
+    """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+
+    ``bedrock_supports_converse_cache_point_after_non_pdf_document`` decides, the deployment's ``model_info`` first
+    and then the price map. Where neither states it, only a model whose id names Claude, which answers 400, is taken
+    to refuse it, the way the tool cache point setting falls back on the Nova name, so Nova (checked live), any
+    family nobody checked, and an application inference profile ARN with no base_model keep their request as sent.
+    """
+    deployment: Final = (
+        None if model_info is None else lax_bool(model_info.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))
+    )
+    if deployment is not None:
+        return deployment
+    price_map_keys: Final = _bedrock_price_map_keys(model)
+    keys: Final = (*price_map_keys, *map(get_bedrock_base_model, price_map_keys))
+    rows: Final = (_model_cost_row_as_read(key) for key in keys)
+    mapped: Final = next(
+        (
+            flag
+            for row in rows
+            if row is not None and (flag := lax_bool(row.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))) is not None
+        ),
+        None,
+    )
+    return mapped if mapped is not None else not _is_claude_behind_any_region_prefix(model)
+
+
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
 
 
