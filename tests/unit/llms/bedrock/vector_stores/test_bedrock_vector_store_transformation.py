@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import traceback
@@ -1227,11 +1228,13 @@ class _MultimodalKnowledgeBase:
         failing_filters: bool = False,
         follow_up_kinds: str = "",
         first_answer_seconds: float = 0,
+        follow_up_seconds: float = 0,
     ) -> None:
         self.hits: Final = _ranked_hits(kinds, teams)
         self.follow_up_hits: Final = _ranked_hits(follow_up_kinds, "") if follow_up_kinds else None
         self.failing_filters: Final = failing_filters
         self.first_answer_seconds: Final = first_answer_seconds
+        self.follow_up_seconds: Final = follow_up_seconds
         self.searches: Final[list[dict[str, object]]] = []
         self.read_timeouts: Final[list[object]] = []
         self.knowledge_base_id: Final = uuid4().hex[:10].upper()
@@ -1242,6 +1245,8 @@ class _MultimodalKnowledgeBase:
         self.read_timeouts.append(request.extensions.get("timeout", {}).get("read"))
         if len(self.searches) == 1:
             time.sleep(self.first_answer_seconds)
+        if search.get("filter") is not None:
+            time.sleep(self.follow_up_seconds)
         aws_filter: Final = search.get("filter")
         if aws_filter is not None and self.failing_filters:
             return httpx.Response(400, json={"message": "filter rejected"})
@@ -1471,11 +1476,24 @@ async def test_later_text_searches_on_a_filled_store_send_the_text_filter_first(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
-async def test_a_store_whose_follow_up_failed_is_not_filtered_first(asynchronous: bool) -> None:
+async def test_a_store_whose_follow_up_failed_gets_no_second_follow_up_right_away(asynchronous: bool) -> None:
     knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", failing_filters=True)
 
     await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
     hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
 
     assert hits == []
-    assert [search.get("filter") for search in knowledge_base.searches] == [None, TEXT_ONLY_FILTER, None, TEXT_ONLY_FILTER]
+    assert [search.get("filter") for search in knowledge_base.searches] == [None, TEXT_ONLY_FILTER, None]
+
+
+@pytest.mark.asyncio
+async def test_searches_already_in_flight_on_an_unproven_store_send_one_follow_up_between_them() -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", follow_up_seconds=0.3)
+
+    pages: Final = await asyncio.gather(
+        *(_search_multimodal_knowledge_base(True, knowledge_base, max_num_results=2) for _ in range(4))
+    )
+
+    assert ["text at rank 3", "text at rank 4"] in pages
+    assert all(page in ([], ["text at rank 3", "text at rank 4"]) for page in pages)
+    assert len(knowledge_base.searches) == len(pages) + 1
