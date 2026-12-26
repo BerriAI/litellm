@@ -2295,8 +2295,9 @@ def _bulk_user_audit_change(
     before_row: Final = LiteLLM_UserTable.model_validate(prior.model_dump(exclude_none=True)).model_dump(
         exclude_none=True, exclude={"updated_at"}
     )
+    after_row: Final = {field: value for field, value in {**before_row, **written}.items() if value is not None}
     before: Final = _audit_document(before_row)
-    after: Final = _audit_document({**before_row, **written})
+    after: Final = _audit_document(after_row)
     if _canonical_json(before) == _canonical_json(after):
         return None
     return UserAuditChange(user_id=prior.user_id, before_value=json.dumps(before), after_value=json.dumps(after))

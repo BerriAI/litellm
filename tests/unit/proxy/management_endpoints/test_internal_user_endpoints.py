@@ -3484,7 +3484,11 @@ async def test_bulk_all_users_update_writes_one_audit_row_per_changed_user_with_
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(
             all_users=True,
-            user_updates={"metadata": {"team": "ml", "note": "a\x00b", "on": True, "n": 10}, "max_budget": 42.0},
+            user_updates={
+                "metadata": {"team": "ml", "note": "a\x00b", "on": True, "n": 10},
+                "max_budget": 42.0,
+                "rpm_limit": None,
+            },
         ),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
         litellm_changed_by=None,

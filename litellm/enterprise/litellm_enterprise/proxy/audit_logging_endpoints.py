@@ -274,9 +274,8 @@ async def get_audit_logs(
         **({"AND": and_conditions} if and_conditions else {}),
     }
 
-    order_by: Final[dict[str, str]] = (
-        {sort_by: sort_order} if sort_by and isinstance(sort_by, str) else {"updated_at": sort_order}
-    )
+    sort_key: Final = sort_by if sort_by and isinstance(sort_by, str) else "updated_at"
+    order_by: Final = ({sort_key: sort_order}, *(() if sort_key == "id" else ({"id": "asc"},)))
 
     audit_log_table: Final[TableActions[prisma_models.LiteLLM_AuditLog]] = AuditLogRepository(prisma_client).table
 

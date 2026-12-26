@@ -2,8 +2,10 @@
 
 import os
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -21,6 +23,9 @@ WHERE object_id = %s AND action = 'updated'"""
 WARNING_ID: Final = "env_credential_login"
 WARNING_IGNORES_OBJECT_ID: Final = "deployment_warning_ignores"
 WARNING_IGNORE_ROWS_SQL: Final = """SELECT id FROM "LiteLLM_AuditLog" WHERE object_id = %s ORDER BY updated_at"""
+TIED_ROWS_SQL: Final = """INSERT INTO "LiteLLM_AuditLog" (id, updated_at, changed_by, action, table_name, object_id)
+SELECT row_id, timestamp '2030-01-01', %s, 'updated', 'LiteLLM_UserTable', row_id
+FROM unnest(string_to_array(%s, ',')) AS row_id"""
 
 
 def _audit_page(candidate: Gateway, object_id: str) -> httpx.Response:
@@ -142,3 +147,19 @@ def test_the_audit_page_lists_the_rows_written_by_snoozing_and_restoring_a_deplo
         assert listed == {snooze_row_id: (False, True), restore_row_id: (True, False)}, unfiltered.text
         assert _warning_was_ignored(object_value(snooze_row.json())) == (False, True), snooze_row.text
         assert _warning_was_ignored(object_value(restore_row.json())) == (True, False), restore_row.text
+
+
+def test_the_audit_pages_list_rows_that_share_a_time_once_each_in_id_order(gateway: Gateway) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: audit logs are an enterprise feature"
+    changed_by: Final = f"audit-tie-{uuid4().hex}"
+    ids: Final = tuple(f"{changed_by}-{index}" for index in (4, 2, 5, 1, 3, 0))
+    write_rows(TIED_ROWS_SQL, (changed_by, ",".join(ids)))
+
+    pages: Final = tuple(
+        gateway.request("GET", "/audit", params={"changed_by": changed_by, "page_size": "2", "page": str(page)})
+        for page in (1, 2, 3)
+    )
+
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    logs: Final = chain.from_iterable(list_value(object_value(page.json())["audit_logs"]) for page in pages)
+    assert tuple(object_value(log)["id"] for log in logs) == tuple(sorted(ids))
