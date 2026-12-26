@@ -2395,6 +2395,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
+        from litellm.proxy.common_utils.malloc_trim import (
+            install_gen2_malloc_trim_hook,
+            uninstall_gen2_malloc_trim_hook,
+        )
+
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
         try:
             async with AsyncExitStack() as admin_mcp_stack:
@@ -2403,6 +2408,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
+                    install_gen2_malloc_trim_hook()
                     yield state
                 finally:
                     if bucket_config_scheduler is not None and bucket_config_scheduler.running:
@@ -2418,6 +2424,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
                     # Shutdown event - drain in-flight requests before tearing down dependencies
                     # so SIGTERM (rolling update, scale-down, liveness kill) doesn't drop them.
+                    uninstall_gen2_malloc_trim_hook()
                     GracefulShutdownManager.start_shutdown()
                     await GracefulShutdownManager.wait_for_drain()
         finally:
