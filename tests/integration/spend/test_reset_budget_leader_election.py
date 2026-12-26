@@ -254,7 +254,7 @@ def test_stale_zero_reset_cannot_erase_another_workers_rollover(gateway: Gateway
     carry: Final = 1.4210854715202004e-14
     previous_reset: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
     next_reset: Final = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
-    with gateway.scenario() as scenario:
+    with gateway.scenario() as scenario, _peer_reset_lease():
         identity: Final = (
             sha256(scenario.key(max_budget=40.0, budget_duration="1d").encode()).hexdigest()
             if entity == "key"
