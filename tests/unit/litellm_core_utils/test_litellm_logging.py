@@ -5865,8 +5865,9 @@ def _spend_logs_metadata(standard_logging_object: object) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("through_generate_content_adapter", [False, True])
 async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_logging_only_guardrail_masks_them(
-    is_async: bool,
+    is_async: bool, through_generate_content_adapter: bool
 ) -> None:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5896,7 +5897,7 @@ async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_
 
     class ReadsBeforeMasking(CustomLogger):
         def reads_messages_before_masking(self, call_type: str) -> bool:
-            return True
+            return call_type in ("completion", "acompletion")
 
         def logging_hook(
             self,
@@ -5935,13 +5936,17 @@ async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_
         model="gpt-4o",
         messages=[{"role": "user", "content": "my email is jane.doe@example.com"}],
         stream=False,
-        call_type="acompletion" if is_async else "completion",
+        call_type=("agenerate_content" if is_async else "generate_content")
+        if through_generate_content_adapter
+        else ("acompletion" if is_async else "completion"),
         start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
         litellm_call_id="reads-before-masking",
         function_id="reads-before-masking",
         dynamic_success_callbacks=None if is_async else callbacks,
         dynamic_async_success_callbacks=callbacks if is_async else None,
     )
+    if through_generate_content_adapter:
+        logging_obj.set_logged_call_type("acompletion" if is_async else "completion")
     logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
     response: Final = ModelResponse(
         choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]

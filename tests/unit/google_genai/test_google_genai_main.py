@@ -8,7 +8,7 @@ import base64
 import contextlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Literal
@@ -874,6 +874,21 @@ async def test_custom_content_without_native_hook_uses_completion(
         litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": CompletionContentLLM()}]
     )
     request: Final = dict(model="native_image_test/chat-model", contents=[{"parts": [{"text": "hello"}]}])
+    result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    assert result["candidates"][0]["content"]["parts"] == [{"text": "adapter result"}]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_content_through_completion_is_not_newly_rejected_by_pre_call_rules(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": CompletionContentLLM()}]
+    )
+    monkeypatch.setattr(litellm, "pre_call_rules", [lambda text: "forbidden" not in text])
+    contents: Final = [{"parts": [{"text": "a forbidden question"}]}]
+    request: Final = dict(model="native_image_test/chat-model", contents=contents)
     result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
     assert result["candidates"][0]["content"]["parts"] == [{"text": "adapter result"}]
 
@@ -2506,7 +2521,6 @@ async def test_bridged_content_reports_the_cost_its_one_completion_log_billed(
     with respx.mock() as upstream:
         upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
         result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
-    assert outer_logging.prepare_response_cost(result, datetime.now(timezone.utc)) is None
     if is_async:
         await asyncio.wait_for(recorder.async_logged.wait(), timeout=5)
         await GLOBAL_LOGGING_WORKER.flush()

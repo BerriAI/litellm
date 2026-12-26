@@ -1013,6 +1013,27 @@ class TestShouldRedactMessageLogging:
         )
         assert should_redact_message_logging(details) is True
 
+    def test_enable_redaction_via_header_in_metadata_when_the_router_filled_litellm_metadata(self):
+        details = _make_model_call_details(
+            metadata_headers={"x-litellm-enable-message-redaction": "true"},
+            litellm_metadata={"model_group": "grok-group"},
+        )
+        assert should_redact_message_logging(details) is True
+
+    def test_metadata_headers_are_ignored_when_litellm_metadata_holds_the_request_headers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+        details = _make_model_call_details(
+            metadata_headers={"litellm-disable-message-redaction": "true"},
+            litellm_metadata={"headers": {}},
+        )
+        assert should_redact_message_logging(details) is True
+
+    def test_a_caller_metadata_headers_value_that_is_no_mapping_is_ignored_beside_router_filled_litellm_metadata(self):
+        details = _make_model_call_details(metadata={"headers": "audit"}, litellm_metadata={"model_group": "gpt-group"})
+        assert should_redact_message_logging(details) is False
+
     # ---- no headers at all ----
 
     def test_no_headers_defaults_to_global_off(self):

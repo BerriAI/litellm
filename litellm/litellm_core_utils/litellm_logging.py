@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Pr
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
+from openai.types.chat import ChatCompletionStreamOptionsParam
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
@@ -886,6 +887,13 @@ def mask_api_base_credentials(api_base: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class EndpointRequest:
+    messages: Sequence[object] | None
+    stream_options: object
+    custom_pricing: bool
+
+
+@dataclass(frozen=True, slots=True)
 class UncachedPrice:
     cost: float | None
     cost_breakdown: CostBreakdown | None
@@ -1546,7 +1554,6 @@ class Logging(LiteLLMLoggingBaseClass):
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
     bridged_provider_headers: Mapping[str, object] | None = None
-    success_logged_by_inner_completion: bool = False
     failed_call_response: object = None
     cached_model_prefix: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
@@ -1655,6 +1662,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.logged_call_type: str | None = None
+        self.endpoint_request: EndpointRequest | None = None
         self.recorded_batch_cost: RecordedBatchCost | None = None
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
@@ -2204,7 +2213,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
                 **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
-                "call_type": str(self.call_type),
+                "call_type": str(self.payload_call_type()),
                 **_without_logging_owned_billing_fields(additional_params),
             }
         )
@@ -4133,8 +4142,6 @@ class Logging(LiteLLMLoggingBaseClass):
     def prepare_response_cost(self, response: object, now: datetime.datetime) -> PreparedCost | None:
         if self.prepared_cost is not None:
             return self.prepared_cost
-        if self.success_logged_by_inner_completion:
-            return None
         recorded_cache_hit: Final[object] = self.model_call_details.get("cache_hit")
         deferred: Final = self.deferred_success_result
         observed_response: Final = _LITELLM_PARAMS.validate_python(
@@ -4656,6 +4663,41 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled = True
         return True
 
+    def set_logged_call_type(self, call_type: str | None) -> None:
+        self.logged_call_type = call_type
+
+    def apply_adapter_request(
+        self, messages: Sequence[AllMessageValues], stream_options: ChatCompletionStreamOptionsParam | None
+    ) -> None:
+        if self.endpoint_request is None:
+            self.endpoint_request = EndpointRequest(
+                messages=self.messages,
+                stream_options=self.stream_options,
+                custom_pricing=self.custom_pricing,
+            )
+            self.endpoint_litellm_params = dict(self._litellm_params_view)
+        self.messages = messages
+        self.model_call_details["messages"] = messages
+        self.stream_options = stream_options
+
+    def start_endpoint_attempt(self) -> None:
+        self.logged_call_type = None
+        if self.endpoint_request is None:
+            return
+        endpoint_request: Final = self.endpoint_request
+        self.endpoint_request = None
+        self.messages = endpoint_request.messages
+        self.model_call_details["messages"] = endpoint_request.messages
+        self.stream_options = endpoint_request.stream_options
+        self.litellm_params = self.endpoint_litellm_params
+        self.model_call_details["litellm_params"] = self.litellm_params
+        self.custom_pricing = endpoint_request.custom_pricing
+
+    def payload_call_type(self) -> str:
+        if self.logged_call_type is not None:
+            return self.logged_call_type
+        return self.call_type
+
     def claim_sync_success_log(self) -> bool:
         if self.stream:
             return True
@@ -4743,7 +4785,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["completion_start_time"] = None
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
-        call_type: Final[object] = self.call_type
+        call_type: Final = self.payload_call_type()
         if call_type == CallTypes.anthropic_messages.value:
             return self._anthropic_messages_logged_response(result=result)
         if call_type in (CallTypes.generate_content.value, CallTypes.agenerate_content.value):
@@ -5662,7 +5704,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
             ## LOGGING HOOK ##
-            hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
+            hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.payload_call_type())
             include_v2: Final = not for_async_request and not (
                 bool(self.stream) and complete_streaming_response is None
             )
@@ -5742,13 +5784,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
             with self._logging_guardrail_run(callback, prepared.details, prepared.result, "logging_hook") as run:
                 run.details, run.result = callback.logging_hook(
-                    kwargs=run.details, result=run.result, call_type=self.call_type
+                    kwargs=run.details, result=run.result, call_type=self.payload_call_type()
                 )
             return self._logged_guardrail_run(run)
         if not isinstance(callback, CustomLogger):
             return prepared
         details, result = callback.logging_hook(
-            kwargs=prepared.details, result=prepared.result, call_type=self.call_type
+            kwargs=prepared.details, result=prepared.result, call_type=self.payload_call_type()
         )
         return _LogHookRun(details=details, result=result)
 
@@ -5764,7 +5806,7 @@ class Logging(LiteLLMLoggingBaseClass):
         hook_input: Final = _own_hook_input(callback, details, result, streamed_reply_keys, "logging_hook")
         try:
             own_details, own_result = callback.logging_hook(
-                kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
+                kwargs=hook_input.details, result=hook_input.result, call_type=self.payload_call_type()
             )
         except Exception:  # noqa: BLE001  # a failing hook falls back to the logger's plain redacted event
             verbose_logger.error(
@@ -6344,7 +6386,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
+        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.payload_call_type())
         include_v2: Final = self.stream is not True or delivers_final_stream_log
         prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
@@ -6416,7 +6458,7 @@ class Logging(LiteLLMLoggingBaseClass):
     async def _async_logging_hook_run(self, prepared: _LogHookRun, callback: CustomLogger) -> _LogHookRun | None:
         if not isinstance(callback, CustomGuardrail):
             details, result = await callback.async_logging_hook(
-                kwargs=self.model_call_details, result=prepared.result, call_type=self.call_type
+                kwargs=self.model_call_details, result=prepared.result, call_type=self.payload_call_type()
             )
             return _LogHookRun(details=details, result=result)
         from litellm.types.guardrails import GuardrailEventHooks
@@ -6433,7 +6475,7 @@ class Logging(LiteLLMLoggingBaseClass):
         before: Final = self.model_call_details
         with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
             run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
-                kwargs=run.details, result=run.result, call_type=self.call_type
+                kwargs=run.details, result=run.result, call_type=self.payload_call_type()
             )
         return await self._async_logged_guardrail_run(run)
 
@@ -6454,7 +6496,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         try:
             own_details, own_result = await callback.async_logging_hook(
-                kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
+                kwargs=hook_input.details, result=hook_input.result, call_type=self.payload_call_type()
             )
         except Exception:  # noqa: BLE001  # a failing hook falls back to the logger's plain redacted event
             verbose_logger.error(
@@ -7269,7 +7311,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return (
             not self.stream
             and self.model_call_details.get("has_logged_async_success") is not True
-            and any(_reads_messages_before_masking(callback, self.call_type) for callback in async_callbacks)
+            and any(_reads_messages_before_masking(callback, self.payload_call_type()) for callback in async_callbacks)
         )
 
     def _snapshot_held_sync_success(self) -> None:
@@ -7625,13 +7667,6 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_bridged_provider_headers(self, headers: Mapping[str, object]) -> None:
         self.bridged_provider_headers = headers
-
-    def record_success_logged_by_inner_completion(self, response_cost: object) -> None:
-        self.success_logged_by_inner_completion = True
-        self.mark_logging_complete(event_type="sync_success")
-        self.mark_logging_complete(event_type="async_success")
-        if isinstance(response_cost, (int, float)):
-            self.model_call_details["response_cost"] = response_cost
 
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix

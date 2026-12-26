@@ -89,9 +89,12 @@ def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
     return ProviderConfigManager.get_custom_llm_handler(provider)
 
 
-def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
-    if raw_logging_obj is not None:
-        logging_obj_of(raw_logging_obj).model_call_details.setdefault("litellm_params", {})[marker] = is_async
+def _start_endpoint_attempt(raw_logging_obj: object, marker: str, is_async: object) -> None:
+    if raw_logging_obj is None:
+        return
+    logging_obj: Final = logging_obj_of(raw_logging_obj)
+    logging_obj.start_endpoint_attempt()
+    logging_obj.model_call_details.setdefault("litellm_params", {})[marker] = is_async
 
 
 class GenerateContentSetupResult(LiteLLMBaseModel):
@@ -750,7 +753,7 @@ def generate_content(
     try:
         _is_async: Final = kwargs.pop("agenerate_content", False)
 
-        _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content.value, _is_async)
+        _start_endpoint_attempt(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content.value, _is_async)
 
         # Check for mock response first
         litellm_params: Final = GenericLiteLLMParams(**kwargs)
@@ -878,7 +881,7 @@ async def agenerate_content_stream(
     try:
         kwargs["agenerate_content_stream"] = True
 
-        _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, True)
+        _start_endpoint_attempt(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, True)
 
         # get custom llm provider so we can use this for mapping exceptions
         if custom_llm_provider is None:
@@ -997,7 +1000,7 @@ def generate_content_stream(
         # Remove any async-related flags since this is the sync function
         _is_async: Final = kwargs.pop("agenerate_content_stream", False)
 
-        _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, _is_async)
+        _start_endpoint_attempt(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, _is_async)
 
         # Setup the call
         setup_result: Final = GenerateContentHelper.setup_generate_content_call(

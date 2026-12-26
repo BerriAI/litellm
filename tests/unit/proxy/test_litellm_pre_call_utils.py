@@ -2072,6 +2072,59 @@ async def test_add_litellm_data_to_request_strips_agentic_loop_controls_from_cli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/chat/completions", "/v1beta/models/claude-on-vertex:generateContent"],
+)
+async def test_spend_row_of_a_successful_request_ignores_a_status_set_in_the_request_metadata(path: str) -> None:
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "claude-on-vertex",
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"status": "failure", "trace_id": "kept"},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    row: Final = get_logging_payload(
+        {"model": "claude-on-vertex", "litellm_params": {"metadata": updated["metadata"]}},
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+    )
+
+    assert updated["metadata"]["trace_id"] == "kept"
+    assert row["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages", "/v1/batches"])
+async def test_provider_metadata_status_reaches_the_provider_while_the_proxy_bucket_drops_one(path: str) -> None:
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-5.4-mini",
+            "input": "hello",
+            "metadata": {"status": "draft"},
+            "litellm_metadata": {"status": "failure", "trace_id": "kept"},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["metadata"] == {"status": "draft"}
+    assert updated["litellm_metadata"]["trace_id"] == "kept"
+    assert "status" not in updated["litellm_metadata"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("timeout_field", ["timeout", "request_timeout", "stream_timeout"])
 async def test_add_litellm_data_to_request_marks_body_timeout_as_client_side(timeout_field):
     """Router._get_timeout resolves the effective timeout from any of kwargs["timeout"],

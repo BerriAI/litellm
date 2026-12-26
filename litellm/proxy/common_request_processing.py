@@ -133,7 +133,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
-from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -3800,6 +3800,7 @@ class ProxyBaseLLMRequestProcessing:
         timeout: float | httpx.Timeout | None = None,
         litellm_logging_obj: LiteLLMLoggingObj | None = None,
         read_timing_from_logging_obj: bool = True,
+        sends_cost: bool = True,
         **kwargs: object,
     ) -> dict[str, str]:
         exclude_values: Final = {"", None, "None"}
@@ -3854,7 +3855,7 @@ class ProxyBaseLLMRequestProcessing:
             ),  # don't include query params, risk of leaking sensitive info
             "x-litellm-version": version,
             "x-litellm-model-region": model_region,
-            **cost_headers(response_cost, litellm_logging_obj),
+            **(cost_headers(response_cost, litellm_logging_obj) if sends_cost else {}),
             "x-litellm-classifier-cost": (str(classifier_cost) if classifier_cost is not None else None),
             "x-litellm-recovered-provider-errors": (
                 str(recovered_provider_error_count) if recovered_provider_error_count > 0 else None
@@ -4540,6 +4541,7 @@ class ProxyBaseLLMRequestProcessing:
         self,
         *,
         served_image: bool,
+        priced_at_stream_end: bool,
         hidden_params: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         logging_obj: LiteLLMLoggingObj,
@@ -4562,6 +4564,7 @@ class ProxyBaseLLMRequestProcessing:
                     request_data=self.data,
                     hidden_params=hidden_params,
                     litellm_logging_obj=logging_obj,
+                    sends_cost=not priced_at_stream_end,
                     **(hidden_params.get("additional_headers") or MappingProxyType({})),
                 ),
                 **callback_headers,
@@ -4935,8 +4938,10 @@ class ProxyBaseLLMRequestProcessing:
                     request_headers=dict(request.headers),
                 )
                 served_image: Final = isinstance(response, ImageResponse)
+                priced_at_stream_end: Final = isinstance(response, PricedAtStreamEnd)
                 custom_headers: Final = self._stream_response_headers(
                     served_image=served_image,
+                    priced_at_stream_end=priced_at_stream_end,
                     hidden_params=hidden_params,
                     user_api_key_dict=user_api_key_dict,
                     logging_obj=logging_obj,
@@ -4952,6 +4957,7 @@ class ProxyBaseLLMRequestProcessing:
                         response.follow_source_attribution()
                     return self._stream_response_headers(
                         served_image=served_image,
+                        priced_at_stream_end=priced_at_stream_end,
                         hidden_params=(
                             get_hidden_params_dict(response)
                             if getattr(response, "fallback_headers_adopted", False)

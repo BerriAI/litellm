@@ -36,6 +36,7 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patc
 from litellm.litellm_core_utils.classifier_logging import without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
@@ -1605,6 +1606,11 @@ def perform_redaction(
         return _result
 
 
+def _request_headers_beside_routing_metadata(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(litellm_params.get("metadata"))
+    return (as_str_mapping(metadata.get("headers")) if metadata is not None else None) or {}
+
+
 def should_redact_message_logging(model_call_details: dict) -> bool:
     """
     Determine if message logging should be redacted.
@@ -1625,7 +1631,9 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
         metadata = {}
 
     # Get headers from the metadata
-    request_headers: Final = metadata.get("headers", {})
+    request_headers: Final = (
+        metadata["headers"] if "headers" in metadata else _request_headers_beside_routing_metadata(litellm_params)
+    )
 
     # Check for headers that explicitly control redaction
     if request_headers and bool(request_headers.get("litellm-disable-message-redaction", False)):
