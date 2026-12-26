@@ -1518,6 +1518,67 @@ def test_an_extra_body_tool_mode_drops_integer_enums_only_when_the_declarations_
     )
 
 
+_ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    ("sent_params", "kept"),
+    [
+        ({}, True),
+        ({"response_mime_type": "application/json"}, True),
+        ({"response_schema": _ANSWER_SCHEMA, "response_mime_type": "application/json"}, False),
+        ({"extra_body": {"generationConfig": {"responseSchema": _ANSWER_SCHEMA}}}, False),
+        ({"extra_body": {"generation_config": {"response_json_schema": _ANSWER_SCHEMA}}}, False),
+        (
+            {
+                "extra_body": {
+                    "generationConfig": {"responseJsonSchema": _ANSWER_SCHEMA},
+                    "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+                }
+            },
+            True,
+        ),
+    ],
+    ids=[
+        "no-schema",
+        "json-mime-type-only",
+        "top-level-response-schema",
+        "extra-body-response-schema",
+        "extra-body-snake-case-response-json-schema",
+        "extra-body-response-schema-with-mode-none",
+    ],
+)
+def test_a_response_schema_the_map_step_did_not_see_counts_every_tool_toward_the_enum_budget(
+    sent_params: dict[str, object], kept: bool
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    record_tool: Final = {
+        "type": "function",
+        "function": {"name": "open_record", "parameters": _RECORD_SCHEMA_PAST_THE_ENUM_BUDGET},
+    }
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [record_tool, _LEVEL_TOOL]},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Open record 1000000000000"}],
+        model=model,
+        optional_params={**params, **sent_params},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    declarations: Final = body["tools"][0]["function_declarations"]
+    assert declarations[1]["parameters"]["properties"]["level"] == (
+        {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
+    )
+    assert ("enum" in declarations[0]["parameters"]["properties"]["record_id"]) is kept
+
+
 _GEMINI_ANSWER: Final = {
     "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "finishReason": "STOP", "index": 0}],
     "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},

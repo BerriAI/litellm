@@ -196,10 +196,21 @@ def test_anthropic_tools_count_the_same_declarations_inference_sends(tool: dict[
     ]
 
 
+@pytest.mark.parametrize(
+    ("chat_params", "budget_counts_the_tool"),
+    (
+        ({}, False),
+        ({"tool_choice": "required"}, True),
+        ({"tool_choice": {"type": "function", "function": {"name": "open_record"}}}, True),
+        ({"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}}, True),
+        ({"response_format": {"type": "json_object"}}, False),
+    ),
+    ids=("no-tool-choice", "required", "named", "json-schema-response", "json-object-response"),
+)
 @pytest.mark.parametrize(("model", "sends_integer_enums"), (("gemini-3.8-flash", True), ("gemini-2.5-flash", False)))
 @pytest.mark.parametrize("ids", (range(3), range(10**12, 10**12 + 200)), ids=("small-enum", "past-enum-budget"))
 def test_count_context_counts_the_integer_enums_inference_sends(
-    model: str, sends_integer_enums: bool, ids: range
+    model: str, sends_integer_enums: bool, ids: range, chat_params: dict[str, JsonValue], budget_counts_the_tool: bool
 ) -> None:
     tool: Final = {
         "type": "function",
@@ -213,19 +224,20 @@ def test_count_context_counts_the_integer_enums_inference_sends(
         },
     }
     inference_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [tool]}, optional_params={}, model=model, drop_params=False
+        non_default_params={"tools": [tool], **chat_params}, optional_params={}, model=model, drop_params=False
     )
 
-    context: Final = vertex_gemini_count_context(model=model, system=None, tools=[tool])
+    context: Final = vertex_gemini_count_context(model=model, system=None, tools=[tool], chat_params=chat_params)
 
     assert isinstance(context, VertexGeminiCountContext)
     assert context.tools is not None
     assert [tool_value["functionDeclarations"] for tool_value in context.tools] == [
         inference_tool["function_declarations"] for inference_tool in inference_params["tools"]
     ]
+    past_the_budget: Final = len(ids) > 3
     assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
         {"type": "integer", "enum": [str(record_id) for record_id in ids]}
-        if sends_integer_enums
+        if sends_integer_enums and not (budget_counts_the_tool and past_the_budget)
         else {"type": "integer"}
     )
 

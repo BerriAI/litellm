@@ -3647,6 +3647,8 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
         ({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}, True, ("lookup",)),
         ({"functionCallingConfig": {"streamFunctionCallArguments": True}}, False, ()),
         ({"retrievalConfig": {"languageCode": "en"}}, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": 2}}, False, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "MODE_UNSPECIFIED"}}, False, ("lookup", "weather")),
     ],
     ids=[
         "no-config",
@@ -3662,6 +3664,8 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
         "any-allowing-one-with-response-schema",
         "no-mode",
         "no-calling-config-with-response-schema",
+        "numeric-mode",
+        "unknown-mode",
     ],
 )
 def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(

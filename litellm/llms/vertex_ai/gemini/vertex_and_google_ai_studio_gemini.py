@@ -1096,7 +1096,7 @@ def _sends_response_schema(response_format: object) -> bool:
     )
 
 
-def _tools_gemini_constrains(request_params: Mapping[str, object]) -> Callable[[object], JsonValue]:
+def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[object], JsonValue]:
     tools: Final[JsonValue] = [
         *_listed(cast(JsonValue, request_params.get("tools"))),  # cast-ok: tools are JSON request data
         *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
@@ -2037,12 +2037,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         elif new_value.get("type") == "text":
             optional_params["response_mime_type"] = "text/plain"
 
-        schemas: Final = _response_format_schemas(
-            cast(Mapping[str, object], new_value)  # cast-ok: response_format is a JSON object
-        )
-        if schemas:
+        # Extract schema from response_format
+        schema = None
+        if "response_schema" in new_value:
             optional_params["response_mime_type"] = "application/json"
-        schema: Final = next(iter(schemas), None)
+            schema = new_value["response_schema"]
+        elif new_value.get("type") == "json_schema":
+            if "json_schema" in new_value and "schema" in new_value["json_schema"]:
+                optional_params["response_mime_type"] = "application/json"
+                schema = new_value["json_schema"]["schema"]
 
         if schema and isinstance(schema, dict):
             if use_json_schema:
@@ -2550,7 +2553,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
             raise candidate_count
-        budgeted_tools: Final = _tools_gemini_constrains(typed_request_params)
+        budgeted_tools: Final = gemini_tools_budget_view(typed_request_params)
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
             model,

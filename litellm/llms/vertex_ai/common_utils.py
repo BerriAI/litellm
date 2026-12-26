@@ -1018,7 +1018,7 @@ def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, se
     declarations: Final = list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
     function_calling_config: Final = _function_calling_config(tool_config)
     mode: Final = function_calling_config.get("mode")
-    match mode.upper() if isinstance(mode, str) else "AUTO":
+    match mode.upper() if isinstance(mode, str) else mode:
         case "ANY":
             allowed: Final = _allowed_function_names(function_calling_config)
             return [
@@ -1028,8 +1028,10 @@ def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, se
             ]
         case "NONE":
             return []
-        case _:
+        case None | "AUTO" | "VALIDATED":
             return declarations if sends_response_schema else []
+        case _:
+            return declarations
 
 
 def gemini_constrained_declarations_view(
@@ -2637,6 +2639,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 model=model_to_use,
                 allow_parameters_json_schema=False,
                 custom_llm_provider="vertex_ai",
+                chat_params=chat_params,
             )
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)

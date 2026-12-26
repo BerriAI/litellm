@@ -82,6 +82,7 @@ def _map_function_tools(
     model: str,
     allow_parameters_json_schema: bool,
     custom_llm_provider: str | None = None,
+    chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> tuple[Mapping[str, object], ...] | None | VertexGeminiCountContextError:
     try:
         tool_values: Final = _TOOLS.validate_python(tools or ())
@@ -93,18 +94,23 @@ def _map_function_tools(
     if not all(_has_object_schema(tool) for tool in function_tools):
         return _INVALID_TOOLS
 
-    from litellm.llms.vertex_ai.common_utils import (
-        gemini_constrained_declarations_view,
-        gemini_row_flag,
-        with_integer_enums_that_fit,
+    from litellm.llms.vertex_ai.common_utils import gemini_row_flag, with_integer_enums_that_fit
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        VertexGeminiConfig,
+        gemini_tools_budget_view,
     )
-    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     chat_tools: Final = tuple(
         chat_tool for tool in function_tools for chat_tool in chat_completion_tools_for(tool)
     )  # comprehension-ok: flattens each tool's translation
     config: Final = VertexGeminiConfig()
-    budgeted_part: Final = gemini_constrained_declarations_view(None, sends_response_schema=False)
+    budgeted_part: Final = gemini_tools_budget_view(
+        {
+            "tools": list(chat_tools),
+            "tool_choice": chat_params.get("tool_choice"),
+            "response_format": chat_params.get("response_format"),
+        }
+    )
     try:
         mapped_tools: Final = with_integer_enums_that_fit(
             lambda send_integer_enums: config.map_function(
@@ -132,11 +138,14 @@ def vertex_gemini_count_context(
     allow_parameters_json_schema: bool = True,
     *,
     custom_llm_provider: str = "vertex_ai",
+    chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> VertexGeminiCountContext | VertexGeminiCountContextError:
     system_parts: Final = _system_parts(system)
     if isinstance(system_parts, VertexGeminiCountContextError):
         return system_parts
-    function_tools: Final = _map_function_tools(tools, model, allow_parameters_json_schema, custom_llm_provider)
+    function_tools: Final = _map_function_tools(
+        tools, model, allow_parameters_json_schema, custom_llm_provider, chat_params
+    )
     if isinstance(function_tools, VertexGeminiCountContextError):
         return function_tools
     return VertexGeminiCountContext(

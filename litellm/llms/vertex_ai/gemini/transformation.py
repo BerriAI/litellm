@@ -1794,15 +1794,28 @@ def _sends_response_schema(params: Mapping[str, object]) -> bool:
     )
 
 
-def _tools_fit_for_caller_tool_config(
+def _caller_sends_response_schema(extra_body: object) -> bool:
+    caller_fields: Final = as_str_mapping(extra_body)
+    caller_generation_config: Final = (
+        None
+        if caller_fields is None
+        else as_str_mapping(caller_fields.get("generationConfig", caller_fields.get("generation_config")))
+    )
+    return caller_generation_config is not None and _sends_response_schema(caller_generation_config)
+
+
+def _tools_fit_for_the_sent_request(
     tools: Tools,
-    tool_config: JsonValue | None,
+    built_tool_config: JsonValue | None,
+    caller_tool_config: JsonValue | None,
     sends_response_schema: bool,
     model: str,
     custom_llm_provider: str | None = None,
 ) -> Tools:
-    if tool_config is None or not _picks_functions(tool_config):
+    caller_picks_functions: Final = _picks_functions(caller_tool_config)
+    if not caller_picks_functions and not sends_response_schema:
         return tools
+    tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     budgeted_part: Final = gemini_constrained_declarations_view(tool_config, sends_response_schema)
     fitted: Final = with_integer_enums_that_fit(
@@ -1949,9 +1962,10 @@ def transform_request_body(
                 param="top_k",
                 drop_params=drops_unsupported_params(request_params.get("drop_params")),
             )
-        caller_tool_config: Final = _caller_tool_config(
-            cast(Mapping[str, object], optional_params).get("extra_body")  # cast-ok: untyped shared signature
+        caller_extra_body: Final = cast(Mapping[str, object], optional_params).get(  # cast-ok: untyped shared signature
+            "extra_body"
         )
+        caller_tool_config: Final = _caller_tool_config(caller_extra_body)
         config_keys: Final = set(config_fields) - {"top_k"} if drops_top_k else set(config_fields)
         filtered_params = {k: v for k, v in optional_params.items() if _get_equivalent_key(k, config_keys)}
 
@@ -1974,10 +1988,11 @@ def transform_request_body(
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
-                data["tools"] = _tools_fit_for_caller_tool_config(
+                data["tools"] = _tools_fit_for_the_sent_request(
                     tool_fields.tools,
+                    cast(JsonValue, tool_fields.tool_config),  # cast-ok: the built tool config is JSON request data
                     caller_tool_config,
-                    _sends_response_schema(generation_config),
+                    _sends_response_schema(generation_config) or _caller_sends_response_schema(caller_extra_body),
                     model,
                     custom_llm_provider,
                 )
