@@ -987,8 +987,8 @@ def _opencode_files_define_provider(
     The output goes to a file because 1.x exits before a pipe has taken a large config. A failed or
     unreadable run counts as no provider, so the launch still gets the model list."""
     isolated: Final = () if _opencode_major_version(binary, env, run=run) == 1 else ("--standalone",)
-    with tempfile.TemporaryFile() as printed:
-        try:
+    try:
+        with tempfile.TemporaryFile() as printed:
             completed: Final = run(
                 _windows_command(binary, (binary, "debug", "config", *isolated)),
                 env=dict(env),
@@ -997,10 +997,10 @@ def _opencode_files_define_provider(
                 stderr=subprocess.DEVNULL,
                 timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
             )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        printed.seek(0)
-        output: Final = printed.read()
+            printed.seek(0)
+            output: Final = printed.read()
+    except (OSError, subprocess.SubprocessError):
+        return False
     if completed.returncode != 0:
         return False
     try:

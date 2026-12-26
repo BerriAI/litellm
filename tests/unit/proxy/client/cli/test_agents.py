@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
@@ -882,6 +883,15 @@ class TestOpencodeModelSync:
     def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
         _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config="oops")
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_inline_config_still_gains_the_provider_when_the_config_check_has_no_temporary_storage(self, monkeypatch):
+        def no_space(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(tempfile, "TemporaryFile", no_space)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": "{}"})
         assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
 
     def test_config_stays_ascii_when_the_launch_environment_cannot_carry_other_text(self, monkeypatch):
