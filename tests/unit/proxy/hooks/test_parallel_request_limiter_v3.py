@@ -2956,6 +2956,33 @@ def test_a_chat_photo_estimate_ignores_a_custom_llm_provider_set_apart_from_the_
     )
 
 
+def test_a_responses_audio_data_url_is_reserved_as_audio_not_text() -> None:
+    payload: Final = "A" * 40000
+    audio_url: Final = f"data:audio/wav;base64,{payload}"
+    responses_request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [{"role": "user", "content": [{"type": "input_audio", "audio_url": audio_url}]}],
+    }
+    chat_request: Final = {
+        "model": "gpt-6.3-astra",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": payload, "format": "wav"}}],
+            }
+        ],
+    }
+    responses_estimate: Final = estimate_tokens_and_unpriced_media(
+        responses_request, call_type="aresponses", media_model_resolver=lambda model, _team_id: (model,)
+    )
+    chat_estimate: Final = estimate_tokens_and_unpriced_media(
+        chat_request, call_type="acompletion", media_model_resolver=lambda model, _team_id: (model,)
+    )
+    assert responses_estimate.input_tokens < len(audio_url) // 8
+    assert responses_estimate.input_tokens * 2 >= chat_estimate.input_tokens
+    assert responses_estimate.input_tokens <= chat_estimate.input_tokens * 2
+
+
 @pytest.mark.asyncio
 async def test_success_tpm_accounting_moves_the_charge_to_the_model_group_that_served_a_fallback() -> None:
     cache: Final = DualCache()
