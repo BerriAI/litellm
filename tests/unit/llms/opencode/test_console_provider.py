@@ -80,7 +80,7 @@ class CostRecorder(CustomLogger):
         super().__init__()
         self.costs: list[float | None] = []  # mutable-ok: test probe accumulates logged costs
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
         self.costs.append(kwargs.get("response_cost"))
 
     def log_success_event(
@@ -1106,7 +1106,7 @@ def test_token_priced_speech_cannot_opt_out_of_usage(opencode_catalog: None, mon
         route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
             return_value=httpx.Response(200, content=b"audio-bytes", headers={"content-type": "audio/wav"})
         )
-        with pytest.raises(Exception) as unbilled:  # noqa: PT011
+        with pytest.raises(Exception) as unbilled:  # noqa: PT011  # the message is asserted below
             litellm.speech(
                 model="opencode/fixture-token-speech",
                 input="hello",
