@@ -132,11 +132,35 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarding_path(route: str, request: Request) -> str:
+    """The configured path whose target gets the request: an endpoint registered earlier with
+    ``include_subpath`` also answers the exact paths below its own."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import the auth stack
+        InitPassThroughEndpointHelpers,
+    )
+
+    method: Final[object] = request.scope.get("method")
+    if not isinstance(method, str):
+        return route
+    tried: Final = (method, "GET") if method.upper() == "HEAD" else (method,)
+    registered: Final = (
+        InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=candidate)
+        for candidate in tried
+    )
+    forwarding: Final = next((entry for entry in registered if entry is not None), None)
+    return (forwarding["path"] if forwarding is not None else None) or route
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
-    serving: Final = pass_through_serving_entries(endpoints, route, request)
-    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
+    def is_open(path: str) -> bool:
+        serving: Final = pass_through_serving_entries(endpoints, path, request)
+        return bool(serving) and not any(
+            pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving
+        )
+
+    return is_open(route) and is_open(_forwarding_path(route, request))
 
 
 def is_unauthorized_error(exception: BaseException | None) -> bool:
