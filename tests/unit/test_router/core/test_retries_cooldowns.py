@@ -6,6 +6,7 @@ inside ``[base, base + JITTER)`` rather than exactly.
 """
 
 import asyncio
+import time
 from collections.abc import Callable, Mapping
 from typing import Final
 
@@ -21,6 +22,7 @@ from litellm.responses.litellm_completion_transformation.transformation import _
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
+from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.types.router import AllowedFailsPolicy, CustomRoutingStrategyBase, RetryPolicy
 from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
@@ -951,6 +953,25 @@ async def test_a_group_with_every_deployment_cooling_down_raises_without_calling
 
     assert isinstance(error, litellm.RouterRateLimitError)
     assert len(host.calls_to("acompletion")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_group_with_every_deployment_cooling_down_says_how_long_is_left_of_the_cooldown(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    week: Final = 7 * 24 * 60 * 60
+    halfway_through: Final = CooldownCacheValue(
+        exception_received="rate limited", status_code="429", timestamp=time.time() - week, cooldown_time=2 * week
+    )
+    for deployment in ("a", "b"):
+        core.health().cooldowns.cooldown_store.put(deployment, halfway_through, week)
+
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.RouterRateLimitError)
+    assert 1 < error.cooldown_time <= week, f"half of the two week cooldown is over: {error}"
+    assert host.calls_to() == []
 
 
 @pytest.mark.asyncio

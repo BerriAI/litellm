@@ -3002,6 +3002,21 @@ def provider_origin_status(error: BaseException) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
+PROVIDER_COOLDOWN_SECONDS_ATTRIBUTE: Final = "litellm_provider_cooldown_seconds"
+
+
+def _attach_provider_cooldown_seconds(mapped: BaseException, original_exception: object) -> None:
+    seconds: Final = provider_cooldown_seconds(original_exception)
+    if seconds is not None:
+        setattr(mapped, PROVIDER_COOLDOWN_SECONDS_ATTRIBUTE, seconds)
+
+
+def provider_cooldown_seconds(error: object) -> int | None:
+    """How long the provider said its deployment stays unusable, when it said so outside ``Retry-After``."""
+    seconds: Final = getattr(error, PROVIDER_COOLDOWN_SECONDS_ATTRIBUTE, None)
+    return seconds if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0 else None
+
+
 def exception_type(
     model,
     original_exception,
@@ -3366,6 +3381,7 @@ def exception_type(
             setattr(e, "litellm_response_headers", litellm_response_headers)
             _attach_debug_info(e, request_debug_info)
             _attach_provider_origin_status(e, mappable_exception)
+            _attach_provider_cooldown_seconds(e, mappable_exception)
             raise e
         else:
             for error_type in litellm.LITELLM_EXCEPTION_TYPES:
@@ -3373,6 +3389,7 @@ def exception_type(
                     setattr(e, "litellm_response_headers", litellm_response_headers)
                     _attach_debug_info(e, request_debug_info)
                     _attach_provider_origin_status(e, mappable_exception)
+                    _attach_provider_cooldown_seconds(e, mappable_exception)
                     raise e  # it's already mapped
             raised_exc: Final = APIConnectionError(
                 message=f"{original_exception}\n{redact_string(traceback.format_exc())}",
