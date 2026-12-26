@@ -1008,7 +1008,9 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 )
 from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
+from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import on_sso_identity_assertion_eviction
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
+from litellm.proxy.mcp_server.user_env_vars_cache import user_env_vars_cache
 from litellm.proxy.memory.memory_endpoints import router as memory_router
 from litellm.proxy.memory.memory_endpoints import settings_router as memory_settings_router
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
@@ -10454,8 +10456,9 @@ class ProxyConfig:
                     mcp_state_cache.in_memory_cache,
                     jwks_cache.in_memory_cache,
                     ui_settings_cache.in_memory_cache,
+                    user_env_vars_cache,
                 ),
-                on_eviction=(user_api_key_cache.void_lease,),
+                on_eviction=(user_api_key_cache.void_lease, on_sso_identity_assertion_eviction),
             ),
         )
         if channel is None:

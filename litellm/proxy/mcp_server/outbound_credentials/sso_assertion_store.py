@@ -13,6 +13,7 @@ id_token ``exp`` claim and is judged by the reader, never enforced by deletion h
 expired assertion with a refresh token is still renewable, and the DB row is the source of
 truth, the same contract as the per-user OAuth credential store. Reads use a per-process cache with
 TTL ``MCP_SSO_ASSERTION_CACHE_TTL_SECONDS``; invalidation also guards against stale in-flight reads.
+Deleting the user deletes the row and drops the copy every worker cached.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import MCP_OAUTH2_TOKEN_CACHE_MAX_SIZE, MCP_SSO_ASSERTION_CACHE_TTL_SECONDS
+from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.repositories.table_repositories import MCPServerRepository, PrismaTableRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -140,6 +142,19 @@ class SSOAssertionCache:
 
 
 _ASSERTION_CACHE: Final = SSOAssertionCache()
+_EVICTION_KEY_PREFIX: Final = "mcp_sso_identity_assertion:"
+
+
+async def invalidate_sso_identity_assertion(user_id: str, cache: SSOAssertionCache = _ASSERTION_CACHE) -> None:
+    """Drop a deleted assertion from this worker's cache and from every peer worker's."""
+    cache.invalidate(user_id)
+    await publish_cache_invalidation(cache_key=f"{_EVICTION_KEY_PREFIX}{user_id}")
+
+
+def on_sso_identity_assertion_eviction(cache_key: str, cache: SSOAssertionCache = _ASSERTION_CACHE) -> None:
+    """Applies a peer worker's ``invalidate_sso_identity_assertion`` here; other evicted keys are ignored."""
+    if cache_key.startswith(_EVICTION_KEY_PREFIX):
+        cache.invalidate(cache_key.removeprefix(_EVICTION_KEY_PREFIX))
 
 
 class _IdTokenClaims(LiteLLMBaseModel):

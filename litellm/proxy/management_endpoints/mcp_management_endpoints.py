@@ -304,6 +304,7 @@ if MCP_AVAILABLE:
         granted_toolset_ids,
         is_ui_session_credential,
     )
+    from litellm.proxy.mcp_server.user_env_vars_cache import invalidate_user_env_vars_cache
     from litellm.types.mcp import (
         MCP_ADMIN_CONFIG_CREDENTIAL_KEYS,
         MCPAuth,
@@ -3544,11 +3545,7 @@ if MCP_AVAILABLE:
         allowed_names: Final = {spec["name"] for spec in user_specs}
         updates: Final = {k: v for k, v in payload.values.items() if k in allowed_names and v != ""}
         merged: Final = await merge_user_env_vars(prisma_client, user_id, server_id, updates, allowed_names)
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            invalidate_user_env_vars_cache,
-        )
-
-        invalidate_user_env_vars_cache(user_id, server_id)
+        await invalidate_user_env_vars_cache(user_id, server_id)
         return _compute_user_env_var_status(server=server, stored_values=merged)
 
     @router.delete(
@@ -3572,11 +3569,7 @@ if MCP_AVAILABLE:
             )
         server: Final = await _authorize_and_fetch_mcp_server(prisma_client, user_api_key_dict, server_id)
         await delete_user_env_vars(prisma_client, user_id, server_id)
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            invalidate_user_env_vars_cache,
-        )
-
-        invalidate_user_env_vars_cache(user_id, server_id)
+        await invalidate_user_env_vars_cache(user_id, server_id)
         return _compute_user_env_var_status(server=server, stored_values={})
 
     @router.get(

@@ -53,6 +53,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.mcp_server.user_deletion import DeletedMcpCredentials, delete_mcp_credentials_for_users
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
@@ -119,6 +120,7 @@ class _UserBatchDeletion:
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
     provider_logins: tuple[DeletedUserProviderLogin, ...]
+    mcp_credentials: DeletedMcpCredentials
     deleted_users: int
 
     @property
@@ -144,6 +146,7 @@ _NO_DELETED_KEYS: Final = _DeletedKeys(keys=(), jwt_mapping_cache_keys=())
 class _DeletedUserRows:
     keys: _DeletedKeys
     provider_logins: tuple[DeletedUserProviderLogin, ...]
+    mcp_credentials: DeletedMcpCredentials
     users: int
 
 
@@ -492,8 +495,11 @@ async def _delete_user_rows(
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     provider_logins: Final = await delete_user_provider_credentials_for_users(tx, user_ids)
+    mcp_credentials: Final = await delete_mcp_credentials_for_users(tx, user_ids)
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedUserRows(keys=deleted_keys, provider_logins=provider_logins, users=deleted_users)
+    return _DeletedUserRows(
+        keys=deleted_keys, provider_logins=provider_logins, mcp_credentials=mcp_credentials, users=deleted_users
+    )
 
 
 def _teams_of(
@@ -584,6 +590,7 @@ async def _delete_users_tx(
         jwt_mapping_cache_keys=deleted_rows.keys.jwt_mapping_cache_keys
         + tuple(k for r in removals.values() for k in r.jwt_mapping_cache_keys),
         provider_logins=deleted_rows.provider_logins,
+        mcp_credentials=deleted_rows.mcp_credentials,
         deleted_users=deleted_rows.users,
     )
 
@@ -640,6 +647,7 @@ async def _after_users_deleted(
         invalidate_user_provider_credential_cache(user_api_key_cache, login.user_id, login.credential_name)
         for login in deletion.provider_logins
     )
+    _ = await _bounded(deletion.mcp_credentials.cache_evictions())
     from litellm.proxy.proxy_server import spend_counter_store
 
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
@@ -785,6 +793,7 @@ async def bulk_delete_users(
             deleted_keys=(),
             jwt_mapping_cache_keys=(),
             provider_logins=(),
+            mcp_credentials=DeletedMcpCredentials(),
             deleted_users=0,
         )
     )

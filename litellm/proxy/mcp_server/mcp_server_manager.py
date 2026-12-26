@@ -240,6 +240,7 @@ from litellm.proxy.mcp_server.upstream import (
     to_server_spec_fail_closed,
     warn_if_claims_unenforced,
 )
+from litellm.proxy.mcp_server.user_env_vars_cache import cache_user_env_vars, get_cached_user_env_vars
 from litellm.proxy.mcp_server.utils import (
     MCP_SERVERS_TARGET,
     MCP_TOOL_PREFIX_SEPARATOR,
@@ -332,14 +333,6 @@ _AZURE_ENTRA_HOSTS: Final = {
     "login.microsoftonline.us",  # US Government
     "login.chinacloudapi.cn",  # China
 }
-
-# Short-lived in-memory cache for per-user MCP env var values, mirroring the
-# BYOK credential cache. Keyed by (user_id, server_id); value is
-# (values_dict, monotonic_timestamp). Keeps the tool-call and tool-listing
-# paths off the DB on every request within the TTL window.
-_user_env_vars_cache: Final[dict[tuple[str, str], tuple[dict[str, str], float]]] = {}
-_USER_ENV_VARS_CACHE_TTL: Final = 60  # seconds
-_USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
@@ -1348,23 +1341,6 @@ def _warn_oauth_endpoints_unresolved(
         server_ref,
         " and ".join(unresolved) + (" is" if len(unresolved) == 1 else " are"),
     )
-
-
-def invalidate_user_env_vars_cache(user_id: str, server_id: str) -> None:
-    """Drop a cached entry after the user stores or clears their env var values
-    so the next request reads the fresh value instead of a stale one."""
-    _user_env_vars_cache.pop((user_id, server_id), None)
-
-
-def _write_user_env_vars_cache(user_id: str, server_id: str, values: dict[str, str]) -> None:
-    cache_key: Final = (user_id, server_id)
-    # Re-insert at the tail so eviction drops the oldest-written entry, not a
-    # freshly refreshed one, and only sheds a single entry instead of wiping the
-    # whole cache (which would stampede the DB).
-    _user_env_vars_cache.pop(cache_key, None)
-    if len(_user_env_vars_cache) >= _USER_ENV_VARS_CACHE_MAX_SIZE:
-        _user_env_vars_cache.pop(next(iter(_user_env_vars_cache)), None)
-    _user_env_vars_cache[cache_key] = (values, time.monotonic())
 
 
 def should_strip_caller_authorization(
@@ -5047,7 +5023,7 @@ class MCPServerManager:
         Returns an empty dict when no user is available. Results are cached in a
         short-lived in-memory map keyed by (user_id, server_id) so the tool-call
         and tool-listing paths avoid a DB round-trip per request within the TTL
-        window; the cache is invalidated when the user stores or clears values.
+        window; the cache is invalidated when the user stores or clears values or is deleted.
         Pass ``force_refresh`` to bypass the cache read and re-fetch from the DB
         (used before raising a "missing credentials" error so a process-local
         stale entry cannot mask values stored on another worker). A missing DB
@@ -5062,13 +5038,10 @@ class MCPServerManager:
         if not user_id:
             return {}
 
-        cache_key: Final = (user_id, server.server_id)
         if not force_refresh:
-            cached: Final = _user_env_vars_cache.get(cache_key)
+            cached: Final = get_cached_user_env_vars(user_id, server.server_id)
             if cached is not None:
-                values, ts = cached
-                if time.monotonic() - ts < _USER_ENV_VARS_CACHE_TTL:
-                    return values
+                return dict(cached)
 
         from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415
 
@@ -5083,7 +5056,7 @@ class MCPServerManager:
         )
 
         values = await get_user_env_vars(prisma_client, user_id, server.server_id)
-        _write_user_env_vars_cache(user_id, server.server_id, values)
+        cache_user_env_vars(user_id, server.server_id, values)
         return values
 
     async def profile_token_failure(self, server: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:

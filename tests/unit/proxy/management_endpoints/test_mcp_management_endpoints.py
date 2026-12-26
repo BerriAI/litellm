@@ -9389,7 +9389,7 @@ class _ResolutionEffects:
     env_delete: AsyncMock = field(default_factory=AsyncMock)
     byok_invalidate: AsyncMock = field(default_factory=AsyncMock)
     oauth_invalidate: AsyncMock = field(default_factory=AsyncMock)
-    env_invalidate: MagicMock = field(default_factory=MagicMock)
+    env_invalidate: AsyncMock = field(default_factory=AsyncMock)
 
     @contextmanager
     def patch(self, manager: MCPServerManager) -> Iterator[None]:
@@ -9400,10 +9400,7 @@ class _ResolutionEffects:
             patch.object(mgmt_endpoints, "delete_user_env_vars", self.env_delete),
             patch.object(manager, "invalidate_user_oauth_token_cache", self.oauth_invalidate),
             patch("litellm.proxy.mcp_server.server._invalidate_byok_cred_cache", self.byok_invalidate),
-            patch(
-                "litellm.proxy.mcp_server.mcp_server_manager.invalidate_user_env_vars_cache",
-                self.env_invalidate,
-            ),
+            patch.object(mgmt_endpoints, "invalidate_user_env_vars_cache", self.env_invalidate),
         ):
             yield
 
@@ -9414,7 +9411,7 @@ class _ResolutionEffects:
         self.env_delete.assert_not_awaited()
         self.byok_invalidate.assert_not_awaited()
         self.oauth_invalidate.assert_not_awaited()
-        self.env_invalidate.assert_not_called()
+        self.env_invalidate.assert_not_awaited()
 
 
 _RESOLUTION_STORES: Final[list[RustAuthStores]] = []

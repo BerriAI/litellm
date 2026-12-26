@@ -422,7 +422,9 @@ class SSOAssertionRefresher:
         The row is one per user and last-write-wins, so an interactive sign-in landing mid-renewal
         would otherwise be overwritten with a refresh token the IdP has already rotated away, costing
         that user a sign-in later. Comparing against the id_token this renewal started from is what
-        detects that; skipping is safe because the newer row is the one the reader wants anyway.
+        detects that; skipping is safe because the newer row is the one the reader wants anyway. A row
+        that is gone went with its deleted user, and writing it back would hand it to the next holder
+        of that user_id.
 
         A failed write is transient, not settled. The store, not this return value, is what every
         caller reads, so a renewal that could not be recorded is a renewal nobody will see; saying so
@@ -430,7 +432,9 @@ class SSOAssertionRefresher:
         """
         try:
             current: Final = await self._read(user_id)
-            if current is not None and current.id_token.get_secret_value() != previous.id_token.get_secret_value():
+            if current is None:
+                return None
+            if current.id_token.get_secret_value() != previous.id_token.get_secret_value():
                 verbose_proxy_logger.info(
                     "ID-JAG: a newer IdP identity assertion for user_id=%s was stored while this renewal was in "
                     "flight; keeping the stored one.",
