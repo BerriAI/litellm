@@ -879,6 +879,7 @@ _NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _OPENCODE_RESOLVED_CONFIG_ADAPTER: Final = TypeAdapter(Sequence[Mapping[str, JsonValue]])
 _OPENCODE_SUBSTITUTION: Final = re.compile(r"\{(?:env|file):[^}]*\}")
 _OPENCODE_PREFLIGHT_TIMEOUT_SECONDS: Final = 10.0
+_OPENCODE_VERSION: Final = re.compile(r"(?:^|[\sv])(\d+)\.\d+\.\d+")
 
 
 def _opencode_provider_filtered_out(config: Mapping[str, JsonValue]) -> bool:
@@ -949,6 +950,28 @@ def _defines_opencode_provider(config: JsonValue | Mapping[str, JsonValue]) -> b
     )
 
 
+def _opencode_major_version(
+    binary: str,
+    env: Mapping[str, str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> int | None:
+    """The major version `opencode --version` prints (`1.19.6`, `opencode v2.6.7`), or None when it cannot be read."""
+    try:
+        completed: Final = run(
+            _windows_command(binary, (binary, "--version")),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    found: Final = _OPENCODE_VERSION.search(completed.stdout) if completed.returncode == 0 else None
+    return int(found[1]) if found is not None else None
+
+
 def _opencode_files_define_provider(
     binary: str,
     env: Mapping[str, str],
@@ -958,23 +981,33 @@ def _opencode_files_define_provider(
     """Whether the config OpenCode resolves for this launch already has a `litellm` provider.
 
     `opencode debug config` prints one merged object on 1.x and one entry per source, each under `info`,
-    on 2.x. A failed or unreadable run counts as no provider, so the launch still gets the model list."""
-    try:
-        completed: Final = run(
-            _windows_command(binary, (binary, "debug", "config")),
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError):
+    on 2.x. 2.x answers it from a background service that it starts when none runs and that the launch
+    then shares, so without `--standalone` the launch would run on a service started without the proxy's
+    provider. 1.x has no such service and rejects the flag, and an unreadable version gets the flag.
+    The output goes to a file because 1.x exits before a pipe has taken a large config. A failed or
+    unreadable run counts as no provider, so the launch still gets the model list."""
+    isolated: Final = () if _opencode_major_version(binary, env, run=run) == 1 else ("--standalone",)
+    with tempfile.TemporaryFile() as printed:
+        try:
+            completed: Final = run(
+                _windows_command(binary, (binary, "debug", "config", *isolated)),
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=printed,
+                stderr=subprocess.DEVNULL,
+                timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        printed.seek(0)
+        output: Final = printed.read()
+    if completed.returncode != 0:
         return False
     try:
-        sources: Final = _OPENCODE_RESOLVED_CONFIG_ADAPTER.validate_json(completed.stdout)
+        sources: Final = _OPENCODE_RESOLVED_CONFIG_ADAPTER.validate_json(output)
     except ValidationError:
         try:
-            return _defines_opencode_provider(_OPENCODE_CONFIG_ADAPTER.validate_json(completed.stdout))
+            return _defines_opencode_provider(_OPENCODE_CONFIG_ADAPTER.validate_json(output))
         except ValidationError:
             return False
     return any(

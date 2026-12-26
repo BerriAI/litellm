@@ -635,12 +635,24 @@ class TestOpencodeModelSync:
     def _listing(*models):
         return {"object": "list", "data": list(models)}
 
-    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=(), resolved_config="{}"):
+    def _sync(
+        self,
+        listing,
+        base_env=None,
+        base_url="http://localhost:4000/",
+        groups=(),
+        resolved_config="{}",
+        version="opencode v2.6.7\n",
+        returncode=0,
+    ):
         captured = {}
 
         def run(command, **kwargs):
+            if tuple(command) == ("opencode", "--version"):
+                return subprocess.CompletedProcess(command, 0, stdout=version, stderr="")
             captured["command"] = tuple(command)
-            return subprocess.CompletedProcess(command, 0, stdout=resolved_config, stderr="")
+            kwargs["stdout"].write(resolved_config if isinstance(resolved_config, bytes) else resolved_config.encode())
+            return subprocess.CompletedProcess(command, returncode)
 
         env = opencode_model_sync_env(
             base_env if base_env is not None else {},
@@ -817,7 +829,55 @@ class TestOpencodeModelSync:
             listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
         )
         assert isinstance(result, ModelSyncSkipped)
-        assert captured == {"command": ("opencode", "debug", "config")}
+        assert captured == {"command": ("opencode", "debug", "config", "--standalone")}
+
+    @pytest.mark.parametrize(
+        ("version", "command"),
+        [
+            ("1.19.6\n", ("opencode", "debug", "config")),
+            ("opencode v2.6.7\n", ("opencode", "debug", "config", "--standalone")),
+            ("3.0.0\n", ("opencode", "debug", "config", "--standalone")),
+            ("", ("opencode", "debug", "config", "--standalone")),
+        ],
+    )
+    def test_config_check_never_starts_the_background_service_the_launch_would_share(self, version, command):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": "{}"}, version=version)
+        assert captured["command"] == command
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_a_large_non_ascii_config_with_the_users_own_litellm_provider_is_left_alone(self):
+        resolved = {
+            "agent": {f"助手{i}": {"prompt": "你是一个乐于助人的助手。" * 150} for i in range(60)},
+            "provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}},
+        }
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, result = self._sync(
+            listing,
+            base_env={"OPENCODE_CONFIG_CONTENT": "{}"},
+            resolved_config=json.dumps(resolved, ensure_ascii=False).encode(),
+            version="1.19.6\n",
+        )
+        assert isinstance(result, ModelSyncSkipped)
+
+    @pytest.mark.parametrize(
+        ("resolved_config", "returncode"),
+        [
+            ('{"agent": {"助手": {}}}'.encode()[:-5], 0),
+            ('{"provider": {"litellm": {}}}', 1),
+        ],
+    )
+    def test_inline_config_still_gains_the_provider_when_the_config_check_output_is_cut_off_or_failed(
+        self, resolved_config, returncode
+    ):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(
+            listing,
+            base_env={"OPENCODE_CONFIG_CONTENT": "{}"},
+            resolved_config=resolved_config,
+            returncode=returncode,
+        )
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
 
     def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
