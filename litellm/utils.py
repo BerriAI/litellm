@@ -13107,6 +13107,13 @@ class ProviderConfigManager:
             BaseTextToSpeechConfig,
         )
 
+        if litellm.LlmProviders.SARVAM == provider:
+            from litellm.llms.sarvam.text_to_speech.transformation import (
+                SarvamTextToSpeechConfig,
+            )
+
+            return SarvamTextToSpeechConfig()
+
         if litellm.LlmProviders.AZURE == provider:
             # Only return Azure AVA config for Azure Speech Service models (speech/)
             # Azure OpenAI TTS models (azure/azure-tts) should not use this config
