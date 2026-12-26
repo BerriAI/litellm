@@ -948,6 +948,43 @@ async def test_a_deployment_input_price_bills_a_long_prompt_when_the_request_pri
     )
 
 @pytest.mark.asyncio
+async def test_a_deployment_decisions_rate_bills_a_long_prompt_when_the_request_prices_only_output(
+    respx_mock: respx.MockRouter,
+) -> None:
+    long_input_tokens: Final = 300_000
+    respx_mock.post("https://openai.example/v1/decisions").respond(
+        json={
+            **_OPENAI_PREDICATE_RESPONSE,
+            "usage": {
+                "input_tokens": long_input_tokens,
+                "output_tokens": _OUTPUT_TOKENS,
+                "total_tokens": long_input_tokens + _OUTPUT_TOKENS,
+            },
+        }
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "decisions-rated",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": "https://openai.example/v1",
+                    "api_key": "caller-key",
+                },
+                "model_info": {"input_cost_per_token_decisions": 0.000005},
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(
+        model="decisions-rated", **_PROXY_COST_REQUEST, output_cost_per_token=0.0004
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        long_input_tokens * 0.000005 + _OUTPUT_TOKENS * 0.0004
+    )
+
+@pytest.mark.asyncio
 async def test_a_router_deployment_keeps_its_own_decisions_rate_under_a_request_price(
     respx_mock: respx.MockRouter,
 ) -> None:

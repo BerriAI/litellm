@@ -195,7 +195,8 @@ def _priced_for_mode(
 ) -> Mapping[str, object]:
     """A Decisions call takes the cost map's ``_decisions`` rate for each field a Router deployment does not price
     itself, never a rate variant of a direction the deployment prices flat, then the deployment's own ``_decisions``
-    rates, which its registered entry also inherits for a direction it leaves unpriced."""
+    rates, which its registered entry also inherits for a direction it leaves unpriced and which replace that
+    direction's rate variants too."""
     if mode != "decisions":
         return row
     deployment: Final = registered or {}
@@ -207,7 +208,8 @@ def _priced_for_mode(
         },
         deployment,
     )
-    return {**row, **inherited, **decisions_pricing_fields(deployment)}
+    own: Final = decisions_pricing_fields(deployment)
+    return {**litellm.utils.without_overridden_price_variants({**row, **inherited}, own), **own}
 
 
 def _cost_map_entry(key: str) -> Mapping[str, object] | None:
