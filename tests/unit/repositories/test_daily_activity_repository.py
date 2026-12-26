@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -593,7 +594,8 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
     transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
     client: Final = MagicMock()
-    client.read_db.tx.return_value.__aenter__.return_value = transaction
+    client.read_db._engine = AsyncMock()
+    client.read_db._copy.return_value = transaction
     hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
     repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
@@ -616,35 +618,47 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     }
 
 
-class _PooledTransaction:
-    """Postgres behind Prisma's pgbouncer mode: a statement has already run in the transaction Prisma opened."""
+class _PooledDatabase:
+    """Postgres behind Prisma's pgbouncer mode: Prisma has run a statement by the time the caller gets the transaction."""
 
     def __init__(self) -> None:
-        self._statements_since_begin = 1
-        self._isolation = "READ COMMITTED"
-        self.isolation_of_reads: set[str] = set()
+        self._isolation = "ReadCommitted"
+        self._tx_id: str | None = None
+        self.isolation_of_reads: frozenset[str] = frozenset()
+        self.finished: tuple[str, ...] = ()
+
+    @property
+    def _engine(self) -> "_PooledDatabase":
+        return self
+
+    def _copy(self) -> "_PooledDatabase":
+        return self
+
+    async def start_transaction(self, *, content: str) -> str:
+        self._isolation = json.loads(content).get("isolation_level", "ReadCommitted")
+        return "report"
+
+    async def commit_transaction(self, tx_id: str) -> None:
+        self.finished = (*self.finished, f"commit {tx_id}")
+
+    async def rollback_transaction(self, tx_id: str) -> None:
+        self.finished = (*self.finished, f"rollback {tx_id}")
 
     async def execute_raw(self, query: str, /, *args: object) -> int:
-        if query.startswith("SET TRANSACTION") and self._statements_since_begin:
+        if "ISOLATION LEVEL" in query:
             raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-        if query == "ROLLBACK":
-            self._isolation = "READ COMMITTED"
-        elif query.startswith(("BEGIN", "SET TRANSACTION")):
-            self._isolation = query.partition("ISOLATION LEVEL ")[2] or self._isolation
-        self._statements_since_begin = 0 if query.startswith("BEGIN") else self._statements_since_begin + 1
         return 0
 
     async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
-        self.isolation_of_reads.add(self._isolation)
+        assert self._tx_id == "report", "the report read outside its transaction"
+        self.isolation_of_reads = self.isolation_of_reads | {self._isolation}
         return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
 
 
 @pytest.mark.asyncio
 async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_already_ran_in_the_transaction() -> None:
-    transaction: Final = _PooledTransaction()
-    client: Final = MagicMock()
-    client.read_db.tx.return_value.__aenter__.return_value = transaction
-    repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
+    database: Final = _PooledDatabase()
+    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
 
     snapshot: Final = await repository.report_snapshot(
         _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=False
@@ -652,7 +666,8 @@ async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_alr
 
     assert tuple(snapshot.groups.pages) == ("2026-02-03",)
     assert snapshot.groups.api_keys == frozenset(("pooled-key",))
-    assert transaction.isolation_of_reads == {"REPEATABLE READ, READ ONLY"}
+    assert database.isolation_of_reads == frozenset(("RepeatableRead",))
+    assert database.finished == ("commit report",)
 
 
 @pytest.mark.asyncio
