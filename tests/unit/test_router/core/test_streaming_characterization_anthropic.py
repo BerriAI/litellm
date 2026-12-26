@@ -1036,6 +1036,27 @@ async def test_a_stream_awaits_its_fallback_only_while_the_fallback_opens(
     assert hidden(stream)["model_id"] == "b-stream"
 
 
+async def test_a_stream_still_awaits_its_fallback_while_the_fallbacks_frames_before_content_are_held(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    streams: Final[list[FallbackAwareAnthropicMessagesStream]] = []
+    awaited_at_each_read: Final[list[bool]] = []
+
+    class RecordsEachRead(ByteStream):
+        async def __anext__(self) -> bytes:
+            awaited_at_each_read.append(streams[0].awaits_fallback)
+            return await super().__anext__()
+
+    host.answer("openai/a", anthropic_stream(error=context_window("a")))
+    host.answer("openai/b", lambda **_: RecordsEachRead((MESSAGE_START, text_delta("B"), MESSAGE_STOP), None, None))
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
+    streams.append(stream)
+    assert await collect_bytes(stream) == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert awaited_at_each_read[:3] == [True, True, False]
+
+
 async def test_no_keepalive_ping_is_sent_while_a_stream_awaits_its_fallback() -> None:
     ping_was_held: Final = asyncio.Event()
 

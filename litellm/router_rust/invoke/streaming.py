@@ -2581,24 +2581,29 @@ async def _anthropic_fallback_attempt(
     trigger_message: Final = trigger.message if isinstance(trigger, MidStreamFallbackError) else None
     content_seen = False  # rebind-ok: set at the fallback's first chunk past message_start and pings
     try:
-        with wrapper.opening_fallback():
+        with contextlib.ExitStack() as awaiting_fallback:
+            awaiting_fallback.enter_context(wrapper.opening_fallback())
             fallback_response: Final = await attempt.fallback(trigger)
-        held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
-        holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
-        async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
-            if holding:
-                _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
-            content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
-            if holding and not content_seen and not _is_keepalive_frame(fallback_item):
-                held = (*held, fallback_item)
-                continue
-            holding = False
+            held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
+            holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
+            if not holding:
+                awaiting_fallback.close()
+            async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
+                if holding:
+                    _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
+                content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
+                if holding and not content_seen and not _is_keepalive_frame(fallback_item):
+                    held = (*held, fallback_item)
+                    continue
+                holding = False
+                awaiting_fallback.close()
+                for held_item in held:
+                    yield held_item
+                held = ()
+                yield fallback_item
+            awaiting_fallback.close()
             for held_item in held:
                 yield held_item
-            held = ()
-            yield fallback_item
-        for held_item in held:
-            yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
         verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
         _raise_stream_failure(attempt, fallback_error, not content_seen, trigger_message)
