@@ -35,40 +35,41 @@ def _setting(live_settings: Mapping[str, object]) -> bool | None:
 
 def spend_logs_ledger_enabled(live_settings: Mapping[str, object]) -> bool:
     """Every request is accounted through the ledger: only when the setting is written as true. Unset and false mean
-    the same: the Rust gateway and customer usage requests store deliveries, every other request uses the spend
-    queues."""
+    the same: only the Rust gateway stores deliveries, and every other request uses the spend queues."""
     return _setting(live_settings) is True
 
 
-class _ProcessLedgerUse:
-    __slots__ = ("stored",)
+class _ProcessCustomers:
+    __slots__ = ("charged",)
 
     def __init__(self) -> None:
-        self.stored: bool = False
+        self.charged: bool = False
 
 
-_PROCESS: Final = _ProcessLedgerUse()
+_PROCESS: Final = _ProcessCustomers()
 
 
-def note_spend_logs_delivery_stored() -> Callable[[], None]:
-    """Records that this process stored a delivery, so it applies deliveries from now on."""
-    _PROCESS.stored = True
+def note_customer_organization_charged() -> Callable[[], None]:
+    """Records that this process charged a customer organization, whose requests stored deliveries in earlier releases,
+    so it applies the ones an upgrade left pending."""
+    _PROCESS.charged = True
 
     def forget() -> None:
-        _PROCESS.stored = False
+        _PROCESS.charged = False
 
     return forget
 
 
 def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust_gateway: bool) -> bool:
     """Stored deliveries are applied only by a process with a reason to: the setting is true, the Rust gateway serves
-    requests in front of it, or it stored a delivery itself. Any other process never queries the delivery table."""
-    return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
+    requests in front of it, or it charged a customer organization. Any other process never queries the delivery
+    table."""
+    return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.charged
 
 
 __all__ = [
     "capture_spend_logs_ledger_setting",
-    "note_spend_logs_delivery_stored",
+    "note_customer_organization_charged",
     "spend_logs_ledger_drains",
     "spend_logs_ledger_enabled",
 ]
