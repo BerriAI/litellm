@@ -645,6 +645,402 @@ async def test_completion_sagemaker_streaming_bad_request(
     assert exc_info.value.llm_provider == "sagemaker"
 
 
+_ENDPOINT_URL: Final = "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations"
+_INFERENCE_COMPONENT_HEADER: Final = "X-Amzn-SageMaker-Inference-Component"
+
+
+async def _complete_sagemaker(sync_mode: bool, **extra_params: object) -> litellm.ModelResponse:
+    params: Final = {
+        "model": "sagemaker/my-endpoint",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_region_name": "us-east-1",
+        "num_retries": 0,
+        **extra_params,
+    }
+    return litellm.completion(**params) if sync_mode else await litellm.acompletion(**params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("status", "sagemaker_message", "error_class"),
+    [
+        (400, "The request payload failed validation.", litellm.BadRequestError),
+        (403, "User is not authorized to perform: sagemaker:InvokeEndpoint", litellm.PermissionDeniedError),
+    ],
+)
+async def test_completion_sagemaker_non_200_keeps_sagemaker_status_and_message(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    status: int,
+    sagemaker_message: str,
+    error_class: type[litellm.APIError],
+) -> None:
+    respx_mock.post(_ENDPOINT_URL).mock(return_value=httpx.Response(status, json={"message": sagemaker_message}))
+
+    with pytest.raises(error_class) as exc_info:
+        await _complete_sagemaker(sync_mode)
+
+    assert exc_info.value.status_code == status
+    assert exc_info.value.llm_provider == "sagemaker"
+    assert sagemaker_message in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("model", ["sagemaker/my-endpoint", "sagemaker_chat/my-endpoint"])
+async def test_completion_sagemaker_names_model_id_when_the_endpoint_needs_an_inference_component(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    model: str,
+) -> None:
+    respx_mock.post(_ENDPOINT_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={"message": "Inference Component Name header is required for endpoints with inference components."},
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _complete_sagemaker(sync_mode, model=model)
+
+    assert "pass in via `litellm.completion(..., model_id={InferenceComponentName})`" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("model_id", [["component-a", "component-b"], 123])
+async def test_completion_sagemaker_rejects_a_non_string_model_id(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    model_id: object,
+) -> None:
+    route: Final = respx_mock.post(_ENDPOINT_URL).mock(
+        return_value=httpx.Response(200, json={"generated_text": "SageMaker reply"})
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _complete_sagemaker(sync_mode, model_id=model_id)
+
+    assert exc_info.value.status_code == 400
+    assert "model_id must be the inference component name as a string" in exc_info.value.message
+    assert "drop_params" in exc_info.value.message
+    assert not route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("model_id", "drop_params", "expected_header"),
+    [("my-component", False, "my-component"), (["my-component"], True, None)],
+)
+async def test_completion_sagemaker_inference_component_header(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    model_id: object,
+    drop_params: bool,
+    expected_header: str | None,
+) -> None:
+    route: Final = respx_mock.post(_ENDPOINT_URL).mock(
+        return_value=httpx.Response(200, json={"generated_text": "SageMaker reply"})
+    )
+
+    response: Final = await _complete_sagemaker(sync_mode, model_id=model_id, drop_params=drop_params)
+
+    assert route.calls[0].request.headers.get(_INFERENCE_COMPONENT_HEADER) == expected_header
+    assert response.choices[0].message.content == "SageMaker reply"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat", "sagemaker_nova"])
+async def test_completion_sagemaker_error_keeps_the_aws_request_id_header(
+    respx_mock: respx.MockRouter, sync_mode: bool, stream: bool, provider: str
+) -> None:
+    _mock_access_denied(respx_mock)
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await _complete_sagemaker(sync_mode, model=f"{provider}/my-endpoint", stream=stream)
+
+    assert httpx.Headers(exc_info.value.litellm_response_headers).get("x-amzn-requestid") == _AWS_REQUEST_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_completion_sagemaker_error_response_has_the_aws_headers_but_not_the_signed_request(
+    respx_mock: respx.MockRouter, sync_mode: bool, stream: bool
+) -> None:
+    _mock_access_denied(respx_mock)
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await _complete_sagemaker(sync_mode, model="sagemaker/my-endpoint", stream=stream)
+
+    error_response: Final = exc_info.value.response
+    assert error_response.status_code == 403
+    assert error_response.headers.get("x-amzn-requestid") == _AWS_REQUEST_ID
+    assert "authorization" not in error_response.request.headers
+
+
+_AWS_REQUEST_ID: Final = "6f2d7a1e-request-id"
+
+
+def _mock_access_denied(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        return_value=httpx.Response(
+            403,
+            headers={
+                "x-amzn-RequestId": _AWS_REQUEST_ID,
+                "x-amzn-ErrorType": "AccessDeniedException:http://internal.amazon.com/coral/com.amazon.coral.service/",
+            },
+            json={"Message": "User is not authorized to perform: sagemaker:InvokeEndpoint"},
+        )
+    )
+
+
+def _sagemaker_error_response(status: int, error_type: str, body: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        status,
+        headers={"x-amzn-ErrorType": f"{error_type}:http://internal.amazon.com/coral/com.amazonaws.sagemaker.runtime/"},
+        json=body,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat", "sagemaker_nova"])
+@pytest.mark.parametrize(
+    ("status", "error_type", "body", "error_class"),
+    [
+        (400, "ThrottlingException", {"message": "Rate exceeded"}, litellm.RateLimitError),
+        (
+            424,
+            "ModelError",
+            {"Message": "Received server error (500) from primary", "OriginalStatusCode": 500},
+            (litellm.BadRequestError, litellm.ServiceUnavailableError),
+        ),
+        (
+            424,
+            "ModelError",
+            {"Message": "Received client error (422) from primary", "OriginalStatusCode": 422},
+            litellm.BadRequestError,
+        ),
+        (
+            400,
+            "ValidationError",
+            {"ErrorCode": "NO_SUCH_ENDPOINT", "Message": "Endpoint my-endpoint of account 000000000000 not found."},
+            litellm.NotFoundError,
+        ),
+        (
+            530,
+            "InternalDependencyException",
+            {"Message": "Your request caused an exception with an internal dependency."},
+            (litellm.ServiceUnavailableError, litellm.InternalServerError),
+        ),
+    ],
+)
+async def test_completion_sagemaker_error_statuses_keep_their_retry_and_failover_signals(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    stream: bool,
+    provider: str,
+    status: int,
+    error_type: str,
+    body: Mapping[str, object],
+    error_class: type[litellm.APIError] | tuple[type[litellm.APIError], ...],
+) -> None:
+    respx_mock.post(url__startswith=_ENDPOINT_URL).mock(return_value=_sagemaker_error_response(status, error_type, body))
+
+    with pytest.raises(error_class) as exc_info:
+        await _complete_sagemaker(sync_mode, model=f"{provider}/my-endpoint", stream=stream)
+
+    assert exc_info.value.llm_provider == provider
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("provider", ["sagemaker_chat"])
+@pytest.mark.parametrize("container_status", [0, 401, 404, 409, 424, 500, 503])
+async def test_a_request_the_container_fails_keeps_its_only_deployment_in_rotation(
+    respx_mock: respx.MockRouter, provider: str, container_status: int
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        return_value=_sagemaker_error_response(
+            424,
+            "ModelError",
+            {
+                "Message": f"Received client error ({container_status}) from primary",
+                "OriginalStatusCode": container_status,
+                "OriginalMessage": "the container refused this request",
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {"model": f"{provider}/my-endpoint", "aws_region_name": "us-east-1"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(2):
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
+        assert exc_info.value.status_code == 424
+        assert "the container refused this request" in exc_info.value.message
+
+    assert route.call_count == 2
+
+
+_CHAT_REPLY: Final = {
+    "id": "chatcmpl-sagemaker",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "my-endpoint",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "SageMaker reply"}, "finish_reason": "stop"}],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize(
+    ("provider", "reply"),
+    [("sagemaker", {"generated_text": "SageMaker reply"}), ("sagemaker_chat", _CHAT_REPLY)],
+)
+async def test_an_inference_component_scaled_to_zero_is_retried_until_it_has_capacity(
+    respx_mock: respx.MockRouter, provider: str, reply: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        side_effect=[
+            _sagemaker_error_response(
+                400,
+                "ValidationError",
+                {
+                    "Message": "Inference Component has no capacity to process this request. ApplicationAutoScaling "
+                    "may be in-progress (if configured) or try to increase the capacity by invoking "
+                    "UpdateInferenceComponentRuntimeConfig API."
+                },
+            ),
+            httpx.Response(200, json=reply),
+        ]
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {
+                    "model": f"{provider}/my-endpoint",
+                    "model_id": "my-component",
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+
+    response: Final = await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "SageMaker reply"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
+async def test_a_key_in_the_models_message_is_masked_without_losing_the_containers_status_or_text(
+    respx_mock: respx.MockRouter, sync_mode: bool, stream: bool, provider: str
+) -> None:
+    respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        return_value=_sagemaker_error_response(
+            424,
+            "ModelError",
+            {
+                "Message": "Received client error (422) from primary",
+                "OriginalStatusCode": 422,
+                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=SECRETVALUE1'
+                "&api_key=SECRETVALUE2&x-api-key=SECRETVALUE3 and API_KEY='SECRETVALUE4' in us-east-1\"}",
+            },
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _complete_sagemaker(sync_mode, model=f"{provider}/my-endpoint", stream=stream)
+
+    assert exc_info.value.status_code == 422
+    assert "could not fetch https://files.example/doc?key=" in exc_info.value.message
+    assert "&api_key=" in exc_info.value.message
+    assert " in us-east-1" in exc_info.value.message
+    assert "SECRETVALUE" not in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("container_status", [0, 424, 500])
+async def test_a_sagemaker_container_failure_is_retried_on_non_streaming_chat_as_before(
+    respx_mock: respx.MockRouter, sync_mode: bool, container_status: int
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        side_effect=[
+            _sagemaker_error_response(
+                424,
+                "ModelError",
+                {
+                    "Message": f"Received server error ({container_status}) from primary",
+                    "OriginalStatusCode": container_status,
+                    "OriginalMessage": "the container failed this request",
+                },
+            ),
+            httpx.Response(200, json={"generated_text": "SageMaker reply"}),
+        ]
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {"model": "sagemaker/my-endpoint", "aws_region_name": "us-east-1"},
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    response: Final = (
+        router.completion(model="sm", messages=messages)
+        if sync_mode
+        else await router.acompletion(model="sm", messages=messages)
+    )
+
+    assert response.choices[0].message.content == "SageMaker reply"
+    assert route.call_count == 2
+
+
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
     if sync_mode:
         _ = tuple(litellm.completion(**request))

@@ -311,6 +311,15 @@ def test_no_inference_component_header_when_model_id_is_unset(monkeypatch):
     assert not any(name.lower() == _INFERENCE_COMPONENT_HEADER.lower() for name in client.request_headers)
 
 
+@pytest.mark.parametrize("model", ["sagemaker_chat/my-endpoint", "sagemaker_nova/my-endpoint"])
+@pytest.mark.parametrize("model_id", [["component-a", "component-b"], 123])
+def test_non_string_model_id_is_left_out_and_the_call_still_goes_through(monkeypatch, model, model_id):
+    client = _invoke_sagemaker_chat(monkeypatch, model=model, model_id=model_id)
+
+    assert client.request_body["messages"] == [{"role": "user", "content": "hi"}]
+    assert not any(name.lower() == _INFERENCE_COMPONENT_HEADER.lower() for name in client.request_headers)
+
+
 def test_hf_model_name_becomes_the_body_model(monkeypatch):
     """`hf_model_name` names the served model, and containers that validate the body's `model`
     404 on the endpoint name, so it has to replace it rather than ride along as an extra field."""

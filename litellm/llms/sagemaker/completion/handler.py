@@ -12,6 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.base_llm.embedding.transformation import extra_body_fields
@@ -36,8 +37,8 @@ from ..common_utils import (
     STR_KEYED_MAPPING,
     AWSEventStreamDecoder,
     SagemakerError,
-    client_error_details,
-    with_inference_component_hint,
+    client_error,
+    inference_component_name,
 )
 from ..embedding.cohere_transformation import cohere_extra_body_params
 from ..embedding.jumpstart_transformation import (
@@ -181,7 +182,12 @@ class SagemakerLLM(BaseAWSLLM):
         credentials, aws_region_name = self._load_credentials(optional_params)
         inference_params: Final = deepcopy(optional_params)
         stream: Final = inference_params.pop("stream", None)
-        model_id: Final = optional_params.get("model_id", None)
+        model_id: Final = inference_component_name(
+            STR_KEYED_MAPPING.validate_python(optional_params),
+            drops_unsupported_params(STR_KEYED_MAPPING.validate_python(litellm_params).get("drop_params")),
+        )
+        if isinstance(model_id, SagemakerError):
+            raise model_id
 
         ## Load Config
         config: Final[Mapping[str, object]] = types.MappingProxyType(litellm.SagemakerConfig.get_config())
@@ -335,8 +341,7 @@ class SagemakerLLM(BaseAWSLLM):
                 raise e
         except Exception as e:
             verbose_logger.error("Sagemaker error %s", str(e))
-            status_code, error_message = client_error_details(e)
-            raise SagemakerError(status_code=status_code, message=error_message)
+            raise client_error(e, "completion", container_failure_status=httpx.codes.SERVICE_UNAVAILABLE)
 
         return sagemaker_config.transform_response(
             model=model,
@@ -360,12 +365,15 @@ class SagemakerLLM(BaseAWSLLM):
     ):
         if client is None:
             client = get_httpx_client()
-        sync_response: Final = client.post(
-            api_base,
-            headers=headers,
-            data=data,
-            stream=True,
-        )
+        try:
+            sync_response: Final = client.post(
+                api_base,
+                headers=headers,
+                data=data,
+                stream=True,
+            )
+        except httpx.HTTPStatusError as e:
+            raise client_error(e, "completion")
 
         if sync_response.status_code != 200:
             raise SagemakerError(status_code=sync_response.status_code, message=str(sync_response.read()))
@@ -401,8 +409,7 @@ class SagemakerLLM(BaseAWSLLM):
             completion_stream: Final = decoder.aiter_bytes(response.aiter_bytes(), response_headers=response.headers)
 
         except httpx.HTTPStatusError as err:
-            error_code: Final = err.response.status_code
-            raise SagemakerError(status_code=error_code, message=err.response.text)
+            raise client_error(err, "completion")
         except httpx.TimeoutException:
             raise SagemakerError(status_code=408, message="Timeout error occurred.")
         except Exception as e:
@@ -549,7 +556,7 @@ class SagemakerLLM(BaseAWSLLM):
                 )
                 raise e
         except Exception as e:
-            raise SagemakerError(status_code=500, message=str(e))
+            raise client_error(e, "completion", container_failure_status=httpx.codes.SERVICE_UNAVAILABLE)
         return sagemaker_config.transform_response(
             model=model,
             raw_response=response,
@@ -574,6 +581,7 @@ class SagemakerLLM(BaseAWSLLM):
         custom_prompt_dict: object = {},
         litellm_params: Mapping[str, object] | None = None,
         logger_fn: object = None,
+        drop_params: bool = False,
         additional_drop_params: object = None,
     ):
         """
@@ -611,9 +619,9 @@ class SagemakerLLM(BaseAWSLLM):
         provider_config: Final = SagemakerEmbeddingConfig.get_model_config(model)
         endpoint_name: Final = SagemakerEmbeddingConfig.get_endpoint_name(model)
         embedding_params: Final = STR_KEYED_MAPPING.validate_python(optional_params)
-        inference_component_name: Final = embedding_params.get("model_id")
-        if inference_component_name is not None and not isinstance(inference_component_name, str):
-            raise SagemakerError(status_code=400, message="model_id must be the inference component name as a string")
+        component_name: Final = inference_component_name(embedding_params, drop_params)
+        if isinstance(component_name, SagemakerError):
+            raise component_name
         extra_body: Final = extra_body_fields(embedding_params)
         dropped: Final = dropped_body_fields(additional_drop_params)
         body_params: Final = without_dropped_jumpstart_fields(
@@ -645,7 +653,7 @@ class SagemakerLLM(BaseAWSLLM):
             ContentType="application/json",
             Body=f"{data!r}",  # Use !r for safe representation
             CustomAttributes="accept_eula=true",
-            InferenceComponentName={inference_component_name},
+            InferenceComponentName={component_name},
         )"""
         logging_obj.pre_call(
             input=input,
@@ -655,13 +663,12 @@ class SagemakerLLM(BaseAWSLLM):
         ## EMBEDDING CALL
         try:
             response = (
-                client.invoke_endpoint(**invoke_args, InferenceComponentName=inference_component_name)
-                if inference_component_name
+                client.invoke_endpoint(**invoke_args, InferenceComponentName=component_name)
+                if component_name
                 else client.invoke_endpoint(**invoke_args)
             )
         except Exception as e:
-            status_code, error_message = client_error_details(e)
-            raise SagemakerError(status_code=status_code, message=with_inference_component_hint(error_message))
+            raise client_error(e, "embedding")
 
         response = _DECODED_JSON.validate_python(json.loads(response["Body"].read().decode("utf8")))
         ## LOGGING

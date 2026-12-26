@@ -11,6 +11,7 @@ import pytest
 
 from botocore.exceptions import ClientError, ConnectionClosedError
 
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, decode_streamed_error_body
 from litellm.llms.sagemaker.common_utils import AWSEventStreamDecoder, SagemakerError, client_error_details
 from litellm.llms.sagemaker.completion.transformation import SagemakerConfig
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -648,6 +649,64 @@ async def test_lmi_failed_generation_raises_after_the_chunks_before_it(
     assert exc_info.value.message == message
 
 
+_ECHOED_SECRETS: Final = "fetch https://f.example/d?api_key='SECRETVALUE1'&x-api-key=SECRETVALUE2 with key=\"SECRETVALUE3\" in us-east-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("frames", "is_messages_api"),
+    [
+        pytest.param(
+            (
+                _payload_part(_TGI_EVENTS[0]),
+                _payload_part(f"data:{json.dumps({'error': _ECHOED_SECRETS, 'error_type': 'generation'})}\n\n"),
+            ),
+            False,
+            id="error-event",
+        ),
+        pytest.param(
+            (
+                _payload_part(
+                    "".join(
+                        f"{json.dumps(record, ensure_ascii=False)}\n"
+                        for record in (
+                            {"token": {"id": 1, "text": "Hél", "log_prob": -0.1}},
+                            {
+                                "token": {"id": 2, "text": "", "log_prob": 0.0, "error_msg": _ECHOED_SECRETS},
+                                "details": {"finish_reason": "error"},
+                            },
+                        )
+                    )
+                ),
+            ),
+            False,
+            id="failed-generation",
+        ),
+        pytest.param(
+            (
+                _payload_part(_VLLM_EVENTS[1]),
+                _frame(
+                    _MODEL_STREAM_ERROR_HEADERS, json.dumps({"Message": _ECHOED_SECRETS, "ErrorCode": "ModelError"})
+                ),
+            ),
+            True,
+            id="model-stream-error",
+        ),
+    ],
+)
+async def test_a_streamed_error_masks_echoed_key_values_and_keeps_the_rest(
+    frames: tuple[bytes, ...], is_messages_api: bool, mode: str
+):
+    stream: Final = _stream_frames(frames, is_messages_api, mode)
+
+    assert _text(await anext(stream), is_messages_api) == "Hél"
+    with pytest.raises(SagemakerError) as exc_info:
+        await anext(stream)
+    assert "SECRETVALUE" not in exc_info.value.message
+    assert "in us-east-1" in exc_info.value.message
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_model_stream_error_raises_after_the_chunks_before_it(mode: str):
@@ -769,6 +828,12 @@ DROPPED_CONNECTION_ERROR = ConnectionClosedError(endpoint_url="https://runtime.s
 HTTPX_STATUS_ERROR = httpx.HTTPStatusError(
     "boom", request=httpx.Request("POST", "https://runtime.sagemaker.test/x"), response=httpx.Response(400)
 )
+MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, message="masked body", text='{"message": "bad input"}')
+EMPTY_MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, message="", text="")
+PLAIN_TEXT_MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, text="upstream gateway error")
+STREAMED_MASKED_STATUS_ERROR = MaskedHTTPStatusError(
+    HTTPX_STATUS_ERROR, text=decode_streamed_error_body(b'{"Message": "bad streamed input"}')
+)
 PLAIN_ERROR = RuntimeError("plain failure")
 
 
@@ -788,9 +853,159 @@ PLAIN_ERROR = RuntimeError("plain failure")
         ),
         (NULL_MESSAGE_ERROR, 500, str(NULL_MESSAGE_ERROR)),
         (DROPPED_CONNECTION_ERROR, 500, str(DROPPED_CONNECTION_ERROR)),
-        (HTTPX_STATUS_ERROR, 500, str(HTTPX_STATUS_ERROR)),
+        (HTTPX_STATUS_ERROR, 400, str(HTTPX_STATUS_ERROR)),
+        (MASKED_STATUS_ERROR, 400, "bad input"),
+        (PLAIN_TEXT_MASKED_STATUS_ERROR, 400, "upstream gateway error"),
+        (STREAMED_MASKED_STATUS_ERROR, 400, "bad streamed input"),
+        (EMPTY_MASKED_STATUS_ERROR, 400, str(EMPTY_MASKED_STATUS_ERROR)),
         (PLAIN_ERROR, 500, str(PLAIN_ERROR)),
+        (
+            ClientError(
+                {
+                    "Error": {"Code": "ModelError", "Message": "Received client error (422) in account 000000000000"},
+                    "ResponseMetadata": {"HTTPStatusCode": 424},
+                    "OriginalStatusCode": 422,
+                    "OriginalMessage": "top_p must be < 1",
+                },
+                "InvokeEndpoint",
+            ),
+            422,
+            "top_p must be < 1",
+        ),
     ],
 )
 def test_client_error_details_reads_every_error_shape(error, expected_status, expected_message):
     assert client_error_details(error) == (expected_status, expected_message)
+
+
+def _sagemaker_http_error(status: int, error_type: str, body: Mapping[str, object]) -> httpx.HTTPStatusError:
+    response: Final = httpx.Response(
+        status,
+        headers={"x-amzn-ErrorType": f"{error_type}:http://internal.amazon.com/coral/com.amazonaws.sagemaker.runtime/"},
+        json=body,
+        request=httpx.Request("POST", "https://runtime.sagemaker.test/x"),
+    )
+    return httpx.HTTPStatusError("boom", request=response.request, response=response)
+
+
+def _masked(error: httpx.HTTPStatusError) -> MaskedHTTPStatusError:
+    return MaskedHTTPStatusError(error, text=error.response.text)
+
+
+def _sagemaker_client_error(code: str, status: int, **modeled_fields: object) -> ClientError:
+    return ClientError(
+        {"Error": {"Code": code, "Message": "sagemaker says no"}, "ResponseMetadata": {"HTTPStatusCode": status}}
+        | modeled_fields,
+        "InvokeEndpoint",
+    )
+
+
+def _model_error_body(original_status: int) -> Mapping[str, object]:
+    return {"Message": f"Received error ({original_status}) from primary", "OriginalStatusCode": original_status}
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        (_masked(_sagemaker_http_error(400, "ThrottlingException", {"message": "Rate exceeded"})), 429),
+        (_sagemaker_http_error(400, "ThrottlingException", {"message": "Rate exceeded"}), 429),
+        (_masked(_sagemaker_http_error(400, "ValidationError", {"Message": "1 validation error detected"})), 400),
+        (
+            _masked(
+                _sagemaker_http_error(
+                    400, "ValidationError", {"ErrorCode": "NO_SUCH_ENDPOINT", "Message": "Endpoint x not found."}
+                )
+            ),
+            404,
+        ),
+        (_masked(_sagemaker_http_error(530, "InternalDependencyException", {"Message": "dependency failed"})), 500),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(530))), 424),
+        (_sagemaker_client_error("InternalDependencyException", 530), 500),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(422))), 422),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(503))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(0))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", {"Message": "Received error from primary"})),424),
+        (_sagemaker_client_error("ThrottlingException", 400), 429),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=422), 422),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=500), 424),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=0), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(401))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(404))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(409))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(429))), 429),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(424))), 424),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=424), 424),
+        (
+            _masked(
+                _sagemaker_http_error(
+                    400, "ValidationError", {"Message": "Inference Component has no capacity to process this request."}
+                )
+            ),
+            503,
+        ),
+        (
+            ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationError",
+                        "Message": "Inference Component has no capacity to process this request.",
+                    },
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                },
+                "InvokeEndpoint",
+            ),
+            503,
+        ),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 424),
+    ],
+)
+def test_throttles_answer_429_and_a_container_keeps_only_its_request_errors_status(error, expected_status):
+    assert client_error_details(error)[0] == expected_status
+
+
+def test_a_containers_error_quoting_the_no_capacity_text_keeps_the_containers_status():
+    error: Final = _sagemaker_http_error(
+        424,
+        "ModelError",
+        {
+            "Message": 'Received client error (422) from primary with message "the prompt quoted: Inference Component '
+            'has no capacity to process this request".',
+            "OriginalStatusCode": 422,
+            "OriginalMessage": "the prompt quoted: Inference Component has no capacity to process this request",
+        },
+    )
+    assert client_error_details(_masked(error))[0] == 422
+
+
+def test_an_embedding_error_masks_a_key_value_and_keeps_the_rest_of_the_message():
+    error: Final = ClientError(
+        {
+            "Error": {"Code": "ModelError", "Message": "Received client error (400) from primary"},
+            "ResponseMetadata": {"HTTPStatusCode": 424},
+            "OriginalStatusCode": 400,
+            "OriginalMessage": "could not fetch https://files.example/doc?key=SECRETVALUE in us-east-1",
+        },
+        "InvokeEndpoint",
+    )
+    status, message = client_error_details(error)
+    assert status == 400
+    assert "SECRETVALUE" not in message
+    assert message.startswith("could not fetch https://files.example/doc?key=")
+    assert message.endswith(" in us-east-1")
+
+
+@pytest.mark.parametrize(
+    "wrap", [_masked, lambda error: MaskedHTTPStatusError(error, text=decode_streamed_error_body(error.response.content))]
+)
+def test_model_error_message_is_the_containers_own_without_the_aws_wrapper(wrap):
+    error: Final = _sagemaker_http_error(
+        424,
+        "ModelError",
+        {
+            "Message": "Received client error (422) from primary. See the log group in account 000000000000",
+            "OriginalStatusCode": 422,
+            "OriginalMessage": '{"error":"top_p must be < 1"}',
+        },
+    )
+    assert client_error_details(wrap(error)) == (422, '{"error":"top_p must be < 1"}')

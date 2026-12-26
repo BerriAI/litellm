@@ -311,7 +311,9 @@ class TestSagemakerEmbeddingInferenceComponents:
             self.embed_with(session, "openai/my-embed-endpoint", {"model_id": ["my-component"]})
 
         assert raised.value.status_code == 400
-        assert raised.value.message == "model_id must be the inference component name as a string"
+        assert raised.value.message == (
+            "model_id must be the inference component name as a string, or set drop_params to drop it"
+        )
         client.invoke_endpoint.assert_not_called()
 
 
@@ -348,6 +350,16 @@ class TestSagemakerOpenAIEmbeddingSdkCalls:
 
         kwargs = invoke_kwargs(client)
         assert (kwargs["EndpointName"], kwargs["InferenceComponentName"]) == ("my-embed-endpoint", "my-component")
+        assert json.loads(kwargs["Body"]) == EXPECTED_BODY
+        assert len(result.data) == 2
+
+    def test_non_string_model_id_is_dropped_under_drop_params(self):
+        session, client = fake_sagemaker_session(OPENAI_RESPONSE)
+        with patch("boto3.Session", return_value=session):
+            result = litellm.embedding(**{**SDK_KWARGS, "model_id": ["my-component"], "drop_params": True})
+
+        kwargs = invoke_kwargs(client)
+        assert "InferenceComponentName" not in kwargs
         assert json.loads(kwargs["Body"]) == EXPECTED_BODY
         assert len(result.data) == 2
 

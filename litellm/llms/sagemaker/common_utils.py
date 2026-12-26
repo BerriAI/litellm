@@ -5,15 +5,17 @@ import json
 import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError, with_config
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
+from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_key_values
 from litellm.types.utils import GenericStreamingChunk as GChunk
 from litellm.types.utils import LlmProviders, StreamingChatCompletionChunk
 
@@ -135,7 +137,9 @@ def _failed_generation(record: Mapping[str, object]) -> "SagemakerError | None":
         return None
     return SagemakerError(
         status_code=500,
-        message=f"SageMaker endpoint streamed a failed generation: {error_message or 'no error message'}",
+        message=_masked_error_text(
+            f"SageMaker endpoint streamed a failed generation: {error_message or 'no error message'}"
+        ),
     )
 
 
@@ -199,9 +203,9 @@ def deployment_inference_component(litellm_params: Mapping[str, object]) -> str 
     )
 
 
-def with_inference_component_hint(error_message: str) -> str:
+def with_inference_component_hint(error_message: str, call: Literal["completion", "embedding"]) -> str:
     if "Inference Component Name header is required" in error_message:
-        return f"{error_message}\n pass in via `litellm.embedding(..., model_id={{InferenceComponentName}})`"
+        return f"{error_message}\n pass in via `litellm.{call}(..., model_id={{InferenceComponentName}})`"
     if "Inference Component Name header is not allowed" in error_message:
         return f"{error_message}\n remove `model_id` from this deployment, the endpoint has no inference components"
     return error_message
@@ -209,6 +213,7 @@ def with_inference_component_hint(error_message: str) -> str:
 
 class _ClientErrorBody(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
+    code: str | None = Field(default=None, alias="Code")
     message: str | None = Field(default=None, alias="Message")
 
 
@@ -221,14 +226,121 @@ class _ClientErrorResponse(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
     error: _ClientErrorBody = Field(default_factory=_ClientErrorBody, alias="Error")
     response_metadata: _ClientErrorMetadata = Field(default_factory=_ClientErrorMetadata, alias="ResponseMetadata")
+    original_status_code: int | None = Field(default=None, alias="OriginalStatusCode")
+    original_message: str | None = Field(default=None, alias="OriginalMessage")
+
+
+class _HttpErrorBody(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+    message: str | None = Field(default=None, validation_alias=AliasChoices("Message", "message"))
+    error_code: str | None = Field(default=None, validation_alias="ErrorCode")
+    original_status_code: int | None = Field(default=None, validation_alias="OriginalStatusCode")
+    original_message: str | None = Field(default=None, validation_alias="OriginalMessage")
+
+
+def _is_http_error(status_code: int) -> bool:
+    return httpx.codes.is_error(status_code) and bool(httpx.codes.get_reason_phrase(status_code))
+
+
+_CONTAINER_CLIENT_STATUSES_KEPT: Final = frozenset((400, 413, 422, 429))
+_CONTAINER_FAILURE_STATUS: Final[int] = 424
+
+
+def _container_status(original_status_code: int | None) -> int:
+    match original_status_code:
+        case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
+            return original_status_code
+        case _:
+            return _CONTAINER_FAILURE_STATUS
+
+
+_INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
+_REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
+_NAMED_KEY_VALUE: Final = re.compile(
+    rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\[REDACTED)[^"'\\]*(?P=quote)|[^&,\s"'\\<>]+)""",
+    re.IGNORECASE,
+)
+
+
+def _masked_key_value(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote") or ""
+    return f"{quote}{_REDACTED_VALUE}{quote}"
+
+
+def _masked_error_text(text: str) -> str:
+    return _NAMED_KEY_VALUE.sub(_masked_key_value, mask_key_values(text))
+
+
+def _caller_status(
+    status_code: int,
+    error_type: str | None,
+    error_code: str | None,
+    original_status_code: int | None,
+    message: str | None,
+) -> int:
+    match error_type, error_code:
+        case "ThrottlingException", _:
+            return 429
+        case _, "NO_SUCH_ENDPOINT":
+            return 404
+        case "ModelError", _:
+            return _container_status(original_status_code)
+        case _ if message is not None and _INFERENCE_COMPONENT_WITHOUT_CAPACITY in message:
+            return 503
+        case _ if _is_http_error(status_code):
+            return status_code
+        case _:
+            return 500
+
+
+def _http_error_body(body: str) -> _HttpErrorBody:
+    try:
+        return _HttpErrorBody.model_validate_json(body)
+    except ValidationError:
+        return _HttpErrorBody()
+
+
+def _error_type(headers: httpx.Headers) -> str | None:
+    error_types: Final = headers.get_list(AWS_ERROR_TYPE_HEADER)
+    return error_types[0].partition(":")[0] if error_types else None
+
+
+def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> tuple[int, str]:
+    parsed: Final = _http_error_body(body)
+    caller_status: Final = _caller_status(
+        status_code, _error_type(headers), parsed.error_code, parsed.original_status_code, parsed.message
+    )
+    return caller_status, _masked_error_text(parsed.original_message or parsed.message or body)
 
 
 def client_error_details(error: Exception) -> tuple[int, str]:
+    match error:
+        case MaskedHTTPStatusError(text=str() as masked_body) if masked_body:
+            return http_error_details(
+                error.response.status_code, error.response.headers, error.response.text or masked_body
+            )
+        case httpx.HTTPStatusError():
+            return _caller_status(
+                error.response.status_code, _error_type(error.response.headers), None, None, None
+            ), str(error)
+        case _:
+            return _boto_client_error_details(error)
+
+
+def _boto_client_error_details(error: Exception) -> tuple[int, str]:
     try:
         response: Final = _ClientErrorResponse.model_validate(getattr(error, "response", None))
     except ValidationError:
         return 500, str(error)
-    return response.response_metadata.http_status_code, response.error.message or str(error)
+    status_code: Final = _caller_status(
+        response.response_metadata.http_status_code,
+        response.error.code,
+        None,
+        response.original_status_code,
+        response.error.message,
+    )
+    return status_code, _masked_error_text(response.original_message or response.error.message or str(error))
 
 
 class _EventStreamMessage(Protocol):
@@ -241,8 +353,43 @@ class SagemakerError(BaseLLMException):
         status_code: int,
         message: str,
         headers: dict | httpx.Headers | None = None,
+        response: httpx.Response | None = None,
     ):
-        super().__init__(status_code=status_code, message=message, headers=headers)
+        super().__init__(status_code=status_code, message=message, headers=headers, response=response)
+
+
+def client_error(
+    error: Exception,
+    call: Literal["completion", "embedding"],
+    container_failure_status: int = _CONTAINER_FAILURE_STATUS,
+) -> SagemakerError:
+    error_status, message = client_error_details(error)
+    status_code: Final = container_failure_status if error_status == _CONTAINER_FAILURE_STATUS else error_status
+    hinted_message: Final = with_inference_component_hint(message, call)
+    if not isinstance(error, httpx.HTTPStatusError):
+        return SagemakerError(status_code=status_code, message=hinted_message)
+    return SagemakerError(
+        status_code=status_code,
+        message=hinted_message,
+        headers=error.response.headers,
+        response=httpx.Response(
+            status_code=status_code,
+            headers=error.response.headers,
+            request=httpx.Request(method=error.request.method, url=error.request.url),
+        ),
+    )
+
+
+def inference_component_name(params: Mapping[str, object], drop_params: bool) -> str | None | SagemakerError:
+    model_id: Final = params.get("model_id")
+    if model_id is None or isinstance(model_id, str):
+        return model_id
+    if drop_params:
+        return None
+    return SagemakerError(
+        status_code=400,
+        message="model_id must be the inference component name as a string, or set drop_params to drop it",
+    )
 
 
 class _StreamExceptionBody(BaseModel):
@@ -257,10 +404,13 @@ def _stream_exception_error(headers: Mapping[str, object], body: object) -> Sage
         detail: Final = _StreamExceptionBody.model_validate_json(body if isinstance(body, bytes) else b"")
     except ValidationError:
         return SagemakerError(
-            status_code=500, message=f"SageMaker stream failed with {name}: {headers.get(':error-message', '')}"
+            status_code=500,
+            message=_masked_error_text(f"SageMaker stream failed with {name}: {headers.get(':error-message', '')}"),
         )
     code: Final = f" ({detail.error_code})" if detail.error_code else ""
-    return SagemakerError(status_code=500, message=f"SageMaker stream failed with {name}{code}: {detail.message}")
+    return SagemakerError(
+        status_code=500, message=_masked_error_text(f"SageMaker stream failed with {name}{code}: {detail.message}")
+    )
 
 
 def _raise_undecoded_stream(tally: EventStreamTally, response_headers: Mapping[str, str] | None) -> None:
@@ -313,7 +463,7 @@ class AWSEventStreamDecoder:
         if fields.get("error") is not None or fields.get("object") == "error":
             return SagemakerError(
                 status_code=_streamed_error_status(fields),
-                message=f"SageMaker endpoint streamed an error: {json.dumps(record)}",
+                message=_masked_error_text(f"SageMaker endpoint streamed an error: {json.dumps(record)}"),
             )
         if failed_generation := _failed_generation(fields):
             return failed_generation

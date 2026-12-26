@@ -523,7 +523,7 @@ def test_container_validation_error_reaches_the_caller_as_400(proxy: Gateway, wi
 
 def test_container_model_error_reaches_the_caller_with_the_original_message(proxy: Gateway, wire: Wire) -> None:
     response: Final = _embed(proxy, "sm-openai-err424", [_text()])
-    assert response.status_code == 424, response.text
+    assert response.status_code == 400, response.text
     assert "unexpected field inputs" in response.text, response.text
     assert _only_request(wire).headers[COMPONENT_HEADER] == COMPONENT
     assert _spend_row(response)["status"] == "failure"
@@ -532,7 +532,7 @@ def test_container_model_error_reaches_the_caller_with_the_original_message(prox
 def test_plain_route_body_rejected_by_an_openai_container_reaches_the_caller(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
     response: Final = _embed(proxy, "sm-plain-err424", [text])
-    assert response.status_code == 424, response.text
+    assert response.status_code == 400, response.text
     assert "unexpected field inputs" in response.text, response.text
     request: Final = _only_request(wire)
     assert request.headers[COMPONENT_HEADER] == COMPONENT, dict(request.headers)
@@ -873,7 +873,7 @@ def test_text_embedding_container_rejects_the_default_mode_and_takes_the_body_on
     proxy: Gateway, wire: Wire
 ) -> None:
     rejected: Final = _embed(proxy, "sm-jumpstart-textembed", [_text()])
-    assert rejected.status_code == 424, rejected.text
+    assert rejected.status_code == 400, rejected.text
     assert text_embedding_undocumented(("mode",)) in rejected.text, rejected.text
     wire.drain()
 
@@ -892,7 +892,7 @@ def test_text_embedding_container_rejects_the_default_mode_and_takes_the_body_on
 def test_plain_route_body_is_rejected_by_a_jumpstart_container(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
     response: Final = _embed(proxy, "sm-plain-jumpstart", [text])
-    assert response.status_code == 424, response.text
+    assert response.status_code == 400, response.text
     assert jumpstart_invalid_key("inputs") in response.text, response.text
     assert _body(_only_request(wire)) == {"inputs": [text]}
     assert _spend_row(response)["status"] == "failure"
