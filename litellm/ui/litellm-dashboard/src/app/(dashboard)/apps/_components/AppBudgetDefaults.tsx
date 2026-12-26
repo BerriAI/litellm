@@ -1,69 +1,42 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useWatch } from "react-hook-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { fetchClient } from "@/lib/http/api";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { CustomerBudgetSourceSelect } from "../../customers/_components/CustomerLimitsFields";
 import { CustomerBudgetFormDialog } from "../../customers/_components/CustomerBudgetDialog";
 import CustomerBudgetCompactFields from "../../customers/_components/CustomerBudgetCompactFields";
-import {
-  budgetChanges,
-  budgetPolicyChanges,
-  compactBudgetEditorFields,
-  compactBudgetEditorValue,
-  type Budget,
-} from "../../customers/_components/customerBudgetForm";
+import type { Budget } from "../../customers/_components/customerBudgetForm";
 import { useCustomerBudgetSave } from "../../customers/_components/useCustomerBudgetSave";
 import { useAppBudgetGroups, useAppMemberBudgetGroups } from "./useAppBudgetGroups";
 import { useManagedApps } from "./useManagedApps";
 import { applicationRows, grantedApplicationRows, type ApplicationRow } from "./applications";
 import { invalidateAppBudgets } from "./appApi";
 import type { App } from "./appForms";
+import {
+  defaultPatch,
+  defaultValue,
+  memberDefaultDraft,
+  pruneSavedDefaultDrafts,
+  sameDefault,
+  type DefaultDraft,
+  type DefaultScope,
+} from "./appBudgetDefaultsMapper";
+import { appBudgetDefaultsSchema, createMemberDefaultSchema } from "./appBudgetDefaultsSchema";
 
 const defaultRowClass = "grid items-start gap-4 px-4 py-3 sm:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)]";
 const defaultCopy = {
   organization: ["apps.organizationDefault", "apps.defaultProfileHint"],
   member: ["apps.memberDefault", "apps.memberDefaultsHint"],
 } as const;
-
-type DefaultScope = "organization" | "member";
-type DefaultValue = { source: string; budget: Budget | null };
-type DefaultDraft = { appId: string | null; value: DefaultValue; saved: DefaultValue; error?: string };
-
-function defaultValue(app: App | null, scope: DefaultScope, groups: readonly { budget_id: string }[]): DefaultValue {
-  const id = scope === "member" ? app?.default_customer_member_budget_id : app?.default_tier_budget_id;
-  const budget = scope === "member" ? app?.default_customer_member_budget ?? null : null;
-  const custom = budget !== null && !groups.some((group) => group.budget_id === id);
-  if (custom) return { source: "custom", budget };
-  return { source: id ? `profile:${id}` : "inherit", budget };
-}
-
-function sameDefault(left: DefaultValue, right: DefaultValue) {
-  if (left.source !== right.source) return false;
-  if (left.source !== "custom") return true;
-  return (
-    Object.keys(budgetChanges(left.budget ?? {}, right.budget)).length === 0 &&
-    Object.keys(budgetChanges(right.budget ?? {}, left.budget)).length === 0
-  );
-}
-
-function defaultPatch(draft: DefaultDraft, scope: DefaultScope) {
-  const id = draft.value.source.startsWith("profile:") ? draft.value.source.slice(8) : null;
-  if (scope === "organization") return { default_tier_budget_id: id };
-  if (draft.value.source !== "custom") return { default_customer_member_budget_id: id };
-  return {
-    default_customer_member_budget: {
-      ...budgetChanges(draft.value.budget ?? {}, draft.saved.budget),
-      ...budgetPolicyChanges(draft.value.budget, draft.saved.budget),
-    },
-  };
-}
 
 function MemberDefaultDialog({
   row,
@@ -77,13 +50,15 @@ function MemberDefaultDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const [fields, setFields] = useState(() => ({ ...compactBudgetEditorFields(budget), budgetEnabled: true }));
+  const schema = createMemberDefaultSchema(budget, t);
+  const form = useZodForm(schema, { defaultValues: { draft: memberDefaultDraft(budget) } });
+  const fields = useWatch({ control: form.control, name: "draft" });
   const [error, setError] = useState<string | null>(null);
   const apply = (event: FormEvent) => {
     event.preventDefault();
-    const parsed = compactBudgetEditorValue(fields, budget);
-    if (!parsed.ok) return setError(t(parsed.error));
-    if (parsed.value) onApply(parsed.value);
+    const parsed = schema.safeParse({ draft: fields });
+    if (!parsed.success) return setError(parsed.error.issues[0].message);
+    if (parsed.data) onApply(parsed.data);
   };
   return (
     <CustomerBudgetFormDialog
@@ -95,7 +70,7 @@ function MemberDefaultDialog({
     >
       <CustomerBudgetCompactFields
         fields={fields}
-        onChange={setFields}
+        onChange={(next) => form.setValue("draft", next)}
         id="app-member-default"
         modelScope={row.resource}
         disabled={false}
@@ -137,7 +112,8 @@ function AppBudgetDefaultRows({
   const { t } = useTranslation();
   const [title, description] = defaultCopy[scope];
   const queryClient = useQueryClient();
-  const [drafts, setDrafts] = useState<Record<string, DefaultDraft>>({});
+  const form = useZodForm(appBudgetDefaultsSchema, { defaultValues: { drafts: {} } });
+  const rawDrafts = useWatch({ control: form.control, name: "drafts" });
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<{ row: ApplicationRow; draft: DefaultDraft } | null>(null);
   const { pending, error, run } = useCustomerBudgetSave();
@@ -148,15 +124,14 @@ function AppBudgetDefaultRows({
   const memberGroups = useAppMemberBudgetGroups(scope === "member");
   const groups = scope === "member" ? memberGroups : organizationGroups;
   const valueFor = (app: App | null) => defaultValue(app, scope, groups.data?.default_budgets ?? []);
-  const [previousRows, setPreviousRows] = useState(rows);
-  if (previousRows !== rows) {
-    setPreviousRows(rows);
-    const remaining = Object.entries(drafts).filter(([id, draft]) => {
-      const app = rows.find(({ resource }) => resource.resource_id === id)?.app;
-      return !app || !sameDefault(draft.value, draft.saved) || !sameDefault(valueFor(app), draft.saved);
-    });
-    if (remaining.length !== Object.keys(drafts).length) setDrafts(Object.fromEntries(remaining));
-  }
+  const drafts = pruneSavedDefaultDrafts(rawDrafts, rows, valueFor);
+  useEffect(() => {
+    if (drafts !== rawDrafts) form.setValue("drafts", drafts);
+  }, [drafts, form, rawDrafts]);
+  const setDrafts = (updater: (current: Record<string, DefaultDraft>) => Record<string, DefaultDraft>) => {
+    const current = pruneSavedDefaultDrafts(form.getValues("drafts"), rows, valueFor);
+    form.setValue("drafts", updater(current));
+  };
   const available = rows.filter(({ app, resource }) => !app && !drafts[resource.resource_id]);
   const dirty = rows.filter(({ resource }) => {
     const draft = drafts[resource.resource_id];

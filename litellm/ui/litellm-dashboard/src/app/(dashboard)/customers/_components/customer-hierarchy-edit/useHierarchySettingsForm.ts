@@ -17,13 +17,14 @@ export function useHierarchySettingsForm(
   entity: CustomerHierarchyEntity,
   organization: Organization,
   onSaved: () => void,
+  onPendingChange?: (pending: boolean) => void,
 ) {
   const { t } = useTranslation();
   const initial = hierarchyEditDefaults(entity, organization);
   const schema = hierarchyEditSchema(entity, organization);
   const { control, getValues, reset, setValue } = useZodForm(schema, { defaultValues: initial });
   const [alias, budget] = useWatch({ control, name: ["alias", "budget"] });
-  const { pending, error, setError, run } = useCustomerBudgetSave();
+  const { pending, error, setError, run } = useCustomerBudgetSave(onPendingChange);
   const write = useSaveCustomerHierarchy(entity, onSaved);
   const updateBudget = <K extends keyof CustomerHierarchyFields>(key: K, value: CustomerHierarchyFields[K]) => {
     setValue("budget", { ...getValues("budget"), [key]: value });
