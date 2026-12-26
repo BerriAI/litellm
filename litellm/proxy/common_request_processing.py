@@ -92,7 +92,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
-from litellm.integrations.otel.runtime import phase_event
+from litellm.integrations.otel.runtime import phase_event, stamp_server_span_metadata
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     HiddenParamsAsyncIteratorWrapper,
     get_hidden_params_dict,
@@ -4926,6 +4926,10 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
             if streams or self._is_streaming_response(response):  # use generate_responses to stream responses
+                if self._is_streaming_response(response):  # pyright: ignore[reportUnknownArgumentType]  # response is the untyped router result
+                    stamp_server_span_metadata(
+                        self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    )
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(

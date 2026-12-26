@@ -46,6 +46,7 @@ from litellm.integrations.otel.model.config import (
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
+    allowlisted_metadata,
     auth_metadata,
     metadata_from_request_data,
     model_from_request_data,
@@ -101,6 +102,9 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.types.utils import captures_span_content
 
 if TYPE_CHECKING:
@@ -172,6 +176,7 @@ _OTEL_MODULES: Final = (
 # stays flat on a long-running proxy while covering every concurrent in-flight
 # call.
 _OPEN_CALLS_MAX: Final = 10_000
+SERVER_SPAN_METADATA_PREFIX: Final = "litellm."
 
 
 def _request_trace_links(context: Context | None) -> tuple[Link, ...] | None:
@@ -926,6 +931,51 @@ class OpenTelemetryV2(CustomLogger):
         if is_recordable_span(span):
             span.add_event(name, attributes)
 
+    def stamp_server_span_metadata(self, request_data: object) -> None:
+        """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span, as
+        ``litellm.spend_logs_metadata.<key>``.
+
+        The proxy calls this once the values are final: after the post-call guardrails of a non-streaming response,
+        when a stream starts and again after its last chunk, and when a request that passed auth fails. A dotted key
+        reads a nested value. A request that turned this logger off, such as with ``no-log``, gets none. A failure
+        here is logged and never fails the request.
+        """
+        if not self.config.server_span_metadata_keys:
+            return
+        try:
+            self._stamp_server_span_metadata(as_str_mapping(request_data) or {})
+        except Exception:  # noqa: BLE001  # telemetry must not turn a served request into an error
+            verbose_logger.exception("server_span_metadata_keys: stamping the server span failed")
+
+    def _stamp_server_span_metadata(self, data: Mapping[str, object]) -> None:
+        keys: Final = self.config.server_span_metadata_keys
+        span: Final = request_root_span()
+        if span is None or not span.is_recording():
+            return
+        if self._opted_out_of_logging(data):
+            return
+        logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
+        scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
+        resolved: Final[Mapping[str, object]] = {key: get_nested_value(scope, key) for key in keys}
+        values: Final = {
+            key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
+        }
+        span.set_attributes(
+            {f"{SERVER_SPAN_METADATA_PREFIX}{key}": value for key, value in allowlisted_metadata(values, keys).items()}
+        )
+
+    def _opted_out_of_logging(self, data: Mapping[str, object]) -> bool:
+        """Whether the request turned this logger off, read from its logging object, or from ``no-log`` on a failure
+        whose request data no longer carries that object."""
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        logging_obj: Final = data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            return not logging_obj.should_run_callback(
+                self, logging_obj.model_call_details.get("litellm_params") or {}, "async_success"
+            )
+        return data.get("no-log") is True and not litellm.global_disable_no_log_param
+
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()
         if span is not None and is_recordable_span(span):
@@ -994,6 +1044,8 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
+        if REQUEST_AUTH.get() is not None and self is _registered_v2_logger():
+            self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
@@ -1253,6 +1305,12 @@ def phase_attributes(attributes: Mapping[str, str | int | float | bool]) -> None
     logger: Final = _registered_v2_logger()
     if logger is not None:
         logger.set_phase_attributes(attributes)
+
+
+def stamp_server_span_metadata(request_data: object) -> None:
+    logger: Final = _registered_v2_logger()
+    if logger is not None:
+        logger.stamp_server_span_metadata(request_data)
 
 
 def build_otel_v2_logger(
