@@ -16683,6 +16683,24 @@ def test_openai_speech_ignores_a_cost_header_from_its_upstream(call_type: str) -
     assert cost == pytest.approx(len(text) * litellm.model_cost["tts-1"]["input_cost_per_character"])
 
 
+@pytest.mark.parametrize("provider", ["opencode", None])
+def test_opencode_speech_bills_the_cost_opencode_stated(provider: str | None) -> None:
+    response: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"})
+    )
+    response.hidden_params["additional_headers"] = {"llm_provider-x-litellm-response-cost": 0.125}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="opencode/kokoro-82m",
+        custom_llm_provider=provider,
+        call_type="speech",
+        prompt="Speech whose cost OpenCode stated.",
+    )
+
+    assert cost == 0.125
+
+
 _JAMBA_ROW: Final = "jamba-1.5-large"
 _JAMBA_MESSAGES: Final = [{"role": "user", "content": "hi"}]
 _CUSTOM_JAMBA_RATES: Final = {"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03}

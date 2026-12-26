@@ -115,7 +115,8 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
-_PROVIDERS_STATING_SPEECH_COST: Final = frozenset({"opencode"})
+def _states_its_own_speech_cost(custom_llm_provider: str | None, model: str | None) -> bool:
+    return custom_llm_provider == "opencode" or (custom_llm_provider is None and (model or "").startswith("opencode/"))
 
 
 def _header_stated_cost(
@@ -135,7 +136,7 @@ def _header_stated_cost(
     if isinstance(completion_response, HttpxBinaryResponseContent):
         return (
             get_response_cost_from_hidden_params(completion_response.hidden_params)
-            if custom_llm_provider in _PROVIDERS_STATING_SPEECH_COST
+            if _states_its_own_speech_cost(custom_llm_provider, model)
             else None
         )
     if not isinstance(completion_response, BaseModel) or not hasattr(completion_response, HIDDEN_PARAMS_ATTR):
