@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
     from mcp.types import Tool as MCPTool
 
+    from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
     from litellm.responses.mcp.litellm_proxy_mcp_handler import MCPToolResult
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 else:
@@ -492,6 +493,10 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         round_billing: Final[object] = getattr(self, "_round_billing", None)
         if isinstance(round_billing, StreamedRoundBilling):
             round_billing.release_abandoned()
+
+    @property
+    def finished_rounds_spend(self) -> "BilledRoundsSpend | None":
+        return None if self._round_billing is None else self._round_billing.billed_spend
 
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):

@@ -544,6 +544,7 @@ class BaseResponsesAPIStreamingIterator:
         self._ended_in_a_failed_response = False
         self._success_handed_to_logging = False
         self._completed_response_cache_hit: bool | None = None
+        self._answer_usage: ResponseAPIUsage | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
 
@@ -739,7 +740,7 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
+        self._answer_usage = stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -810,6 +811,28 @@ class BaseResponsesAPIStreamingIterator:
             price.cost_breakdown,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
+
+    def _emit_synthetic_event(
+        self, evt: ResponsesAPIStreamingResponse, *, is_async: bool
+    ) -> ResponsesAPIStreamingResponse:
+        """A faked or cached stream is built before the router carries the cut streams it answers for, so its
+        terminal event leaves out the fixed margin they paid only when it goes out."""
+        openai_types: Final = get_openai_response_types()
+        if getattr(evt, "type", None) not in (
+            openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+        ):
+            return evt
+        answer: Final = getattr(evt, "response", None)
+        self._answer_usage = (
+            answer.usage
+            if isinstance(answer, ResponsesAPIResponse) and isinstance(answer.usage, ResponseAPIUsage)
+            else None
+        )
+        settled: Final = _terminal_event_less_fixed_margin_paid_by_cuts(evt, self.logging_obj)
+        self.completed_response = settled
+        self._log_completed_response(is_async=is_async)
+        return settled
 
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
@@ -954,8 +977,7 @@ class BaseResponsesAPIStreamingIterator:
         )
         failed_cost: Final = self.logging_obj.response_cost_calculator(result=priced) or 0.0
         if self._earlier_rounds_spend is None:
-            self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
-            self.logging_obj.model_call_details["response_cost"] = failed_cost
+            self.logging_obj.record_partial_usage_for_failure(failed_usage, failed_cost)
             return
         self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, failed_usage, failed_cost)
 
@@ -1015,6 +1037,14 @@ class BaseResponsesAPIStreamingIterator:
     def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
         return response_obj
 
+    def _with_answer_usage(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        """The cache keeps the answer's own bill, its fixed margin included, since only the client of a request that
+        followed cut streams leaves out the margin they paid."""
+        answer_usage: Final = self._answer_usage
+        if answer_usage is None or answer_usage is response_obj.usage:
+            return response_obj
+        return response_obj.model_copy(update={"usage": answer_usage})
+
     def _persist_completed_response_to_cache(self, *, is_async: bool) -> None:
         if self._completed_response_cached:
             return
@@ -1067,7 +1097,7 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
+        cached_response: Final = _dump_json_safely(self._response_for_cache(self._with_answer_usage(response_obj)))
         if cached_response is None:
             return
         if is_async:
@@ -1410,7 +1440,7 @@ class BaseResponsesAPIStreamingIterator:
                 **self._relayed_search_tool_usage(),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
+        _ = stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     def _relayed_search_tool_usage(self) -> Mapping[str, ResponsesToolUsage]:
@@ -1908,14 +1938,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         evt: Final = self._events[self._idx]
         self._idx += 1
         self._record_generated_output(evt)
-        openai_types: Final = get_openai_response_types()
-        if getattr(evt, "type", None) in (
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-        ):
-            self.completed_response = evt
-            self._log_completed_response(is_async=True)
-        return evt
+        return self._emit_synthetic_event(evt, is_async=True)
 
     def __iter__(self):
         return self
@@ -1933,14 +1956,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         evt: Final = self._events[self._idx]
         self._idx += 1
         self._record_generated_output(evt)
-        openai_types: Final = get_openai_response_types()
-        if getattr(evt, "type", None) in (
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-        ):
-            self.completed_response = evt
-            self._log_completed_response(is_async=False)
-        return evt
+        return self._emit_synthetic_event(evt, is_async=False)
 
 
 class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
@@ -1990,14 +2006,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopAsyncIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
-        openai_types: Final = get_openai_response_types()
-        if getattr(evt, "type", None) in (
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-        ):
-            self.completed_response = evt
-            self._log_completed_response(is_async=True)
-        return evt
+        return self._emit_synthetic_event(evt, is_async=True)
 
     def __iter__(self):
         return self
@@ -2014,14 +2023,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
-        openai_types: Final = get_openai_response_types()
-        if getattr(evt, "type", None) in (
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-            openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-        ):
-            self.completed_response = evt
-            self._log_completed_response(is_async=False)
-        return evt
+        return self._emit_synthetic_event(evt, is_async=False)
 
 
 @runtime_checkable
@@ -2464,18 +2466,31 @@ def stamp_responses_usage_cost(
     response_obj: ResponsesAPIResponse | None,
     logging_obj: LiteLLMLoggingObj | None,
     provider_headers: Mapping[str, str] | None = None,
-) -> None:
+) -> ResponseAPIUsage | None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
-    response-cost header, the usage in chat shape), so the client and the row read the same number."""
+    response-cost header, the usage in chat shape), so the client and the row read the same number. Returns the
+    answer's own billed usage, before the fixed margin cut streams paid is left out."""
+    billed_usage: Final = _stamp_responses_bill(response_obj, logging_obj, provider_headers)
+    if response_obj is None or logging_obj is None or billed_usage is None:
+        return None
+    response_obj.usage = usage_less_fixed_margin_paid_by_cuts(billed_usage, logging_obj)  # rebind-ok: client usage
+    return billed_usage
+
+
+def _stamp_responses_bill(
+    response_obj: ResponsesAPIResponse | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    provider_headers: Mapping[str, str] | None,
+) -> ResponseAPIUsage | None:
     if response_obj is None:
-        return
+        return None
     usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
     if usage_obj is None:
-        return
+        return None
     response_obj.usage = usage_obj  # rebind-ok: the typed usage has to ride on the response the client receives
     if logging_obj is None:
-        return
+        return None
     priced: Final = response_obj.model_copy(
         update={"usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)}
     )
@@ -2489,15 +2504,40 @@ def stamp_responses_usage_cost(
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)
     except Exception:  # noqa: BLE001  # a pricing failure leaves the client usage as the upstream sent it
-        return
+        return None
     if isinstance(bill, bool) or not isinstance(bill, (int, float)):
-        return
-    if (
+        return None
+    if not (
         bill > 0
         or isinstance(usage_obj.cost, (int, float))
         or (bill == 0 and logging_obj.is_usage_explicitly_free(priced))
     ):
-        stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill), custom_llm_provider)
+        return None
+    stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill), custom_llm_provider)
+    return usage_obj
+
+
+def usage_less_fixed_margin_paid_by_cuts(
+    usage: ResponseAPIUsage | None, logging_obj: LiteLLMLoggingObj
+) -> ResponseAPIUsage | None:
+    """The client's usage cost of a stream that answers after cut ones leaves out the fixed margin they charged, as
+    its spend row does. The cached bill the row is priced from keeps it, so the row drops it once."""
+    if usage is None or usage.cost is None:
+        return usage
+    repeated_fixed_margin: Final = logging_obj.fixed_margin_repeated_after_cuts(usage.cost)
+    return usage.model_copy(update={"cost": usage.cost - repeated_fixed_margin}) if repeated_fixed_margin else usage
+
+
+def _terminal_event_less_fixed_margin_paid_by_cuts(
+    event: ResponsesAPIStreamingResponse, logging_obj: LiteLLMLoggingObj
+) -> ResponsesAPIStreamingResponse:
+    response: Final = getattr(event, "response", None)
+    if not isinstance(response, ResponsesAPIResponse) or not isinstance(response.usage, ResponseAPIUsage):
+        return event
+    usage: Final = usage_less_fixed_margin_paid_by_cuts(response.usage, logging_obj)
+    if usage is response.usage:
+        return event
+    return event.model_copy(update={"response": response.model_copy(update={"usage": usage})})
 
 
 def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
@@ -2532,7 +2572,7 @@ def build_synthetic_response_events(
     provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
+    _ = _stamp_responses_bill(transformed, logging_obj, provider_headers)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),

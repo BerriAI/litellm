@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
@@ -754,8 +755,10 @@ class CustomStreamWrapper:
         response_cost: float | None = None,
         stored_finish_reason_indices: frozenset[int] = frozenset(),
         recorded_model_prefix: str = "",
+        inner_stream_logs_success: bool = False,
     ):
         self.model = model
+        self.inner_stream_logs_success: Final = inner_stream_logs_success
         self.stored_finish_reason_indices: Final = stored_finish_reason_indices
         self.make_call = make_call
         self.count_prompt_tokens = count_prompt_tokens
@@ -2976,14 +2979,18 @@ class CustomStreamWrapper:
         except Exception as e:
             return self._builder_failure_response(e)
 
+    def _pricing_left_to_inner_stream(self) -> AbstractContextManager[None]:
+        return self.logging_obj.pricing_left_unrecorded() if self.inner_stream_logs_success else nullcontext()
+
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return await asyncify(litellm.stream_chunk_builder)(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
-            )
+            with self._pricing_left_to_inner_stream():
+                return await asyncify(litellm.stream_chunk_builder)(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
         except Exception as e:
             return self._builder_failure_response(e)
 
@@ -3383,6 +3390,12 @@ class CustomStreamWrapper:
             await self.aclose()
             await self._log_stream_failure_and_raise(e)
 
+    def _inner_stream_parked_success(self) -> bool:
+        return (
+            self.inner_stream_logs_success
+            and getattr(self.logging_obj, "_deferred_stream_complete_args", None) is not None
+        )
+
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
 
@@ -3441,10 +3454,11 @@ class CustomStreamWrapper:
                 # end-of-stream blocks complete.  Scheduling here via
                 # create_task would race with unified_guardrail's
                 # end-of-stream block for short-stream providers.
-                self.logging_obj._deferred_stream_complete_args = (
-                    complete_streaming_response,
-                    cache_hit,
-                )
+                if not self._inner_stream_parked_success():
+                    self.logging_obj._deferred_stream_complete_args = (
+                        complete_streaming_response,
+                        cache_hit,
+                    )
             elif self.logging_obj.claim_stream_success():
                 # prefer_async_handlers routes CustomLogger to async_success_handler
                 # when consumers use ``async for`` on sync-SDK streams. Legacy string
@@ -3591,8 +3605,7 @@ class CustomStreamWrapper:
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             served_usage: Final = usage_with_service_tier(usage, served_service_tier(partial_response, None))
             if self._earlier_rounds_spend is None:
-                self.logging_obj.model_call_details["combined_usage_object"] = served_usage
-                self.logging_obj.model_call_details["response_cost"] = partial_cost
+                self.logging_obj.record_partial_usage_for_failure(served_usage, partial_cost)
                 return
             self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, served_usage, partial_cost)
         except Exception as recover_error:

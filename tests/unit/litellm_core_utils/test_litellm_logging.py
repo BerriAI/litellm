@@ -119,6 +119,7 @@ from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
+    CarriedSpend,
     CostBreakdown,
     Delta,
     GenericStreamingChunk,
@@ -16001,6 +16002,53 @@ def test_sync_success_handler_logs_a_stream_under_the_id_the_client_saw(
     assert recorder.logged == [(expected_id, expected_id)]
 
 
+def test_success_row_of_an_unpriced_continuation_carries_the_cut_tokens_without_a_partial_bill():
+    class Recorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.logged: tuple[tuple[int, int, float], ...] = ()
+
+        def log_success_event(
+            self,
+            kwargs: Mapping[str, object],
+            response_obj: object,
+            start_time: datetime_unit_test,
+            end_time: datetime_unit_test,
+        ) -> None:
+            row: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+            self.logged = (*self.logged, (row["prompt_tokens"], row["completion_tokens"], row["response_cost"]))
+
+    recorder: Final = Recorder()
+    logging_obj: Final = LitellmLogging(
+        model="openai/unpriced-continuation-model",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="unpriced-continuation",
+        function_id="test-fn",
+    )
+    logging_obj.update_environment_variables(
+        model="openai/unpriced-continuation-model", user="", optional_params={}, litellm_params={"api_base": ""}
+    )
+    logging_obj.dynamic_success_callbacks = [recorder]
+    logging_obj.record_continued_cuts(
+        (CarriedSpend((Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6), 0.00002), frozenset()),)
+    )
+    answer: Final = _completed_responses_event(ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5))
+    unpriced_answer: Final = answer.response.model_copy(update={"model": "unpriced-continuation-model"})
+    now: Final = datetime.datetime.now()
+
+    logging_obj.success_handler(
+        result=answer.model_copy(update={"response": unpriced_answer}),
+        start_time=now,
+        end_time=now,
+        cache_hit=False,
+    )
+
+    assert recorder.logged == ((8, 3, 0.0),)
+
+
 def test_response_cost_calculator_prices_terminal_responses_event_from_its_response():
     logging_obj: Final = _responses_stream_logging_obj()
     inner_response: Final = ResponsesAPIResponse(
@@ -19668,6 +19716,99 @@ async def test_a_recovered_attempt_bills_a_failed_agentic_follow_up_but_not_a_fa
     assert own_cost > 0
     assert after_a_dropped_stream == pytest.approx(own_cost)
     assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
+
+
+_CUT_SPEND: Final = (Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6), 0.00002)
+
+
+_BilledRow: TypeAlias = tuple[float, CostBreakdown | None, int, int, int]
+
+
+class _BillingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[_BilledRow, ...] = ()
+
+    def log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        row: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.rows = (
+            *self.rows,
+            (
+                row["response_cost"],
+                row["cost_breakdown"],
+                row["prompt_tokens"],
+                row["completion_tokens"],
+                row["total_tokens"],
+            ),
+        )
+
+    def log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        return None
+
+
+def _rows_after_an_owed_failed_attempt(
+    record_cut: Callable[[LitellmLogging, CustomLogger], None],
+) -> tuple[tuple[_BilledRow, ...], tuple[_BilledRow, ...]]:
+    saw_cut: Final = _BillingRecorder()
+    missed_cut: Final = _BillingRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-5.4-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="owed-attempt-and-cut",
+        function_id="test-fn",
+    )
+    logging_obj.update_environment_variables(
+        model="openai/gpt-5.4-mini", user="", optional_params={}, litellm_params={"api_base": ""}
+    )
+    logging_obj.dynamic_success_callbacks = [saw_cut, missed_cut]
+    logging_obj.record_served_rounds_for_failure((_FAILED_ATTEMPT,))
+    logging_obj.carry_failed_attempt_usage()
+    record_cut(logging_obj, saw_cut)
+    answer: Final = _completed_responses_event(ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5))
+    now: Final = datetime.datetime.now()
+    logging_obj.success_handler(
+        result=answer.model_copy(update={"response": answer.response.model_copy(update={"model": "gpt-5.4-mini"})}),
+        start_time=now,
+        end_time=now,
+        cache_hit=False,
+    )
+    return saw_cut.rows, missed_cut.rows
+
+
+def test_success_row_of_a_logger_that_saw_the_cut_still_bills_the_failed_attempt_the_request_owes() -> None:
+    uncut_rows, _ = _rows_after_an_owed_failed_attempt(lambda logging_obj, saw_cut: None)
+    saw_rows, missed_rows = _rows_after_an_owed_failed_attempt(
+        lambda logging_obj, saw_cut: logging_obj.record_continued_cuts(
+            (CarriedSpend(_CUT_SPEND, frozenset({id(saw_cut)})),)
+        )
+    )
+
+    ((uncut_cost, _, uncut_prompt, uncut_completion, _),) = uncut_rows
+    ((missed_cost, missed_breakdown, missed_prompt, missed_completion, _),) = missed_rows
+    assert uncut_cost > _FAILED_ATTEMPT[1]
+    assert saw_rows == uncut_rows
+    assert missed_cost == pytest.approx(uncut_cost + _CUT_SPEND[1])
+    assert missed_breakdown is not None
+    assert missed_breakdown.get("additional_costs", {}).get("mid_stream_partial_cost") == _CUT_SPEND[1]
+    assert (missed_prompt, missed_completion) == (
+        uncut_prompt + _CUT_SPEND[0].prompt_tokens,
+        uncut_completion + _CUT_SPEND[0].completion_tokens,
+    )
 
 
 @pytest.mark.asyncio

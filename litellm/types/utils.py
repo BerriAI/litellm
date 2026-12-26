@@ -5190,6 +5190,13 @@ class FailureLoggedCost:
 
 
 @dataclass(frozen=True, slots=True)
+class CarriedSpend:
+    spend: tuple[Usage, float]
+    failure_logged_by: frozenset[int | str]
+    fixed_margin_paid: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class CountContextManagement:
     spec: JsonValue
     drop_invalid_edits: bool

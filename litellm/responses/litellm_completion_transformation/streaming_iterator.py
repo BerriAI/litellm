@@ -63,6 +63,7 @@ from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
     ResponsesAPIStreamingIterator,
     stamp_responses_usage_cost,
+    usage_less_fixed_margin_paid_by_cuts,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
@@ -2066,7 +2067,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 }
             )
         )
-        stamp_responses_usage_cost(partial, self.litellm_logging_obj)
+        _ = stamp_responses_usage_cost(partial, self.litellm_logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     def _emit_terminal_response_event(
@@ -2093,15 +2094,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
             # Encode the response ID to match non-streaming behavior
             encoded_response: Final = self._with_encoded_response_id(aligned_response)
+            billed_response: Final = encoded_response.model_copy(
+                update={"usage": usage_less_fixed_margin_paid_by_cuts(encoded_response.usage, self.litellm_logging_obj)}
+            )
 
             if aligned_response.status == "incomplete":
                 return ResponseIncompleteEvent(
                     type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                    response=encoded_response,
+                    response=billed_response,
                 )
             return ResponseCompletedEvent(
                 type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-                response=encoded_response,
+                response=billed_response,
             )
         else:
             return None

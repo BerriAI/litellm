@@ -71,7 +71,6 @@ from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
 from openai.types.responses import ResponseFunctionWebSearch
 
-import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_router_logger
@@ -97,7 +96,6 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
@@ -125,15 +123,22 @@ from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterat
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import CarriedSpend, CostBreakdown, ModelResponse, ModelResponseStream, Usage
 
 if TYPE_CHECKING:
+    from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
     from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
-    from litellm.types.llms.openai import ResponseAPIUsage, ResponseIncompleteEvent, ResponsesAPIResponse
+    from litellm.types.llms.openai import (
+        InputTokensDetails,
+        OutputTokensDetails,
+        ResponseAPIUsage,
+        ResponseIncompleteEvent,
+        ResponsesAPIResponse,
+    )
 
 # A stream that never emits content or an error could grow a held-frame buffer without bound, so
 # hitting either cap commits the stream instead.
@@ -1307,6 +1312,77 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CutResponsesLeg:
+    """What a cut Responses stream logged for itself, which the client's usage adds, and what the fallback's success
+    log bills for it with any partial it inherited, each priced at the deployment that served it."""
+
+    own: "ServedRound | None"
+    billed: tuple[CarriedSpend, ...]
+
+
+def _logged_spend(usage: object, cost: object) -> "ServedRound | None":
+    if not isinstance(usage, Usage):
+        return None
+    return usage, float(cost) if isinstance(cost, (int, float)) else 0.0
+
+
+def _cut_responses_leg(cut_logging: "LiteLLMLogging", inherited_billed: bool) -> _CutResponsesLeg:
+    details: Final = cut_logging.model_call_details
+    own: Final = _logged_spend(details.get("combined_usage_object"), details.get("response_cost"))
+    billed: Final = (
+        *(
+            ()
+            if own is None
+            else (CarriedSpend(own, cut_logging.stashed_failure_audience, cut_logging.fixed_margin_paid),)
+        ),
+        *(() if inherited_billed else cut_logging.recorded_cuts),
+    )
+    return _CutResponsesLeg(own=own, billed=billed)
+
+
+def _finished_rounds_spend(stream: object, cut_logging: "LiteLLMLogging | None") -> "ServedRound | None":
+    from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
+
+    spend: Final = getattr(stream, "finished_rounds_spend", None)
+    if not isinstance(spend, BilledRoundsSpend):
+        return None
+    repeated_fixed_margin: Final = (
+        0.0 if cut_logging is None else cut_logging.fixed_margin_repeated_after_cuts(spend.cost)
+    )
+    return spend.usage, spend.cost - repeated_fixed_margin
+
+
+def _with_finished_rounds(own: "ServedRound | None", finished: "ServedRound | None") -> "ServedRound | None":
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
+
+    if finished is None:
+        return own
+    spent: Final = tuple(spend for spend in (finished, own) if spend is not None)
+    return (
+        BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in spent]),
+        sum((cost for _, cost in spent), 0.0),
+    )
+
+
+def _bill_cut_responses_leg(source_iterator: BaseResponsesAPIStreamingIterator) -> _CutResponsesLeg:
+    """Takes the cut stream's bill off its logging object, so whichever stream answers next bills it once. A partial
+    the cut stream inherited is already on its finished rounds' success row when it has one, so it is neither carried
+    nor billed again on the request's failure row."""
+    cut_logging: Final = _responses_stream_logging(source_iterator)
+    finished: Final = _finished_rounds_spend(source_iterator, cut_logging)
+    cut_leg: Final = (
+        _cut_responses_leg(cut_logging, inherited_billed=finished is not None)
+        if cut_logging is not None
+        else _CutResponsesLeg(None, ())
+    )
+    if cut_logging is not None and cut_leg.billed:
+        cut_logging.mark_stash_billed_by_continuation()
+    if cut_logging is not None and finished is not None:
+        cut_logging.settle_attempts_billed_by_continuation()
+    return dataclasses.replace(cut_leg, own=_with_finished_rounds(cut_leg.own, finished))
+
+
 def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "ContinuedPartial | None") -> None:
     """Bill what the cut legs consumed on the continuation's success log."""
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -1319,6 +1395,12 @@ def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "Co
         response_cost=cut_partial.response_cost,
         response_id=cut_partial.response_id,
     )
+
+
+def _carry_cuts_to_fallback(fallback_response: object, cuts: tuple[CarriedSpend, ...]) -> None:
+    fallback_logging: Final = _responses_stream_logging(fallback_response)
+    if cuts and fallback_logging is not None:
+        fallback_logging.record_continued_cuts(cuts)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2653,65 +2735,67 @@ def _mid_stream_error_before_output(error: MidStreamFallbackError) -> bool:
     return not error.generated_content or error.is_pre_first_chunk
 
 
-def _extract_partial_responses_usage(source_iterator: BaseResponsesAPIStreamingIterator) -> "ResponseAPIUsage | None":
-    """Partial token usage of a Responses stream that failed, normalized to ``ResponseAPIUsage``."""
-    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
-        LiteLLMCompletionStreamingIterator,
-    )
-    from litellm.types.llms.openai import (
-        ResponseAPIUsage,
-        ResponseCompletedEvent,
-        ResponseFailedEvent,
-        ResponseIncompleteEvent,
-    )
+def _add_cut_leg_usage(item: object, cut_spend: "ServedRound") -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+    from litellm.types.llms.openai import ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent
 
-    if isinstance(source_iterator, LiteLLMCompletionStreamingIterator):
-        collected: Final = source_iterator.collected_chat_completion_chunks
-        chunks: Final = (
-            collected
-            if litellm.disable_token_counter is not True or any(map(chunk_has_reported_usage, collected))
-            else None
-        )
-        if chunks:
-            try:
-                from litellm.main import (
-                    stream_chunk_builder,  # pyright: ignore[reportUnknownVariableType]  # untyped chunk list
-                )
-
-                built: Final = stream_chunk_builder(chunks=chunks)
-                chat: Final[object | None] = getattr(built, "usage", None) if built is not None else None
-                if chat is not None:
-                    prompt: Final = int(getattr(chat, "prompt_tokens", 0) or 0)
-                    completion: Final = int(getattr(chat, "completion_tokens", 0) or 0)
-                    total: Final = int(getattr(chat, "total_tokens", prompt + completion) or (prompt + completion))
-                    return ResponseAPIUsage(input_tokens=prompt, output_tokens=completion, total_tokens=total)
-            except Exception as error:  # noqa: BLE001  # the builder is best-effort
-                verbose_router_logger.debug("partial usage of a failed Responses stream: %s", error)
-    completed: Final = source_iterator.completed_response
-    if isinstance(completed, (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent)):
-        return completed.response.usage
-    return None
-
-
-def _combine_responses_fallback_usage(fallback_item: object, partial_usage: "ResponseAPIUsage") -> None:
-    from litellm.types.llms.openai import (
-        ResponseAPIUsage,
-        ResponseCompletedEvent,
-        ResponseFailedEvent,
-        ResponseIncompleteEvent,
-    )
-
-    if not isinstance(fallback_item, (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent)):
+    if not isinstance(item, (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent)):
         return
-    response: Final = fallback_item.response
-    if response.usage is None:
+    response: Final = item.response
+    usage: Final = response.usage
+    if usage is None:
         return
-    fb: Final = response.usage
-    response.usage = ResponseAPIUsage(
-        input_tokens=(partial_usage.input_tokens or 0) + (fb.input_tokens or 0),
-        output_tokens=(partial_usage.output_tokens or 0) + (fb.output_tokens or 0),
-        total_tokens=(partial_usage.total_tokens or 0) + (fb.total_tokens or 0),
+    cut_usage, cut_cost = cut_spend
+    cut: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(cut_usage)
+    response.usage = usage.model_copy(
+        update={
+            "input_tokens": usage.input_tokens + cut.input_tokens,
+            "output_tokens": usage.output_tokens + cut.output_tokens,
+            "total_tokens": usage.total_tokens + cut.total_tokens,
+            "input_tokens_details": _with_cut_details(usage.input_tokens_details, cut.input_tokens_details),
+            "output_tokens_details": _with_cut_details(usage.output_tokens_details, cut.output_tokens_details),
+            **({} if usage.cost is None else {"cost": usage.cost + cut_cost}),
+        }
     )
+
+
+_TokenDetailsT = TypeVar("_TokenDetailsT", "InputTokensDetails", "OutputTokensDetails")
+
+
+def _with_cut_details(details: _TokenDetailsT | None, cut: _TokenDetailsT | None) -> _TokenDetailsT | None:
+    reported: Final[Mapping[str, object]] = {} if cut is None else _reported_counts(cut.model_dump())
+    if not reported:
+        return details
+    if details is None:
+        return cut
+    return type(details).model_validate(_summed_counts(details.model_dump(exclude_none=True), reported))
+
+
+def _reported_counts(counts: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: count for name, count in counts.items() if _is_reported(count)}
+
+
+def _is_reported(count: object) -> bool:
+    match count:
+        case int() | float():
+            return count != 0
+        case _:
+            nested: Final = as_str_mapping(count)
+            return nested is not None and bool(_reported_counts(nested))
+
+
+def _summed_counts(own: Mapping[str, object], cut: Mapping[str, object]) -> Mapping[str, object]:
+    return {**own, **{name: _summed_count(own.get(name), count) for name, count in _reported_counts(cut).items()}}
+
+
+def _summed_count(own: object, cut: object) -> object:
+    match own, cut:
+        case int() | float(), int() | float():
+            return own + cut
+        case _:
+            own_counts: Final = as_str_mapping(own)
+            cut_counts: Final = as_str_mapping(cut)
+            return cut if own_counts is None or cut_counts is None else _summed_counts(own_counts, cut_counts)
 
 
 def _stream_logging(stream: object) -> "LiteLLMLogging | None":
@@ -2719,6 +2803,12 @@ def _stream_logging(stream: object) -> "LiteLLMLogging | None":
 
     logging_obj: Final = getattr(stream, "logging_obj", getattr(stream, "litellm_logging_obj", None))
     return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
+
+
+def _responses_stream_logging(stream: object) -> "LiteLLMLogging | None":
+    if isinstance(stream, FallbackResponsesStreamWrapper):
+        return stream.source_logging
+    return _stream_logging(stream) or _stream_logging(getattr(stream, "base_iterator", None))
 
 
 def _anthropic_stream_logging(stream: object) -> "LiteLLMLogging | None":
@@ -2848,6 +2938,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self.request_data = getattr(source_iterator, "request_data", {}) or {}
         self.call_type = getattr(source_iterator, "call_type", None)  # pyright: ignore[reportAttributeAccessIssue]  # see above
         self._hidden_params = dict(getattr(source_iterator, "_hidden_params", None) or {})
+
+    @property
+    def source_logging(self) -> "LiteLLMLogging | None":
+        return _responses_stream_logging(self._source_iterator)
 
     def adopt_fallback_headers(self, fallback_response: object) -> _Prepared:
         prepared: Final = _prepare_fallback_hidden_params(fallback_response)
@@ -3226,6 +3320,7 @@ async def _responses_recover_stream_error(
     when a retry or a fallback answers."""
     if _responses_recovery_may_take_over(attempt, e, source_iterator, output_started):
         _hold_primary_partial(wrapper_ref)
+    cut_leg: Final = _bill_cut_responses_leg(source_iterator)
     last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
     if _responses_stream_retries(attempt, e, source_iterator, output_started):
         await _close_superseded_responses_source(source_iterator)
@@ -3233,7 +3328,10 @@ async def _responses_recover_stream_error(
         trigger: Final = _mid_stream_retry_trigger(e)
         retried: Final = await attempt.retry(trigger)
         if not isinstance(retried, BaseException):
-            async for retried_item in _responses_yield_retried(retried, wrapper_ref, attempt.explain_failure):
+            _carry_cuts_to_fallback(retried[0], cut_leg.billed)
+            async for retried_item in _responses_yield_retried(
+                retried, wrapper_ref, attempt.explain_failure, cut_leg.own
+            ):
                 yield retried_item
             return
         _raise_a_guardrail_block(retried, trigger)
@@ -3242,7 +3340,7 @@ async def _responses_recover_stream_error(
                 retried if isinstance(retried, Exception) else e, e.model or "", e.llm_provider
             )
     async with contextlib.aclosing(
-        _responses_fallback_attempt(attempt, last_error, source_iterator, wrapper_ref, held, output_started)
+        _responses_fallback_attempt(attempt, last_error, source_iterator, wrapper_ref, held, output_started, cut_leg)
     ) as fallback_stream:
         async for fallback_item in fallback_stream:
             yield fallback_item
@@ -3252,6 +3350,7 @@ async def _responses_yield_retried(
     retried: tuple[object, int, int],
     wrapper_ref: _ResponsesWrapperRef,
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None",
+    cut_spend: "ServedRound | None",
 ) -> AsyncGenerator[object, None]:
     """Hands a same-group retry's stream to the client through the wrapper, with the retry's headers, and
     closes it after. A retried stream that breaks again counts on from the retries already made, and when
@@ -3289,6 +3388,8 @@ async def _responses_yield_retried(
                     source = current_source
                     followed = follow_source()
                 _apply_fallback_hidden_params_to_item(retried_item, followed)
+                if cut_spend is not None:
+                    _add_cut_leg_usage(retried_item, cut_spend)
                 yield retried_item
         else:
             yield response
@@ -3308,6 +3409,7 @@ async def _responses_fallback_attempt(
     wrapper_ref: _ResponsesWrapperRef,
     held: tuple[object, ...],
     output_started: bool,
+    cut_leg: _CutResponsesLeg,
 ) -> AsyncGenerator[object, None]:
     """Re-enters the fallback walk for a mid-stream Responses error. The primary's held lifecycle events
     reach the client only when no fallback lands."""
@@ -3317,7 +3419,6 @@ async def _responses_fallback_attempt(
         _raise_original_mid_stream_error(e)
     continued: Final = _responses_continuation_request(attempt, e, source_iterator)
     seam: Final = ResponsesContinuationSeam(e.generated_content if continued is not None else "")
-    partial_usage: Final = _extract_partial_responses_usage(source_iterator)
     trigger: Final = _fallback_trigger(
         e, (litellm_exceptions.ContentPolicyViolationError, litellm_exceptions.ContextWindowExceededError)
     )
@@ -3332,14 +3433,15 @@ async def _responses_fallback_attempt(
             hop.explain_failure = None
         prepared: Final = _adopt_responses_fallback_headers(wrapper_ref, fallback_response)
         if hasattr(fallback_response, "__aiter__"):
+            _carry_cuts_to_fallback(fallback_response, cut_leg.billed)
             spliced: Final = cast(  # cast-ok: the fallback's events
                 "AsyncIterator[object]",
                 seam.splice(fallback_response),  # pyright: ignore[reportArgumentType]  # an async stream
             )
             async for fallback_item in spliced:
                 _apply_fallback_hidden_params_to_item(fallback_item, prepared)
-                if partial_usage is not None:
-                    _combine_responses_fallback_usage(fallback_item, partial_usage)
+                if cut_leg.own is not None:
+                    _add_cut_leg_usage(fallback_item, cut_leg.own)
                 fallback_yielded = True
                 yield fallback_item
         else:

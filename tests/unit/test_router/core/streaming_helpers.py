@@ -381,6 +381,7 @@ class ScriptedResponsesStream(BaseResponsesAPIStreamingIterator):
         self.responses_api_provider_config = None
         self.finished = False
         self.completed_response = completed_response
+        self._earlier_rounds_spend = None
         self.response = None
         self.start_time = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
         self.request_data = {}
@@ -394,6 +395,8 @@ class ScriptedResponsesStream(BaseResponsesAPIStreamingIterator):
         if self._index < len(self._events):
             self._index += 1
             return self._events[self._index - 1]
+        if self._error is not None:
+            self._record_failed_response_usage(getattr(self.completed_response, "response", None))
         await self._end.log_end(self._error)
         if self._error is not None:
             raise self._error
@@ -415,8 +418,9 @@ def responses_stream(
     logged: bool = False,
     total_tokens: int = 0,
 ) -> Callable[..., ScriptedResponsesStream]:
-    """``completed_response`` is the terminal event the stream latched before failing, if any. ``logged``
-    logs through the host when the stream ends, with ``total_tokens``."""
+    """``completed_response`` is the terminal event the stream latched before failing, if any, whose usage the stream
+    records on its log as a failed one does. ``logged`` logs through the host when the stream ends, with
+    ``total_tokens``."""
 
     def answer(**_request: object) -> ScriptedResponsesStream:  # kwargs-ok: the host passes the request kwargs
         stream: Final = ScriptedResponsesStream(

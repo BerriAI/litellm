@@ -15,10 +15,11 @@ import threading
 import warnings
 import wave
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import CodeType, FrameType, MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypeAlias, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -54,8 +55,11 @@ from litellm.litellm_core_utils.token_counter import (
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.integrations.otel.plumbing.context import set_request_root_span
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+import litellm.litellm_core_utils.litellm_logging as litellm_logging
+from litellm.responses import streaming_iterator as responses_streaming_iterator
 from litellm.llms.anthropic.messages.native.streaming_iterator import closing_superseded_attempt
 from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
     AGENTIC_LOOP_LIMIT_ERROR_SSE_BYTES,
@@ -100,6 +104,7 @@ from litellm.router_utils.prompt_caching_cache import PromptCachingCache
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
 from litellm.scheduler import FlowItem
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
+from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 from litellm.router_api import RoutingContext as RouterContext
 from litellm.types.router import (
@@ -119,8 +124,9 @@ from litellm.llms.base_llm.vector_store.transformation import (
     LiteLLMVectorStoreEmbeddingExecutor,
     RouterVectorStoreEmbeddingExecutor,
 )
-from litellm.types.utils import CallTypes, CredentialItem, Usage
+from litellm.types.utils import CallTypes, CredentialItem, StandardLoggingPayload, Usage
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.large_text import text
@@ -2699,11 +2705,10 @@ _BACKUP_SSE: Final = (
 ) + "data: [DONE]\n\n"
 
 
-class _SpendRecorder(CustomLogger):
+class _SuccessRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.successes: Final[list[dict[str, object]]] = []
-        self.failures: Final[list[dict[str, object]]] = []
         self.spend_rows: Final[list[dict[str, object]]] = []
         self.succeeded: Final = asyncio.Event()
 
@@ -2714,8 +2719,92 @@ class _SpendRecorder(CustomLogger):
         self.spend_rows.append(get_logging_payload(kwargs, response_obj, start_time, end_time))
         self.succeeded.set()
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.failures.append(kwargs["standard_logging_object"])
+
+class _SpendRecorder(_SuccessRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final[list[dict[str, object]]] = []
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self.failures.append(cast(dict[str, object], kwargs["standard_logging_object"]))
+
+
+class _FailureBlindSpend(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed_requests = 0
+        self.billed: tuple[tuple[float, int, int], ...] = ()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.billed = (*self.billed, (payload["response_cost"], payload["prompt_tokens"], payload["completion_tokens"]))
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self.failed_requests += 1
+
+
+class _ExportRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final[list[dict[str, object]]] = []
+        self.payloads: tuple[StandardLoggingPayload, ...] = ()
+        self.clickhouse_rows: tuple[tuple[float | None, int, int], ...] = ()
+
+    def _export(self, kwargs: Mapping[str, object]) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        row: Final = spend_log_row_from_payload(payload, kwargs)
+        self.payloads = (*self.payloads, payload)
+        self.clickhouse_rows = (*self.clickhouse_rows, (row["spend"], row["prompt_tokens"], row["completion_tokens"]))
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._export(kwargs)
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._export(kwargs)
+        self.failures.append(cast(dict[str, object], kwargs["standard_logging_object"]))
+
+    def assert_sums_to(self, billed: Mapping[str, object]) -> None:
+        expected: Final = (pytest.approx(billed["response_cost"]), billed["prompt_tokens"], billed["completion_tokens"])
+        assert (
+            sum(payload["response_cost"] for payload in self.payloads),
+            sum(payload["prompt_tokens"] for payload in self.payloads),
+            sum(payload["completion_tokens"] for payload in self.payloads),
+        ) == expected
+        assert (
+            sum(spend or 0.0 for spend, _, _ in self.clickhouse_rows),
+            sum(prompt_tokens for _, prompt_tokens, _ in self.clickhouse_rows),
+            sum(completion_tokens for _, _, completion_tokens in self.clickhouse_rows),
+        ) == expected
 
 
 class _SlowFailureRecorder(_SpendRecorder):
@@ -2816,6 +2905,64 @@ async def test_continued_stream_success_log_bills_every_cut_leg(
 
 
 @pytest.mark.asyncio
+async def test_a_logger_that_counts_no_failure_spend_gets_the_chat_continuation_partial_once_on_success(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SpendRecorder()
+    failure_blind: Final = _FailureBlindSpend()
+    monkeypatch.setattr(litellm, "callbacks", [failure_blind, recorder])
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_CutSSE("Transformers use")
+        )
+    )
+    respx_mock.post(host="api.mistral.ai").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_BACKUP_SSE)
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "k1",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            },
+            {"model_name": "backup", "litellm_params": {"model": "mistral/mistral-large-latest", "api_key": "k3"}},
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        enable_mid_stream_fallback_continuation=True,
+    )
+
+    response: Final = await router.acompletion(
+        model="primary",
+        messages=[{"role": "user", "content": "How do transformers work?"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    _ = [chunk async for chunk in response]
+    await asyncio.wait_for(recorder.succeeded.wait(), timeout=10)
+    await asyncio.sleep(0.5)
+
+    backup_prompt_cost, backup_completion_cost = litellm.cost_per_token(
+        model="mistral/mistral-large-latest", prompt_tokens=91, completion_tokens=5
+    )
+    (cut,) = recorder.failures
+    assert cut["response_cost"] > 0
+    assert failure_blind.failed_requests == 1
+    assert failure_blind.billed == (
+        (
+            pytest.approx(cut["response_cost"] + backup_prompt_cost + backup_completion_cost),
+            cut["prompt_tokens"] + 91,
+            cut["completion_tokens"] + 5,
+        ),
+    )
+
+
+@pytest.mark.asyncio
 async def test_continued_stream_sharing_the_proxy_logging_object_bills_the_cut_to_its_own_deployment(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
@@ -2881,6 +3028,11 @@ async def test_continued_stream_sharing_the_proxy_logging_object_bills_the_cut_t
     )
     assert recorder.successes[-1]["response_cost"] == pytest.approx(
         failure["response_cost"] + backup_prompt_cost + backup_completion_cost
+    )
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    assert _failure_fields_to_lift({"litellm_logging_obj": shared_logging}).get("response_cost") is None, (
+        "a proxy failure row written after the success log billed the cut must not bill it again"
     )
 
 
@@ -3153,13 +3305,7 @@ def _responses_envelope(response_id: str, model: str, status: str, **fields: obj
     }
 
 
-@pytest.mark.asyncio
-async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fallback_usage(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    recorder: Final = _SpendRecorder()
-    monkeypatch.setattr(litellm, "callbacks", [recorder])
+def mock_a_cut_primary_and_an_answering_backup(respx_mock: respx.MockRouter) -> None:
     respx_mock.post("https://primary.example/v1/responses").mock(
         return_value=httpx.Response(
             200,
@@ -3218,6 +3364,11 @@ async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fall
             ),
         )
     )
+
+
+async def stream_a_cut_responses_fallback_on_the_proxy_logging_object(
+    call_id: str, litellm_metadata: Mapping[str, object] = MappingProxyType({})
+) -> None:
     router: Final = Router(
         model_list=[
             {
@@ -3243,27 +3394,201 @@ async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fall
         model="primary",
         input="Tell me a story",
         stream=True,
-        litellm_call_id="shared-call",
+        litellm_call_id=call_id,
     )
-
     response: Final = await router.aresponses(
         model="primary",
         input="Tell me a story",
         stream=True,
-        litellm_call_id="shared-call",
+        litellm_call_id=call_id,
         litellm_logging_obj=shared_logging,
+        litellm_metadata=dict(litellm_metadata),
     )
     _ = [event async for event in response]
+
+
+def backup_bill() -> float:
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="gpt-4o-mini", prompt_tokens=1000, completion_tokens=700
+    )
+    return prompt_cost + completion_cost
+
+
+@pytest.mark.asyncio
+async def test_responses_fallback_sharing_the_proxy_logging_object_bills_the_cut_partial_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessRecorder()
+    exporter: Final = _ExportRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [exporter, recorder])
+    mock_a_cut_primary_and_an_answering_backup(respx_mock)
+
+    await stream_a_cut_responses_fallback_on_the_proxy_logging_object("shared-call")
     await asyncio.wait_for(recorder.succeeded.wait(), timeout=10)
 
+    cut: Final = exporter.failures[-1]
     success: Final = recorder.successes[-1]
-    assert (success["prompt_tokens"], success["completion_tokens"]) == (1000, 700)
+    assert cut["completion_tokens"] > 0
+    assert (success["prompt_tokens"], success["completion_tokens"]) == (
+        cut["prompt_tokens"] + 1000,
+        cut["completion_tokens"] + 700,
+    )
+    assert success["cost_breakdown"]["additional_costs"]["mid_stream_partial_cost"] == pytest.approx(
+        cut["response_cost"]
+    )
+    assert success["response_cost"] == pytest.approx(cut["response_cost"] + backup_bill())
     spend_row: Final = recorder.spend_rows[-1]
     assert (spend_row["prompt_tokens"], spend_row["completion_tokens"], spend_row["spend"]) == (
-        1000,
-        700,
+        success["prompt_tokens"],
+        success["completion_tokens"],
         success["response_cost"],
     )
+    exporter.assert_sums_to(success)
+    exported_breakdown: Final = exporter.payloads[-1]["cost_breakdown"]
+    assert exported_breakdown["total_cost"] == pytest.approx(exporter.payloads[-1]["response_cost"])
+    assert "mid_stream_partial_cost" not in exported_breakdown.get("additional_costs", {})
+
+
+class _AttemptExporter(CustomLoggerV2):
+    def __init__(self) -> None:
+        self.spend: tuple[tuple[float, int, int], ...] = ()
+        self.succeeded: Final = asyncio.Event()
+
+    @on(Hook.attempt_ended, reads={Field.outcome, Field.standard_logging_payload_ref})
+    async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
+        succeeded: Final = getattr(view, Field.outcome.value) is Outcome.success
+        payload: Final = cast(StandardLoggingPayload, getattr(view, Field.standard_logging_payload_ref.value))
+        if succeeded or self.counts_failed_attempt_spend:
+            self.spend = (
+                *self.spend,
+                (payload["response_cost"], payload["prompt_tokens"], payload["completion_tokens"]),
+            )
+        if succeeded:
+            self.succeeded.set()
+
+    def total(self) -> tuple[float, int, int]:
+        return (
+            sum(cost for cost, _, _ in self.spend),
+            sum(prompt_tokens for _, prompt_tokens, _ in self.spend),
+            sum(completion_tokens for _, _, completion_tokens in self.spend),
+        )
+
+
+class _SuccessRowExporter(_AttemptExporter):
+    counts_failed_attempt_spend: ClassVar[bool] = False
+
+
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+
+class _LogfireSpend:
+    def __init__(self) -> None:
+        self.spend: tuple[float, ...] = ()
+
+    def log_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+        print_verbose: Callable[[str], object],
+        level: str,
+    ) -> None:
+        self.spend = (*self.spend, cast(float, kwargs["response_cost"]))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_responses_stream_reaches_v2_string_and_function_loggers_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    every_attempt: Final = _AttemptExporter()
+    success_rows: Final = _SuccessRowExporter()
+    logfire: Final = _LogfireSpend()
+    sync_function_spend: Final[list[float]] = []
+    async_function_spend: Final[list[float]] = []
+
+    def log_sync_function_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        sync_function_spend.append(cast(float, kwargs["response_cost"]))
+
+    async def log_async_function_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        async_function_spend.append(cast(float, kwargs["response_cost"]))
+
+    function_loggers: Final = ["logfire", log_sync_function_spend, log_async_function_spend]
+    monkeypatch.setattr(responses_streaming_iterator, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm_logging, "logfireLogger", logfire)
+    monkeypatch.setattr(litellm_logging, "LogfireLogger", lambda: logfire)
+    monkeypatch.setattr(litellm, "callbacks", [every_attempt, success_rows])
+    monkeypatch.setattr(litellm, "success_callback", list(function_loggers))
+    monkeypatch.setattr(litellm, "failure_callback", list(function_loggers))
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    mock_a_cut_primary_and_an_answering_backup(respx_mock)
+
+    await stream_a_cut_responses_fallback_on_the_proxy_logging_object("shared-v2-call")
+    await asyncio.wait_for(success_rows.succeeded.wait(), timeout=10)
+    await asyncio.wait_for(every_attempt.succeeded.wait(), timeout=10)
+    for _ in range(100):
+        if len(logfire.spend) == len(async_function_spend) == 2:
+            break
+        await asyncio.sleep(0.02)
+
+    billed: Final = success_rows.total()
+    assert billed[0] > backup_bill() and billed[1] > 1000 and billed[2] > 700
+    assert every_attempt.total() == (pytest.approx(billed[0]), *billed[1:])
+    assert len(every_attempt.spend) == 2
+    assert sum(logfire.spend) == pytest.approx(billed[0])
+    assert sync_function_spend == [pytest.approx(billed[0] - backup_bill())]
+    assert sum(async_function_spend) == pytest.approx(billed[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_failure_function", [True, False], ids=["success_and_failure_functions", "success_function"])
+async def test_a_cut_responses_stream_reaches_separate_success_and_failure_functions_once(
+    has_failure_function: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success_rows: Final = _SuccessRowExporter()
+    success_spend: Final[list[float]] = []
+    failure_spend: Final[list[float]] = []
+
+    async def log_success_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        success_spend.append(cast(float, kwargs["response_cost"]))
+
+    async def log_failure_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        failure_spend.append(cast(float, kwargs["response_cost"]))
+
+    monkeypatch.setattr(responses_streaming_iterator, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "callbacks", [success_rows])
+    monkeypatch.setattr(litellm, "success_callback", [log_success_spend])
+    monkeypatch.setattr(litellm, "failure_callback", [log_failure_spend] if has_failure_function else [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    mock_a_cut_primary_and_an_answering_backup(respx_mock)
+
+    await stream_a_cut_responses_fallback_on_the_proxy_logging_object("function-pair-call")
+    await asyncio.wait_for(success_rows.succeeded.wait(), timeout=10)
+    for _ in range(100):
+        if len(success_spend) == 1 and len(failure_spend) == int(has_failure_function):
+            break
+        await asyncio.sleep(0.02)
+
+    billed: Final = success_rows.total()
+    assert (len(success_spend), len(failure_spend)) == (1, int(has_failure_function))
+    assert sum(success_spend) + sum(failure_spend) == pytest.approx(billed[0])
 
 
 @pytest.mark.asyncio

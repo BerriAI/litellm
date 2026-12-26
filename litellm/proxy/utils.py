@@ -2532,7 +2532,9 @@ def _failure_fields_to_lift(
     _litellm_params: Final = getattr(_logging_obj, "litellm_params", None)
     _base_model: Final = get_base_model_from_metadata(model_call_details=_model_call_details)
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
-    _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
+    _success_already_logged: Final = isinstance(_logging_obj, Logging) and (
+        _logging_obj.async_success_log_enqueued or _logging_obj.continued_spend_billed_on_success
+    )
     _billed: Final = provider_billed and not _success_already_logged
     _client_seen: Final = _client_seen_record(_litellm_params)
     _row_pricing_details, _row_base_model = (
@@ -6905,7 +6907,7 @@ class ProxyLogging:
         """A chat stream bridged to the Responses API parks its inner Responses stream's success log before its chat
         wrapper finishes, where a plain chat stream parks nothing, so a stream an error or a guardrail block ends
         there ends as a plain one would."""
-        if not isinstance(provider_stream, CustomStreamWrapper):
+        if not isinstance(provider_stream, CustomStreamWrapper) or provider_stream.inner_stream_logs_success:
             return
         match request_data.get("litellm_logging_obj"):
             case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
