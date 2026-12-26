@@ -16,13 +16,14 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import partial, reduce
 from re import Pattern
 from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, cast
 
 import yaml
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly
 
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
@@ -32,6 +33,7 @@ from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.api_route_to_call_types import is_responses_api_route
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
@@ -123,6 +125,7 @@ _logging_only_scan_would_reject: Final[contextvars.ContextVar[bool]] = contextva
 class ConditionalCategoryConfig(TypedDict):
     identifier_words: Sequence[str]
     block_words: Sequence[str]
+    match_whole_words: ReadOnly[bool]
     action: ContentFilterAction
     severity: str
 
@@ -173,6 +176,16 @@ def _streamed_choices(item: object) -> Sequence[StreamingChoices | TextChoices]:
     if isinstance(item, (ModelResponseStream, TextCompletionResponse)):
         return item.choices
     return ()
+
+
+def _streamed_choice_index(choice: StreamingChoices | TextChoices) -> int:
+    index: Final = getattr(choice, "index", 0)
+    return index if isinstance(index, int) else 0
+
+
+async def _replayed(items: Sequence[_StreamItemT]) -> AsyncGenerator[_StreamItemT, None]:
+    for item in items:
+        yield item
 
 
 def _is_choiceless_chunk(item: object) -> bool:
@@ -257,6 +270,43 @@ class _RedactionSpan:
     pattern_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class _PatternMatches:
+    pattern_index: int
+    pattern_name: str
+    action: ContentFilterAction
+    spans: tuple[_RedactionSpan, ...]
+    matched_redacted_text: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _PatternScan:
+    masked: tuple[_RedactionSpan, ...] = ()
+    chained: tuple[_RedactionSpan, ...] = ()
+    matches: tuple[_PatternMatches, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _SoleCover:
+    starts: tuple[int, ...]
+    ends: tuple[int, ...]
+
+    def masks_alone(self, span: _RedactionSpan) -> bool:
+        index: Final = bisect.bisect_right(self.ends, span.start)
+        return index < len(self.starts) and max(self.starts[index], span.start) < span.end
+
+
+def _sole_cover(matches: Iterable[_PatternMatches]) -> _SoleCover:
+    pattern_spans: Final = itertools.chain.from_iterable(_merge_redaction_spans(pattern.spans) for pattern in matches)
+    events: Final = sorted(itertools.chain.from_iterable(((span.start, 1), (span.end, -1)) for span in pattern_spans))
+    positions: Final = tuple(position for position, _ in events)
+    depths: Final = tuple(itertools.accumulate(change for _, change in events))
+    sole: Final = tuple(
+        (start, end) for start, end, depth in zip(positions, positions[1:], depths) if depth == 1 and start < end
+    )
+    return _SoleCover(tuple(start for start, _ in sole), tuple(end for _, end in sole))
+
+
 def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionSpan, ...]:
     ordered: Final = sorted(spans, key=lambda span: (span.start, -span.end))
     reach: Final = tuple(itertools.accumulate((span.end for span in ordered), max))
@@ -264,7 +314,11 @@ def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionS
         index for index, span in enumerate(ordered) if index == 0 or span.start >= reach[index - 1]
     )
     last_indices: Final = (*(index - 1 for index in first_indices[1:]), len(ordered) - 1)
-    return tuple(replace(ordered[first], end=reach[last]) for first, last in zip(first_indices, last_indices))
+    return tuple(_extended(ordered[first], reach[last]) for first, last in zip(first_indices, last_indices))
+
+
+def _extended(span: _RedactionSpan, end: int) -> _RedactionSpan:
+    return span if span.end == end else replace(span, end=end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +373,13 @@ class CategoryFileData(TypedDict, total=False):
     inherit_from: str
     additional_block_words: Sequence[str]
     phrase_patterns: Sequence[str]
+    match_whole_words: ReadOnly[bool]
+
+
+def _contains_whole_phrase(phrase: str, text: str) -> bool:
+    leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
+    trailing_boundary: Final = r"\b" if re.search(r"\w$", phrase) else ""
+    return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
 
 
 # Helper data structure for category-based detection
@@ -337,6 +398,7 @@ class CategoryConfig:
         inherit_from: str | None = None,
         additional_block_words: Sequence[str] | None = None,
         phrase_patterns: Sequence[str] | None = None,
+        match_whole_words: bool = False,
     ):
         self.category_name = category_name
         self.description = description
@@ -347,6 +409,7 @@ class CategoryConfig:
         self.identifier_words = [w.lower() for w in identifier_words] if identifier_words else []
         self.always_block_keywords = always_block_keywords or []
         self.inherit_from = inherit_from
+        self.match_whole_words = match_whole_words
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
         # Phrase patterns: regex patterns for catching paraphrases
         self.phrase_patterns: list[tuple[str, Pattern[str]]] = []
@@ -782,6 +845,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             self.conditional_categories[category_name] = {
                 "identifier_words": category_config_obj.identifier_words,
                 "block_words": block_words,
+                "match_whole_words": category_config_obj.match_whole_words,
                 "action": category_action,
                 "severity": "high",  # Combinations are always high severity
             }
@@ -838,6 +902,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             inherit_from=data.get("inherit_from"),
             additional_block_words=data.get("additional_block_words"),
             phrase_patterns=data.get("phrase_patterns"),
+            match_whole_words=data.get("match_whole_words", False),
         )
 
     @staticmethod
@@ -912,8 +977,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             elif pattern_config.pattern_type == "regex":
                 if not pattern_config.pattern:
                     raise ValueError("pattern is required for regex patterns")
-                compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
                 pattern_name = pattern_config.name or "custom_regex"
+                try:
+                    compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
+                except re.error as e:
+                    raise re.error(f"Invalid regex for pattern '{pattern_name}': {e.msg}", e.pattern, e.pos) from e
             else:
                 raise ValueError(f"Unknown pattern_type: {pattern_config.pattern_type}")
 
@@ -1084,27 +1152,6 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return "".join(digits) if digits else None
 
-    def _check_patterns(self, text: str) -> tuple[str, str, ContentFilterAction] | None:
-        """
-        Check text against all compiled regex patterns.
-
-        Args:
-            text: Text to check
-
-        Returns:
-            Tuple of (matched_text, pattern_name, action) if match found, None otherwise
-        """
-        for pattern_entry in self.compiled_patterns:
-            spans = self._find_pattern_spans(text, pattern_entry)
-            if spans:
-                start, end = spans[0]
-                matched_text = text[start:end]
-                pattern_name = pattern_entry["pattern_name"]
-                action = pattern_entry["action"]
-                verbose_proxy_logger.debug("Pattern '%s' matched: %s...", pattern_name, matched_text[:20])
-                return (matched_text, pattern_name, action)
-        return None
-
     def _check_conditional_categories(
         self, text: str, exceptions: list[str]
     ) -> tuple[str, str, str, ContentFilterAction] | None:
@@ -1135,6 +1182,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         for category_name, config in self.conditional_categories.items():
             identifier_words = config["identifier_words"]
             block_words = config["block_words"]
+            match_whole_words = config["match_whole_words"]
             action = config["action"]
             severity = config["severity"]
 
@@ -1161,7 +1209,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                 # Check if sentence contains ANY identifier word
                 identifier_found = None
                 for identifier in identifier_words:
-                    if identifier in sentence_lower:
+                    if (
+                        _contains_whole_phrase(identifier, sentence_lower)
+                        if match_whole_words
+                        else identifier in sentence_lower
+                    ):
                         identifier_found = identifier
                         break
 
@@ -1479,26 +1531,66 @@ class ContentFilterGuardrail(CustomGuardrail):
         elif action == ContentFilterAction.MASK:
             verbose_proxy_logger.info("Masked all %s matches in content", pattern_name)
 
-    def _mask_step(
+    def _apply_pattern(
         self,
         text: str,
-        spans: tuple[_RedactionSpan, ...],
+        detections: list[ContentFilterDetection] | None,
+        earlier: _PatternScan,
         indexed_entry: tuple[int, CompiledPatternEntry],
-    ) -> tuple[_RedactionSpan, ...]:
-        index, pattern_entry = indexed_entry
-        if pattern_entry["action"] != ContentFilterAction.MASK:
-            return spans
-        original_matches: Final = self._find_pattern_spans(text, pattern_entry)
-        redacted_matches: Final = self._redacted_text_matches(text, spans, pattern_entry) if spans else ()
-        return _merge_redaction_spans(
-            (
-                *spans,
-                *(
-                    _RedactionSpan(start, end, index, pattern_entry["pattern_name"])
-                    for start, end in (*original_matches, *redacted_matches)
-                ),
+    ) -> _PatternScan:
+        pattern_index, pattern_entry = indexed_entry
+        pattern_name: Final = pattern_entry["pattern_name"]
+        action: Final = pattern_entry["action"]
+        redacted_matches: Final = self._redacted_text_matches(text, earlier.masked, pattern_entry)
+        if redacted_matches and self._enforces_block(action):
+            for matches in earlier.matches:
+                if matches.matched_redacted_text:
+                    self._handle_pattern_match(matches.pattern_name, matches.action, detections)
+            self._handle_pattern_match(pattern_name, action, detections)
+        if action != ContentFilterAction.MASK:
+            if not redacted_matches:
+                return earlier
+            return replace(
+                earlier, matches=(*earlier.matches, _PatternMatches(pattern_index, pattern_name, action, (), True))
             )
+        original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier.masked else ()
+        chained_matches: Final = (
+            redacted_matches
+            if earlier.chained == earlier.masked
+            else self._redacted_text_matches(text, earlier.chained, pattern_entry)
         )
+        spans: Final = tuple(
+            _RedactionSpan(start, end, pattern_index, pattern_name)
+            for start, end in (*original_matches, *redacted_matches)
+        )
+        if not spans and not chained_matches:
+            return earlier
+        return _PatternScan(
+            masked=_merge_redaction_spans((*earlier.masked, *spans)),
+            chained=_merge_redaction_spans(
+                (
+                    *earlier.chained,
+                    *(_RedactionSpan(start, end, pattern_index, pattern_name) for start, end in chained_matches),
+                )
+            ),
+            matches=(
+                *earlier.matches,
+                _PatternMatches(pattern_index, pattern_name, action, spans, bool(chained_matches)),
+            ),
+        )
+
+    def _log_detected_patterns(self, scan: _PatternScan, detections: list[ContentFilterDetection] | None) -> None:
+        if detections is None:
+            return
+        tagged_patterns: Final = frozenset(span.pattern_index for span in scan.masked)
+        sole_cover: Final = _sole_cover(scan.matches)
+        for matches in scan.matches:
+            if (
+                matches.matched_redacted_text
+                or matches.pattern_index in tagged_patterns
+                or any(map(sole_cover.masks_alone, matches.spans))
+            ):
+                self._handle_pattern_match(matches.pattern_name, matches.action, detections)
 
     def _redacted_text_matches(
         self, text: str, spans: tuple[_RedactionSpan, ...], pattern_entry: CompiledPatternEntry
@@ -1508,18 +1600,6 @@ class ContentFilterGuardrail(CustomGuardrail):
             (redacted.original_start(start), redacted.original_end(end))
             for start, end in self._find_pattern_spans(redacted.render(text), pattern_entry)
         )
-
-    def _pattern_detected(
-        self,
-        text: str,
-        index: int,
-        pattern_entry: CompiledPatternEntry,
-        span_states: Sequence[tuple[_RedactionSpan, ...]],
-    ) -> bool:
-        if pattern_entry["action"] == ContentFilterAction.MASK:
-            return any(span.pattern_index == index for span in span_states[-1])
-        text_after_earlier_masks: Final = _redacted_text(span_states[index], self.pattern_redaction_format).render(text)
-        return bool(self._find_pattern_spans(text_after_earlier_masks, pattern_entry))
 
     def _handle_blocked_word_match(
         self,
@@ -1608,14 +1688,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
-        no_spans: Final[tuple[_RedactionSpan, ...]] = ()
-        span_states: Final = tuple(
-            itertools.accumulate(enumerate(self.compiled_patterns), partial(self._mask_step, text), initial=no_spans)
+        scan: Final = reduce(
+            partial(self._apply_pattern, text, detections), enumerate(self.compiled_patterns), _PatternScan()
         )
-        for index, pattern_entry in enumerate(self.compiled_patterns):
-            if self._pattern_detected(text, index, pattern_entry, span_states):
-                self._handle_pattern_match(pattern_entry["pattern_name"], pattern_entry["action"], detections)
-        text = _redacted_text(span_states[-1], self.pattern_redaction_format).render(text)
+        self._log_detected_patterns(scan, detections)
+        text = _redacted_text(scan.masked, self.pattern_redaction_format).render(text)
 
         # Check blocked words - iterate through ALL blocked words
         text_lower = text.lower()
@@ -1637,20 +1714,6 @@ class ContentFilterGuardrail(CustomGuardrail):
         translating escaped '*' into '.?'.
         """
         return re.escape(keyword).replace(r"\*", ".?")
-
-    def _mask_content(self, text: str, pattern_name: str) -> str:
-        """
-        Mask sensitive content in text.
-
-        Args:
-            text: Text containing sensitive content
-            pattern_name: Name of the pattern that matched
-
-        Returns:
-            Text with sensitive content masked
-        """
-        redaction_tag: Final = self.pattern_redaction_format.format(pattern_name=pattern_name.upper())
-        return redaction_tag
 
     async def _process_images(self, images: list[str], detections: list[ContentFilterDetection]) -> None:
         """
@@ -1803,8 +1866,8 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     def _compute_risk_score(
         self,
-        detections: list[ContentFilterDetection],
-        masked_entity_count: dict[str, int],
+        detections: Sequence[ContentFilterDetection],
+        masked_entity_count: Mapping[str, int],
         status: "GuardrailStatus",
     ) -> float:
         """
@@ -2257,6 +2320,29 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _merge_detections(detections: Sequence[ContentFilterDetection]) -> tuple[ContentFilterDetection, ...]:
         return tuple(detection for index, detection in enumerate(detections) if detection not in detections[:index])
 
+    async def _filtered_responses_stream(
+        self,
+        response: AsyncIterable[object],
+        request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
+        start_time: datetime,
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.responses.guardrail_translation.handler import rewrite_buffered_responses_stream
+
+        try:
+            events: Final = [event async for event in response]
+        except Exception as e:
+            self._log_guardrail_information(
+                request_data=request_data,
+                detections=[],
+                status="guardrail_failed_to_respond",
+                start_time=start_time,
+                masked_entity_count={},
+                exception_str=str(e),
+                duration=0.0,
+            )
+            raise
+        return await rewrite_buffered_responses_stream(_replayed(events), self, request_data)
+
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2268,6 +2354,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         For BLOCK action: Raises HTTPException immediately when blocked content is detected.
         For MASK action: Content is buffered to handle patterns split across chunks.
+        A Responses API stream is held until all of it is scanned.
 
         At stream end (including when BLOCK raises HTTPException), write a
         standard_logging_guardrail_information entry into request_data["metadata"]
@@ -2275,10 +2362,15 @@ class ContentFilterGuardrail(CustomGuardrail):
         and the UI Request Lifecycle panel. Mirrors apply_guardrail's finally-block
         contract.
         """
+        start_time: Final = datetime.now()
+        if is_responses_api_route(user_api_key_dict.request_route):
+            for event in await self._filtered_responses_stream(response, request_data, start_time):
+                yield event
+            return
+
         state_by_choice: Final[dict[tuple[int, str], _StreamedChoiceState]] = {}
         plan: Final = self._streamed_scan_plan()
 
-        start_time: Final = datetime.now()
         scan_seconds: float = 0.0  # rebind-ok: accumulates per-chunk scan time across the stream
         detections: list[ContentFilterDetection] = []
         masked_entity_count: Final[dict[str, int]] = {}
@@ -2294,10 +2386,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 response, lambda last_item: _end_of_stream_chunk(last_item, state_by_choice)
             ):
                 for choice, field, new_content in _streamed_texts(item):
-                    choice_index = getattr(choice, "index", 0)
-                    if not isinstance(choice_index, int):
-                        choice_index = 0
-                    state_key = (choice_index, field)
+                    state_key = (_streamed_choice_index(choice), field)
 
                     is_final = stream_ended or bool(getattr(choice, "finish_reason", None))
                     if not new_content and not is_final:

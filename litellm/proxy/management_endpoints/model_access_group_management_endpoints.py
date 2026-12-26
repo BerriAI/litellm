@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
@@ -725,6 +726,10 @@ def _selected_deployments_or_400(
     return tuple(deployment for deployment in deployments if deployment.model_name in selected_model_names)
 
 
+def _model_names_of(deployments: Sequence[_DeploymentRow]) -> tuple[str, ...]:
+    return tuple(sorted(frozenset(deployment.model_name for deployment in deployments)))
+
+
 async def _find_deployment_or_400(model_id: str, prisma_client: PrismaClient) -> object:
     deployment: Final = await _model_table(prisma_client).find_unique(where={"model_id": model_id})
     if deployment is None:
@@ -800,6 +805,23 @@ def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapp
     }
 
 
+def _validate_access_group_name(access_group: str) -> None:
+    if not access_group or not access_group.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "access_group is required and cannot be empty"},
+        )
+    if any(segment in {"", ".", ".."} for segment in access_group.split("/")):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "access_group cannot start or end with '/', contain '//', or include '.' or '..' path segments"
+                )
+            },
+        )
+
+
 @router.post(
     "/access_group/new",
     dependencies=_AUTH_DEPENDENCIES,
@@ -844,12 +866,7 @@ async def create_model_group(
 
     verbose_proxy_logger.debug("Creating access group: %s with models: %s", data.access_group, data.model_names)
 
-    # Validation: Check if access_group is provided
-    if not data.access_group or not data.access_group.strip():
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "access_group is required and cannot be empty"},
-        )
+    _validate_access_group_name(data.access_group)
 
     # Validation: Check that at least one of model_names or model_ids is provided
     has_model_names: Final = data.model_names and len(data.model_names) > 0
@@ -897,6 +914,12 @@ async def create_model_group(
                 },
             )
 
+        applied_model_names: Final = (
+            list(_model_names_of(await find_many_in(_model_table(prisma_client), "model_id", data.model_ids)))
+            if data.model_ids
+            else data.model_names
+        )
+
         # Update deployments using the appropriate method
         if use_model_ids:
             assert data.model_ids is not None
@@ -931,7 +954,7 @@ async def create_model_group(
 
         return NewModelGroupResponse(
             access_group=data.access_group,
-            model_names=data.model_names,
+            model_names=applied_model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
@@ -997,7 +1020,7 @@ async def list_access_groups(
 
 
 @router.get(
-    "/access_group/{access_group}/info",
+    "/access_group/{access_group:path}/info",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupInfo,
 )
@@ -1056,7 +1079,7 @@ async def get_access_group_info(
 
 
 @router.put(
-    "/access_group/{access_group}/update",
+    "/access_group/{access_group:path}/update",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=NewModelGroupResponse,
 )
@@ -1159,7 +1182,7 @@ async def update_access_group(
 
         return NewModelGroupResponse(
             access_group=access_group,
-            model_names=data.model_names,
+            model_names=list(_model_names_of(selected_deployments)) if has_model_ids else data.model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
@@ -1175,7 +1198,7 @@ async def update_access_group(
 
 
 @router.delete(
-    "/access_group/{access_group}/delete",
+    "/access_group/{access_group:path}/delete",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=DeleteModelGroupResponse,
 )
@@ -1285,7 +1308,7 @@ async def delete_access_group(
 
 
 @router.get(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupBudgetResponse,
 )
@@ -1320,7 +1343,7 @@ async def get_access_group_budget(
 
 
 @router.put(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupBudgetResponse,
 )
@@ -1398,7 +1421,7 @@ async def set_access_group_budget(
 
 
 @router.delete(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=DeleteAccessGroupBudgetResponse,
 )

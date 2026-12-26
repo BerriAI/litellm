@@ -2297,6 +2297,66 @@ def test_convert_cached_responses_legacy_stream_path():
     assert isinstance(result, CachedResponsesAPIStreamingIterator)
 
 
+@pytest.mark.parametrize(
+    "call_type, cached_result",
+    [
+        pytest.param(
+            CallTypes.responses.value,
+            {
+                "id": "resp_prefixed_stream",
+                "created_at": 1,
+                "status": "completed",
+                "model": "databricks/dbx-endpoint",
+                "object": "response",
+                "output": [],
+            },
+            id="responses",
+        ),
+        pytest.param(
+            CallTypes.completion.value,
+            {
+                "id": "chatcmpl-prefixed-stream",
+                "created": 1,
+                "model": "databricks/dbx-endpoint",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            },
+            id="chat",
+        ),
+    ],
+)
+def test_raw_model_name_strips_the_recorded_prefix_from_every_replayed_stream_model(
+    call_type: str, cached_result: dict[str, object]
+) -> None:
+    from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
+
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
+    replayed = caching_handler._convert_cached_result_to_model_response(
+        cached_result=cached_result,
+        call_type=call_type,
+        kwargs={"model": "databricks/dbx-endpoint", "stream": True},
+        logging_obj=_build_logging_obj(call_type, stream=True),
+        model="databricks/dbx-endpoint",
+        args=(),
+        stored_model_prefix="databricks/",
+    )
+    served_models = [
+        getattr(getattr(restamped, "response", restamped), "model", None)
+        for restamped, _ in (
+            _restamp_streaming_chunk_model(
+                chunk=chunk,
+                requested_model_from_client="public-alias",
+                request_data={},
+                model_mismatch_logged=False,
+                response_model_settings={"return_raw_model_name": True},
+            )
+            for chunk in replayed
+        )
+    ]
+
+    assert {model for model in served_models if model is not None} == {"dbx-endpoint"}
+
+
 @pytest.mark.asyncio
 async def test_embedding_cache_restores_stored_prompt_tokens_for_image_input():
     """Image-embedding cache hit restores prompt_tokens=0 from the stored value
@@ -4474,3 +4534,123 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+class _OriginalResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cache_hit_original_responses: Final[list[object]] = []
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if kwargs.get("cache_hit"):
+            self.cache_hit_original_responses.append(kwargs.get("original_response"))
+
+
+def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    logging_executor: Final = _QueuedLoggingExecutor()
+    recorder: Final = _OriginalResponseRecorder()
+    monkeypatch.setattr(litellm.utils, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.streaming_handler, "executor", logging_executor)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    def streamed_text() -> str:
+        chunks: Final = litellm.completion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is the code word?"}],
+            mock_response="the code word is ZEBRA",
+            caching=True,
+            stream=True,
+            turn_off_message_logging=True,
+        )
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
+        logging_executor.drain()
+        return text
+
+    from_provider: Final = streamed_text()
+    from_cache: Final = streamed_text()
+
+    assert from_cache == from_provider == "the code word is ZEBRA"
+    assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
+    assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def streamed_text() -> tuple[list[str], str]:
+        chunks: Final = [chunk async for chunk in await litellm.atext_completion(**request)]
+        return (
+            sorted({chunk.object for chunk in chunks}),
+            "".join(chunk.choices[0].text or "" for chunk in chunks),
+        )
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    miss: Final = await streamed_text()
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    hit: Final = await streamed_text()
+
+    assert miss == (["text_completion"], "four, five, six")
+    assert hit == miss
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_keeps_cache_headers_and_logs_a_dropped_hit(monkeypatch) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_request_processing import _bill_partial_streamed_spend_on_disconnect
+
+    class _CacheHits(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cache_hits: Final[list[object]] = []
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.cache_hits.append(kwargs.get("cache_hit"))
+
+    logged: Final = _CacheHits()
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    async def miss_is_logged() -> None:
+        while not logged.cache_hits:
+            await asyncio.sleep(0.01)
+
+    _ = [chunk async for chunk in await litellm.atext_completion(**request)]
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    await asyncio.wait_for(miss_is_logged(), timeout=5)
+
+    hit: Final = await litellm.atext_completion(**request)
+    first_chunk: Final = await hit.__anext__()
+    logged_on_disconnect: Final = await _bill_partial_streamed_spend_on_disconnect(
+        {"litellm_logging_obj": hit.completion_stream.logging_obj}, hit
+    )
+
+    assert first_chunk.object == "text_completion"
+    assert hit._hidden_params["cache_key"]
+    assert logged_on_disconnect is True
+    assert logged.cache_hits == [False, True]

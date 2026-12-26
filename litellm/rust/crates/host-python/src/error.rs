@@ -7,7 +7,7 @@ use pyo3::{
 /// A failure host-python raises itself, surfacing in Python as the exception `PyErr::from` picks.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("missing native call state")]
+    #[error("missing Rust call state")]
     MissingState,
     #[error("execution is already running")]
     ExecutionRunning,
@@ -19,9 +19,9 @@ pub enum Error {
     ExecutionOutOfOrder,
     #[error("execution was closed while running")]
     ExecutionClosedWhileRunning,
-    #[error("native execution closed")]
-    NativeExecutionClosed,
-    #[error("synchronous native routes cannot run from a Tokio context; use the async route")]
+    #[error("Rust execution closed")]
+    RustExecutionClosed,
+    #[error("synchronous Rust routes cannot run from a Tokio context; use the async route")]
     SyncInsideTokio,
     #[error("the context body produced no value")]
     ContextBodyProducedNothing,
@@ -43,7 +43,7 @@ impl From<Error> for PyErr {
             | Error::ExecutionClosed
             | Error::ExecutionOutOfOrder
             | Error::ExecutionClosedWhileRunning
-            | Error::NativeExecutionClosed
+            | Error::RustExecutionClosed
             | Error::SyncInsideTokio
             | Error::ContextBodyProducedNothing
             | Error::ContextBodyRanTwice
@@ -53,12 +53,12 @@ impl From<Error> for PyErr {
 }
 
 /// Why a custom operation the host answered did not produce a result: the route's own code
-/// rejected it, which the route classifies like any other native failure, or Python code
+/// rejected it, which the route classifies like any other Rust failure, or Python code
 /// raised, which reaches the caller as it was raised.
 #[derive(Debug, thiserror::Error)]
 pub enum InvokeError<E> {
     #[error(transparent)]
-    Native(E),
+    Rust(E),
     #[error(transparent)]
     Python(#[from] PyErr),
 }

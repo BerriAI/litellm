@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{KeyOwnerIds, KeyOwnersRepository};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The key owners repository. `find` answers the user, team, membership, organization and project rows as JSON
 /// text of one object keyed `user_row` through `project_row`, each `None` when not asked for or missing.
@@ -13,7 +13,7 @@ pub(crate) struct RustKeyOwnersRepository(Arc<KeyOwnersRepository>);
 #[pymethods]
 impl RustKeyOwnersRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(KeyOwnersRepository::new(
             database.repository_database()?,
         ))))

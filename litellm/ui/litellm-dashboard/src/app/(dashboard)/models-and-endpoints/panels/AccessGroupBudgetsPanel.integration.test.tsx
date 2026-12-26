@@ -168,11 +168,30 @@ describe("AccessGroupBudgetsPanel", () => {
     expect(screen.getByTestId("access-group-action-clear-budget")).toHaveAttribute("aria-disabled", "true");
   });
 
-  it("does not offer a budget on a group whose name a path segment cannot carry", async () => {
+  it("allows setting a budget on a group whose name contains a slash", async () => {
     GET.mockResolvedValue({ data: { access_groups: [{ ...FREE_GROUP, access_group: "openai/prod" }] } });
+    PUT.mockResolvedValue({ data: { access_group: "openai/prod", spend: 0, budget: null } });
     renderPanel();
 
     await openActions("openai/prod");
+    await userEvent.click(await screen.findByText("Set budget"));
+
+    fireEvent.change(await screen.findByLabelText(/Max Budget/), { target: { value: "5" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save Budget" }));
+
+    await waitFor(() =>
+      expect(PUT).toHaveBeenCalledWith("/access_group/{access_group}/budget", {
+        params: { path: { access_group: "openai/prod" } },
+        body: { max_budget: 5 },
+      }),
+    );
+  });
+
+  it("does not offer a budget on a group whose name has an unsafe path segment", async () => {
+    GET.mockResolvedValue({ data: { access_groups: [{ ...FREE_GROUP, access_group: "team/../prod" }] } });
+    renderPanel();
+
+    await openActions("team/../prod");
 
     expect(await screen.findByTestId("access-group-action-set-budget")).toHaveAttribute("aria-disabled", "true");
   });

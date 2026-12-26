@@ -8,7 +8,7 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    #[error("starting the Postgres container")]
+    #[error("starting a container")]
     Container(#[from] testcontainers_modules::testcontainers::TestcontainersError),
     #[error("connecting to the Postgres container")]
     Connect(#[from] sqlx::Error),
