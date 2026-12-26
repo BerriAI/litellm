@@ -472,5 +472,19 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "derouter": {
+    "base_url": "https://api.derouter.app/v1",
+    "api_key_env": "DEROUTER_API_KEY",
+    "api_base_env": "DEROUTER_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ]
   }
 }
