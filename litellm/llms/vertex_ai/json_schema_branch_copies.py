@@ -153,7 +153,7 @@ def _names_defined_in(schema: Mapping[str, JsonValue], names: frozenset[str]) ->
     properties: Final = schema.get("properties")
     if not isinstance(properties, dict):
         return frozenset()
-    return frozenset(name for name in names if isinstance(properties.get(name), dict))
+    return frozenset(name for name, definition in properties.items() if name in names and isinstance(definition, dict))
 
 
 def _type_excludes_objects(declared_type: JsonValue) -> bool:
@@ -642,7 +642,7 @@ def _branches_keep_rules_the_copy_drops(
     node_types: Final = _admitted_types(schema)
     return (
         not frozenset(schema) <= _NODE_KEYWORDS
-        or _alternatives_admit_no_object(levels)
+        or _branches_rule_out_objects_out_of_sight(levels)
         or _one_of_matches_several_non_objects(one_of_groups, node_types)
         or not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
         or any(_narrows_the_node_type(branch, node_types) for branch in objects)
@@ -656,18 +656,40 @@ def _sets_a_name_to_a_boolean(branches: Sequence[_JsonSchemaBranch], names: froz
     objects: Final = (branch.schema for branch in branches if not _excludes_objects(branch.schema))
     properties: Final = (listed for schema in objects if isinstance(listed := schema.get("properties"), dict))
     definitions: Final = chain.from_iterable(
-        (listed[name] for name in names if name in listed) for listed in properties
+        (definition for name, definition in listed.items() if name in names) for listed in properties
     )
     return any(not isinstance(definition, dict) for definition in definitions)
 
 
-def _alternatives_admit_no_object(levels: Sequence[_JsonSchemaBranchLevel]) -> bool:
-    first_level: Final = levels[1].branches if len(levels) > 1 else ()
-    alternatives: Final = sorted(
-        (branch for branch in first_level if branch.group in _ALTERNATIVES_KEYWORDS_SET), key=lambda b: b.group
-    )
-    groups: Final = groupby(alternatives, key=lambda b: b.group)
-    return any(all(_excludes_objects(branch.schema) for branch in group) for _, group in groups)
+def _objects_possible_by_parent(level: _JsonSchemaBranchLevel, possible: Sequence[bool]) -> Mapping[int, bool]:
+    groups: Final = groupby(sorted(zip(level.branches, possible), key=_group_key), key=_group_key)
+    by_group: Final = tuple((parent, any(member for _, member in members)) for (parent, _), members in groups)
+    return {
+        parent: all(group for _, group in members) for parent, members in groupby(by_group, key=lambda item: item[0])
+    }
+
+
+def _objects_possible(levels: Sequence[_JsonSchemaBranchLevel]) -> tuple[tuple[bool, ...], ...]:
+    def above(
+        possible: tuple[bool, ...], pair: tuple[_JsonSchemaBranchLevel, _JsonSchemaBranchLevel]
+    ) -> tuple[bool, ...]:
+        upper, lower = pair
+        by_parent: Final = _objects_possible_by_parent(lower, possible)
+        return tuple(
+            not _excludes_objects(branch.schema) and by_parent.get(index, True)
+            for index, branch in enumerate(upper.branches)
+        )
+
+    deepest: Final = tuple(not _excludes_objects(branch.schema) for branch in levels[-1].branches)
+    return tuple(reversed(tuple(accumulate(reversed(tuple(pairwise(levels))), above, initial=deepest))))
+
+
+def _rules_out_objects_below_its_own_keywords(level: _JsonSchemaBranchLevel, possible: Sequence[bool]) -> bool:
+    return any(able != (not _excludes_objects(branch.schema)) for branch, able in zip(level.branches, possible))
+
+
+def _branches_rule_out_objects_out_of_sight(levels: Sequence[_JsonSchemaBranchLevel]) -> bool:
+    return any(map(_rules_out_objects_below_its_own_keywords, levels, _objects_possible(levels)))
 
 
 def _optional_branch_names(schema: Mapping[str, JsonValue], branches: Sequence[_JsonSchemaBranch]) -> frozenset[str]:
@@ -884,12 +906,13 @@ def declare_branch_required_names(
     when they are alternatives (into one `enum` when each is a single value of one type, else into their `anyOf`),
     and no alternative defines it beside another declared name whose definition also differs between branches. A
     node gets no copy at all when it has alternatives but no `type`, since Gemini then follows only the
-    alternatives, when its alternatives admit no object, when a non-object value the node allows matches two
-    alternatives of a `oneOf`, when a branch sets a copied name to a boolean schema such as `false`, when a branch
-    carries a rule the copy cannot carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name
-    the node does not require, or anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node
-    declares, takes fewer types than the node (an object-only branch under a nullable node), or sits in a `oneOf`
-    whose alternatives no copied name's single value tells apart. Gemini enforces only the keywords
+    alternatives, when its alternatives admit no object, when a branch rules out objects only through a `$ref` or
+    its own alternatives, when a non-object value the node allows matches two alternatives of a `oneOf`, when a
+    branch sets a copied name to a boolean schema such as `false`, when a branch carries a rule the copy cannot
+    carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name the node does not require, or
+    anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than
+    the node (an object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's
+    single value tells apart. Gemini enforces only the keywords
     https://ai.google.dev/gemini-api/docs/structured-output lists, here _KEYWORDS_GEMINI_ENFORCES, so the node may
     carry nothing else but annotations and `allOf`, and a copy is skipped when anything in it or in a `$defs` entry
     it reaches carries any other keyword (a `const` left after pinning, `pattern`, `not`), a boolean, null, object

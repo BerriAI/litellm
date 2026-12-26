@@ -5004,6 +5004,44 @@ def test_build_json_schema_declares_names_in_a_definition_a_checked_position_rea
             },
             id="alternatives-admit-no-object",
         ),
+        pytest.param(
+            {
+                "type": "object",
+                "anyOf": [_NAME_BRANCHES[0], {**_NAME_BRANCHES[1], "anyOf": [{"type": "null"}, {"type": "string"}]}],
+                "required": ["name"],
+            },
+            id="nested-alternatives-rule-out-objects",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Nothing": {"type": "null"}},
+                "type": "object",
+                "anyOf": [_NAME_BRANCHES[0], {**_NAME_BRANCHES[1], "$ref": "#/$defs/Nothing"}],
+                "required": ["name"],
+            },
+            id="ref-rules-out-objects",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Nothing": {"type": "null"}},
+                "type": "object",
+                "anyOf": [_NAME_BRANCHES[0], {**_NAME_BRANCHES[1], "allOf": [{"$ref": "#/$defs/Nothing"}]}],
+                "required": ["name"],
+            },
+            id="all-of-ref-rules-out-objects",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Nothing": {"type": "null"}},
+                "type": "object",
+                "anyOf": [
+                    _NAME_BRANCHES[0],
+                    {**_NAME_BRANCHES[1], "anyOf": [{"type": "object"}], "$ref": "#/$defs/Nothing"},
+                ],
+                "required": ["name"],
+            },
+            id="one-of-two-groups-rules-out-objects",
+        ),
     ],
 )
 def test_build_json_schema_leaves_a_node_no_copy_can_match_exactly_as_sent(schema: dict[str, JsonValue]) -> None:
