@@ -22,6 +22,8 @@ pub enum ServiceTier {
     Flex,
     Ultrafast,
     Balanced,
+    #[cfg_attr(feature = "serde", serde(rename = "latency_optimized"))]
+    LatencyOptimized,
 }
 
 /// A prompt-size range. `OverPromptTokens(n)` is spelled `_above_<n>_tokens` or `_above_<n / 1000>k_tokens`

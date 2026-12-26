@@ -67,7 +67,15 @@ enum Above {
     Seconds(u64),
 }
 
+const LATENCY_OPTIMIZED_SUFFIX: &str = "_latency_optimized";
+
 fn split_tier(key: &str) -> (&str, Option<TierSuffix>) {
+    if let Some(head) = key.strip_suffix(LATENCY_OPTIMIZED_SUFFIX) {
+        return (
+            head,
+            Some(TierSuffix::Service(ServiceTier::LatencyOptimized)),
+        );
+    }
     let Some((head, tail)) = key.rsplit_once('_') else {
         return (key, None);
     };
@@ -251,6 +259,22 @@ mod tests {
         "input_cost_per_token_batches",
         key(TEXT_INPUT, Band::Base, Some(TierSuffix::Batches))
     )]
+    #[case::latency_optimized(
+        "input_cost_per_token_latency_optimized",
+        key(
+            TEXT_INPUT,
+            Band::Base,
+            Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
+        )
+    )]
+    #[case::band_and_latency_optimized(
+        "output_cost_per_token_above_200k_tokens_latency_optimized",
+        key(
+            TEXT_OUTPUT,
+            Band::over_prompt_tokens(200_000),
+            Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
+        )
+    )]
     #[case::reasoning(
         "output_cost_per_reasoning_token",
         key(Meter::Output(OutputUnit::ReasoningToken), Band::Base, None)
@@ -345,6 +369,7 @@ mod tests {
     #[case::bad_resolution("output_cost_per_second_hd")]
     #[case::unknown_feature("telepathy_cost_per_page")]
     #[case::empty("")]
+    #[case::half_of_the_latency_tier("input_cost_per_token_optimized")]
     fn rejects_keys_outside_the_grammar(#[case] text: &str) {
         assert_eq!(FlatKey::parse(text), None);
     }
@@ -360,6 +385,10 @@ mod tests {
         (Channel::Batch, When { tier: ServiceTier::Standard, band: Band::over_prompt_tokens(200_000) })
     )]
     #[case::decisions("input_cost_per_token_decisions", (Channel::Decisions, When::default()))]
+    #[case::latency_optimized(
+        "output_cost_per_token_latency_optimized",
+        (Channel::Online, When { tier: ServiceTier::LatencyOptimized, band: Band::Base })
+    )]
     fn batch_and_decisions_pick_a_channel_not_a_tier(
         #[case] text: &str,
         #[case] expected: (Channel, When),

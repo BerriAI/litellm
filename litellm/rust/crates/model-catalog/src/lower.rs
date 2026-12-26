@@ -7,7 +7,8 @@ use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
     GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock, WebSearchUnit, When,
+    SearchContextSize, ServiceTier, TextUnit, TierScope, TokenKind, Uplift, WallClock,
+    WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
 
@@ -111,10 +112,19 @@ impl EntryWire {
 }
 
 fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
-    wire.tier_rows
-        .iter()
-        .flatten()
-        .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
+    wire.tier_rows.iter().flatten().any(|row| {
+        row.range.is_some()
+            && row
+                .prices
+                .iter()
+                .any(|price| price.flat.meter == *meter && !is_latency_optimized(&price.flat))
+    })
+}
+
+/// A latency-optimized key inside a tier was unread before the tier existed, so it still leaves the row's
+/// flat prices standing
+fn is_latency_optimized(flat: &FlatKey) -> bool {
+    flat.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -768,6 +778,10 @@ mod tests {
         json!({"input_cost_per_token_batches": 1e-6}),
         Price { meter: TEXT_INPUT, channel: Channel::Batch, when: When::default() }
     )]
+    #[case::latency_optimized(
+        json!({"input_cost_per_token_latency_optimized": 1e-6}),
+        online(TEXT_INPUT, ServiceTier::LatencyOptimized, Band::Base)
+    )]
     #[case::first_token_tier_is_the_base_band(
         json!({"tiered_pricing": [{"range": [0.0, 256000.0], "input_cost_per_token": 1e-6}]}),
         online(TEXT_INPUT, ServiceTier::Standard, Band::Base)
@@ -1020,6 +1034,23 @@ mod tests {
                 (CACHE_READ, Standard, second, 3e-6),
                 (CACHE_WRITE, Standard, Band::Base, 1e-6),
                 (CACHE_WRITE, Standard, second, 3e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_input_only_at_latency_optimized_keeps_the_flat_prices() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_latency_optimized": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
             ]
         );
     }

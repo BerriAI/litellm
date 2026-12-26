@@ -577,3 +577,32 @@ fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
         full.fallback_rules().map(<[_]>::len)
     );
 }
+
+fn billed_text_output(entry: Value) -> Vec<(litellm_cost::price::ServiceTier, f64)> {
+    let Value::Object(fields) = entry else {
+        panic!("entry must be an object")
+    };
+    let text_output = litellm_cost::price::Meter::Output(litellm_cost::price::OutputUnit::Token(
+        litellm_cost::price::TokenKind::Text,
+    ));
+    litellm_model_catalog::billed_prices(&litellm_model_catalog::wire::EntryWire::read(&fields))
+        .for_prompt(1)
+        .iter()
+        .filter(|(price, _)| price.meter == text_output)
+        .map(|(price, rate)| (price.when.tier, rate.get()))
+        .collect()
+}
+
+#[rstest]
+fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
+    assert_eq!(
+        billed_text_output(json!({
+            "input_cost_per_token": 8e-7,
+            "output_cost_per_token": 3.2e-6,
+            "tiered_pricing": [
+                {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
+            ]
+        })),
+        [(litellm_cost::price::ServiceTier::Standard, 3.2e-6)]
+    );
+}
