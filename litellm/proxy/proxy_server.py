@@ -227,6 +227,7 @@ from litellm.proxy.common_utils.token_count_thinking import (
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
+from litellm.proxy.management_helpers.model_group_per_user_credentials import model_group_caller_fields
 from litellm.proxy.management_helpers.model_runtime_pricing import (
     RUNTIME_PRICING_KEY,
     listed_row_runtime_pricing,
@@ -549,6 +550,7 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.auth.client_version import MIN_CLIENT_VERSIONS_SETTING, min_client_versions_problem
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -6408,6 +6410,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             CLAUDE_CODE_GATEWAY_SETTING,
             "fail_startup_on_invalid_guardrail",
             "skill_hub_refresh_tokens",
+            MIN_CLIENT_VERSIONS_SETTING,
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
@@ -7968,6 +7971,11 @@ class ProxyConfig:
             initialize_sentry()
 
         typed_general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
+        min_client_versions_error: Final = min_client_versions_problem(
+            typed_general_settings.get(MIN_CLIENT_VERSIONS_SETTING)
+        )
+        if min_client_versions_error is not None:
+            raise ValueError(min_client_versions_error)
         validated_general_settings: Final = ConfigGeneralSettings.model_validate(
             MappingProxyType(
                 {
@@ -21186,7 +21194,11 @@ async def model_deprecations(
 
 
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    deployment_fields: Callable[[Sequence[Mapping[str, object]]], Mapping[str, object]] = model_group_custom_fields,
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -21215,7 +21227,7 @@ def get_model_group_info(
                     {
                         **_model_group_info.model_dump(),
                         "supports_background_chat": supports_background_chat,
-                        **model_group_custom_fields(
+                        **deployment_fields(
                             registry.deployments(
                                 resolve_model_group_alias(registry.aliases(), model) or model,
                                 source="routed_group",
@@ -21530,6 +21542,7 @@ async def model_group_info(
                     all_models_str=lookup_ids,
                     model_group=None,
                     team_id=effective_team_id,
+                    deployment_fields=model_group_caller_fields,
                 ),
                 strict=True,
             )

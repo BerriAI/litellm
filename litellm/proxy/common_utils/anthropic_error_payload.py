@@ -17,6 +17,7 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicErrorType,
     AnthropicExceptionMapping,
 )
+from litellm.constants import GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE
 from litellm.litellm_core_utils.core_helpers import http_response_status
 from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route, is_google_native_model_route
@@ -163,7 +164,7 @@ def anthropic_handler_error_content(
     general_settings: Mapping[str, object],
 ) -> AnthropicErrorResponse:
     content: Final = _anthropic_content(exc, status_code, request_id, general_settings, None)
-    if not isinstance(exc, ModelAccessDeniedProxyException):
+    if not isinstance(exc, ModelAccessDeniedProxyException) and exc.type != GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE:
         return content
     return _content_with_litellm_error_type(exc, status_code, content)
 

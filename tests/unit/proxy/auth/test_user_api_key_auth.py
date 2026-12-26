@@ -1205,6 +1205,147 @@ async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> No
     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
+_VSCODE_MINIMUM: Final = {"min_client_versions": {"litellm-vscode": "2.0.0"}}
+
+
+async def _authenticate_as_client(user_agent: str | None, path: str = "/model_group/info") -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    headers: Final = [] if user_agent is None else [(b"user-agent", user_agent.encode())]
+    request: Final = Request(scope={"type": "http", "method": "GET", "path": path, "headers": headers})
+    request._url = URL(url=path)
+
+    async def return_body() -> bytes:
+        return b""
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_agent", "general_settings"),
+    [
+        ("litellm-vscode/1.9.9", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.0.0-rc.1", _VSCODE_MINIMUM),
+        ("LiteLLM-VSCode/1.0.0 (darwin)", _VSCODE_MINIMUM),
+        ("litellm-vscode", _VSCODE_MINIMUM),
+        ("litellm-vscode/dev", _VSCODE_MINIMUM),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {"litellm-vscode": 2}}),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {"litellm-vscode": "2.0.0", "lite-cli": 2.1}}),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {7: "1.0", "litellm-vscode": "2.0.0"}}),
+    ],
+    ids=[
+        "older",
+        "prerelease_of_minimum",
+        "other_casing",
+        "no_version",
+        "unparsable_version",
+        "yaml_number_minimum",
+        "yaml_number_on_another_client",
+        "non_string_client_name",
+    ],
+)
+async def test_a_client_older_than_its_configured_minimum_is_refused_with_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch, user_agent: str, general_settings: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", general_settings)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client(user_agent)
+
+    assert (exc_info.value.code, exc_info.value.type) == ("400", ProxyErrorTypes.client_version_too_old)
+    assert "requires litellm-vscode 2" in exc_info.value.message.casefold()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_agent", "general_settings"),
+    [
+        ("litellm-vscode/2.0.0", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.1.0 (darwin; arm64)", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.1.0-insiders", _VSCODE_MINIMUM),
+        ("OpenAI/Python 1.99.0", _VSCODE_MINIMUM),
+        (None, _VSCODE_MINIMUM),
+        ("litellm-vscode/0.1.0", {}),
+        ("litellm-vscode/0.1.0", {"min_client_versions": {"litellm-vscode": "not a version"}}),
+        ("litellm-vscode/0.1.0", {"min_client_versions": "2.0.0"}),
+    ],
+    ids=[
+        "at_minimum",
+        "newer",
+        "newer_prerelease_build",
+        "other_client",
+        "no_user_agent",
+        "unset",
+        "unparsable_minimum",
+        "not_a_mapping",
+    ],
+)
+async def test_a_client_its_minimum_does_not_refuse_authenticates_as_before(
+    monkeypatch: pytest.MonkeyPatch, user_agent: str | None, general_settings: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", general_settings)
+
+    result: Final = await _authenticate_as_client(user_agent)
+
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
+@pytest.mark.asyncio
+async def test_a_refused_old_client_is_logged_as_a_failed_request_with_its_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client("litellm-vscode/1.0.0")
+
+    failure_hook.assert_awaited_once()
+    logged: Final = failure_hook.await_args.kwargs
+    assert logged["original_exception"] is exc_info.value
+    assert logged["error_type"] == ProxyErrorTypes.client_version_too_old
+    assert logged["user_api_key_dict"].user_role == LitellmUserRoles.PROXY_ADMIN
+    assert logged["user_api_key_dict"].request_route == "/model_group/info"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_on_a_management_route_writes_no_failure_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client("litellm-vscode/1.0.0", path="/credentials/user_connections")
+
+    assert exc_info.value.type == ProxyErrorTypes.client_version_too_old
+    failure_hook.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/public/v1/model_hub", "/public/model_hub", "/health/liveliness", "/my-open"])
+async def test_an_old_client_still_reaches_the_public_routes(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {
+            **_VSCODE_MINIMUM,
+            "pass_through_endpoints": [{"path": "/my-open", "target": "https://upstream.invalid", "auth": False}],
+        },
+    )
+
+    result: Final = await _authenticate_as_client("litellm-vscode/0.1.0", path=path)
+
+    assert isinstance(result, UserAPIKeyAuth)
+
+
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
     "route, should_raise_error",

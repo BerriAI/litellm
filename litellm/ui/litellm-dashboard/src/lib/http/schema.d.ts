@@ -45046,6 +45046,16 @@ export interface components {
             pass_through_methods?: string[] | null;
             /** Pass Through Path */
             pass_through_path?: string | null;
+            /**
+             * Per User Credential Required
+             * @description Whether every deployment in this group runs on a per-user credential. A caller with no connection then gets an error from this group, though a router fallback to another group can still answer. Null where per_user_credentials is null
+             */
+            per_user_credential_required?: boolean | null;
+            /**
+             * Per User Credentials
+             * @description The per-user GitHub Copilot credentials this group's deployments run on, the github_copilot entries of /credentials/user_connections, so a client can tell which connection the caller needs before calling the model. Null on listings that do not report them, such as the public model hub
+             */
+            per_user_credentials?: components["schemas"]["ModelGroupPerUserCredential"][] | null;
             /** Providers */
             providers: string[];
             /** Rpm */
@@ -45107,6 +45117,16 @@ export interface components {
             supports_web_search: boolean;
             /** Tpm */
             tpm?: number | null;
+        };
+        /** ModelGroupPerUserCredential */
+        ModelGroupPerUserCredential: {
+            /** Credential Name */
+            credential_name: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "github_copilot";
         };
         /** ModelInfoDelete */
         ModelInfoDelete: {
