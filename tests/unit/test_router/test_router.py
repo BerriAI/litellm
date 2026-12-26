@@ -16821,6 +16821,47 @@ async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
+    ("caller_token", "cooled"),
+    [
+        pytest.param("caller-t\u00f6ken", False, id="token_that_cannot_be_a_header"),
+        pytest.param("caller-token", True, id="token_azure_answered_with_a_500"),
+    ],
+)
+async def test_router_azure_500_cools_down_the_shared_deployment_only_when_the_caller_token_could_be_sent(
+    caller_token: str, cooled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared-model",
+                "litellm_params": {
+                    "model": "azure/gpt-6.2-sol",
+                    "api_base": "https://litellm-qa.openai.azure.com",
+                    "api_version": "2025-04-01-preview",
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("shared-a", "shared-b")
+        ],
+        num_retries=0,
+        allowed_fails=0,
+    )
+
+    with respx.mock:
+        respx.post(url__startswith="https://litellm-qa.openai.azure.com").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "The server had an error."}})
+        )
+        with pytest.raises(litellm.APIError):
+            await router.acompletion(
+                model="shared-model", messages=[{"role": "user", "content": "hi"}], azure_ad_token=caller_token
+            )
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
     ("caller_organization", "cooled"),
     [pytest.param("org-credential", True, id="echoed"), pytest.param("org-caller", False, id="caller_own")],
 )
