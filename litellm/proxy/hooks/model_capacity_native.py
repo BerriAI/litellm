@@ -61,6 +61,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     cap_output_for_limit,
     claim_request_stash_for_data,
     dispatched_token_estimate,
+    forwards_every_choice,
     get_or_create_request_stash,
     get_request_stash,
     group_returns_every_output,
@@ -363,9 +364,11 @@ class CapacityHost:
         self.llm_router: Router | None = None
 
     def _dispatched_group_returns_every_output(
-        self, model: str, _request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs
+        self, model: str, request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs
     ) -> bool:
-        return group_returns_every_output(self.llm_router, model, team_id, outputs)
+        return (outputs == "choices" and forwards_every_choice(request)) or group_returns_every_output(
+            self.llm_router, model, team_id, outputs
+        )
 
     def _router(self) -> Router:
         if self.llm_router is None:

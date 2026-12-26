@@ -1094,6 +1094,60 @@ async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
     assert (one_more_output > 0) is (returned_outputs > 1)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_fields", "request_fields"),
+    [
+        pytest.param({"allowed_openai_params": ["n"]}, {}, id="deployment-allows-n"),
+        pytest.param({}, {"allowed_openai_params": ["n"]}, id="request-allows-n"),
+    ],
+)
+async def test_a_budget_hold_counts_every_choice_allowed_openai_params_lets_through(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_fields: Mapping[str, object],
+    request_fields: Mapping[str, object],
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "mistral-group",
+                "litellm_params": {
+                    "model": "mistral/mistral-large-latest",
+                    "api_key": "k",
+                    **prices,
+                    **deployment_fields,
+                },
+            },
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    route: Final = "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body={**_many_outputs_body("mistral-group", route, count), **request_fields},
+            route=route,
+            llm_router=router,
+            valid_token=_budgeted_token(),
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert one_more_output > 0
+    assert await reserved(3) - one_output == pytest.approx(2 * one_more_output)
+
+
 @pytest.mark.parametrize(
     "cached_content",
     [

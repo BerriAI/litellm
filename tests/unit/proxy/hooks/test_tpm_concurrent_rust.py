@@ -1071,25 +1071,46 @@ async def test_generate_content_reserves_every_candidate_a_fallback_can_return(
 
 
 _OPENAI: Final = {"litellm_params": {"model": "openai/gpt-5.5", "api_key": "k"}}
+_MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "api_key": "k"}}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", ["acompletion", "atext_completion"])
 @pytest.mark.parametrize(
-    ("deployments", "router_settings", "returned_choices"),
+    ("deployments", "router_settings", "request_fields", "returned_choices"),
     [
-        pytest.param((_CLAUDE,), {}, 1, id="anthropic"),
-        pytest.param(({"litellm_params": {"model": "bedrock/anthropic.claude-haiku-5-5"}},), {}, 1, id="bedrock-claude"),
-        pytest.param((_OPENAI,), {}, 3, id="openai"),
-        pytest.param((_GEMINI,), {}, 3, id="vertex-gemini"),
-        pytest.param((_CLAUDE, _OPENAI), {}, 3, id="mixed"),
-        pytest.param((_CLAUDE,), {"fallbacks": [{"chat-group": ["openai-backup"]}]}, 3, id="openai-fallback"),
+        pytest.param((_CLAUDE,), {}, {}, 1, id="anthropic"),
+        pytest.param(
+            ({"litellm_params": {"model": "bedrock/anthropic.claude-haiku-5-5"}},), {}, {}, 1, id="bedrock-claude"
+        ),
+        pytest.param((_OPENAI,), {}, {}, 3, id="openai"),
+        pytest.param((_GEMINI,), {}, {}, 3, id="vertex-gemini"),
+        pytest.param((_CLAUDE, _OPENAI), {}, {}, 3, id="mixed"),
+        pytest.param((_CLAUDE,), {"fallbacks": [{"chat-group": ["openai-backup"]}]}, {}, 3, id="openai-fallback"),
+        pytest.param((_MISTRAL,), {}, {}, 1, id="mistral"),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "allowed_openai_params": ["n"]}},),
+            {},
+            {},
+            3,
+            id="mistral-deployment-allows-n",
+        ),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "allowed_openai_params": ["n"]}}, _MISTRAL),
+            {},
+            {},
+            3,
+            id="mistral-group-where-one-deployment-allows-n",
+        ),
+        pytest.param((_MISTRAL,), {}, {"allowed_openai_params": ["n"]}, 3, id="mistral-request-allows-n"),
+        pytest.param((_CLAUDE,), {}, {"allowed_openai_params": "n"}, 3, id="request-allows-n-as-string"),
     ],
 )
 async def test_chat_n_reserves_only_the_choices_its_deployments_return(
     call_type: str,
     deployments: tuple[Mapping[str, object], ...],
     router_settings: Mapping[str, object],
+    request_fields: Mapping[str, object],
     returned_choices: int,
 ) -> None:
     router: Final = Router(
@@ -1108,7 +1129,7 @@ async def test_chat_n_reserves_only_the_choices_its_deployments_return(
         {"messages": [{"role": "user", "content": "Hello"}]} if call_type == "acompletion" else {"prompt": "Hello"}
     )
     input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": "chat-group", **prompt}, call_type)
-    data: Final = {"model": "chat-group", **prompt, "max_tokens": 50, "n": 3}
+    data: Final = {"model": "chat-group", **prompt, **request_fields, "max_tokens": 50, "n": 3}
 
     await handler.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-chat-choices"), tpm_limit=1_000_000),

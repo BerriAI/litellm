@@ -57,7 +57,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     response_has_hidden_params,
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
@@ -402,7 +402,13 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
+def forwards_every_choice(params: Mapping[str, object]) -> bool:
+    return "n" in allowed_openai_param_names(params.get("allowed_openai_params"))
+
+
 def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams") -> bool:
+    if forwards_every_choice(_REQUEST_RATE_LIMIT_DATA.validate_python(litellm_params.model_extra or {})):
+        return True
     resolved_model, provider, _, _ = litellm.get_llm_provider(
         model=model,
         custom_llm_provider=litellm_params.custom_llm_provider,
@@ -428,10 +434,26 @@ def _route_returns_every_output(model: str, litellm_params: "GenericLiteLLMParam
         return True
 
 
-def _deployment_returns_every_output(entry: "Mapping[str, object] | Deployment", outputs: RequestedOutputs) -> bool:
+_ROUTE_FIELDS: Final = ("model", "custom_llm_provider", "api_base", "base_model", "allowed_openai_params")
+
+
+def _route_params(entry: "Mapping[str, object] | Deployment") -> Mapping[str, object]:
     from litellm.types.router import Deployment
 
-    litellm_params: Final = Deployment.model_validate(entry).litellm_params
+    listed: Final = None if isinstance(entry, Deployment) else as_str_mapping(entry.get("litellm_params"))
+    if listed is not None:
+        return listed
+    return Deployment.model_validate(entry).litellm_params.model_dump(exclude_none=True)
+
+
+def _route_key(params: Mapping[str, object]) -> str:
+    return repr(tuple(params.get(field) for field in _ROUTE_FIELDS))
+
+
+def _params_return_every_output(params: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+    from litellm.types.router import LiteLLM_Params
+
+    litellm_params: Final = LiteLLM_Params.model_validate(params)
     return _route_returns_every_output(litellm_params.model, litellm_params, outputs)
 
 
@@ -448,7 +470,8 @@ def group_returns_every_output(
     serving: Final = listed or (() if named is None else (named,))
     if not serving:
         return _route_returns_every_output(model, GenericLiteLLMParams(), outputs)
-    return any(_deployment_returns_every_output(entry, outputs) for entry in serving)
+    routes: Final = MappingProxyType({_route_key(params): params for params in map(_route_params, serving)})
+    return any(_params_return_every_output(params, outputs) for params in routes.values())
 
 
 def resolve_returned_outputs(
@@ -460,7 +483,7 @@ def resolve_returned_outputs(
 ) -> bool:
     from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
 
-    if router is None:
+    if router is None or (outputs == "choices" and forwards_every_choice(request)):
         return True
     groups: Final = (model, *sorted(reachable_fallback_groups(router, request, model)))
     return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
