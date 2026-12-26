@@ -29,7 +29,7 @@ from litellm.anthropic_beta_headers_manager import (
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
-from litellm.exceptions import with_provider_reply
+from litellm.exceptions import Timeout, with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
@@ -455,6 +455,7 @@ class _UnsignedThinkingMemory(Protocol):
 _UNSIGNED_THINKING_MEMORY_SECONDS: Final = 3600
 _ACCEPTS_UNSIGNED_THINKING: Final = "accepts"
 _REJECTS_UNSIGNED_THINKING: Final = "rejects"
+_GUESSED_RESEND_ANSWERED: Final = "guessed resend answered"
 _TARGETS_UNSIGNED_THINKING_SUPPORT: Final[_UnsignedThinkingMemory] = InMemoryCache(
     max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_MEMORY_SECONDS
 )
@@ -497,11 +498,18 @@ def _remember_unsigned_thinking_acceptance(
     target: _RequestTarget,
     memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> None:
-    if memory.get_cache(target.key) is not None:
+    if memory.get_cache(target.key) not in (None, _GUESSED_RESEND_ANSWERED):
         return
     if messages_without_unsignable_thinking(request.get("messages")) is None:
         return
     memory.set_cache(target.key, _ACCEPTS_UNSIGNED_THINKING)
+
+
+def _remember_guessed_resend_answered(
+    target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
+) -> None:
+    if memory.get_cache(target.key) is None:
+        memory.set_cache(target.key, _GUESSED_RESEND_ANSWERED)
 
 
 def _request_the_target_accepts(
@@ -563,6 +571,8 @@ _REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
 class _RequestRepair:
     request: Mapping[str, object]
     remember_unsigned_thinking_rejection: bool = False
+    error_if_resend_fails: AnthropicError | None = None
+    remember_guessed_resend_answered: bool = False
 
 
 def _repaired_request(
@@ -589,7 +599,8 @@ def _repaired_request(
             request=without_unsigned_thinking,
             remember_unsigned_thinking_rejection=is_anthropic_invalid_thinking_signature_error(error_text),
         )
-    if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
+    remembered: Final = memory.get_cache(target.key)
+    if remembered == _ACCEPTS_UNSIGNED_THINKING:
         return None
     verbose_logger.warning(
         "%s at %s answered %s to a request carrying unsigned thinking blocks, so LiteLLM resent it once without "
@@ -598,10 +609,35 @@ def _repaired_request(
         urlparse(target.api_base).hostname,
         error.status_code,
     )
-    return _RequestRepair(request=without_unsigned_thinking)
+    return _RequestRepair(
+        request=without_unsigned_thinking,
+        error_if_resend_fails=None if remembered == _GUESSED_RESEND_ANSWERED else error,
+        remember_guessed_resend_answered=True,
+    )
 
 
 _MAX_REQUEST_REPAIRS: Final = 3
+
+
+_TIMEOUT_STATUSES: Final = frozenset({408, 504})
+_RATE_LIMITED_STATUS: Final = 429
+_SERVER_ERROR_STATUS_FLOOR: Final = 500
+
+
+def _caller_keeps_the_resend_failure(failure: AnthropicError | Timeout) -> bool:
+    if isinstance(failure, Timeout) or failure.status_code in _TIMEOUT_STATUSES:
+        return True
+    return failure.status_code != _RATE_LIMITED_STATUS and failure.status_code < _SERVER_ERROR_STATUS_FLOOR
+
+
+def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: AnthropicError | Timeout) -> None:
+    verbose_logger.warning(
+        "%s at %s failed the resend without unsigned thinking too (%s), so the caller gets its first answer, %s",
+        target.model,
+        urlparse(target.api_base).hostname,
+        failure.status_code,
+        error.status_code,
+    )
 
 
 def _send_repairing_rejected_requests(
@@ -610,20 +646,28 @@ def _send_repairing_rejected_requests(
     target: _RequestTarget,
     strict_forwarded_tool_names: frozenset[str],
     repairs_left: int = _MAX_REQUEST_REPAIRS,
+    error_if_send_fails: AnthropicError | None = None,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         response: Final = send(request)
-    except AnthropicError as error:
+    except (AnthropicError, Timeout) as failure:
         repair: Final = (
-            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+            _repaired_request(request, failure, target, strict_forwarded_tool_names)
+            if isinstance(failure, AnthropicError) and repairs_left > 0
+            else None
         )
         if repair is None:
-            raise
+            if error_if_send_fails is None or _caller_keeps_the_resend_failure(failure):
+                raise
+            _log_failed_guess(target, error_if_send_fails, failure)
+            raise error_if_send_fails from failure
         repaired_response: Final = _send_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
         )
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
+        if repair.remember_guessed_resend_answered:
+            _remember_guessed_resend_answered(target)
         return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
@@ -635,20 +679,28 @@ async def _asend_repairing_rejected_requests(
     target: _RequestTarget,
     strict_forwarded_tool_names: frozenset[str],
     repairs_left: int = _MAX_REQUEST_REPAIRS,
+    error_if_send_fails: AnthropicError | None = None,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         response: Final = await send(request)
-    except AnthropicError as error:
+    except (AnthropicError, Timeout) as failure:
         repair: Final = (
-            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+            _repaired_request(request, failure, target, strict_forwarded_tool_names)
+            if isinstance(failure, AnthropicError) and repairs_left > 0
+            else None
         )
         if repair is None:
-            raise
+            if error_if_send_fails is None or _caller_keeps_the_resend_failure(failure):
+                raise
+            _log_failed_guess(target, error_if_send_fails, failure)
+            raise error_if_send_fails from failure
         repaired_response: Final = await _asend_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
         )
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
+        if repair.remember_guessed_resend_answered:
+            _remember_guessed_resend_answered(target)
         return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
