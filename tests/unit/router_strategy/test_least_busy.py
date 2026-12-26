@@ -5,7 +5,8 @@ import datetime
 import json
 import logging
 import threading
-from collections.abc import Callable, Generator
+import time
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Final
 
@@ -34,6 +35,7 @@ from litellm.router_strategy.least_busy import (
     release_started_attempt,
     release_unstarted_picks,
 )
+from litellm.router_strategy.least_busy_picks import Candidate
 from litellm.types.utils import CallTypes, ModelResponse
 
 GROUP: Final = "least-busy-group"
@@ -59,6 +61,7 @@ class SharedRedisCounters:
         self.ttls: dict[str, int] = {}
         self._clock = clock
         self._expires_at: dict[str, float] = {}
+        self.picks: dict[str, tuple[tuple[str, float], ...]] = {}
 
     def in_flight(self, deployment_id: str) -> int:
         self._drop_expired()
@@ -98,24 +101,84 @@ class SharedRedisCounters:
     async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
         return self.batch_get_counts(key_list)
 
+    def _reserved(self, deployment_id: str) -> tuple[tuple[str, float], ...]:
+        now: Final = self._clock()
+        return tuple((token, expires_at) for token, expires_at in self.picks.get(deployment_id, ()) if expires_at > now)
 
-class SlowRedisRead(SharedRedisCounters):
-    """Answers a count read with the counts from when the read started, after letting other work run."""
+    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        """The pick script's contract: the larger of each candidate's floor and its counters, plus its
+        unshared picks and its deployment's live reservations, lowest first; ``token`` reserves it."""
+        counts: Final = self.batch_get_counts(list(counter_keys))
+        per: Final = len(counts) // len(candidates)
+        loads: Final = tuple(
+            max(candidate.floor, sum(count or 0 for count in counts[index * per : (index + 1) * per]))
+            + candidate.unshared
+            + len(self._reserved(candidate.deployment_id))
+            for index, candidate in enumerate(candidates)
+        )
+        best: Final = min(range(len(loads)), key=loads.__getitem__)
+        picked: Final = candidates[best].deployment_id
+        if token:
+            self.picks[picked] = (*self._reserved(picked), (token, self._clock() + SELECTION_RESERVATION_TTL_SECONDS))
+        return best
+
+    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        return self.pick(candidates, counter_keys, token)
+
+    def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
+        self.increment_with_floor(counter_key, 1, counter_ttl)
+        self.release((deployment_id,), token)
+
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
+        for deployment_id in deployment_ids:
+            self.picks[deployment_id] = tuple(held for held in self.picks.get(deployment_id, ()) if held[0] != token)
+
+    async def async_release(self, deployment_ids: Sequence[str], token: str) -> None:
+        self.release(deployment_ids, token)
+
+
+class SlowRedisPick(SharedRedisCounters):
+    """Lets other work run while a pick is on its way to Redis, then runs it in one step as the script does."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.while_reading: Callable[[], None] = lambda: None
+        self.while_picking: Callable[[], None] = lambda: None
 
-    async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
-        counts_when_asked: Final = self.batch_get_counts(key_list)
+    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         await asyncio.sleep(0)
-        self.while_reading()
-        return counts_when_asked
+        self.while_picking()
+        return self.pick(candidates, counter_keys, token)
 
 
-def _worker(shared: SharedRedisCounters | None) -> LeastBusyLoggingHandler:
+class ReplyNeverComes(SharedRedisCounters):
+    """Redis takes the pick and reserves it, but its reply does not arrive before the caller gives up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reserved = asyncio.Event()
+
+    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        index: Final = self.pick(candidates, counter_keys, token)
+        self.reserved.set()
+        await asyncio.Event().wait()
+        return index
+
+
+class ReplyTimesOut(SharedRedisCounters):
+    """Redis takes the pick and reserves it, but its reply misses the client's socket timeout."""
+
+    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        index: Final = super().pick(candidates, counter_keys, token)
+        if token:
+            raise TimeoutError("Timeout reading from socket")
+        return index
+
+
+def _worker(
+    shared: SharedRedisCounters | None, wall_clock: Callable[[], float] = time.time
+) -> LeastBusyLoggingHandler:
     cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-    return LeastBusyLoggingHandler(router_cache=cache)
+    return LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall_clock, shared_picks=lambda _: shared)  # pyright: ignore[reportArgumentType, reportReturnType]  # the double serves the shared picks too
 
 
 @pytest.mark.asyncio
@@ -137,11 +200,11 @@ async def test_worker_routes_around_a_request_another_worker_started() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_starts_while_redis_is_read_still_counts_on_its_deployment() -> None:
-    redis: Final = SlowRedisRead()
+async def test_a_request_that_starts_while_a_pick_is_on_its_way_to_redis_still_counts_on_its_deployment() -> None:
+    redis: Final = SlowRedisPick()
     worker: Final = _worker(redis)
     assert await worker.async_get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_A
-    redis.while_reading = lambda: worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
+    redis.while_picking = lambda: worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
     assert await worker.async_get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_B
 
@@ -161,6 +224,163 @@ def test_sync_pick_reads_the_shared_counts() -> None:
     streaming_worker.log_failure_event(_call_kwargs("dep-a"), None, None, None)
 
     assert picking_worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_workers_picking_at_the_same_moment_through_one_redis_split_across_idle_deployments() -> None:
+    shared: Final = SharedRedisCounters()
+    workers: Final = tuple(_worker(shared) for _ in range(4))
+
+    picks: Final = [
+        await worker.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id=f"call-{index}")
+        for index, worker in enumerate(workers)
+    ]
+
+    assert picks == [DEPLOYMENT_A, DEPLOYMENT_B, DEPLOYMENT_A, DEPLOYMENT_B]
+
+
+def test_sync_picks_on_two_workers_through_one_redis_reserve_different_deployments() -> None:
+    shared: Final = SharedRedisCounters()
+    first, second = _worker(shared), _worker(shared)
+
+    assert first.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+    assert second.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-2") is DEPLOYMENT_B
+
+
+def test_looking_up_a_deployment_holds_it_for_no_other_worker() -> None:
+    shared: Final = SharedRedisCounters()
+    first, second = _worker(shared), _worker(shared)
+
+    assert first.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+    assert second.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_a_started_pick_counts_once_for_other_workers_and_frees_its_deployment_when_it_ends() -> None:
+    shared: Final = SharedRedisCounters()
+    other, calling, picking = _worker(shared), _worker(shared), _worker(shared)
+    other.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-b", "call-b"))
+    call: Final = _call_kwargs("dep-a", "call-1")
+    assert await calling.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    calling.log_pre_api_call(model="m", messages=[], kwargs=call)
+
+    assert await picking.async_get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+    await other.async_log_success_event(_call_kwargs("dep-b", "call-b"), None, None, None)
+
+    assert await picking.async_get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+    await calling.async_log_success_event(call, None, None, None)
+
+    assert await picking.async_get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_a_pick_whose_caller_gives_up_before_redis_answers_is_freed_for_every_worker() -> None:
+    redis: Final = ReplyNeverComes()
+    giving_up, picking = _worker(redis), _worker(redis)
+    pick: Final = asyncio.ensure_future(
+        giving_up.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1")
+    )
+    await redis.reserved.wait()
+
+    pick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pick
+
+    assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+def test_a_pick_whose_reply_times_out_is_freed_for_every_worker() -> None:
+    redis: Final = ReplyTimesOut()
+    slow, picking = _worker(redis), _worker(redis)
+
+    assert slow.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+def test_a_pick_its_request_never_started_is_freed_for_every_worker_when_the_request_ends() -> None:
+    shared: Final = SharedRedisCounters()
+    store: Final = InMemoryCache()
+    abandoning: Final = LeastBusyLoggingHandler(
+        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        reservation_store=store,
+        shared_picks=lambda _: shared,  # pyright: ignore[reportArgumentType, reportReturnType]  # the double serves the shared picks too
+    )
+    picking: Final = _worker(shared)
+
+    with owning_picks(store, "call-1"):
+        assert abandoning.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+        assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+    assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_before_reaching_its_provider_frees_its_pick_for_every_worker() -> None:
+    shared: Final = SharedRedisCounters()
+    failing, picking = _worker(shared), _worker(shared)
+    assert await failing.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    await failing.async_log_failure_event(_call_kwargs("dep-a", "call-1"), None, None, None)
+
+    assert await picking.async_get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+class FlakyRedis(SharedRedisCounters):
+    def __init__(self) -> None:
+        super().__init__()
+        self.down = False
+
+    def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        if self.down:
+            raise ConnectionError("redis is down")
+        return super().batch_get_counts(key_list)
+
+
+def test_a_pick_made_while_redis_was_down_still_counts_once_redis_is_back() -> None:
+    redis: Final = FlakyRedis()
+    worker: Final = _worker(redis)
+    redis.down = True
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    redis.down = False
+
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-2") is DEPLOYMENT_B
+
+
+class RefusingWrites(SharedRedisCounters):
+    def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
+        raise ConnectionError("redis is down")
+
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
+        raise ConnectionError("redis is down")
+
+
+def test_a_start_redis_refuses_still_counts_the_request_on_its_own_worker() -> None:
+    worker: Final = _worker(RefusingWrites())
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", "call-1"))
+
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-2") is DEPLOYMENT_B
+
+
+def test_a_pick_redis_refuses_to_drop_ends_its_request_without_an_error() -> None:
+    store: Final = InMemoryCache()
+    shared: Final = RefusingWrites()
+    worker: Final = LeastBusyLoggingHandler(
+        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        reservation_store=store,
+        shared_picks=lambda _: shared,  # pyright: ignore[reportArgumentType, reportReturnType]  # the double serves the shared picks too
+    )
+
+    with owning_picks(store, "call-1"):
+        assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+
+    assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
 
 
 def _routed_through_litellm_metadata(deployment_id: str) -> dict[str, object]:
@@ -302,11 +522,7 @@ def test_requests_that_outlive_their_counter_do_not_hide_the_ones_started_since(
     wall: Final = _ManualClock()
     shared: Final = SharedRedisCounters(clock=wall)
 
-    def worker() -> LeastBusyLoggingHandler:
-        cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-        return LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
-
-    old_worker, new_worker, reader = worker(), worker(), worker()
+    old_worker, new_worker, reader = _worker(shared, wall), _worker(shared, wall), _worker(shared, wall)
     first: Final = _call_kwargs("dep-a", "first")
     old_worker.log_pre_api_call(model="m", messages=[], kwargs=first)
     old_worker.log_success_event(first, None, None, None)
@@ -332,12 +548,8 @@ def test_a_request_started_by_a_worker_whose_clock_runs_ahead_still_counts() -> 
     ahead: Final = _ManualClock()
     ahead.now = IN_FLIGHT_BUCKET_SECONDS + 1
     shared: Final = SharedRedisCounters()
-    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-    worker_ahead: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=ahead)
-    reader: Final = LeastBusyLoggingHandler(
-        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-        wall_clock=lambda: IN_FLIGHT_BUCKET_SECONDS - 1,
-    )
+    worker_ahead: Final = _worker(shared, ahead)
+    reader: Final = _worker(shared, lambda: IN_FLIGHT_BUCKET_SECONDS - 1)
 
     worker_ahead.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
@@ -347,8 +559,7 @@ def test_a_request_started_by_a_worker_whose_clock_runs_ahead_still_counts() -> 
 def test_a_call_without_an_id_that_runs_into_the_next_half_hour_settles_what_it_counted() -> None:
     wall: Final = _ManualClock()
     shared: Final = SharedRedisCounters(clock=wall)
-    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-    worker: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+    worker: Final = _worker(shared, wall)
     unidentified: Final = {"litellm_params": {"metadata": {"model_group": GROUP}, "model_info": {"id": "dep-a"}}}
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=unidentified)
@@ -1465,7 +1676,11 @@ async def test_an_attempt_that_retried_inside_itself_frees_every_start_once_what
     shared: Final = SharedRedisCounters()
     store: Final = InMemoryCache()
     cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
-    worker: Final = LeastBusyLoggingHandler(router_cache=cache, reservation_store=store)
+    worker: Final = LeastBusyLoggingHandler(
+        router_cache=cache,
+        reservation_store=store,
+        shared_picks=lambda _: shared,  # pyright: ignore[reportArgumentType, reportReturnType]  # the double serves the shared picks too
+    )
     attempt: Final = _call_kwargs("dep-a")
 
     async def retried_then_cancelled() -> None:

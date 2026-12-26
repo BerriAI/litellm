@@ -1,0 +1,452 @@
+import asyncio
+import json
+import shutil
+import subprocess
+import threading
+import uuid
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Final
+
+import pytest
+from integration._support.client import eventually
+from integration._support.ports import allocate_port
+from integration._support.process import stop_child
+from integration._support.redis_process import OwnedRedis, owned_redis
+from integration._support.wire import Reply, Request, wire_server
+from redis import Redis
+from redis.crc import key_slot
+from redis.exceptions import ResponseError
+
+import litellm
+from litellm import Router
+from litellm.caching.caching import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cluster_cache import RedisClusterCache
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
+from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, picks_key
+
+pytestmark = pytest.mark.timeout(240)
+
+_HOST: Final = "127.0.0.1"
+_ROUNDS: Final = 10
+_IDLE: Final = (Candidate("a", 0, 0), Candidate("b", 0, 0))
+_REPLY: Final = json.dumps(
+    {
+        "id": "shared-pick",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "shared-pick",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+    }
+).encode()
+
+
+@pytest.fixture(autouse=True)
+def own_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test's routers register their least-busy handler on litellm's global lists, which would
+    otherwise keep counting the next test's calls against a Redis that has stopped."""
+    for name in (
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    ):
+        monkeypatch.setattr(litellm, name, [])
+
+
+@pytest.fixture
+def redis_server(tmp_path: Path) -> Iterator[OwnedRedis]:
+    with owned_redis(tmp_path) as server:
+        yield server
+
+
+@pytest.fixture
+def cluster_port(tmp_path: Path) -> Iterator[int]:
+    """A one-node Redis Cluster holding every slot, which refuses a script whose keys sit in two slots."""
+    binary: Final = shutil.which("redis-server")
+    assert binary is not None, "redis-server must be on PATH to start the owned cluster node"
+    port: Final = allocate_port()
+    with (tmp_path / "redis-cluster-node.log").open("w") as log:
+        process: Final = subprocess.Popen(
+            (
+                binary,
+                "--bind",
+                _HOST,
+                "--port",
+                str(port),
+                "--cluster-enabled",
+                "yes",
+                "--cluster-port",
+                str(allocate_port()),
+                "--cluster-config-file",
+                str(tmp_path / "nodes.conf"),
+                "--dir",
+                str(tmp_path),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+            ),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            with Redis(host=_HOST, port=port, socket_timeout=5, socket_connect_timeout=1) as admin:
+                eventually(lambda: _answers(admin), bool)
+                admin.execute_command("CLUSTER", "ADDSLOTS", *range(16384))
+                eventually(lambda: admin.cluster("INFO")["cluster_state"], lambda state: state == "ok")
+                yield port
+        finally:
+            stop_child(process, grace_seconds=5)
+
+
+def _answers(admin: Redis) -> bool:
+    try:
+        return bool(admin.ping())
+    except Exception:
+        return False
+
+
+def _picks(server: OwnedRedis, ttl_ms: int = 30_000) -> RedisPicks:
+    return RedisPicks(RedisCache(host=server.host, port=server.port), ttl_ms=ttl_ms)
+
+
+def _token() -> str:
+    return uuid.uuid4().hex
+
+
+def _counters(names: str) -> tuple[str, ...]:
+    return tuple(f"least-busy-count-{name}" for name in names)
+
+
+def test_a_pick_takes_the_candidate_with_the_least_in_flight_and_reserved_load(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    counters: Final = _counters("abc")
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        redis.set(counters[0], 3)
+        redis.set(counters[2], 1)
+    candidates: Final = (Candidate("a", 0, 0), Candidate("b", 0, 1), Candidate("c", 0, 0))
+    picks.pick((Candidate("b", 0, 0),), (), _token())
+
+    assert picks.pick(candidates, counters, _token()) == 2
+    assert picks.pick(candidates, counters, _token()) == 1
+    assert picks.pick((*candidates[:2], Candidate("c", 4, 0)), counters, "") == 0
+
+
+def test_a_deployment_listed_twice_counts_its_picks_on_both_copies(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    listed_twice: Final = (Candidate("p", 0, 0), Candidate("p", 0, 0), Candidate("q", 0, 0))
+
+    assert [picks.pick(listed_twice, (), _token()) for _ in range(3)] == [0, 2, 0]
+
+
+def test_a_lookup_reserves_nothing_and_a_reservation_keeps_its_key_no_longer_than_its_ttl(
+    redis_server: OwnedRedis,
+) -> None:
+    picks: Final = _picks(redis_server, ttl_ms=30_000)
+
+    assert picks.pick(_IDLE, (), "") == 0
+    assert picks.pick(_IDLE, (), "") == 0
+
+    assert picks.pick(_IDLE, (), _token()) == 0
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        assert 0 < int(redis.pttl(picks_key("a"))) <= 30_000
+    assert picks.pick(_IDLE, (), "") == 1
+
+
+def test_a_reservation_lapses_after_its_ttl(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server, ttl_ms=300)
+    picks.pick(_IDLE, (), _token())
+
+    assert picks.pick(_IDLE, (), "") == 1
+    assert eventually(lambda: picks.pick(_IDLE, (), ""), lambda index: index == 0) == 0
+
+
+def test_releasing_a_reservation_frees_its_candidate(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    token: Final = _token()
+    assert picks.pick(_IDLE, (), token) == 0
+
+    picks.release(("a",), token)
+
+    assert picks.pick(_IDLE, (), "") == 0
+
+
+def test_releasing_an_unanswered_pick_from_every_candidate_frees_whichever_held_it(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    token: Final = _token()
+    candidates: Final = (Candidate("a", 0, 0), Candidate("b", 0, 0), Candidate("c", 0, 0))
+    picks.pick(candidates[:2], (), _token())
+    assert picks.pick(candidates, (), token) == 1
+
+    picks.release(("a", "b", "c"), token)
+
+    assert picks.pick(candidates[1:], (), "") == 0
+
+
+def test_starting_a_pick_counts_its_request_once(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    counters: Final = _counters("ab")
+    picks.redis.increment_with_floor(counters[1], 1, 600)
+    token: Final = _token()
+    assert picks.pick(_IDLE, counters, token) == 0
+
+    picks.start("a", token, counters[0], 600)
+
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        assert int(redis.get(counters[0]) or 0) == 1
+    assert picks.pick(_IDLE, counters, "") == 0
+
+
+async def test_the_async_pick_and_release_behave_the_same_way(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    counters: Final = _counters("ab")
+    await picks.redis.async_increment_with_floor(counters[0], 1, 600)
+    token: Final = _token()
+
+    assert await picks.async_pick(_IDLE, counters, "") == 1
+    assert await picks.async_pick(_IDLE, counters, token) == 1
+    assert await picks.async_pick(_IDLE, counters, "") == 0
+
+    await picks.async_release(("b",), token)
+
+    assert await picks.async_pick(_IDLE, counters, "") == 1
+
+
+def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_its_grace(cluster_port: int) -> None:
+    picks: Final = RedisPicks(
+        RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]), started_grace_ms=500
+    )
+    counters: Final = _counters("ab")
+    picks.redis.increment_with_floor(counters[1], 1, 600)
+    assert picks.pick(_IDLE, counters, "") == 0
+    started, unstarted = _token(), _token()
+    assert picks.pick(_IDLE, (), started) == 0
+    assert picks.pick(_IDLE, (), unstarted) == 1
+
+    picks.release(("b",), unstarted)
+    picks.start("a", started, counters[0], 600)
+
+    assert picks.pick(_IDLE, counters, "") == 1
+    assert eventually(lambda: picks.pick(_IDLE, counters, ""), lambda index: index == 0) == 0
+
+
+class OneEndpointShardedRedis(RedisCache):
+    """A sharded database behind one endpoint: it answers MGET across slots like one Redis but refuses
+    a script whose keys sit in more than one slot, as Redis Software does with clustering on."""
+
+    refusal: str = "CROSSSLOT Keys in request don't hash to the same slot"
+
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        self._refuse_keys_across_slots(keys)
+        return super().run_sync_script(script, keys, args)
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
+        run: Final = super().async_register_script(script)
+
+        async def checked(
+            keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object = None
+        ) -> object:
+            self._refuse_keys_across_slots(keys)
+            return await run(keys, args, client)
+
+        return checked
+
+    def _refuse_keys_across_slots(self, keys: Sequence[str]) -> None:
+        if len({key_slot(key.encode()) for key in keys}) > 1:
+            raise ResponseError(self.refusal)
+
+
+class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
+    """A Redis proxy in front of several servers, which refuses such a script with an error of its own."""
+
+    refusal = "ERR keys of a script must live on one server behind this proxy"
+
+
+class RefusesOneScript(RedisCache):
+    """Answers the first script with an error reply, as Redis does while it is out of memory, then serves as usual."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.refused = False
+        self.keys_per_script: list[int] = []
+
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        self.keys_per_script.append(len(keys))
+        if not self.refused:
+            self.refused = True
+            raise ResponseError("OOM command not allowed when used memory > 'maxmemory'.")
+        return super().run_sync_script(script, keys, args)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_passing_error_reply_splits_picks_only_until_the_store_tries_one_call_again(
+    redis_server: OwnedRedis,
+) -> None:
+    redis: Final = RefusesOneScript(host=redis_server.host, port=redis_server.port)
+    clock: Final = _Clock()
+    picks: Final = RedisPicks(redis, rejoin_after=60.0, clock=clock)
+    counters: Final = _counters("ab")
+
+    picks.pick(_IDLE, counters, "")
+    picks.pick(_IDLE, counters, "")
+    clock.now = 61.0
+    picks.pick(_IDLE, counters, "")
+
+    assert redis.keys_per_script == [4, 2, 2, 4]
+
+
+def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:
+    return LeastBusyLoggingHandler(router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis))
+
+
+_GROUP: Final = "least-busy-sharded"
+_DEPLOYMENTS: Final = ({"model_info": {"id": "dep-a"}}, {"model_info": {"id": "dep-b"}})
+
+
+def _started(deployment_id: str, call_id: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": _GROUP}, "model_info": {"id": deployment_id}},
+        "litellm_call_id": call_id,
+    }
+
+
+@pytest.mark.parametrize("server", [OneEndpointShardedRedis, ProxyRefusingScriptsAcrossShards])
+async def test_a_sharded_server_behind_one_endpoint_still_spreads_picks_and_counts_started_calls(
+    redis_server: OwnedRedis, server: type[OneEndpointShardedRedis]
+) -> None:
+    redis: Final = server(host=redis_server.host, port=redis_server.port)
+    workers: Final = tuple(_worker(redis) for _ in range(4))
+
+    picks: Final = [
+        await worker.async_get_available_deployments(_GROUP, _DEPLOYMENTS, reserve=True, call_id=f"call-{index}")
+        for index, worker in enumerate(workers)
+    ]
+    assert [pick["model_info"]["id"] for pick in picks] == ["dep-a", "dep-b", "dep-a", "dep-b"]
+
+    workers[0].log_pre_api_call(model="m", messages=[], kwargs=_started("dep-a", "call-0"))
+    for index, worker in enumerate(workers[1:], 1):
+        await worker.async_log_failure_event(
+            _started(str(picks[index]["model_info"]["id"]), f"call-{index}"), None, None, None
+        )
+
+    lookup: Final = _worker(redis)
+    assert (
+        eventually(lambda: lookup.get_available_deployments(_GROUP, _DEPLOYMENTS), lambda pick: pick is _DEPLOYMENTS[1])
+        is _DEPLOYMENTS[1]
+    )
+    await workers[0].async_log_success_event(_started("dep-a", "call-0"), None, None, None)
+    assert (
+        eventually(lambda: lookup.get_available_deployments(_GROUP, _DEPLOYMENTS), lambda pick: pick is _DEPLOYMENTS[0])
+        is _DEPLOYMENTS[0]
+    )
+
+
+def _held_until_both_arrive(arrived: threading.Barrier) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        arrived.wait()
+        return Reply(body=_REPLY)
+
+    return respond
+
+
+def _router(group: str, deployment_ids: tuple[str, ...], api_base: str, redis: dict[str, object], alias: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": "openai/shared-pick", "api_key": "synthetic-key", "api_base": api_base},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in deployment_ids
+        ],
+        routing_strategy="least-busy",
+        model_group_alias={alias: group},
+        num_retries=0,
+        disable_cooldowns=True,
+        **redis,
+    )
+
+
+def _settled(redis: Redis, group: str, deployment_ids: tuple[str, ...]) -> bool:
+    in_flight: Final = sum(int(redis.get(key) or 0) for key in redis.scan_iter(f"{group}_request_count:*"))
+    seconds, microseconds = redis.time()
+    now_ms: Final = seconds * 1000 + microseconds // 1000
+    live_picks: Final = sum(int(redis.zcount(picks_key(id_), f"({now_ms}", "+inf")) for id_ in deployment_ids)
+    return in_flight == 0 and live_picks == 0
+
+
+async def _split_by_two_routers(
+    redis_settings: dict[str, object], redis: Redis, second_name: str = ""
+) -> tuple[Counter[str], ...]:
+    group: Final = f"least-busy-shared-{uuid.uuid4().hex[:8]}"
+    alias: Final = f"{group}-alias"
+    deployment_ids: Final = (f"{group}-a", f"{group}-b")
+    names: Final = (group, alias if second_name == "alias" else group)
+
+    async def burst(routers: tuple[Router, ...]) -> Counter[str]:
+        answered: Final = await asyncio.gather(
+            *(
+                router.acompletion(model=name, messages=[{"role": "user", "content": "Say ok"}])
+                for router, name in zip(routers, names, strict=True)
+            )
+        )
+        await asyncio.to_thread(eventually, lambda: _settled(redis, group, deployment_ids), bool)
+        return Counter(response._hidden_params["model_id"] for response in answered)
+
+    with wire_server(_held_until_both_arrive(threading.Barrier(2, timeout=60))) as upstream:
+        routers: Final = tuple(
+            _router(group, deployment_ids, upstream.url + "/v1", redis_settings, alias) for _ in range(2)
+        )
+        return tuple([await burst(routers) for _ in range(_ROUNDS)])
+
+
+async def test_two_routers_sharing_redis_split_every_burst_across_idle_deployments(
+    redis_server: OwnedRedis,
+) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        splits: Final = await _split_by_two_routers(
+            {"redis_host": redis_server.host, "redis_port": redis_server.port}, redis
+        )
+
+    assert all(sorted(split.values()) == [1, 1] for split in splits), splits
+
+
+async def test_two_routers_sharing_a_redis_cluster_split_every_burst_across_idle_deployments(
+    cluster_port: int,
+) -> None:
+    with Redis(host=_HOST, port=cluster_port) as redis:
+        splits: Final = await _split_by_two_routers(
+            {
+                "redis_host": _HOST,
+                "redis_port": cluster_port,
+                "cache_kwargs": {"startup_nodes": [{"host": _HOST, "port": cluster_port}]},
+            },
+            redis,
+        )
+
+    assert all(sorted(split.values()) == [1, 1] for split in splits), splits
+
+
+async def test_two_routers_reaching_the_same_deployments_under_two_names_split_every_burst(
+    redis_server: OwnedRedis,
+) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        splits: Final = await _split_by_two_routers(
+            {"redis_host": redis_server.host, "redis_port": redis_server.port}, redis, second_name="alias"
+        )
+
+    assert all(sorted(split.values()) == [1, 1] for split in splits), splits
