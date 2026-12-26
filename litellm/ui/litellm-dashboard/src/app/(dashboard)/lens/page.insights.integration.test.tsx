@@ -1,11 +1,16 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useQueryState } from "nuqs";
+import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { clearTokenCookies } from "@/utils/cookieUtils";
+import { useLensView } from "@/components/lens/lensView";
 import LensPage from "./page";
+
+const SidebarMode = () => <output aria-label="Sidebar mode">{useLensView()[0]}</output>;
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 vi.mock("next/font/google", () => ({ Hanken_Grotesk: () => ({ className: "hanken-grotesk" }) }));
@@ -160,6 +165,63 @@ describe("switching between Spend Insights and old mode", () => {
     expect(insightsHeading()).toBeVisible();
   });
 
+  it("stays in old mode when a trace opened from a shared link is closed", async () => {
+    const { url } = renderLens("?trace=trace-1");
+    const frame = await oldLens();
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: (frame as HTMLIFrameElement).contentWindow,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search: "" },
+        }),
+      );
+    });
+    await waitFor(() => expect(url()).toBe(""));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    expect(insightsHeading()).not.toBeInTheDocument();
+  });
+
+  it("gives the sidebar the saved mode again after a trace link is closed and Lens is left", async () => {
+    window.history.replaceState(null, "", "/ui/lens/?trace=trace-1");
+    const visit = (inLens: boolean) => (
+      <AuthProvider>
+        {inLens && <LensPage />}
+        <SidebarMode />
+      </AuthProvider>
+    );
+    const view = renderWithProviders(visit(true), { searchParams: "?trace=trace-1" });
+    const frame = await oldLens();
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: (frame as HTMLIFrameElement).contentWindow,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search: "" },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("traces"));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    view.rerender(visit(false));
+    await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("insights"));
+  });
+
+  it("follows a mode chosen in another tab after switching back to Spend Insights", async () => {
+    const { url } = await open("", <SidebarMode />);
+    fireEvent.click(oldMode());
+    await waitFor(() => expect(url()).toBe("section=traces"));
+    fireEvent.click(screen.getByRole("button", { name: /Try Spend Insights/ }));
+    await waitFor(() => expect(url()).toBe(""));
+    expect(insightsHeading()).toBeVisible();
+    act(() => {
+      window.localStorage.setItem("litellm-lens-view", '"traces"');
+      window.dispatchEvent(new StorageEvent("storage", { key: "litellm-lens-view", newValue: '"traces"' }));
+    });
+    expect(await oldLens()).toBeVisible();
+    expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("traces");
+  });
+
   it("marks Spend Insights as beta even when new badges are turned off", async () => {
     window.localStorage.setItem("disableShowNewBadge", "true");
     await open();
@@ -273,6 +335,41 @@ describe("real spend", () => {
 describe("Spend Insights filters on demo data", () => {
   beforeEach(() => {
     insights.mockImplementation(NOT_FOUND);
+  });
+
+  it("opens in a browser that has no Map.groupBy", async () => {
+    vi.spyOn(Map, "groupBy").mockImplementation(() => {
+      throw new TypeError("Map.groupBy is not a function");
+    });
+    await open();
+    expect(insightsHeading()).toBeVisible();
+    expect(kpi("Merged PRs")).toHaveTextContent(/PRs\d+/);
+  });
+
+  it("keeps the demo page in place while the spend check runs again after a tab switch", async () => {
+    const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    window.history.replaceState(null, "", "/ui/lens/");
+    render(
+      <NuqsTestingAdapter>
+        <QueryClientProvider client={queries}>
+          <AuthProvider>
+            <LensPage />
+          </AuthProvider>
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+    await screen.findByRole("button", { name: "Share" });
+    const answers: ((reply: Response) => void)[] = [];
+    insights.mockImplementation(() => new Promise<Response>((resolve) => answers.push(resolve)) as never);
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(answers).toHaveLength(1));
+    expect(insightsHeading()).toBeVisible();
+    await act(async () => answers[0](NOT_FOUND()));
+    expect(insightsHeading()).toBeVisible();
+    focusManager.setFocused(undefined);
   });
 
   it("restores a filtered view from its link and says which measures cannot be split", async () => {

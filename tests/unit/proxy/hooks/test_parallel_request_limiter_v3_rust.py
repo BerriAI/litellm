@@ -4451,6 +4451,7 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
             CallTypes.acompletion.value,
         )
         assert in_flight() == 1
+        assert _rate_limits_checked(), "sampling on a borrowed slot must keep its own rate-limit snapshot"
         if sampling_succeeds:
             await handler.async_log_success_event(
                 kwargs=sampling_kwargs,

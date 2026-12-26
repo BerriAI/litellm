@@ -83,16 +83,6 @@ class RedisPipelineIncrementOperation(TypedDict):
     ttl: int | None
 
 
-class RedisPipelineSetOperation(TypedDict):
-    """
-    TypeDict for 1 Redis Pipeline Set Operation
-    """
-
-    key: str
-    value: object
-    ttl: int | None
-
-
 class RedisPipelineRpushOperation(TypedDict):
     """
     TypedDict for 1 Redis Pipeline RPUSH Operation

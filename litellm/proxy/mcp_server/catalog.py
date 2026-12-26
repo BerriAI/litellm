@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -28,6 +29,7 @@ from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.proxy.mcp_server.stored_auth_profiles import try_read_stored_auth_profiles, with_stored_auth_profiles
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
@@ -454,7 +456,9 @@ class CatalogSnapshots:
             closed.set()
             self._staged_routing.reset(routing_token)
 
-    async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
+    async def _stage_servers(
+        self, rows: Sequence[BaseModel], stored_accounts: Mapping[str, JsonValue] | None, *, reuse_unchanged: bool
+    ) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,
@@ -486,7 +490,9 @@ class CatalogSnapshots:
                 ):
                     # Re-use existing server instance to avoid re-running build_mcp_server_from_table()
                     # which can perform network discovery for OAuth2 servers.
-                    new_registry[server.server_id] = existing_server
+                    new_registry[server.server_id] = with_stored_auth_profiles(
+                        existing_server, stored_accounts, existing_server
+                    )
                     continue
 
                 warn_on_server_name_fields(
@@ -508,7 +514,7 @@ class CatalogSnapshots:
                 if existing_server is not None and existing_server.short_prefix:
                     new_server.short_prefix = existing_server.short_prefix
                 carry_forward_resolved_oauth_endpoints(new_server=new_server, previous_server=existing_server)
-                new_registry[server.server_id] = new_server
+                new_registry[server.server_id] = with_stored_auth_profiles(new_server, stored_accounts, existing_server)
             except Exception as e:
                 verbose_logger.exception(
                     "Skipping MCP server %s (%s) during DB reload: %s",
@@ -535,7 +541,7 @@ class CatalogSnapshots:
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
 
-        raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
+        raw_rows: Final = await get_runtime_mcp_server_rows(prisma_client)
         database_identity: Final = hashlib.sha256(
             json.dumps(
                 tuple(sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows))
@@ -544,7 +550,11 @@ class CatalogSnapshots:
         verbose_logger.info("Found %s MCP servers in database", len(raw_rows))
 
         previous_registry: Final = self.manager.registry
-        new_registry: Final = await self._stage_servers(raw_rows, reuse_unchanged=reuse_unchanged)
+        # Read after the rows, so older accounts are never paired with a newer updated_at
+        stored_accounts: Final = await try_read_stored_auth_profiles(
+            prisma_client, {row.server_id: row.updated_at for row in raw_rows}
+        )
+        new_registry: Final = await self._stage_servers(raw_rows, stored_accounts, reuse_unchanged=reuse_unchanged)
 
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
@@ -622,7 +632,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        return stored_accounts is not None and len(registered_registry) == len(raw_rows)
 
 
 def catalog_operation(
@@ -672,6 +682,38 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def _warn_cursor_rejected(method: str, failed_checks: str, detail: str = "") -> None:
+    if failed_checks:
+        verbose_logger.warning(
+            "MCP pagination cursor rejected on %s for %s: failed checks: %s%s",
+            socket.gethostname(),
+            method,
+            failed_checks,
+            detail,
+        )
+
+
+def _cursor_binding_changed(
+    method: str, state: _ListingState, *, caller_scope: str, snapshot: str, server_ids: tuple[str, ...], now: int
+) -> bool:
+    cursor_ids: Final = tuple(position.server_id for position in state.positions)
+    checks: Final = (
+        ("caller_scope", state.caller_scope != caller_scope),
+        ("snapshot", state.snapshot != snapshot),
+        ("server_ids", cursor_ids != server_ids),
+        ("expired", state.expires_at <= now),
+    )
+    failed: Final = ", ".join(name for name, rejected in checks if rejected)
+    _warn_cursor_rejected(
+        method,
+        failed,
+        f"; caller_scope {state.caller_scope[:8]} -> {caller_scope[:8]}, "
+        f"snapshot {state.snapshot[:8]} -> {snapshot[:8]}, "
+        f"server_ids removed {sorted({*cursor_ids} - {*server_ids})} added {sorted({*server_ids} - {*cursor_ids})}",
+    )
+    return bool(failed)
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -689,7 +731,7 @@ async def paginate_catalog(
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
+    from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -703,16 +745,14 @@ async def paginate_catalog(
     else:
         opened: Final = open_state(cursor, purpose=purpose, now=now)
         if isinstance(opened, Error):
+            _warn_cursor_rejected(method, "expired" if opened.error is StateTokenError.EXPIRED else "")
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
             state = _ListingState.model_validate_json(json.dumps(opened.ok))
         except ValidationError as error:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
-        if (
-            state.caller_scope != caller_scope
-            or state.snapshot != snapshot
-            or tuple(position.server_id for position in state.positions) != ordered
-            or state.expires_at <= now
+        if _cursor_binding_changed(
+            method, state, caller_scope=caller_scope, snapshot=snapshot, server_ids=ordered, now=now
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 

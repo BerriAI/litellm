@@ -118,6 +118,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
@@ -850,6 +851,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -1253,12 +1255,23 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
 def _with_requested_background_options(
     response: ResponsesAPIResponse, data: Mapping[str, object]
 ) -> ResponsesAPIResponse:
-    """The response as it is stored for billing. The provider does not report the completion window back, and it
-    picks the rate the finished response is billed at."""
+    """The response as it is stored for billing. The request's `background_options` replace the provider's, and
+    its completion window picks the rate the finished response is billed at. Only the scalar values of the options
+    the API defines are kept, so a nested value the client sent cannot stop the row from being stored and no other
+    key can be stored as the window."""
     background_options: Final = requested_background_options(data)
     if background_options is None:
         return response
-    return response.model_copy(update={"background_options": dict(background_options)})
+    return response.model_copy(
+        update={
+            "background_options": {
+                key: value
+                for key, value in background_options.items()
+                if key in ("completion_window", "continuation_id")
+                and (value is None or isinstance(value, (str, int, float, bool)))
+            }
+        }
+    )
 
 
 def _streamed_background_data_generator(
@@ -1691,6 +1704,7 @@ def _proxy_response_id_security() -> ResponsesIDSecurity | None:
 _response_id_security_dep: Final = Depends(_proxy_response_id_security)
 
 
+@runtime_checkable
 class _ManagedFileAccess(Protocol):
     async def async_pre_call_hook(
         self,
@@ -1704,7 +1718,8 @@ class _ManagedFileAccess(Protocol):
 def _proxy_managed_files_hook() -> _ManagedFileAccess | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    return proxy_logging_obj.get_proxy_hook("managed_files")
+    managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+    return managed_files if isinstance(managed_files, _ManagedFileAccess) else None
 
 
 _managed_files_hook_dep: Final = Depends(_proxy_managed_files_hook)
@@ -1974,8 +1989,18 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    from litellm.proxy.proxy_server import proxy_config
+
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        request.headers.get("user-agent", ""), "drop_params" in data, proxy_config
+    )
     counted_fields: Final = {
-        name: data[name] for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS) if name in data
+        **{
+            name: data[name]
+            for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS)
+            if name in data
+        },
+        **({"drop_params": True} if auto_drop_params else {}),
     }
     token_fields: Final = resolve_counted_tool_fields(counted_fields, llm_router, user_api_key_dict.team_id)
     if isinstance(token_fields, ProxyException):
@@ -2376,6 +2401,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])
+_MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
@@ -2463,6 +2489,13 @@ async def _refuse_vector_stores_the_key_may_not_use(
     )
 
 
+async def _managed_file_ids_the_key_may_read(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
+) -> Mapping[str, Mapping[str, str]]:
+    mapped: Final = await _with_managed_file_id_mapping(data, managed_files, user_api_key_dict)
+    return _MODEL_FILE_ID_MAPPING.validate_python(mapped.get(MODEL_FILE_ID_MAPPING_FIELD) or {})
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2476,6 +2509,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2551,6 +2585,9 @@ def _responses_ws_frame_guard(
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
             await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
+            model_file_id_mapping: Final = await _managed_file_ids_the_key_may_read(
+                {**body, "model": model}, user_api_key_dict, managed_files()
+            )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2592,6 +2629,7 @@ def _responses_ws_frame_guard(
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            model_file_id_mapping=model_file_id_mapping,
         )
 
     return guard

@@ -2979,14 +2979,17 @@ class BaseLLMHTTPHandler:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_binding_mismatch_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_thinking_strip_error(
-            error_text
-        ) or is_anthropic_missing_leading_thinking_error(error_text)
+        strips_thinking: Final = (
+            is_anthropic_thinking_strip_error(error_text)
+            or is_anthropic_missing_leading_thinking_error(error_text)
+            or is_anthropic_thinking_binding_mismatch_error(error_text)
+        )
         triggers: Final = tuple(
             name
             for name, matched in (
@@ -3118,9 +3121,14 @@ class BaseLLMHTTPHandler:
                     )
                     else None
                 )
-                hit_max_attempt = len(recovered_errors) + 1 == max_attempts
+                counted_retries = provider_config.counted_anthropic_messages_http_error_retries(recovered_errors)
+                hit_max_attempt = counted_retries + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
+                    e=e,
+                    litellm_params=litellm_params_dict,
+                    request_body=request_body,
+                    caller_messages=caller_messages,
+                    earlier_errors=recovered_errors,
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3141,12 +3149,26 @@ class BaseLLMHTTPHandler:
                 if rebuild_body is not None:
                     request_body.clear()
                     request_body.update(rebuild_body())
-                    for recovered_error in recovered_errors:
+                    for recovered_index, recovered_error in enumerate(recovered_errors):
                         provider_config.transform_anthropic_messages_request_on_http_error(
-                            e=recovered_error, request_data=request_body
+                            e=recovered_error,
+                            request_data=request_body,
+                            final_retry=provider_config.counted_anthropic_messages_http_error_retries(
+                                recovered_errors[:recovered_index]
+                            )
+                            + 2
+                            == max_attempts,
+                            earlier_errors=recovered_errors[:recovered_index],
+                            caller_messages=caller_messages,
                         )
                 else:
-                    provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
+                    provider_config.transform_anthropic_messages_request_on_http_error(
+                        e=e,
+                        request_data=request_body,
+                        final_retry=counted_retries + 2 == max_attempts,
+                        earlier_errors=recovered_errors,
+                        caller_messages=caller_messages,
+                    )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(
                     provider_config,
@@ -10074,83 +10096,6 @@ class BaseLLMHTTPHandler:
                 provider_config=video_list_provider_config,
             )
 
-    async def async_video_delete_handler(
-        self,
-        video_id: str,
-        video_delete_provider_config: BaseVideoConfig,
-        custom_llm_provider: str,
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: LiteLLMLoggingObj,
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | None = None,
-        client: object | None = None,
-        api_key: str | None = None,
-    ):
-        """
-        Async version of the video delete handler.
-        """
-        if client is None or not isinstance(client, AsyncHTTPHandler):
-            async_httpx_client = get_async_httpx_client(
-                llm_provider=custom_llm_provider,
-                params=_build_async_client_params(litellm_params),
-            )
-        else:
-            async_httpx_client = client
-
-        headers: Final = await asyncio.to_thread(
-            video_delete_provider_config.validate_environment,
-            api_key=api_key,
-            headers=extra_headers or {},
-            model="",
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        api_base: Final = video_delete_provider_config.get_complete_url(
-            model="",
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        url, data = video_delete_provider_config.transform_video_delete_request(
-            video_id=video_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "video_id": video_id,
-            },
-        )
-
-        try:
-            response: Final = await async_httpx_client.delete(
-                url=url,
-                headers=headers,
-                timeout=timeout,
-            )
-
-            return video_delete_provider_config.transform_video_delete_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-            )
-
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=video_delete_provider_config,
-            )
-
     def video_status_handler(
         self,
         video_id: str,
@@ -11223,175 +11168,6 @@ class BaseLLMHTTPHandler:
             container_provider_config=container_provider_config,
         )
         return container_provider_config.transform_container_file_list_response(
-            raw_response=response,
-            logging_obj=logging_obj,
-        )
-
-    def container_file_content_handler(
-        self,
-        container_id: str,
-        file_id: str,
-        container_provider_config: "BaseContainerConfig",
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: "LiteLLMLoggingObj",
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | httpx.Timeout = 600,
-        _is_async: bool = False,
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-    ) -> bytes | Coroutine[object, object, bytes]:
-        if _is_async:
-            return self.async_container_file_content_handler(
-                container_id=container_id,
-                file_id=file_id,
-                container_provider_config=container_provider_config,
-                litellm_params=litellm_params,
-                logging_obj=logging_obj,
-                extra_headers=extra_headers,
-                timeout=timeout,
-                client=client,
-            )
-
-        # For sync calls, use sync HTTP client
-        if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
-        else:
-            sync_httpx_client = client
-
-        # Validate environment and get headers
-        headers: Final = container_provider_config.validate_environment(
-            headers=extra_headers or {},
-            api_key=str_param(litellm_params, "api_key"),
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        # Get the complete URL for container files
-        api_base: Final = container_provider_config.get_complete_url(
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        (
-            url,
-            params,
-        ) = container_provider_config.transform_container_file_content_request(
-            container_id=container_id,
-            file_id=file_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "params": params,
-            },
-        )
-
-        try:
-            response: Final = sync_httpx_client.get(
-                url=url,
-                headers=headers,
-                params=params or None,
-            )
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=container_provider_config,
-            )
-        raise_for_error_status(
-            response=response,
-            container_provider_config=container_provider_config,
-        )
-        return container_provider_config.transform_container_file_content_response(
-            raw_response=response,
-            logging_obj=logging_obj,
-        )
-
-    async def async_container_file_content_handler(
-        self,
-        container_id: str,
-        file_id: str,
-        container_provider_config: "BaseContainerConfig",
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: "LiteLLMLoggingObj",
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | httpx.Timeout = 600,
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-    ) -> bytes:
-        # For async calls, use async HTTP client
-        if client is None or not isinstance(client, AsyncHTTPHandler):
-            async_httpx_client = get_async_httpx_client(
-                llm_provider=litellm.LlmProviders.OPENAI,
-                params=_build_async_client_params(litellm_params),
-            )
-        else:
-            async_httpx_client = client
-
-        # Validate environment and get headers
-        headers: Final = await asyncio.to_thread(
-            container_provider_config.validate_environment,
-            headers=extra_headers or {},
-            api_key=str_param(litellm_params, "api_key"),
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        # Get the complete URL for container files
-        api_base: Final = container_provider_config.get_complete_url(
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        (
-            url,
-            params,
-        ) = container_provider_config.transform_container_file_content_request(
-            container_id=container_id,
-            file_id=file_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "params": params,
-            },
-        )
-
-        try:
-            response: Final = await async_httpx_client.get(
-                url=url,
-                headers=headers,
-                params=params or None,
-            )
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=container_provider_config,
-            )
-        raise_for_error_status(
-            response=response,
-            container_provider_config=container_provider_config,
-        )
-        return container_provider_config.transform_container_file_content_response(
             raw_response=response,
             logging_obj=logging_obj,
         )

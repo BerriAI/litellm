@@ -49,7 +49,10 @@ pub use accounting::{
 };
 pub use consts::VIDEO_STATUS_CALL_TYPES;
 pub use input::RowInput;
-pub use row::{SpendLogRow, SpendLogStatus, hash_token, is_sha256_hex, strip_bearer};
+pub use row::{
+    SpendLogRow, SpendLogStatus, hash_token, is_jwt_session_key, is_sha256_hex, jwt_session_key,
+    strip_bearer,
+};
 
 /// The default of `MAX_STRING_LENGTH_PROMPT_IN_DB`.
 pub const DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB: i64 = 2048;
