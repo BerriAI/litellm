@@ -9023,7 +9023,7 @@ class TestRouterModelRelayUpstreamContract:
 
         self._install_router(monkeypatch, FailingRouter(), {"model": "gpt-5", "stream": False})
 
-        with pytest.raises(ProxyException) as excinfo:
+        with pytest.raises(BaseLLMException) as excinfo:
             await azure_proxy_route(
                 endpoint="openai/deployments/gpt-5/chat/completions",
                 request=self._request("application/json"),
@@ -9031,7 +9031,7 @@ class TestRouterModelRelayUpstreamContract:
                 user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
             )
 
-        assert (excinfo.value.code, excinfo.value.message) == ("500", "Connection reset by Azure")
+        assert excinfo.value is upstream_failure
 
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_entra_throttling_the_oidc_token_exchange_as_a_429(self, monkeypatch):
@@ -9082,6 +9082,8 @@ class TestRouterModelRelayUpstreamContract:
     ) -> None:
         from azure.core.exceptions import ClientAuthenticationError
 
+        from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
         def rejected_token() -> str:
             raise ClientAuthenticationError(message="AADSTS7000215: Invalid client secret provided.")
 
@@ -9117,7 +9119,7 @@ class TestRouterModelRelayUpstreamContract:
             unreachable_route: Final = respx.post(
                 url__startswith="https://litellm-qa-unreachable.openai.azure.com"
             ).mock(side_effect=httpx.ConnectError("Connection refused"))
-            with pytest.raises(ProxyException) as excinfo:
+            with pytest.raises(BaseLLMException) as excinfo:
                 await azure_proxy_route(
                     endpoint="openai/deployments/gpt-5/chat/completions",
                     request=self._request("application/json"),
@@ -9126,8 +9128,7 @@ class TestRouterModelRelayUpstreamContract:
                 )
 
         assert unreachable_route.called
-        assert excinfo.value.code == "500"
-        assert "Connection refused" in excinfo.value.message
+        assert excinfo.value.status_code == 500
 
 
 NIM_INFER_BODY = {

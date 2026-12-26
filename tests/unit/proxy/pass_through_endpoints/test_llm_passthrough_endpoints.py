@@ -2089,3 +2089,72 @@ async def test_a_router_model_relay_still_answers_with_the_deployments_own_error
     )
 
     assert (response.status_code, json.loads(response.body)) == (422, rejection)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "endpoint", "path", "body", "host"), _ROUTER_MODEL_RELAYS)
+async def test_a_router_model_relay_raises_the_routers_own_error_when_every_deployment_cools_down(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: RelayRoute,
+    endpoint: str,
+    path: str,
+    body: Mapping[str, object],
+    host: str,
+) -> None:
+    upstream: Final = respx_mock.route(host=host).mock(return_value=httpx.Response(200, json={}))
+    router: Final = _relay_router()
+    for deployment in router.registry().deployments():
+        router.health().cooldowns.add_deployment_to_cooldown(
+            deployment["model_info"]["id"], Exception("429 throttled"), 429, 60
+        )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    with pytest.raises(litellm.BadRequestError):
+        await route(
+            endpoint=endpoint,
+            request=_relay_request(path, body),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    assert not upstream.called
+
+
+class _RecordingSpendWriter:
+    def __init__(self) -> None:
+        self.request_ids: Final[list[object]] = []
+
+    async def update_database(self, **fields: object) -> bool:
+        row: Final = fields["kwargs"]
+        assert isinstance(row, Mapping)
+        self.request_ids.append(row.get("litellm_call_id"))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_each_model_limits_refusal_on_a_router_model_relay_writes_its_own_failure_row(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    writer: Final = _RecordingSpendWriter()
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: writer)])
+    monkeypatch.setattr(proxy_server, "llm_router", _relay_router())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-token", models=["H"]).with_customer_model_scopes((("G",),))
+
+    async def refused_call_id() -> str:
+        with pytest.raises(ProxyException) as refused:
+            await vllm_proxy_route(
+                endpoint="/chat/completions",
+                request=_relay_request("/vllm/chat/completions", {"model": "vgroup", "messages": _MESSAGES}),
+                fastapi_response=Response(),
+                user_api_key_dict=caller,
+            )
+        return refused.value.headers["x-litellm-call-id"]
+
+    answered: Final = [await refused_call_id() for _ in range(10)]
+
+    assert len(set(answered)) == 10
+    assert sorted(map(str, writer.request_ids)) == sorted(answered)

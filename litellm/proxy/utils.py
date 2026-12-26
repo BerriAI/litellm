@@ -123,6 +123,7 @@ from litellm.responses.streaming_iterator import (
     spawn_logging_task,
 )
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_rust.steps.access import is_model_access_refusal
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
 from litellm.types.utils import (
@@ -765,6 +766,8 @@ def _is_client_error_exception(exc: Exception) -> bool:
     if isinstance(
         exc, (MissingMessageRoleError, UnresolvablePreviousResponseError, ImageRefusalError, UnservedImageError)
     ):
+        return True
+    if is_model_access_refusal(exc):
         return True
     if isinstance(exc, HTTPException):
         return exc.status_code < 500

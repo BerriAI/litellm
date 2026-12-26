@@ -64,6 +64,7 @@ from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
     GuardrailRaisedException,
+    PermissionDeniedError,
     ServiceUnavailableError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
@@ -218,6 +219,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
+from litellm.router_rust.steps.access import is_model_access_refusal
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -1006,8 +1008,12 @@ async def vllm_proxy_route(
                 endpoint,
             )
             return await _relay_upstream_response(upstream_error.response)
-        except Exception as error:  # noqa: BLE001  # every other router failure is answered as the proxy answers it
-            await _raise_router_relay_failure(error, request_body.get("model"), vllm_metadata, user_api_key_dict)
+        except PermissionDeniedError as refusal:
+            if not is_model_access_refusal(refusal):
+                raise
+            await _raise_model_limits_refusal(
+                refusal, request, request_body.get("model"), vllm_metadata, user_api_key_dict
+            )
 
         if is_streaming_request:
             upstream_bytes: Final = _relay_response_bytes(result)
@@ -2995,17 +3001,26 @@ async def _relay_azure_router_model(
     )
 
 
-async def _raise_router_relay_failure(
-    error: Exception, model: object, litellm_metadata: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+async def _raise_model_limits_refusal(
+    refusal: Exception,
+    request: Request,
+    model: object,
+    litellm_metadata: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
 ) -> Never:
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     processor: Final = ProxyBaseLLMRequestProcessing(
-        data={"model": model, "litellm_metadata": dict(litellm_metadata)}, route_type="allm_passthrough_route"
+        data={
+            "model": model,
+            "litellm_metadata": dict(litellm_metadata),
+            "litellm_call_id": resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER)),
+        },
+        route_type="allm_passthrough_route",
     )
     await processor.handle_llm_api_exception(
-        e=error, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
+        e=refusal, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
     )
 
 
@@ -3045,9 +3060,11 @@ async def _relay_router_model(
     except httpx.HTTPStatusError as upstream_error:
         return await _relay_upstream_response(upstream_error.response)
     except Exception as error:
+        if is_model_access_refusal(error):
+            await _raise_model_limits_refusal(error, request, model, litellm_metadata, user_api_key_dict)
         rejection: Final = entra_rejection_in(error)
         if rejection is None:
-            await _raise_router_relay_failure(error, model, litellm_metadata, user_api_key_dict)
+            raise
         raise ProxyException(
             message=redact_internal_details_from_client_message(rejection.message),
             type=ProxyErrorTypes.auth_error,
