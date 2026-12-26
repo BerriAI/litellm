@@ -174,6 +174,8 @@ _NON_ENUM_METRIC_LABELS: Final[frozenset[str]] = frozenset(
         "status",
         "error_type",
         "hook_type",
+        "hook",
+        "execution_path",
         "purpose",
         "file_type",
         "result",
@@ -1295,6 +1297,21 @@ class PrometheusLogger(CustomLogger):
                 "litellm_guardrail_actions_total",
                 "Total number of guardrail actions taken",
                 labelnames=list(self._guardrail_action_labelnames),
+            )
+
+            from litellm.litellm_core_utils.callback_timing import callback_timing_enabled
+
+            # Opt-in, so the default family set (and the Rust gateway's copy of it) is unchanged.
+            # Fixed labels: custom metadata and tag labels say nothing about a callback hook.
+            self.litellm_callback_execution_metric = (
+                self._histogram_factory(
+                    CALLBACK_EXECUTION_METRIC,
+                    "Wall-clock seconds a custom callback hook spent executing, per invocation",
+                    labelnames=self.get_labels_for_metric(CALLBACK_EXECUTION_METRIC),
+                    buckets=self.latency_buckets,
+                )
+                if callback_timing_enabled()
+                else NoOpMetric()
             )
             # llm api provider budget metrics
             self.litellm_provider_remaining_budget_metric = self._gauge_factory(
@@ -4378,6 +4395,20 @@ class PrometheusLogger(CustomLogger):
         except Exception as e:
             verbose_logger.exception("Prometheus Error: set_llm_deployment_success_metrics. Exception occured - %s", e)
             return
+
+    def observe_callback_execution(self, callback_name: str, hook: str, execution_path: str, seconds: float) -> None:
+        """Record one custom callback hook invocation on litellm_callback_execution_seconds."""
+        histogram: Final = self.litellm_callback_execution_metric
+        if isinstance(histogram, NoOpMetric):
+            return
+        values: Final = MappingProxyType(
+            {"callback_name": callback_name, "hook": hook, "execution_path": execution_path}
+        )
+        labels: Final = self.get_labels_for_metric(CALLBACK_EXECUTION_METRIC)
+        if labels:
+            histogram.labels(*(values[label] for label in labels)).observe(seconds)
+        elif not isinstance(histogram, _LabeledMetric):
+            histogram.observe(seconds)
 
     def _record_guardrail_metrics(
         self,
