@@ -19,7 +19,7 @@ import pytest
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.router import AllowedFailsPolicy, RouterRateLimitError
-from tests.unit.test_router.core.scripted_host import ScriptedHost, auth_error, deployment, rate_limit, server_error
+from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, server_error
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, ids_of, picked_ids
 from tests.unit.test_router.core.test_selection_characterization_prerouting import (
     HARD_MESSAGES,
@@ -229,7 +229,7 @@ async def test_pass_through_selection_with_every_pass_through_deployment_cooling
     core: Final = make_core(
         model_list=[deployment("g", "pt", use_in_pass_through=True), deployment("g", "plain")], cooldown_time=60
     )
-    assert core.health().record_failure("pt", auth_error(), 401) is True
+    assert core.health().record_failure("pt", rate_limit(), 429) is True
     with pytest.raises(RouterRateLimitError) as raised:
         await core.select("g", kind="pass_through")
     assert str(raised.value) == (
@@ -291,7 +291,9 @@ async def test_the_process_model_alias_map_renames_the_model_in_a_no_deployments
     host.set_dynamic(model_alias_map={"g": "renamed"})
     core: Final = make_core(model_list=[deployment("g", "a")], cooldown_time=60)
     assert (await core.select("g"))["model_info"]["id"] == "a"  # pyright: ignore[reportIndexIssue]
-    core.health().record_failure("a", auth_error(), 401)
+    core.health().record_failure(
+        "a", litellm.NotFoundError(message="no such model", llm_provider="openai", model="gpt-4o"), 404
+    )
     with pytest.raises(RouterRateLimitError) as raised:
         await core.select("g")
     assert "Passed model=renamed." in str(raised.value)
