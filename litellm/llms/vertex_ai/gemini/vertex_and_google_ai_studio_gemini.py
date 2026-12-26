@@ -274,16 +274,18 @@ def _unsupported_service_tier(service_tier: str) -> UnsupportedParamsError:
     )
 
 
-def _unsupported_reasoning_effort(reasoning_effort: str) -> UnsupportedParamsError:
-    return UnsupportedParamsError(
-        message=(
-            f"Invalid `reasoning_effort`: {reasoning_effort!r}. "
-            f"Must be one of: {', '.join(repr(effort) for effort in SUPPORTED_REASONING_EFFORTS)}. "
-            "To drop this param, set `litellm.drop_params = True` or pass in `(.., drop_params=True)` "
-            "in the request - https://docs.litellm.ai/docs/completion/drop_params"
-        ),
-        status_code=400,
+def _unsupported_reasoning_effort(
+    reasoning_effort: str,
+    model: str | None = None,
+    supported_efforts: tuple[str, ...] = SUPPORTED_REASONING_EFFORTS,
+) -> UnsupportedParamsError:
+    supported: Final = ", ".join(repr(effort) for effort in supported_efforts)
+    message: Final = (
+        f"Invalid reasoning_effort {reasoning_effort!r} for model {model!r}. This model supports: {supported}."
+        if model
+        else f"Invalid reasoning_effort {reasoning_effort!r}. Must be one of: {supported}."
     )
+    return UnsupportedParamsError(message=message, status_code=400)
 
 
 _SERVER_SIDE_TOOL_INVOCATIONS_KEYS: Final = ("include_server_side_tool_invocations", "includeServerSideToolInvocations")
@@ -2098,7 +2100,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 "includeThoughts": False,
             }
         else:
-            raise _unsupported_reasoning_effort(reasoning_effort)
+            raise _unsupported_reasoning_effort(reasoning_effort, model)
 
     @staticmethod
     def _supports_minimal_thinking_level(model: str) -> bool:
@@ -2135,6 +2137,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             GeminiThinkingConfig with thinkingLevel and includeThoughts
         """
         supports_minimal: Final = bool(model) and VertexGeminiConfig._supports_minimal_thinking_level(model)
+        supported_efforts: Final = (
+            (("minimal",) if supports_minimal else ())
+            + ("low", "medium", "high")
+            + (("xhigh",) if VertexGeminiConfig._supports_opt_in_thinking_level(model, "xhigh") else ())
+            + (("max",) if VertexGeminiConfig._supports_opt_in_thinking_level(model, "max") else ())
+        )
         sends_thoughts: Final = VertexGeminiConfig._include_thoughts(include_thoughts)
         if reasoning_effort == "minimal":
             if supports_minimal:
@@ -2157,7 +2165,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 "includeThoughts": False,
             }
         else:
-            raise _unsupported_reasoning_effort(reasoning_effort)
+            raise _unsupported_reasoning_effort(reasoning_effort, model, supported_efforts)
 
     @staticmethod
     def _is_thinking_budget_zero(thinking_budget: int | None) -> bool:

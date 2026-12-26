@@ -10641,6 +10641,52 @@ def test_invalid_reasoning_effort_surfaces_as_400_through_completion(custom_llm_
     assert not isinstance(exc_info.value, litellm.APIConnectionError)
 
 
+@pytest.mark.parametrize(
+    ("model", "supports_xhigh", "reasoning_effort", "must_contain", "must_not_contain"),
+    [
+        ("gemini-4-carbon", False, "xhigh", "gemini-4-carbon", "'minimal'"),
+        ("gemini-4-neon", True, "max", "'xhigh'", None),
+    ],
+)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_invalid_reasoning_effort_message_names_model_and_supported_values(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    supports_xhigh: bool,
+    reasoning_effort: str,
+    must_contain: str,
+    must_not_contain: str | None,
+    drop_params: bool,
+) -> None:
+    from litellm.exceptions import UnsupportedParamsError
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "litellm_provider": "vertex_ai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "supports_minimal_reasoning_effort": False,
+            "supports_xhigh_reasoning_effort": supports_xhigh,
+        },
+    )
+    monkeypatch.setattr(litellm, "vertex_language_models", ["gemini-4-carbon", "gemini-4-neon"])
+    with pytest.raises(UnsupportedParamsError) as exc_info:
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={"reasoning_effort": reasoning_effort},
+            optional_params={},
+            model=model,
+            drop_params=drop_params,
+        )
+    message: Final = str(exc_info.value)
+    assert exc_info.value.status_code == 400
+    assert must_contain in message
+    assert "drop_params" not in message
+    if must_not_contain is not None:
+        assert must_not_contain not in message
+
+
 @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini/gemini-4-hydrogen", "vertex_ai/gemini-4-hydrogen"])
 def test_xhigh_reasoning_effort_maps_to_the_xhigh_thinking_level_for_a_model_that_supports_it(
     model: str, local_model_cost_map: None
