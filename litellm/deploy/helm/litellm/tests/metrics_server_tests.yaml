@@ -4,6 +4,7 @@ templates:
   - gateway/deployment.yaml
   - gateway/service.yaml
   - gateway/service-metrics.yaml
+  - monolith/deployment.yaml
 values:
   - ./values/required.yaml
 tests:
@@ -144,3 +145,83 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: gateway.metricsServer.port must differ from the gateway port 4000
+
+  - it: keeps the default TCP probes on the metrics sidecar
+    template: gateway/deployment.yaml
+    set:
+      gateway.metricsServer.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].readinessProbe
+          value:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
+      - equal:
+          path: spec.template.spec.containers[1].livenessProbe
+          value:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 15
+            failureThreshold: 6
+
+  - it: omits the metrics sidecar readiness probe when set to null and keeps liveness
+    template: gateway/deployment.yaml
+    set:
+      gateway.metricsServer.enabled: true
+      gateway.metricsServer.readinessProbe: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[1].readinessProbe
+      - equal:
+          path: spec.template.spec.containers[1].livenessProbe.tcpSocket.port
+          value: metrics
+      - exists:
+          path: spec.template.spec.containers[0].readinessProbe
+
+  - it: renders overridden metrics sidecar probes, including a switch to another handler
+    template: gateway/deployment.yaml
+    set:
+      gateway.metricsServer.enabled: true
+      gateway.metricsServer.readinessProbe:
+        tcpSocket: null
+        httpGet:
+          path: /metrics
+          port: metrics
+        periodSeconds: 30
+      gateway.metricsServer.livenessProbe:
+        tcpSocket:
+          port: metrics
+        periodSeconds: 20
+        failureThreshold: 10
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].readinessProbe
+          value:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 30
+      - equal:
+          path: spec.template.spec.containers[1].livenessProbe
+          value:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 20
+            failureThreshold: 10
+
+  - it: applies the metrics sidecar probe values in monolith mode
+    template: monolith/deployment.yaml
+    set:
+      monolith.enabled: true
+      gateway.metricsServer.enabled: true
+      gateway.metricsServer.readinessProbe: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: metrics
+      - notExists:
+          path: spec.template.spec.containers[1].readinessProbe
+      - equal:
+          path: spec.template.spec.containers[1].livenessProbe.tcpSocket.port
+          value: metrics
