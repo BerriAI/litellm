@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -2969,6 +2970,26 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    if file is None or not isinstance(file_id, str) or not file_id:
+        return False
+    format: Final = file.get("format", get_format_from_file_id(file_id))
+    return _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -2998,11 +3019,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None

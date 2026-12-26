@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import chain, groupby
+from itertools import chain, compress, groupby
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, TypeVar
 
@@ -17,7 +17,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tools,
     without_tool_search_items_loading,
 )
-from litellm.exceptions import GuardrailRaisedException
+from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
+from litellm.exceptions import BadRequestError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -25,6 +26,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments
+from litellm.litellm_core_utils.prompt_templates.factory import becomes_anthropic_container_upload
 from litellm.litellm_core_utils.tool_fields import (
     BridgedTool,
     declared_function_name,
@@ -53,15 +55,27 @@ from litellm.proxy.guardrails.anthropic_sse import (
     is_raw_sse_stream,
     is_sse_error_stream,
 )
+from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
+from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
-from litellm.types.llms.anthropic import ANTHROPIC_HOSTED_TOOLS, ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_HOSTED_TOOLS,
+    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
+    CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
+)
 from litellm.types.llms.vertex_ai import VertexToolName
 from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     PermissionError,
     ToolPermissionRule,
     ToolResult,
 )
+from litellm.types.proxy.policy_engine.pipeline_types import (
+    DETECT_ONLY_PIPELINE_ACTIONS,
+    GuardrailPipeline,
+    PipelineStep,
+)
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
@@ -88,7 +102,13 @@ _NAME_IDENTIFIED_TYPES: Final = frozenset({"function", "custom", "namespace", *_
 _TEXT_EDITOR_TOOL_NAMES: Final = frozenset({"str_replace_editor", "str_replace_based_edit_tool"})
 _TYPE_VERSION_SUFFIX: Final = re.compile(r"_\d{8}$")
 _CODE_EXECUTION_SUB_TOOL_NAMES: Final = ("bash_code_execution", "text_editor_code_execution")
-_PYTHON_ONLY_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
+_CODE_EXECUTION_CALL_NAMES: Final = (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, *_CODE_EXECUTION_SUB_TOOL_NAMES)
+_IMPLICIT_CODE_EXECUTION_NAMES: Final = MappingProxyType(
+    {ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value: _CODE_EXECUTION_CALL_NAMES}
+)
+_PIPELINE_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+_SYSTEM_ROLES: Final = frozenset({"system", "developer"})
+_DEPLOYMENT_PARAM_NAMES: Final = frozenset(GenericLiteLLMParams.model_fields)
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
 _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
@@ -102,6 +122,7 @@ _REQUEST_DATA: Final = TypeAdapter(object)
 _ToolTarget: TypeAlias = tuple[str | None, str | None]
 _JudgedCalls: TypeAlias = Mapping[str, tuple[tuple[str, str], ...]]
 _GroupedT = TypeVar("_GroupedT")
+_ErrorT = TypeVar("_ErrorT", bound=Exception)
 
 
 def _snake_case(name: str) -> str:
@@ -254,17 +275,151 @@ def _is_code_execution_type(tool_type: str | None) -> bool:
     )
 
 
-def _runs_code_execution_sub_tools(tool_type: str | None) -> bool:
-    return _is_code_execution_type(tool_type) and tool_type != _PYTHON_ONLY_CODE_EXECUTION_TYPE
-
-
 def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
     fields: Final = _object_mapping(tool)
     tool_type: Final = _non_empty_string(fields.get("type")) if fields is not None else None
     name: Final = _member_name(tool)
-    if name is None or not _runs_code_execution_sub_tools(tool_type):
+    if name is None or not _is_code_execution_type(tool_type):
         return ()
     return tuple((name, call_name) for call_name in (name, *_CODE_EXECUTION_SUB_TOOL_NAMES))
+
+
+def _message_role(message: object) -> object:
+    fields: Final = _object_mapping(message)
+    return fields.get("role") if fields is not None else None
+
+
+def _content_parts(message: object) -> Sequence[object]:
+    fields: Final = _object_mapping(message)
+    return (_object_list(fields.get("content")) or ()) if fields is not None else ()
+
+
+def _sent_as_a_user_message(role: object, next_role: object, system_becomes_user: bool) -> bool:
+    return role == "user" or (
+        system_becomes_user and role in _SYSTEM_ROLES and (next_role is None or next_role in _SYSTEM_ROLES)
+    )
+
+
+def _uploads_files_to_a_container(data: Mapping[str, object]) -> bool:
+    messages: Final = _object_list(data.get("messages")) or ()
+    roles: Final = tuple(map(_message_role, messages))
+    sent_as_user: Final = map(
+        partial(_sent_as_a_user_message, system_becomes_user=data.get("supports_system_message") is False),
+        roles,
+        (*roles[1:], None),
+    )
+    parts: Final = chain.from_iterable(map(_content_parts, compress(messages, sent_as_user)))
+    return any(map(becomes_anthropic_container_upload, parts))
+
+
+def _without_deployment_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request.items() if key not in _DEPLOYMENT_PARAM_NAMES}
+
+
+def _rejected_before_the_provider(error: _ErrorT) -> _ErrorT:
+    setattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, True)
+    return error
+
+
+def _builds_anthropic_request(data: Mapping[str, object]) -> bool:
+    model: Final = data.get("model")
+    provider: Final = data.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return False
+    try:
+        return provider_builds_anthropic_request(model, provider if isinstance(provider, str) else None)
+    except BadRequestError:
+        return False
+
+
+def _declares_code_execution(data: Mapping[str, object]) -> bool:
+    tool_types: Final = (_object_mapping(tool) for tool in _request_list(data, "tools") or ())
+    return any(_is_code_execution_type(_non_empty_string(fields.get("type"))) for fields in tool_types if fields)
+
+
+def _files_turn_on_code_execution(data: Mapping[str, object]) -> bool:
+    return (
+        not _declares_code_execution(data) and _uploads_files_to_a_container(data) and _builds_anthropic_request(data)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicyPipeline:
+    policy_name: str
+    pipeline: GuardrailPipeline
+
+
+@dataclass(frozen=True, slots=True)
+class _PipelineStepFor:
+    policy_name: str
+    step: PipelineStep
+
+
+@dataclass(frozen=True, slots=True)
+class _RejectFile:
+    detection_message: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplaceResponse:
+    message: str
+    policy_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LetFileThrough:
+    detection_message: str
+
+
+_FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | None
+
+
+def _policy_pipeline(entry: object) -> _PolicyPipeline | None:
+    match entry:
+        case (str() as policy_name, GuardrailPipeline() as pipeline):
+            return _PolicyPipeline(policy_name, pipeline)
+        case _:
+            return None
+
+
+def _pre_call_pipelines(data: Mapping[str, object]) -> tuple[_PolicyPipeline, ...]:
+    buckets: Final = (_object_mapping(data.get(key)) for key in _PIPELINE_METADATA_KEYS)
+    entries: Final = chain.from_iterable(
+        _object_list(bucket.get("_guardrail_pipelines")) or () for bucket in buckets if bucket is not None
+    )
+    return tuple(
+        found
+        for found in map(_policy_pipeline, entries)
+        if found is not None and found.pipeline.mode == GuardrailEventHooks.pre_call.value
+    )
+
+
+def _pipeline_steps(found: _PolicyPipeline) -> tuple[_PipelineStepFor, ...]:
+    return tuple(_PipelineStepFor(found.policy_name, step) for step in found.pipeline.steps)
+
+
+def _file_decision_for_step(found: _PipelineStepFor, detection_message: str) -> _FileDecision:
+    if found.step.on_fail in DETECT_ONLY_PIPELINE_ACTIONS:
+        return _LetFileThrough(detection_message)
+    if found.step.on_fail == "modify_response":
+        return _ReplaceResponse(
+            found.step.modify_response_message or "Response modified by pipeline", found.policy_name
+        )
+    return _RejectFile(detection_message)
+
+
+def _requested_model(data: Mapping[str, object]) -> str:
+    buckets: Final = (_object_mapping(data.get(key)) for key in _PIPELINE_METADATA_KEYS)
+    model_groups: Final = (_non_empty_string(bucket.get("model_group")) for bucket in buckets if bucket is not None)
+    model: Final = next((group for group in model_groups if group is not None), None) or data.get("model")
+    return model if isinstance(model, str) else "unknown"
+
+
+def _mark_rejected_before_the_call(data: Mapping[str, object]) -> None:
+    call_details: Final = as_str_mapping(attribute_or_none(data.get("litellm_logging_obj"), "model_call_details"))
+    litellm_params: Final = call_details.get("litellm_params") if call_details is not None else None
+    if isinstance(litellm_params, dict):
+        litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] = True
 
 
 def _declared_callers(fields: Mapping[str, object] | None) -> Sequence[object] | None:
@@ -475,6 +630,16 @@ def _container_denial(data: object, denied: Sequence[tuple[_ToolTarget, str]]) -
     if not _sent_fields(data).get("container"):
         return None
     return next((message for (_, tool_type), message in denied if _is_code_execution_type(tool_type)), None)
+
+
+def _policy_violation(detection_message: str) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": "Violated guardrail policy",
+            "detection_message": detection_message,
+        },
+    )
 
 
 def _is_generate_content_stream_route(route: str | None) -> bool:
@@ -1774,7 +1939,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
 
         event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.pre_call
-        if self.should_run_guardrail(data=data, event_type=event_type) is not True:
+        if not self._runs_on(data, event_type):
             return data
 
         if data.get("web_search_options") is not None and self._denies_web_search():
@@ -1810,13 +1975,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             denied[0][1] if denied and self.on_disallowed_action == "block" else _container_denial(data, denied)
         )
         if detection_message is not None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "Violated guardrail policy",
-                    "detection_message": detection_message,
-                },
-            )
+            raise _policy_violation(detection_message)
 
         if denied:
             self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied))
@@ -1825,6 +1984,92 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return data
+
+    def _runs_on(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
+        return self.should_run_guardrail(data=data, event_type=event_type) is True
+
+    def _implicit_code_execution_denial(self, tool_type: str) -> str | None:
+        is_allowed, _, message = self._check_target_permission(
+            (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, tool_type), _IMPLICIT_CODE_EXECUTION_NAMES
+        )
+        return None if is_allowed else message
+
+    def _own_pipeline_steps(self, data: Mapping[str, object]) -> tuple[_PipelineStepFor, ...]:
+        steps: Final = chain.from_iterable(map(_pipeline_steps, _pre_call_pipelines(data)))
+        return tuple(found for found in steps if found.step.guardrail == self.guardrail_name)
+
+    def _applies_before_the_call(self, data: Mapping[str, object]) -> bool:
+        return (
+            self._runs_on(data, GuardrailEventHooks.pre_call)
+            or self.pre_call_hook_ran_or_raised(data)
+            or self._is_a_pre_call_pipeline_step(data)
+        )
+
+    def _is_a_pre_call_pipeline_step(self, data: Mapping[str, object]) -> bool:
+        return bool(self._own_pipeline_steps(data)) and self._event_hook_is_event_type(GuardrailEventHooks.pre_call)
+
+    def _file_decision(self, data: Mapping[str, object], call_type: CallTypes | None) -> _FileDecision:
+        denial: Final = self._container_upload_denial(data, call_type)
+        if denial is None:
+            return None
+        detection_message: Final = f"{denial} (an attached file needs code execution)"
+        step_decisions: Final = tuple(
+            _file_decision_for_step(found, detection_message) for found in self._own_pipeline_steps(data)
+        )
+        return next(
+            (decision for decision in step_decisions if isinstance(decision, _RejectFile)),
+            next(
+                (decision for decision in step_decisions if isinstance(decision, _ReplaceResponse)),
+                next(iter(step_decisions), _RejectFile(detection_message)),
+            ),
+        )
+
+    def _container_upload_denial(self, data: Mapping[str, object], call_type: CallTypes | None) -> str | None:
+        if (
+            call_type not in (CallTypes.completion, CallTypes.acompletion)
+            or not self._applies_before_the_call(data)
+            or not _files_turn_on_code_execution(data)
+        ):
+            return None
+        return self._implicit_code_execution_denial(CONTAINER_UPLOAD_CODE_EXECUTION_TYPE)
+
+    async def async_pre_call_deployment_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: overrides CustomLogger hook whose contract is a plain dict
+        call_type: CallTypes | None,
+    ) -> dict[str, object] | None:  # mutable-ok: overrides CustomLogger hook whose contract is a plain dict
+        checked: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
+        request: Final = kwargs if checked is None else checked
+        match self._file_decision(request, call_type):
+            case None:
+                return checked
+            case _LetFileThrough(detection_message=detection_message):
+                verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response=detection_message,
+                    request_data=request,
+                    guardrail_status="guardrail_intervened",
+                    event_type=GuardrailEventHooks.pre_call,
+                )
+                return checked
+            case _ReplaceResponse(message=message, policy_name=policy_name):
+                _mark_rejected_before_the_call(request)
+                requested_model: Final = _requested_model(request)
+                raise _rejected_before_the_provider(
+                    ModifyResponseException(
+                        message=message,
+                        model=requested_model,
+                        request_data={**_without_deployment_params(request), "model": requested_model},
+                        guardrail_name=f"pipeline:{policy_name}",
+                    )
+                )
+            case _RejectFile(detection_message=detection_message):
+                verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
+                _mark_rejected_before_the_call(request)
+                violation: Final = _rejected_before_the_provider(_policy_violation(detection_message))
+                enrich_http_exception_with_guardrail_context(violation, self)
+                self._process_error(e=violation, request_data=request, event_type=GuardrailEventHooks.pre_call)
+                return checked
 
     @log_guardrail_information
     async def async_post_call_success_hook(
@@ -1849,7 +2094,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Post-Call Hook: Checking response")
 
-        if not self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
+        if not self._runs_on(data, GuardrailEventHooks.post_call):
             verbose_proxy_logger.debug("Tool Permission Guardrail: Skipping check (not enabled)")
             return response
 
