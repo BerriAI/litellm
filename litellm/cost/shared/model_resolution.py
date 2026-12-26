@@ -448,7 +448,7 @@ def _served_or_priced_requested_model(
     pricing_provider: Final = get_provider_for_cost_calc(requested, custom_llm_provider)
     requested_sets_the_price: Final = (
         _is_bedrock_cross_region_profile_of(requested_model, served_model, pricing_provider)
-        or _is_fireworks_router(requested_model, pricing_provider)
+        or _is_fireworks_router(requested_model, requested, pricing_provider)
         or _is_azure_ai_agent(requested, pricing_provider)
     )
     if requested_sets_the_price and _resolves_to_rates(requested, pricing_provider):
@@ -464,10 +464,13 @@ def _is_azure_ai_agent(requested_model: str, custom_llm_provider: str | None) ->
     return custom_llm_provider == "azure_ai" and AzureFoundryModelInfo.get_azure_ai_route(requested_model) == "agents"
 
 
-def _is_fireworks_router(requested_model: str, custom_llm_provider: str | None) -> bool:
-    return (
-        custom_llm_provider == "fireworks_ai" and "/routers/" in f"/{resolve_fireworks_resource_name(requested_model)}"
-    )
+def _is_fireworks_router(requested_model: str, cost_map_name: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider != "fireworks_ai":
+        return False
+    if "/routers/" in f"/{requested_model}":
+        return True
+    router: Final = resolve_fireworks_resource_name(requested_model)
+    return "/routers/" in f"/{router}" and resolve_fireworks_resource_name(cost_map_name) == router
 
 
 def _is_bedrock_cross_region_profile_of(profile: str, served_model: str, custom_llm_provider: str | None) -> bool:

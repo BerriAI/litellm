@@ -1723,9 +1723,16 @@ def test_get_user_email_and_id_resolves_identity(result: CustomOpenID, expected_
     assert parsed.get("user_id") == expected_user_id
 
 
-def _prisma_client_with_stored_user(stored_user: LiteLLM_UserTable | None) -> MagicMock:
+def _prisma_client_with_stored_user(
+    stored_user: LiteLLM_UserTable | None, *, lagging_replica_role: str | None = None
+) -> MagicMock:
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=stored_user)
+    prisma_client.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=stored_user)
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(
+        return_value=stored_user
+        if stored_user is None or lagging_replica_role is None
+        else stored_user.model_copy(update={"user_role": lagging_replica_role})
+    )
     return prisma_client
 
 
@@ -12270,3 +12277,76 @@ async def test_sso_session_disables_personal_key_creation_by_the_stored_role_key
     )
     claims: Final = jwt.decode(session_cookie, options={"verify_signature": False})
     assert claims["disabled_non_admin_personal_key_creation"] is disabled, claims
+
+
+async def _sso_session_claims(
+    monkeypatch: pytest.MonkeyPatch,
+    prisma_client: MagicMock,
+    stored_user: LiteLLM_UserTable,
+    custom_sso: Callable[[CustomOpenID], Awaitable[Mapping[str, object] | None]] | None,
+) -> Mapping[str, object]:
+    import jwt
+
+    generate_key: Final = AsyncMock(return_value={"token": "ui-session-key", "user_id": stored_user.user_id})
+    mock_request, stack = _empty_identity_redirect_patches(custom_sso, AsyncMock(return_value=stored_user), generate_key)
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+    result: Final = CustomOpenID(
+        id=stored_user.user_id, email=stored_user.user_email, provider="generic", team_ids=[], user_role=None
+    )
+    with stack, patch("litellm.proxy.utils.get_prisma_client_or_throw", MagicMock(return_value=prisma_client)):
+        response: Final = await SSOAuthenticationHandler.get_redirect_response_from_openid(
+            result=result,
+            request=mock_request,
+            received_response=None,
+            generic_client_id=None,
+            ui_access_mode=None,
+        )
+    session_cookie: Final = next(
+        value.decode().split(";")[0].removeprefix("token=")
+        for name, value in response.raw_headers
+        if name == b"set-cookie" and value.startswith(b"token=")
+    )
+    return jwt.decode(session_cookie, options={"verify_signature": False})
+
+
+@pytest.mark.asyncio
+async def test_sso_session_keeps_personal_key_creation_enabled_when_the_read_replica_lags_a_promotion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored_user: Final = LiteLLM_UserTable(
+        user_id="sso-user", user_email="sso-user@example.com", user_role="proxy_admin"
+    )
+    prisma_client: Final = _prisma_client_with_stored_user(stored_user, lagging_replica_role="internal_user")
+    monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
+
+    claims: Final = await _sso_session_claims(monkeypatch, prisma_client, stored_user, None)
+
+    assert claims["disabled_non_admin_personal_key_creation"] is False, claims
+
+
+@pytest.mark.asyncio
+async def test_experimental_ui_login_enables_personal_key_creation_by_the_role_its_session_token_carries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def custom_sso(result: CustomOpenID) -> Mapping[str, object]:
+        return {
+            "models": [],
+            "user_id": result.id,
+            "user_email": result.email,
+            "user_role": "proxy_admin",
+            "max_budget": None,
+            "budget_duration": None,
+        }
+
+    stored_user: Final = LiteLLM_UserTable(
+        user_id="sso-user", user_email="sso-user@example.com", user_role="internal_user"
+    )
+    prisma_client: Final = _prisma_client_with_stored_user(stored_user)
+    monkeypatch.setenv("EXPERIMENTAL_UI_LOGIN", "True")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
+
+    claims: Final = await _sso_session_claims(monkeypatch, prisma_client, stored_user, custom_sso)
+
+    assert claims["disabled_non_admin_personal_key_creation"] is False, claims

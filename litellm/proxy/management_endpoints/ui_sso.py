@@ -2188,9 +2188,11 @@ def get_disabled_non_admin_personal_key_creation(user_role: str | None) -> bool:
 
 
 async def _role_enforced_on_key_creation(
-    prisma_client: PrismaClient, user_id: str | None, session_user_role: str
+    prisma_client: PrismaClient, user_id: str | None, session_user_role: str, experimental_token_role: str | None
 ) -> str:
-    stored_user: Final = await UserRepository(prisma_client).find_by_id(user_id) if user_id else None
+    if experimental_token_role is not None:
+        return experimental_token_role
+    stored_user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(user_id) if user_id else None
     return session_user_role if stored_user is None else effective_user_role(stored_user.user_role).value
 
 
@@ -4624,7 +4626,12 @@ class SSOAuthenticationHandler:
         session_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
         disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
             await _role_enforced_on_key_creation(
-                prisma_client, user_id if isinstance(user_id, str) else None, session_user_role
+                prisma_client,
+                user_id if isinstance(user_id, str) else None,
+                session_user_role,
+                (user_defined_values["user_role"] or session_user_role)
+                if get_secret_bool("EXPERIMENTAL_UI_LOGIN")
+                else None,
             )
         )
         litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")

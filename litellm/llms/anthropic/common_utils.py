@@ -2262,7 +2262,8 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment
     are returned as written, and so is a model id the model map lists under Anthropic unless a model group has
     exactly that name: an alias or a wildcard route never replaces it. A name that only looks like a Claude id is a
-    proxy name like any other.
+    proxy name like any other, and so is one written with a provider prefix, even when a deployment's
+    ``litellm_provider`` has put that prefixed name in the model map.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2278,7 +2279,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
             lambda: _named_group_deployments(registry, advisor_model, request),
             lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
-        if advisor_model in litellm.anthropic_models
+        if advisor_model in litellm.anthropic_models and declared_provider(advisor_model) is None
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),

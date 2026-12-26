@@ -218,6 +218,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
+    from litellm.proxy.mcp_server.auth_profile_store import AccountsRefused, AccountsWrite, refuse_accounts
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -428,7 +429,9 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
-    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
+    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields) - {
+        "additional_auth"
+    }
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
@@ -1702,6 +1705,8 @@ if MCP_AVAILABLE:
                 },
             )
 
+        refuse_accounts(payload.additional_auth)
+
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         validate_and_normalize_mcp_server_payload(payload)
@@ -2332,6 +2337,7 @@ if MCP_AVAILABLE:
                 },
             )
         await check_role_adds(prisma_client, (payload,), user_api_key_dict)
+        accounts: Final = AccountsWrite.asked(payload, user_api_key_dict)
 
         # Block reserved special server IDs
         if (
@@ -2374,8 +2380,11 @@ if MCP_AVAILABLE:
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
-                audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by),
+                audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by, accounts),
+                accounts=accounts,
             )
+        except AccountsRefused:
+            raise
         except Exception as e:
             verbose_proxy_logger.exception("Error creating mcp server: %s", e)
             raise HTTPException(
@@ -2429,6 +2438,11 @@ if MCP_AVAILABLE:
                     "error": "User does not have permission to import mcp servers. You can only import mcp servers if you are a PROXY_ADMIN."
                 },
             )
+
+        entries: Final = (
+            payload.mcp_servers.values() if isinstance(payload.mcp_servers, Mapping) else payload.mcp_servers
+        )
+        refuse_accounts(next((e.additional_auth for e in entries if e.additional_auth is not None), None))
 
         return await _import_connectors(
             prisma_client,
@@ -2609,6 +2623,8 @@ if MCP_AVAILABLE:
                     "error": "User does not have permission to create temporary mcp servers. You can only create temporary mcp servers if you are a PROXY_ADMIN."
                 },
             )
+
+        refuse_accounts(payload.additional_auth)
 
         created_by: Final = user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
         payload_with_credentials: Final = inherit_credentials_from_existing_server(payload)
@@ -3786,6 +3802,8 @@ if MCP_AVAILABLE:
             f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
         )
 
+        accounts: Final = AccountsWrite.asked(payload, user_api_key_dict)
+
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
@@ -3795,7 +3813,8 @@ if MCP_AVAILABLE:
             stamp_oauth_urls=by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
             expected_updated_at=by_role.stored.updated_at if by_role else None,
             check=by_role.check if by_role else None,
-            audit=audit_mcp_server("updated", user_api_key_dict, litellm_changed_by),
+            audit=audit_mcp_server("updated", user_api_key_dict, litellm_changed_by, accounts),
+            accounts=accounts,
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):
