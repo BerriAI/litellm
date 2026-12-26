@@ -10,7 +10,11 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.openai.responses.instruction_items import SystemItemPlacement, system_first_placement
+from litellm.llms.openai.responses.instruction_items import (
+    SystemItemPlacement,
+    leads_with_developer_item,
+    system_first_placement,
+)
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponseInputParam
@@ -80,7 +84,10 @@ class HostedVLLMResponsesAPIConfig(OpenAIResponsesAPIConfig):
         request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
     ) -> SystemItemPlacement | None:
-        placement: Final = system_first_placement(self._validate_input_param(input), request_params)
+        validated_input: Final = self._validate_input_param(input)
+        placement: Final = system_first_placement(validated_input, request_params) or (
+            "leading_block_into_system_item" if leads_with_developer_item(validated_input) else None
+        )
         if placement is None or not declares_system_first(
             model, self.custom_llm_provider.value, deployment_model_info(litellm_params)
         ):

@@ -19,6 +19,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
+from litellm.llms.openai.responses.instruction_items import LEADING_SYSTEM_NOTE
 from litellm.llms.hosted_vllm.responses.transformation import (
     HostedVLLMResponsesAPIConfig,
 )
@@ -383,7 +384,7 @@ _REMINDER_AS_USER_ITEM: Final = _reminder_as_user_item({"type": "input_text", "t
             ),
             None,
             (
-                {"type": "message", "role": "system", "content": "You are terse."},
+                {"role": "system", "content": "You are terse."},
                 _FIRST_USER_ITEM,
                 _ASSISTANT_ITEM,
                 _reminder_as_user_item({"type": "input_text", "text": "Answer with exactly one word."}),
@@ -421,6 +422,18 @@ def test_hosted_vllm_responses_sends_a_later_system_item_as_a_user_turn_in_place
 
 
 _SYSTEM_PROMPT_ITEM: Final = {"role": "system", "content": "You are a geography tutor."}
+_TWO_PART_SYSTEM_ITEM: Final = {
+    "role": "system",
+    "content": [{"type": "input_text", "text": "You are a geography tutor."}, {"type": "input_text", "text": "Cite one source."}],
+}
+
+
+def _leading_as_user_item(text: str) -> Mapping[str, object]:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": LEADING_SYSTEM_NOTE}, {"type": "input_text", "text": text}],
+    }
 _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
 
 
@@ -452,19 +465,29 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
             None,
             (_DEVELOPER_ITEM, _FIRST_USER_ITEM),
             None,
-            (_DEVELOPER_ITEM, _FIRST_USER_ITEM),
-            id="first-turn-lone-developer-item-stays-in-input",
+            ({"type": "message", "role": "system", "content": "Keep answers short."}, _FIRST_USER_ITEM),
+            id="first-turn-lone-developer-item-becomes-a-system-item",
+        ),
+        pytest.param(
+            None,
+            None,
+            (_TWO_PART_SYSTEM_ITEM, _FIRST_USER_ITEM, _ASSISTANT_ITEM, _DEVELOPER_ITEM, _NEXT_USER_ITEM),
+            None,
+            (
+                _TWO_PART_SYSTEM_ITEM,
+                _FIRST_USER_ITEM,
+                _ASSISTANT_ITEM,
+                _reminder_as_user_item({"type": "input_text", "text": "Keep answers short."}),
+                _NEXT_USER_ITEM,
+            ),
+            id="first-turn-lone-system-item-keeps-its-parts-beside-a-later-developer-item",
         ),
         pytest.param(
             "Answer in one word.",
             None,
             (_SYSTEM_PROMPT_ITEM, _DEVELOPER_ITEM, _FIRST_USER_ITEM),
             "Answer in one word.",
-            (
-                _reminder_as_user_item({"type": "input_text", "text": "You are a geography tutor."}),
-                _reminder_as_user_item({"type": "input_text", "text": "Keep answers short."}),
-                _FIRST_USER_ITEM,
-            ),
+            (_leading_as_user_item("You are a geography tutor."), _leading_as_user_item("Keep answers short."), _FIRST_USER_ITEM),
             id="first-turn-leading-block-becomes-user-turns-beside-caller-instructions",
         ),
         pytest.param(

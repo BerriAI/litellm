@@ -22,6 +22,7 @@ from typing_extensions import ReadOnly
 import litellm
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
+from litellm.llms.openai.responses.instruction_items import LEADING_SYSTEM_NOTE
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponseInputParam, ResponsesAPIResponse
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -451,11 +452,11 @@ _LATER_SYSTEM_FIREWORKS_INPUT: Final = (
 )
 
 
-def _fireworks_reminder_as_user_item(text: str) -> Mapping[str, object]:
+def _fireworks_reminder_as_user_item(text: str, note: str = CONVERTED_SYSTEM_NOTE) -> Mapping[str, object]:
     return {
         "type": "message",
         "role": "user",
-        "content": [{"type": "input_text", "text": CONVERTED_SYSTEM_NOTE}, {"type": "input_text", "text": text}],
+        "content": [{"type": "input_text", "text": note}, {"type": "input_text", "text": text}],
     }
 
 
@@ -538,8 +539,8 @@ _CAPITAL_ITEM: Final = {"role": "user", "content": "What is the capital of Franc
             (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
             "Answer in one word.",
             (
-                _fireworks_reminder_as_user_item("You are a geography tutor."),
-                _fireworks_reminder_as_user_item("Keep answers short."),
+                _fireworks_reminder_as_user_item("You are a geography tutor.", LEADING_SYSTEM_NOTE),
+                _fireworks_reminder_as_user_item("Keep answers short.", LEADING_SYSTEM_NOTE),
                 _HI_ITEM,
             ),
             id="first-turn-leading-block-becomes-user-turns-beside-caller-instructions",

@@ -16,6 +16,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
+from litellm.llms.openai.responses.instruction_items import LEADING_SYSTEM_NOTE
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -5434,7 +5435,7 @@ def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leadin
     assert ("instructions" in request, request["input"]) == (
         False,
         [
-            {"type": "message", "role": "system", "content": "You are a geography tutor."},
+            {"role": "system", "content": "You are a geography tutor."},
             *_LATER_SYSTEM_INPUT[:2],
             _LATER_SYSTEM_ITEM_AS_USER,
             _LATER_SYSTEM_INPUT[3],
@@ -5442,11 +5443,11 @@ def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leadin
     )
 
 
-def _as_user_turn(text: str) -> Mapping[str, JsonValue]:
+def _leading_as_user_turn(text: str) -> Mapping[str, JsonValue]:
     return {
         "type": "message",
         "role": "user",
-        "content": [{"type": "input_text", "text": CONVERTED_SYSTEM_NOTE}, {"type": "input_text", "text": text}],
+        "content": [{"type": "input_text", "text": LEADING_SYSTEM_NOTE}, {"type": "input_text", "text": text}],
     }
 
 
@@ -5463,7 +5464,7 @@ def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leadin
     assert (request["instructions"], request["input"]) == (
         "Answer in one word.",
         [
-            _as_user_turn("You are a geography tutor."),
+            _leading_as_user_turn("You are a geography tutor."),
             *_LATER_SYSTEM_INPUT[:2],
             _LATER_SYSTEM_ITEM_AS_USER,
             _LATER_SYSTEM_INPUT[3],
@@ -5497,7 +5498,7 @@ def test_a_system_first_openai_compatible_deployment_sends_a_first_turns_leading
     )
 
 
-_GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"type": "message", "role": "system", "content": "You are a geography tutor."}
+_GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"role": "system", "content": "You are a geography tutor."}
 
 
 @pytest.mark.parametrize(
@@ -5507,7 +5508,7 @@ _GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"type": "message", "role": "system", "con
         pytest.param(
             "Answer in one word.",
             "Answer in one word.",
-            [_as_user_turn("You are a geography tutor.")],
+            [_leading_as_user_turn("You are a geography tutor.")],
             id="instructions",
         ),
     ],
@@ -5542,7 +5543,7 @@ def test_a_system_first_openai_compatible_deployment_stores_a_lone_leading_syste
 
     assert (request["instructions"], request["input"]) == (
         "Answer in one word.",
-        [_as_user_turn("Reply in French."), _CONTINUED_TURN_INPUT[1]],
+        [_leading_as_user_turn("Reply in French."), _CONTINUED_TURN_INPUT[1]],
     )
 
 
