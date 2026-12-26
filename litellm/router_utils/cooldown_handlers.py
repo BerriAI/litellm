@@ -127,26 +127,35 @@ _ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
 _OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
 _KEY_REJECTED_CODE: Final = "invalid_api_key"
 _KEY_REJECTED_MESSAGE: Final = "Incorrect API key provided"
-_CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {
-        "openai": _OPENAI_CREDENTIAL_HEADERS,
-        "text-completion-openai": _OPENAI_CREDENTIAL_HEADERS,
-        "gemini": frozenset({"x-goog-api-key"}),
-    }
-)
-_NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {"anthropic": frozenset({"x-api-key"})}
-)
 _NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
-_PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = frozenset(
-    {"completion", "acompletion", "text_completion", "atext_completion", "responses", "aresponses"}
-    | _NATIVE_MESSAGES_CALL_TYPES
+_CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+_RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses"})
+_TEXT_COMPLETION_CALL_TYPES: Final = frozenset({"text_completion", "atext_completion"})
+_EMBEDDING_CALL_TYPES: Final = frozenset({"embedding", "aembedding"})
+_PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
+    _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
+)
+_OPENAI_HEADER_CALL_TYPES: Final = _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES
+
+
+@dataclass(frozen=True, slots=True)
+class _CallerHeaders:
+    names: frozenset[str]
+    call_types: frozenset[str]
+
+
+_OPENAI_CALLER_HEADERS: Final = _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES)
+_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, _CallerHeaders]] = MappingProxyType(
+    {
+        "openai": _OPENAI_CALLER_HEADERS,
+        "text-completion-openai": _OPENAI_CALLER_HEADERS,
+        "gemini": _CallerHeaders(frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES),
+        "anthropic": _CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES),
+    }
 )
 _NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
-    itertools.chain.from_iterable(
-        (*_CREDENTIAL_HEADERS_BY_PROVIDER.values(), *_NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER.values())
-    )
+    itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
 )
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
@@ -1067,10 +1076,12 @@ def is_caller_credential_failure(
 def _caller_credential_headers(
     call_params: Mapping[str, object], provider: str, call_type: object
 ) -> tuple[tuple[str, str], ...]:
-    """The credential headers the caller sent that the provider authenticates the call with on this route."""
+    """The credential headers the caller sent that the provider authenticates the call with on this route: only
+    the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES
-    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) | (
-        _NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) if native_messages else _NO_HEADERS
+    caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
+    read_by_provider: Final = (
+        caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
     )
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))

@@ -3577,3 +3577,31 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
         is_caller_credential_failure(deployment, {}, {"litellm_params": sent, "call_type": call_type}, 401)
         is caller_failure
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "header", "call_type", "caller_failure"),
+    [
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "acompletion", True, id="openai_chat"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aembedding", True, id="openai_embeddings"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aanthropic_messages", True, id="openai_messages"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "amoderation", False, id="openai_moderation"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aspeech", False, id="openai_speech"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aimage_generation", False, id="openai_images"),
+        pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "acompletion", True, id="gemini_chat"),
+        pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "aimage_generation", False, id="gemini_images"),
+        pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "agenerate_content", False, id="gemini_native"),
+        pytest.param("anthropic/claude-opus-5-5", "x-api-key", "aanthropic_messages", True, id="anthropic_messages"),
+        pytest.param("anthropic/claude-opus-5-5", "x-api-key", "acompletion", False, id="anthropic_chat"),
+    ],
+)
+def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
+    model: str, header: str, call_type: str, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {header: "caller-value"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401) is caller_failure
+
