@@ -761,6 +761,67 @@ def test_a_name_routed_to_an_unpriced_deployment_keeps_the_hold_its_requested_na
     assert expected is not None and reserved == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("caller", "deployments"),
+    [
+        (UserAPIKeyAuth(aliases={"reference-flash": "cheap-flash"}), ()),
+        (UserAPIKeyAuth(team_id="team-a"), (_unpriced_azure_deployment("reference-flash", "team-a"),)),
+    ],
+)
+def test_a_list_of_models_keeps_the_hold_each_listed_name_has_as_written(
+    caller: UserAPIKeyAuth, deployments: tuple[dict[str, object], ...]
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("cheap-flash", 1e-06), *deployments]
+    )
+    body: Final = {**TEAM_MODEL_BODY, "model": "reference-flash,cheap-flash"}
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    as_written: Final = estimate_request_max_cost(request_body=body, route="/chat/completions", llm_router=router)
+
+    assert as_written is not None and reserved == pytest.approx(as_written)
+
+
+@pytest.mark.asyncio
+async def test_a_router_alias_named_in_a_url_is_held_at_the_group_it_lands_on(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, rust_auth_stores
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
+    body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": {"maxOutputTokens": 10},
+    }
+
+    async def reserve(model: str, token: UserAPIKeyAuth) -> dict[str, object] | None:
+        return await reserve_budget_for_request(
+            request_body=body,
+            route=f"/v1beta/models/{model}:generateContent",
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            path_params={"model_name": model},
+        )
+
+    aliased: Final = await reserve(
+        "house",
+        _budgeted_token().model_copy(
+            update={"token": "url-alias", "router_settings": {"model_group_alias": {"house": "reference-flash"}}}
+        ),
+    )
+    direct: Final = await reserve("reference-flash", _budgeted_token().model_copy(update={"token": "url-direct"}))
+
+    assert aliased is not None and direct is not None
+    assert aliased["reserved_cost"] == pytest.approx(direct["reserved_cost"])
+
+
 @pytest.mark.parametrize(("named_as_served", "price"), [(True, 1e-06), (False, 1e-03)])
 def test_a_model_already_resolved_by_its_caller_is_not_resolved_again(named_as_served: bool, price: float) -> None:
     router: Final = Router(model_list=[_priced_group("tier-b", 1e-06), _priced_group("tier-c", 1e-03)])

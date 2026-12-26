@@ -5,7 +5,7 @@ import json
 import math
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
@@ -321,7 +321,7 @@ async def reserve_budget_for_request(
 
     caller: Final = HoldCaller(
         auth=valid_token,
-        group_alias=None if model_named_as_served else await _router_settings_group_alias(valid_token),
+        group_alias=None if model_named_as_served else await _router_settings_group_alias(valid_token, route, model),
         named_as_served=model_named_as_served,
     )
     sent_bodies: Final = _sent_generate_content_bodies(
@@ -1459,8 +1459,8 @@ def _bound(
     caller: HoldCaller | None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
-    group a requested model routes to is held against and the highest wins. When none of those groups has a price, the
-    requested names are priced instead, so a request routed to an unpriced deployment keeps the hold its name has."""
+    group a requested model routes to is held against and the highest wins. A requested model none of whose groups has a
+    price is priced by its own name instead, so a request routed to an unpriced deployment keeps the hold its name has."""
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
@@ -1485,12 +1485,13 @@ def _bound(
         )
         return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
 
+    def priced_or_as_sent(model: str, groups: tuple[str, ...]) -> tuple[str, ...]:
+        if groups == (model,) or bound_for(MappingProxyType({model: groups}))[0] is not None:
+            return groups
+        return (model,)
+
     routed: Final = _routed_groups(models, route, llm_router, caller, path_params)
-    held: Final = bound_for(routed)
-    as_sent: Final = MappingProxyType({model: (model,) for model in models})
-    if held[0] is not None or routed == as_sent:
-        return held
-    return bound_for(as_sent)
+    return bound_for(MappingProxyType({model: priced_or_as_sent(model, groups) for model, groups in routed.items()}))
 
 
 def _routed_groups(
@@ -1504,8 +1505,10 @@ def _routed_groups(
     through every alias request preparation applies first, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
     call to it, only to those deployments. Aliases resolve the way `_served_name` says request preparation applies
-    them, and a pass-through route forwards the name as sent, so it is priced as sent."""
-    return MappingProxyType({model: _caller_groups(model, route, llm_router, caller, path_params) for model in models})
+    them, never on the names of a list, which request preparation runs as named, and a pass-through route forwards
+    the name as sent, so it is priced as sent."""
+    named: Final = replace(caller, named_as_served=True) if caller is not None and len(models) > 1 else caller
+    return MappingProxyType({model: _caller_groups(model, route, llm_router, named, path_params) for model in models})
 
 
 def _caller_groups(
@@ -1533,9 +1536,13 @@ def _served_name(model: str, route: str, llm_router: Router | None, caller: Hold
         return model
     if route in ALIASED_BODY_MODEL_ROUTES:
         return request_served_model(model, caller.auth, caller.group_alias, llm_router)
-    if RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route):
+    if _names_in_url(route, model):
         return pre_call_served_model(model, caller.auth, caller.group_alias)
     return model
+
+
+def _names_in_url(route: str, model: str) -> bool:
+    return RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route)
 
 
 def _forwards_the_name_as_sent(
@@ -1558,15 +1565,17 @@ def _forwards_the_name_as_sent(
     ) or InitPassThroughEndpointHelpers.is_registered_pass_through_route(route)
 
 
-async def _router_settings_group_alias(valid_token: UserAPIKeyAuth) -> object:
+async def _router_settings_group_alias(valid_token: UserAPIKeyAuth, route: str, model: object) -> object:
     """The key's or team's `router_settings.model_group_alias`. Auth already rewrote a body that names one of its
-    aliases, so it matters only for a name another alias renames into one, as `budget_served_model` reads it."""
+    aliases, so it matters for a name another alias renames into one, as `budget_served_model` reads it, and for a
+    model a router route names in its URL, which auth leaves in place."""
     from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check, team_model_aliases_for_auth_check
 
     if not (
         key_model_aliases_for_auth_check(valid_token)
         or team_model_aliases_for_auth_check(valid_token)
         or litellm.model_alias_map
+        or (isinstance(model, str) and _names_in_url(route, model))
     ):
         return None
     from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
