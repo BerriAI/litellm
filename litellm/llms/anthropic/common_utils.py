@@ -2,6 +2,7 @@
 This file contains common utils for anthropic calls.
 """
 
+import base64
 import copy
 import json
 import os
@@ -242,6 +243,26 @@ def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
 
 def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
     return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
+
+
+_SIGNED_MODEL_NAME_RE: Final = re.compile(rb"\x32([\x07-\x7f])(claude-[a-zA-Z0-9.@-]+)")
+
+
+def thinking_block_writer(thinking_block: object) -> str | None:
+    """
+    Claude signs a thinking block with a protobuf message whose field 6 is the
+    name of the model that wrote it, stored as a length byte then the name.
+    Newer models encrypt that part, so their blocks give ``None``.
+    """
+    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
+    if not isinstance(signature, str):
+        return None
+    try:
+        signed: Final = base64.b64decode(signature)
+    except ValueError:
+        return None
+    name: Final = _SIGNED_MODEL_NAME_RE.search(signed)
+    return None if name is None else name[2][: name[1][0]].decode()
 
 
 _UNSIGNED_THINKING_DOMAINS: Final = (
