@@ -230,7 +230,8 @@ class OptionalChecks:
             if model_group is None or self._is_priority_group(model_group):
                 return
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
-                model=model_group, team_id=get_request_team_id(litellm_params)
+                model=model_group,
+                team_id=callback.get_served_team_id(litellm_params) or get_request_team_id(litellm_params),
             )
             cooldown_ids: Final = frozenset(
                 model_id
@@ -238,8 +239,12 @@ class OptionalChecks:
                     model_ids=list(registered_ids), parent_otel_span=None
                 )
             )
+            deployment_name: Final = callback.get_served_deployment_name(litellm_params)
             await callback.async_repin_session_after_success(
-                litellm_params, model_group, registered_ids - cooldown_ids - _declined_session_pin(litellm_params)
+                litellm_params,
+                model_group,
+                registered_ids - cooldown_ids - _declined_session_pin(litellm_params),
+                () if deployment_name is None else self._hosted._core_deployments_named(deployment_name) or (),  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
             )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)
