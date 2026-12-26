@@ -304,7 +304,6 @@ describe("provider_info_helpers", () => {
         Providers.COREWEAVE,
         Providers.CYSUO,
         Providers.DATAROBOT,
-        Providers.DOCKER_MODEL_RUNNER,
         Providers.DOTPROMPT,
         Providers.EMPIRIOLABS,
         Providers.EMPOWER,

@@ -2161,7 +2161,7 @@ _PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
     {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
 )
 _PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
-    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "fal_ai", "openrouter"}
+    {"cometapi", "minimax", "hosted_vllm", "docker_model_runner", "nadir", "edenai", "fal_ai", "openrouter"}
 )
 
 
@@ -2223,6 +2223,11 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
             additional_args={"headers": target.headers},
         )
     return response
+
+
+def _complete_docker_model_runner(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    api_base: Final = ctx.api_base or litellm.api_base or get_secret_str("DOCKER_MODEL_RUNNER_API_BASE")
+    return _complete_with_provider_config(replace(ctx, api_base=api_base))
 
 
 def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4751,6 +4756,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "cometapi": _complete_with_provider_config,
             "minimax": _complete_with_provider_config,
             "hosted_vllm": _complete_with_provider_config,
+            "docker_model_runner": _complete_docker_model_runner,
             "edenai": _complete_with_provider_config,
             "fal_ai": _complete_with_provider_config,
         }
@@ -6510,12 +6516,17 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
             )
-        elif custom_llm_provider == "hosted_vllm":
-            api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
+        elif custom_llm_provider in ("hosted_vllm", "docker_model_runner"):
+            provider_env_prefix: Final = custom_llm_provider.upper()  # pyright: ignore[reportUnusedVariable]  # used below
+            api_base = (  # pyright: ignore[reportUnusedVariable]  # used by the embedding call
+                api_base or litellm.api_base or get_secret_str(f"{provider_env_prefix}_API_BASE")
+            )
 
             # set API KEY
             if api_key is None:
-                api_key = litellm.api_key or get_secret_str("HOSTED_VLLM_API_KEY")
+                api_key = (  # pyright: ignore[reportUnusedVariable]  # used by the embedding call
+                    litellm.api_key or get_secret_str(f"{provider_env_prefix}_API_KEY")
+                )
 
             response = base_llm_http_handler.embedding(
                 model=model,

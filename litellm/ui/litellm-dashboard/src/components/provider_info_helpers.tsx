@@ -18,6 +18,7 @@ import deepgramLogo from "../../public/assets/logos/deepgram.png";
 import deepinfraLogo from "../../public/assets/logos/deepinfra.png";
 import opencodeLogo from "../../public/assets/moyai/logos/opencode.svg";
 import deepseekLogo from "../../public/assets/logos/deepseek.svg";
+import dockerModelRunnerLogo from "../../public/assets/logos/docker_model_runner.svg";
 import edenaiLogo from "../../public/assets/logos/edenai.svg";
 import eevoLogo from "../../public/assets/logos/eevo.png";
 import elevenlabsLogo from "../../public/assets/logos/elevenlabs.png";
@@ -406,6 +407,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.Cursor]: cursorLogo.src,
   [Providers.Databricks]: databricksLogo.src,
   [Providers.Dashscope]: qwenLogo.src,
+  [Providers.DOCKER_MODEL_RUNNER]: dockerModelRunnerLogo.src,
   [Providers.Deepseek]: deepseekLogo.src,
   [Providers.Deepgram]: deepgramLogo.src,
   [Providers.DeepInfra]: deepinfraLogo.src,
