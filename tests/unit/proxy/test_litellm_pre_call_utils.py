@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import functools
 import hashlib
 import io
 import json
@@ -1519,6 +1520,22 @@ async def test_the_proxy_records_the_endpoints_and_key_pairs_the_caller_sent(
     ] == key_pairs
     assert "caller-key-id" not in json.dumps(recorded)
     assert recorded.get("sent_clientside_auth_params", False) is ("user_config" in sent)
+
+
+@pytest.mark.asyncio
+async def test_fallbacks_nested_past_the_validation_depth_still_record_the_callers_root_endpoint() -> None:
+    nested: Final = functools.reduce(
+        lambda inner, _: [{"model": "m", "fallbacks": inner}], range(2 * litellm.ROUTER_MAX_FALLBACKS + 3), []
+    )
+
+    updated: Final = await _request_data_added_by_the_proxy(
+        {"api_base": "https://caller.example", "fallbacks": nested}, {}, {}
+    )
+
+    recorded: Final = updated["proxy_server_request"]["caller_endpoints"]
+    assert [(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]] == [
+        ("api_base", "https://caller.example")
+    ]
 
 
 async def _request_data_added_by_the_proxy(

@@ -123,6 +123,21 @@ async def test_the_context_window_chain_beats_a_plain_request_list(make_core: Ma
 
 
 @pytest.mark.asyncio
+async def test_a_dict_target_cannot_replace_the_proxys_record_of_the_request(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core = build(make_core)
+    host.answer("openai/a", rate_limit())
+    recorded = {"url": "http://proxy.example/v1/chat/completions", "caller_endpoints": {"endpoints": ()}}
+
+    await complete(core, proxy_server_request=recorded, fallbacks=[{"model": "b", "proxy_server_request": {}}])
+
+    primary, fallback = host.calls_to("acompletion")
+    assert fallback.deployment_id == "b"
+    assert fallback.kwargs["proxy_server_request"] == primary.kwargs["proxy_server_request"] == recorded
+
+
+@pytest.mark.asyncio
 async def test_a_dict_target_with_params_overrides_the_request_for_that_attempt(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

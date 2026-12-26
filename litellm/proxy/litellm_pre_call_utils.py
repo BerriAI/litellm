@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -2393,12 +2393,17 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
+def _fallback_targets_within_depth(sent_fields: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    try:
+        for target in iter_request_fallback_targets(sent_fields):
+            if isinstance(target, Mapping):
+                yield _REQUEST_FIELDS.validate_python(target)
+    except ValueError:
+        return
+
+
 def _caller_endpoint_record(sent_fields: Mapping[str, object]) -> Mapping[str, object]:
-    targets: Final = (
-        _REQUEST_FIELDS.validate_python(target)
-        for target in iter_request_fallback_targets(sent_fields)
-        if isinstance(target, Mapping)
-    )
+    targets: Final = _fallback_targets_within_depth(sent_fields)
     connections: Final = caller_connections((sent_fields, *targets, *user_config_litellm_params(sent_fields)))
     return {CALLER_ENDPOINTS: connections} if connections is not None else {}
 
