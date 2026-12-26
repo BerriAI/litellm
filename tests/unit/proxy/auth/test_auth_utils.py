@@ -5006,6 +5006,16 @@ class TestIsRequestBodySafeNestedConfig:
 # ── observability-callback ban (root + metadata) ───────────────────────────
 
 
+_REDACTION_REQUEST_SLOTS: Final = (
+    pytest.param(lambda flag: flag, id="body"),
+    pytest.param(lambda flag: {"metadata": flag}, id="metadata"),
+    pytest.param(lambda flag: {"metadata": json.dumps(flag)}, id="json-string-metadata"),
+    pytest.param(lambda flag: {"litellm_metadata": flag}, id="litellm_metadata"),
+    pytest.param(lambda flag: {"litellm_params": {"metadata": flag}}, id="litellm_params-metadata"),
+    pytest.param(lambda flag: {"fallbacks": [{"model": "b", **flag}]}, id="fallback-target"),
+)
+
+
 class TestObservabilityCallbackBans:
     """The proxy must reject observability credentials, hosts, and project
     identifiers regardless of whether they arrive at the request body root,
@@ -5125,6 +5135,41 @@ class TestObservabilityCallbackBans:
                 model="gpt-4",
             )
         assert "turn_off_message_logging" in str(exc.value)
+
+    @pytest.mark.parametrize("value", [True, "true"])
+    @pytest.mark.parametrize("slot", _REDACTION_REQUEST_SLOTS)
+    def test_a_caller_may_ask_for_its_messages_to_be_redacted(
+        self, slot: Callable[[Mapping[str, object]], Mapping[str, object]], value: object
+    ) -> None:
+        assert is_request_body_safe(
+            request_body={"model": "gpt-4", **slot({"turn_off_message_logging": value})},
+            general_settings={},
+            llm_router=None,
+            model="gpt-4",
+        )
+
+    @pytest.mark.parametrize("value", [False, "false", "off", 0, None, "os.environ/REDACT"])
+    @pytest.mark.parametrize("slot", _REDACTION_REQUEST_SLOTS)
+    def test_a_caller_may_not_turn_redaction_off(
+        self, slot: Callable[[Mapping[str, object]], Mapping[str, object]], value: object
+    ) -> None:
+        with pytest.raises(ValueError, match="Rejected Request: turn_off_message_logging"):
+            is_request_body_safe(
+                request_body={"model": "gpt-4", **slot({"turn_off_message_logging": value})},
+                general_settings={},
+                llm_router=None,
+                model="gpt-4",
+            )
+
+    @pytest.mark.parametrize("nested", ["extra_body", "litellm_embedding_config"])
+    def test_a_redaction_request_no_logger_reads_is_refused_instead_of_ignored(self, nested: str) -> None:
+        with pytest.raises(ValueError, match="Rejected Request: turn_off_message_logging"):
+            is_request_body_safe(
+                request_body={"model": "gpt-4", nested: {"turn_off_message_logging": True}},
+                general_settings={},
+                llm_router=None,
+                model="gpt-4",
+            )
 
     @pytest.mark.parametrize(
         "metadata_key",

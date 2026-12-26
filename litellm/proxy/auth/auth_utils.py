@@ -68,6 +68,7 @@ from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.secret_managers.main import (
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
+    str_to_bool,
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
@@ -587,6 +588,14 @@ def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
     return frozenset()
 
 
+_MESSAGE_REDACTION_PARAM: Final = "turn_off_message_logging"
+
+
+def asks_for_message_redaction(fields: Mapping[str, object]) -> bool:
+    value: Final = fields.get(_MESSAGE_REDACTION_PARAM)
+    return value is True or (isinstance(value, str) and str_to_bool(value) is True)
+
+
 _NESTED_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config", "extra_body")
 
 # Metadata containers that carry per-request configuration consumed by the
@@ -983,12 +992,15 @@ def _check_banned_params(
     opt_in_groups: Callable[[], _OptInGroups],
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    reads_redaction_request: bool = True,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
     Shared between the root-level check and the nested-config check so a
     new banned param only needs to be added in one place. ``defer_s3_buckets`` lets
     bucket params through for handlers that check them against the caller team's allowlist.
+    A caller may ask for its own messages to be redacted from the logs, never for them to be
+    kept, and only where the logging code reads it (``reads_redaction_request``).
     """
     wif_body: Final[Mapping[str, object]] = (
         MappingProxyType({key: value for key, value in body.items() if key not in oauth_token_exchange_litellm_params})
@@ -1006,6 +1018,8 @@ def _check_banned_params(
         if param not in body:
             continue
         if param in route_owned_params:
+            continue
+        if param == _MESSAGE_REDACTION_PARAM and reads_redaction_request and asks_for_message_redaction(body):
             continue
         if general_settings.get("allow_client_side_credentials") is True:
             # Proxy-wide opt-in: every banned param is permitted, exit
@@ -1250,6 +1264,7 @@ def is_request_body_safe(
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                reads_redaction_request=False,
             )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
