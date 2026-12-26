@@ -974,7 +974,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -1215,8 +1219,6 @@ class TestGetKeyModelRpmLimit:
         )
         result = get_key_model_rpm_limit(user_api_key_dict)
         assert result == {}
-
-
 
 
 class TestGetKeyModelTpmLimit:
@@ -2245,6 +2247,85 @@ def test_get_model_from_request_nvidia_nim_relay_routes_use_the_model_group_in_t
 
 def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model():
     assert get_model_from_request(request_data=NIM_INFER_BODY, route="/nvidia_nim/nim-page-elements/v1/infer") is None
+
+
+FLUX_SCHNELL_MODEL = "fal_ai/fal-ai/flux/schnell"
+FLUX_PRO_MODEL = "fal_ai/fal-ai/flux-pro/v1.1"
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/fal_ai/fal-ai/flux/schnell", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/fal-ai/flux/schnell/", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/openai/gpt-image-2", "fal_ai/openai/gpt-image-2"),
+        ("/fal_ai/workflows/acme/poster", "fal_ai/workflows/acme/poster"),
+        ("/fal_ai//fal-ai//flux/./schnell", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/fal-ai/flux-pro/../flux/schnell", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/fal-ai/flux-pro/%2e%2e/flux/schnell", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/fal-ai%2Fflux%2Fschnell", FLUX_SCHNELL_MODEL),
+        ("/fal_ai/fal-ai/flux/requests/x/schnell", "fal_ai/fal-ai/flux/requests/x/schnell"),
+        ("/fal_ai/fal-ai/flux/schnell/requests/x", "fal_ai/fal-ai/flux/schnell/requests/x"),
+        ("/fal_ai/fal-ai/flux/requests", "fal_ai/fal-ai/flux/requests"),
+        ("/fal_ai/fal-ai/flux/requests/", "fal_ai/fal-ai/flux/requests"),
+        ("/fal_ai/schnell", "fal_ai/schnell"),
+    ],
+)
+def test_get_model_from_request_fal_ai_submit_uses_the_endpoint_in_the_path(route, expected):
+    assert get_model_from_request(request_data={"prompt": "a red boat", "model": "V3"}, route=route) == expected
+
+
+@pytest.mark.parametrize("action", ["", "/", "/status", "/status/stream", "/cancel"])
+@pytest.mark.parametrize("app", ["fal-ai/flux", "openai/gpt-image-2", "workflows/acme/poster", "comfy/acme/poster"])
+def test_get_model_from_request_fal_ai_job_routes_name_no_model(app, action):
+    assert get_model_from_request(request_data={}, route=f"/fal_ai/{app}/requests/req-1{action}") is None
+
+
+@pytest.mark.parametrize(
+    ("allowed_model", "route"),
+    [
+        (FLUX_SCHNELL_MODEL, "/fal_ai/fal-ai/flux/schnell"),
+        ("fal_ai/*", "/fal_ai/fal-ai/flux/schnell"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux/schnell"),
+        ("*", "/fal_ai/fal-ai/flux/schnell"),
+    ],
+)
+def test_a_model_list_that_names_the_fal_ai_endpoint_allows_it(allowed_model, route):
+    from litellm.proxy.auth.auth_checks import can_object_call_model
+
+    model = get_model_from_request(request_data={}, route=route)
+
+    assert can_object_call_model(model=model, llm_router=None, models=[allowed_model], object_type="key") is True
+
+
+@pytest.mark.parametrize(
+    ("allowed_model", "route"),
+    [
+        ("gpt-4o", "/fal_ai/fal-ai/flux-pro/v1.1"),
+        (FLUX_SCHNELL_MODEL, "/fal_ai/fal-ai/flux-pro/v1.1"),
+        (FLUX_PRO_MODEL, "/fal_ai/fal-ai/flux-pro/v1.1-ultra"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux-pro/v1.1"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux/x/../../flux-pro/v1.1"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux/x/%2e%2e/%2e%2e/flux-pro/v1.1"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux/x/%252e%252e/%252e%252e/flux-pro/v1.1"),
+        ("fal_ai/fal-ai/flux/*", "/fal_ai/fal-ai/flux/requests/x/%252e%252e/%252e%252e/%252e%252e/flux-pro/v1.1"),
+        (FLUX_SCHNELL_MODEL, "/fal_ai/fal-ai/flux/requests/%252e%252e/%252e%252e/flux-pro/v1.1"),
+    ],
+)
+def test_a_model_list_without_the_fal_ai_endpoint_refuses_it(allowed_model, route):
+    from litellm.proxy.auth.auth_checks import can_object_call_model
+
+    model = get_model_from_request(request_data={"model": allowed_model}, route=route)
+
+    with pytest.raises(ProxyException) as refused:
+        can_object_call_model(model=model, llm_router=None, models=[allowed_model], object_type="key")
+    assert refused.value.code == "403"
+
+
+def test_url_model_check_opt_out_leaves_the_fal_ai_endpoint_unchecked(monkeypatch):
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", False)
+
+    assert get_model_from_request(request_data={"prompt": "a red boat"}, route="/fal_ai/fal-ai/flux/schnell") is None
 
 
 @pytest.mark.parametrize(
@@ -3536,16 +3617,6 @@ class TestDeploymentDefaultTpmLimit:
         with patch(_ROUTER_PATCH, mock_router):
             result = get_key_model_tpm_limit(user_api_key_dict, model_name="model1")
         assert result == {"model1": 400}
-
-
-
-
-
-
-
-
-
-
 
 
 class TestCheckCompleteCredentials:
@@ -5422,10 +5493,6 @@ class TestIsRequestBodySafeBlocksModelList:
             )
             is True
         )
-
-
-
-
 
 
 class TestIsRequestBodySafeChecksBracketNotationMetadata:
@@ -7390,7 +7457,13 @@ def _url_model_request(
             "/openai/deployments/forbidden-model/chat/completions",
             ["allowed-model", "forbidden-model"],
         ),
-        ("litellm.proxy.proxy_server:chat_completion", "model", False, "/chat/completions", ["allowed-model", "forbidden-model"]),
+        (
+            "litellm.proxy.proxy_server:chat_completion",
+            "model",
+            False,
+            "/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
         (
             "litellm.proxy.proxy_server:completion",
             "model",
@@ -7556,12 +7629,15 @@ async def test_can_key_call_model_allows_mixed_direct_and_access_group_grants(
 
     monkeypatch.setattr(auth_checks, "get_models_from_access_groups", fake_access_group_models)
     token: Final = UserAPIKeyAuth(models=["body-model"], access_group_ids=["grp-1"])
-    assert await auth_checks.can_key_call_model(
-        model=["body-model", "url-model"],
-        llm_model_list=None,
-        valid_token=token,
-        llm_router=None,
-    ) is True
+    assert (
+        await auth_checks.can_key_call_model(
+            model=["body-model", "url-model"],
+            llm_model_list=None,
+            valid_token=token,
+            llm_router=None,
+        )
+        is True
+    )
 
 
 def test_get_model_from_request_bodyless_azure_route_uses_only_resolved_url_target(

@@ -3210,6 +3210,9 @@ def get_model_from_request(
         )
         return model if nvidia_nim_model is None else nvidia_nim_model
 
+    if route.startswith(FAL_AI_ROUTE_PREFIX) and litellm.check_url_model_against_key_models is not False:
+        return _format_model_candidates(list(fal_ai_models_in_route(route)))
+
     return model
 
 
@@ -3304,6 +3307,37 @@ def _router_model_in_azure_deployment_segment(route: str, llm_router: Router | N
     if llm_router is None or match is None:
         return None
     return match.group(1) if match.group(1) in llm_router.registry().names() else None
+
+
+FAL_AI_ROUTE_PREFIX: Final = "/fal_ai/"
+_FAL_AI_APP_NAMESPACES: Final = frozenset({"workflows", "comfy"})
+_FAL_AI_JOB_ACTIONS: Final[frozenset[tuple[str, ...]]] = frozenset({(), ("status",), ("status", "stream"), ("cancel",)})
+
+
+def _is_fal_ai_job_endpoint(endpoint: str) -> bool:
+    segments: Final = tuple(endpoint.split("/"))
+    match segments[1:] if segments[0] in _FAL_AI_APP_NAMESPACES else segments:
+        case (_, _, "requests", _, *action):
+            return tuple(action) in _FAL_AI_JOB_ACTIONS
+        case _:
+            return False
+
+
+def fal_ai_models_in_route(route: str) -> tuple[str, ...]:
+    """
+    The ``fal_ai/...`` cost map name of the endpoint a ``/fal_ai`` route submits to, read from the path fal receives.
+    There is more than one when that path still holds an escape, since fal decodes it once more.
+
+    Empty for a queued job's status, result and cancel URLs. Fal leaves the endpoint's subpath out of them and serves
+    a job under any app's URL, so they do not say which model the job ran.
+    """
+    endpoints: Final = dict.fromkeys(
+        forwarded.removeprefix(FAL_AI_ROUTE_PREFIX).strip("/")
+        for forwarded in RouteChecks.proxy_credential_forwarded_routes(route)
+    )
+    return tuple(
+        f"{LlmProviders.FAL_AI.value}/{endpoint}" for endpoint in endpoints if not _is_fal_ai_job_endpoint(endpoint)
+    )
 
 
 def _model_from_bedrock_route(route: str) -> str | None:
