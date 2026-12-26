@@ -3087,7 +3087,7 @@ async def run_centralized_common_checks(
     if (
         not force_virtual_key_checks
         and pass_through_endpoints is not None
-        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=True)
     ):
         return
 
