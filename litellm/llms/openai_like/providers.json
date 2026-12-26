@@ -472,5 +472,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "synderesis": {
+    "base_url": "https://www.synderesis.eu/v1",
+    "api_key_env": "SYNDERESIS_API_KEY"
   }
 }
