@@ -23,6 +23,12 @@ SINGER_MODEL: Final = "gemini/litellm-test-singer"
 SONGWRITER_MODEL: Final = "gemini/litellm-test-songwriter"
 TEXT_CAPABLE_TTS_MODEL: Final = "gemini/gemini-litellm-test-tts-chat"
 LYRIA_MODEL: Final = "gemini/lyria-3.5"
+GEMINI_TWIN_OF_A_VERTEX_AI_LYRIA_MODEL: Final = "gemini/lyria-3-clip-preview"
+VERTEX_AI_LYRIA_MODELS: Final = (
+    "vertex_ai/lyria-002",
+    "vertex_ai/lyria-3-clip-preview",
+    "vertex_ai_beta/lyria-3-clip-preview",
+)
 UNLISTED_GEMINI_MODEL: Final = "gemini/litellm-test-composer"
 VOICE_MODEL: Final = "custom_openai/litellm-test-voice"
 UNLISTED_MODEL: Final = "custom_openai/litellm-test-unlisted"
@@ -173,7 +179,9 @@ def _sent_body(route: respx.Route) -> dict[str, object]:
 
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize(("bridge", "endpoint"), BRIDGES)
-@pytest.mark.parametrize("audio_model", (*TTS_MODELS, SONGWRITER_MODEL, LYRIA_MODEL))
+@pytest.mark.parametrize(
+    "audio_model", (*TTS_MODELS, SONGWRITER_MODEL, LYRIA_MODEL, GEMINI_TWIN_OF_A_VERTEX_AI_LYRIA_MODEL)
+)
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
 async def test_model_that_always_returns_audio_is_refused_before_any_upstream_call(
     respx_mock: respx.MockRouter, bridge: Bridge, endpoint: str, audio_model: str, drop_params: bool
@@ -187,6 +195,24 @@ async def test_model_that_always_returns_audio_is_refused_before_any_upstream_ca
     assert f"{audio_model} returns audio, which {endpoint} cannot carry. Call /v1/chat/completions" in str(
         refusal.value
     )
+    assert upstream.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(("bridge", "endpoint"), BRIDGES)
+@pytest.mark.parametrize("lyria_model", VERTEX_AI_LYRIA_MODELS)
+async def test_vertex_ai_lyria_refusal_points_at_the_speech_endpoint_that_returns_the_song(
+    respx_mock: respx.MockRouter, bridge: Bridge, endpoint: str, lyria_model: str
+) -> None:
+    upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
+
+    with pytest.raises(litellm.UnsupportedParamsError) as refusal:
+        await bridge(lyria_model)
+
+    assert refusal.value.status_code == 400
+    assert (
+        f"{lyria_model} returns audio, which {endpoint} cannot carry. Call /v1/audio/speech to get the audio."
+    ) in str(refusal.value)
     assert upstream.call_count == 0
 
 

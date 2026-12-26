@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date
 from itertools import chain
 from pathlib import Path
@@ -22,6 +22,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.vertex_ai.common_utils import vertex_ai_lyria_price_per_song
 from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -474,9 +475,7 @@ def test_google_early_access_guard_flags_only_google_eap_ids() -> None:
     ]
 
 
-@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
-def test_every_gemini_row_billed_per_song_says_it_cannot_answer_in_text_alone(path: Path) -> None:
-    prices: Final[CostMap] = json.loads(path.read_text())
+def _gemini_price_per_song(row: Mapping[str, JsonValue]) -> float:
     one_song: Final = ModelResponse(
         choices=[
             Choices(
@@ -486,13 +485,28 @@ def test_every_gemini_row_billed_per_song_says_it_cannot_answer_in_text_alone(pa
             )
         ]
     )
+    return cost_per_generated_song(one_song, row)
+
+
+def _vertex_ai_price_per_song(row: Mapping[str, JsonValue]) -> float:
+    return vertex_ai_lyria_price_per_song(row) or 0.0
+
+
+@pytest.mark.parametrize(
+    ("provider", "price_per_song"),
+    (("gemini", _gemini_price_per_song), ("vertex_ai", _vertex_ai_price_per_song)),
+    ids=("gemini", "vertex_ai"),
+)
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_gemini_row_billed_per_song_says_it_cannot_answer_in_text_alone(
+    path: Path, provider: str, price_per_song: Callable[[Mapping[str, JsonValue]], float]
+) -> None:
+    prices: Final[CostMap] = json.loads(path.read_text())
     billed_per_song: Final = tuple(
-        key
-        for key, row in prices.items()
-        if row.get("litellm_provider") == "gemini" and cost_per_generated_song(one_song, row) > 0
+        key for key, row in prices.items() if row.get("litellm_provider") == provider and price_per_song(row) > 0
     )
 
-    assert billed_per_song, f"No Gemini row in {path.name} is billed per generated song"
+    assert billed_per_song, f"No {provider} row in {path.name} is billed per generated song"
     assert {key: prices[key].get("gemini_supports_text_only_output") for key in billed_per_song} == dict.fromkeys(
         billed_per_song, False
     ), "A row billed per song must set gemini_supports_text_only_output to false, or a bridge drops the billed song"
