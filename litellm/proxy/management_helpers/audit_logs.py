@@ -150,6 +150,10 @@ def known_audit_log_callback_names() -> tuple[str, ...]:
     )
 
 
+def active_audit_log_callbacks() -> tuple[object, ...]:
+    return (*litellm.audit_log_callbacks, *_audit_log_callback_cache.values())
+
+
 def reset_audit_log_callback_cache() -> None:
     """Clear cached audit-log callback instances. Call on config reload."""
     _audit_log_callback_cache.clear()

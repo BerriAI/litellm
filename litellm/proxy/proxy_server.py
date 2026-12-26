@@ -1560,9 +1560,15 @@ async def flush_rust_callbacks_on_shutdown() -> None:
     from litellm.litellm_core_utils.litellm_logging import (
         _in_memory_loggers,  # pyright: ignore[reportPrivateUsage]  # dynamic per-key loggers are held only here
     )
+    from litellm.proxy.management_helpers.audit_logs import active_audit_log_callbacks
 
     await flush_rust_loggers(
-        (*litellm.logging_callback_manager.get_all_callbacks(), *litellm.input_callback, *_in_memory_loggers)
+        (
+            *litellm.logging_callback_manager.get_all_callbacks(),
+            *litellm.input_callback,
+            *_in_memory_loggers,
+            *active_audit_log_callbacks(),
+        )
     )
 
 
@@ -1575,6 +1581,15 @@ async def _bounded_rust_flush(flush_rust: Callable[[], Awaitable[None]], timeout
         )
 
 
+async def _drain_audit_tasks_on_shutdown(timeout: float = 5.0) -> None:
+    try:
+        from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+        await drain_audit_tasks(timeout=timeout)
+    except Exception as e:  # noqa: BLE001  # shutdown must continue even if the drain fails
+        verbose_proxy_logger.exception("Error draining audit tasks on shutdown: %s", e)
+
+
 async def _flush_spend_around_logging_drain_on_shutdown(
     flush_spend: Callable[[], Awaitable[None]] = _flush_spend_on_shutdown,
     *,
@@ -1583,6 +1598,7 @@ async def _flush_spend_around_logging_drain_on_shutdown(
     clock: Callable[[], float] = time.monotonic,
     drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
     drain_deferred_rows: Callable[[float], Awaitable[None]] = openai_agents_turn_biller.drain,
+    drain_audit: Callable[[float], Awaitable[None]] = _drain_audit_tasks_on_shutdown,
 ) -> None:
     await flush_spend()
     remaining: Final = GracefulShutdownManager.remaining(clock=clock)
@@ -1609,18 +1625,10 @@ async def _flush_spend_around_logging_drain_on_shutdown(
         await worker.stop(discard_pending=True, timeout=GracefulShutdownManager.remaining(2.0, clock=clock))
     await drain_deferred_rows(GracefulShutdownManager.remaining(5.0, clock=clock))
     await drain_tasks(GracefulShutdownManager.remaining(5.0, clock=clock))
+    await drain_audit(GracefulShutdownManager.remaining(5.0, clock=clock))
     _ = await asyncio.gather(
         flush_spend(), _bounded_rust_flush(flush_rust, GracefulShutdownManager.remaining(clock=clock))
     )
-
-
-async def _drain_audit_tasks_on_shutdown() -> None:
-    try:
-        from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
-
-        await drain_audit_tasks()
-    except Exception as e:  # noqa: BLE001  # shutdown must continue even if the drain fails
-        verbose_proxy_logger.exception("Error draining audit tasks on shutdown: %s", e)
 
 
 async def _flush_request_accumulators(prisma: PrismaClient) -> None:

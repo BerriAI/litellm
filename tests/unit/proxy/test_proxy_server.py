@@ -441,7 +441,14 @@ async def test_shutdown_flushes_each_rust_callback_in_the_callback_lists_and_the
     handle: Final = _Handle()
     dynamic: Final = _Handle()
     input_only: Final = _Handle()
+    audit_only: Final = _Handle()
+    cached_audit: Final = _Handle()
     rust_callback: Final = RustLogger(handle)
+    monkeypatch.setattr(litellm, "audit_log_callbacks", ["s3_v2", RustLogger(audit_only), rust_callback])
+    monkeypatch.setattr(
+        "litellm.proxy.management_helpers.audit_logs._audit_log_callback_cache",
+        {"s3_v2": RustLogger(cached_audit), "shared": rust_callback},
+    )
     monkeypatch.setattr(litellm, "callbacks", [rust_callback, "langfuse"])
     monkeypatch.setattr(litellm, "input_callback", [RustLogger(input_only), rust_callback])
     monkeypatch.setattr(litellm, "_async_success_callback", [rust_callback])
@@ -453,6 +460,153 @@ async def test_shutdown_flushes_each_rust_callback_in_the_callback_lists_and_the
     await litellm.proxy.proxy_server.flush_rust_callbacks_on_shutdown()
 
     assert (handle.flushes, dynamic.flushes, input_only.flushes) == (1, 1, 1)
+    assert (audit_only.flushes, cached_audit.flushes) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_audit_tasks_before_flushing_rust_callbacks_even_after_callback_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy.management_helpers.audit_logs import track_audit_task
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "10.05")
+    worker: Final = LoggingWorker()
+    worker_started: Final = asyncio.Event()
+    worker_cancelled: Final = asyncio.Event()
+    audit_queue: Final[list[str]] = []
+    flushed: Final[list[str]] = []
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
+
+    async def hung_callback() -> None:
+        worker_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            worker_cancelled.set()
+
+    async def audit_work() -> None:
+        await worker_cancelled.wait()
+        await asyncio.sleep(0.01)
+        audit_queue.append("audit-row")
+
+    async def flush_spend() -> None:
+        return None
+
+    async def flush_rust() -> None:
+        flushed.extend(audit_queue)
+        audit_queue.clear()
+
+    async def noop_drain(timeout: float) -> None:
+        return None
+
+    worker.ensure_initialized_and_enqueue(hung_callback())
+    await worker_started.wait()
+    audit_task: Final = track_audit_task(asyncio.create_task(audit_work(), name="pending audit callback"))
+    try:
+        await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            flush_spend=flush_spend,
+            flush_rust=flush_rust,
+            worker=worker,
+            clock=lambda: 100.0,
+            drain_tasks=noop_drain,
+            drain_deferred_rows=noop_drain,
+        )
+        assert worker_cancelled.is_set()
+        assert audit_task.done()
+        assert flushed == ["audit-row"]
+    finally:
+        if not audit_task.done():
+            audit_task.cancel()
+            await asyncio.gather(audit_task, return_exceptions=True)
+        GracefulShutdownManager.reset()
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_flushes_dedicated_s3_audit_logger_for_pending_audit_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+
+    from litellm.integrations import s3_v2
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames
+    from litellm.proxy.management_helpers import audit_logs
+    from tests.unit.integrations.s3_v2_rust_support import scripted_bucket
+
+    worker: Final = LoggingWorker()
+    audit_cache: Final[dict[str, object]] = {}
+    monkeypatch.setattr(s3_v2, "DEFAULT_S3_FLUSH_INTERVAL_SECONDS", 3600)
+    monkeypatch.setattr(audit_logs, "_audit_log_callback_cache", audit_cache)
+    monkeypatch.setattr("litellm.litellm_core_utils.litellm_logging._in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "audit_log_callbacks", ["s3_v2"])
+
+    async def flush_spend() -> None:
+        return None
+
+    with scripted_bucket() as normal_bucket, scripted_bucket() as audit_bucket:
+        monkeypatch.setattr(
+            litellm,
+            "s3_callback_params",
+            {
+                "s3_bucket_name": "normal-logs",
+                "s3_endpoint_url": normal_bucket.url,
+                "s3_region_name": "us-east-1",
+                "s3_aws_access_key_id": "test-access-id",
+                "s3_aws_secret_access_key": "test-secret-value",
+            },
+        )
+        monkeypatch.setattr(
+            litellm,
+            "s3_audit_callback_params",
+            {
+                "s3_bucket_name": "audit-logs",
+                "s3_endpoint_url": audit_bucket.url,
+                "s3_region_name": "us-east-1",
+                "s3_aws_access_key_id": "test-access-id",
+                "s3_aws_secret_access_key": "test-secret-value",
+            },
+        )
+        record: Final = LiteLLM_AuditLogs(
+            id="audit-shutdown-1",
+            updated_at=datetime(2026, 3, 9, 12, 0, 0, tzinfo=timezone.utc),
+            changed_by="admin-user",
+            changed_by_api_key="actor-token-hash",
+            action="created",
+            table_name=LitellmTableNames.KEY_TABLE_NAME,
+            object_id="tok-1",
+            before_value=None,
+            updated_values=None,
+        )
+        try:
+            await audit_logs._dispatch_audit_log_to_callbacks(record)  # pyright: ignore[reportPrivateUsage]  # exercises real audit dispatch and caching
+            assert audit_bucket.puts() == []
+            assert normal_bucket.puts() == []
+
+            await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+                flush_spend=flush_spend,
+                worker=worker,
+            )
+
+            logger: Final = audit_cache.get("s3_v2")
+            assert isinstance(logger, s3_v2.S3Logger)
+            assert logger.sink.queued_keys() == []
+            assert normal_bucket.puts() == []
+            puts: Final = audit_bucket.puts()
+            assert len(puts) == 1
+            assert json.loads(puts[0].body)["id"] == "audit-shutdown-1"
+        finally:
+            cached: Final = audit_cache.get("s3_v2")
+            if isinstance(cached, s3_v2.S3Logger):
+                cached.periodic_flush_task.cancel()
+                await asyncio.gather(cached.periodic_flush_task, return_exceptions=True)
+            await worker.stop()
 
 
 token = MASTER_KEY
