@@ -10944,6 +10944,19 @@ def test_update_config_success_callback_normalizes_existing_mixed_case(
         restore()
 
 
+def test_update_config_adding_a_callback_keeps_one_stored_as_a_single_name(
+    _update_config_setup: Callable[..., tuple[TestClient, _FakePrismaClient, Callable[[], None]]],
+):
+    client, prisma, restore = _update_config_setup(initial_rows={"litellm_settings": {"success_callback": "helicone"}})
+    try:
+        resp: Final = client.post("/config/update", json={"litellm_settings": {"success_callback": ["athina"]}})
+        assert resp.status_code == 200, resp.text
+        stored: Final = prisma.db.litellm_config.rows["litellm_settings"]["success_callback"]
+        assert sorted(stored) == ["athina", "helicone"]
+    finally:
+        restore()
+
+
 # ---------------------------------------------------------------------------
 # Lazy feature loading (LazyFeatureMiddleware) — verifies that optional
 # routers are NOT imported at module load and ARE imported on first request
@@ -12964,6 +12977,20 @@ def test_db_config_sync_unregisters_a_callback_the_stored_config_no_longer_lists
 
     pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: []}})
     assert callback_name not in _runtime_callback_names()
+
+
+@pytest.mark.parametrize("setting_key", ["success_callback", "failure_callback", "callbacks"])
+def test_db_config_sync_registers_a_callback_stored_as_a_single_name(monkeypatch: pytest.MonkeyPatch, setting_key: str):
+    import litellm.proxy.proxy_server as ps
+
+    _reset_runtime_callbacks(monkeypatch)
+    pc: Final = ps.ProxyConfig()
+
+    pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: "helicone"}})
+    assert "helicone" in _runtime_callback_names()
+
+    pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: []}})
+    assert "helicone" not in _runtime_callback_names()
 
 
 async def _shut_down(logger: GenericAPILogger) -> None:
