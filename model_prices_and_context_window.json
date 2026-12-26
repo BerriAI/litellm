@@ -92094,7 +92094,6 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/perplexity/hydra-1-flash": {
-        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
@@ -150265,9 +150264,13 @@
     "perplexity/guardian-1-decider": {
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
+        "max_input_tokens": 262144,
         "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/guardian"
+    },
+    "perplexity/guardian-decider-latest": {
+        "alias_of": "perplexity/guardian-1-decider"
     },
     "perplexity/pplx-decider-flash-v1.3": {
         "input_cost_per_token": 1e-08,
