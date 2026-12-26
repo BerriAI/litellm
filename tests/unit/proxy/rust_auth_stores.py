@@ -26,6 +26,7 @@ from litellm.proxy._types import (
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
+    RustAgentApprovalRepository,
     RustAgentIdentityRepository,
     RustAgentSessionRepository,
     RustAuditLogRepository,
@@ -866,6 +867,42 @@ class FakeAgentSessionStore:
 
 
 @dataclass
+class FakeAgentApprovalStore:
+    """Approvals as the Rust repository answers them, without its clock."""
+
+    rows: dict[str, dict[str, str]] = field(default_factory=dict)
+    failure: Exception | None = None
+
+    async def claim(self, new_id: str, *, waits: timedelta, **request: str) -> str:
+        if self.failure is not None:
+            raise self.failure
+        matching: Final = {row["status"]: name for name, row in self.rows.items() if request.items() <= row.items()}
+        if "approved" in matching:
+            self.rows[matching["approved"]]["status"] = "used"
+            return json.dumps({"approval_id": matching["approved"], "status": "used"})
+        for status in ("denied", "pending"):
+            if status in matching:
+                return json.dumps({"approval_id": matching[status], "status": status})
+        self.rows[new_id] = {**request, "status": "pending"}
+        return json.dumps({"approval_id": new_id, "status": "pending"})
+
+    async def find(self, approval_id: str, agent_id: str) -> str | None:
+        row: Final = self.rows.get(approval_id)
+        if row is None or row["agent_id"] != agent_id:
+            return None
+        return json.dumps({**row, "approval_id": approval_id, "expires_at": "2026-12-01T00:00:00Z"})
+
+    async def decide(
+        self, approval_id: str, agent_id: str, status: str, decided_by: str, lasts: timedelta
+    ) -> str | None:
+        row: Final = self.rows[approval_id]
+        if row["status"] not in ("pending", "approved", status):
+            return None
+        row["status"] = status
+        return await self.find(approval_id, agent_id)
+
+
+@dataclass
 class FakeServiceStore:
     """Service rows by name, as the Rust repository answers them. ``people`` says what each person's teams are given,
     and holds only the people an agent may act for."""
@@ -935,6 +972,7 @@ def _service_row(service_id: str, service: Mapping[str, object]) -> Mapping[str,
 
 @dataclass
 class RustAuthStores:
+    agent_approval: FakeAgentApprovalStore = field(default_factory=FakeAgentApprovalStore)
     service: FakeServiceStore = field(default_factory=FakeServiceStore)
     service_connection: FakeServiceConnectionStore = field(default_factory=FakeServiceConnectionStore)
     agent_session: FakeAgentSessionStore = field(default_factory=FakeAgentSessionStore)
@@ -964,6 +1002,7 @@ class RustAuthStores:
             RustAgentIdentityRepository: self.agent_identity,
             RustAgentSessionRepository: self.agent_session,
             RustServiceRepository: self.service,
+            RustAgentApprovalRepository: self.agent_approval,
             RustServiceConnectionRepository: self.service_connection,
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,

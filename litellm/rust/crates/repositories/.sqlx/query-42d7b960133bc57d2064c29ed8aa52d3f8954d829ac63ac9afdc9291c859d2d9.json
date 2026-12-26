@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AgentApproval\" AS a\nSET status = $3,\n    decided_by = $4,\n    expires_at = CASE a.status\n        WHEN 'pending' THEN NOW() AT TIME ZONE 'UTC' + make_interval(secs => $5)\n        ELSE a.expires_at\n    END\nWHERE a.approval_id = $1\n  AND a.agent_id = $2\n  AND (a.status IN ('pending', 'approved') OR a.status = $3)\n  AND a.expires_at > NOW() AT TIME ZONE 'UTC'\nRETURNING a.approval_id,\n          a.team_id,\n          a.user_id,\n          a.status,\n          a.expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approval_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentApproval\"",
+            "name": "approval_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentApproval\"",
+            "name": "team_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentApproval\"",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentApproval\"",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentApproval\"",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "42d7b960133bc57d2064c29ed8aa52d3f8954d829ac63ac9afdc9291c859d2d9"
+}

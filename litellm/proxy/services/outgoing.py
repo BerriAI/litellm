@@ -7,8 +7,9 @@ from urllib.parse import urlsplit
 from fastapi import Request
 
 from litellm.proxy.agent_sessions.errors import SessionRefusal
+from litellm.proxy.services.approvals import NOBODY_TO_ASK
 from litellm.proxy.services.catalog import Service
-from litellm.proxy.services.paths import ServicePath, request_allowed, service_path
+from litellm.proxy.services.paths import ServicePath, approval_needed, request_allowed, service_path
 from litellm.proxy.services.placement import RawHeaders, clean_query, clean_request_headers
 from litellm.types.proxy.services import SERVICE_HOST_HEADER, ServiceDefinition
 
@@ -31,6 +32,7 @@ class RelayedCall:
     headers: RawHeaders
     query: str
     body: bytes
+    needs_approval: bool
 
 
 def requested_path(request: Request, service: str) -> ServicePath | SessionRefusal:
@@ -42,11 +44,14 @@ def requested_path(request: Request, service: str) -> ServicePath | SessionRefus
 
 
 async def outgoing_call(
-    request: Request, service: Service, path: ServicePath, key_header: str | None
+    request: Request, service: Service, path: ServicePath, *, for_a_person: bool, key_header: str | None
 ) -> RelayedCall | SessionRefusal:
     definition: Final = service.definition
     if not request_allowed(definition.allow, request.method, path):
         return _NOT_ALLOWED
+    needs_approval: Final = approval_needed(definition.allow, request.method, path)
+    if needs_approval and not for_a_person:
+        return NOBODY_TO_ASK
     origin: Final = _origin(definition, request.headers.get(SERVICE_HOST_HEADER))
     if origin is None:
         return _NO_SUCH_HOST
@@ -60,6 +65,7 @@ async def outgoing_call(
         headers=clean_request_headers(request.headers.raw, definition, key_header),
         query=clean_query(request.url.query, definition),
         body=body,
+        needs_approval=needs_approval,
     )
 
 

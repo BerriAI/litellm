@@ -95,6 +95,11 @@ class ServiceRule(BaseModel):
 
     methods: tuple[ServiceMethod, ...] = Field(min_length=1)
     paths: tuple[Annotated[str, AfterValidator(_checked_pattern)], ...] = Field(min_length=1)
+    approval: Literal["required"] | None = Field(
+        default=None,
+        description="`required` when the person has to agree to each request first. It wins over any other rule "
+        "that allows the same request",
+    )
 
 
 _READ_ONLY: Final = (ServiceRule(methods=("GET", "HEAD"), paths=("/*",)),)

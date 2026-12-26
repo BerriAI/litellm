@@ -988,6 +988,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agent_sessions/{session_id}",
         "/v1/agent_sessions/{session_id}/renew",
         "/v1/agent_sessions/{session_id}/logs",
+        "/v1/agent_approvals/{approval_id}",
         # The handler takes only a session token, and refuses every other key
         "/apis/{service}",
         "/apis/{service}/{path:path}",
