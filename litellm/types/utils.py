@@ -287,6 +287,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     vertex_ai_audio_api: ReadOnly[Literal["lyria_predict", "lyria_interactions"] | None]
     bedrock_output_config_effort_ceiling: Literal["low", "medium", "high", "max", "xhigh"] | None
     bedrock_converse_supports_strict_tools: bool | None
+    bedrock_supports_converse_tool_result_status: ReadOnly[bool | None]
     supports_regex_lookaround: ReadOnly[bool | None]
     token_count_framing: ReadOnly[int | None]
     token_count_tool_framing: ReadOnly[int | None]
@@ -4542,6 +4543,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",
+        "bedrock_supports_converse_tool_result_status",
     }
 )
 

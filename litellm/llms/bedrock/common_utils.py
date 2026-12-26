@@ -1965,6 +1965,19 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_reads_tool_result_status(
+    model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    deployment_flag: Final = (model_info or {}).get("bedrock_supports_converse_tool_result_status")
+    if isinstance(deployment_flag, bool):
+        return deployment_flag
+    target: Final = _converse_target_model(model, base_model)
+    declared: Final = _bedrock_converse_model_flag(target, "bedrock_supports_converse_tool_result_status")
+    if declared is not None:
+        return declared
+    return not bedrock_model_is_in_catalog(target) and (_is_claude(target) or _is_nova(target))
+
+
 def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
     return base_model is None and "." not in get_bedrock_base_model(model)
 
@@ -2339,6 +2352,7 @@ def bedrock_model_reaches_converse_by_default(model: str) -> bool:
 
 _BedrockConverseModelFlag: TypeAlias = Literal[
     "bedrock_converse_supports_strict_tools",
+    "bedrock_supports_converse_tool_result_status",
     "supports_regex_lookaround",
 ]
 

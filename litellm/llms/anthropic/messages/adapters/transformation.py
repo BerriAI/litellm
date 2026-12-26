@@ -17,15 +17,21 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
+from litellm.litellm_core_utils.fallback_utils import hands_request_to_another_model
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
+from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
     system_without_claude_code_billing_header,
 )
-from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
+from litellm.llms.anthropic.messages.convertible_blocks import (
+    TOOL_ERROR_MARKER,
+    tool_error_text,
+    tool_result_text_part,
+)
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
     KNOWN_REASONING_EFFORTS,
@@ -49,11 +55,15 @@ from litellm.llms.anthropic.messages.utils import (
     unset_reasoning_effort,
 )
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_converse_reads_tool_result_status,
     get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
+from litellm.llms.opencode.common_utils import go_endpoint
+from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
 from litellm.responses.utils import auto_reasoning_summary
 
@@ -259,6 +269,8 @@ if TYPE_CHECKING:
     from litellm.types.llms.anthropic import ContentBlockContentBlockDict
 
 ToolResultContent: TypeAlias = str | list[ToolMessageContentPart]
+ToolErrorCarry: TypeAlias = Literal["drop", "flag", "text", "for_target"]
+_ToolErrorForm: TypeAlias = Literal["drop", "flag", "text"]
 
 
 class _CarriesUsage(Protocol):
@@ -332,6 +344,12 @@ def _inferred_provider(model: str) -> str | None:
         return litellm.utils.get_llm_provider(model=model)[1]
     except Exception:
         return None
+
+
+def _named_or_inferred_provider(model: str | None, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider is not None or model is None:
+        return custom_llm_provider
+    return _inferred_provider(model)
 
 
 def _registered_model_info(model: str, custom_llm_provider: str) -> Mapping[str, object] | None:
@@ -493,6 +511,25 @@ def _chat_tool_param(
     return tool_param
 
 
+def _completion_caller_tool_errors(route_params: Mapping[str, object]) -> ToolErrorCarry:
+    model: Final = route_params.get("model")
+    named_provider: Final = route_params.get("custom_llm_provider")
+    api_base: Final = route_params.get("api_base")
+    if hands_request_to_another_model(route_params, model) or not isinstance(model, str):
+        return "text"
+    provider: Final = named_provider if isinstance(named_provider, str) else _inferred_provider(model)
+    return (
+        "flag"
+        if _reads_tool_error_flag(
+            model,
+            provider,
+            as_str_mapping(route_params.get("model_info")),
+            api_base if isinstance(api_base, str) else None,
+        )
+        else "text"
+    )
+
+
 class AnthropicAdapter:
     def __init__(self) -> None:
         pass
@@ -515,6 +552,7 @@ class AnthropicAdapter:
         result, _ = self.translate_completion_input_params_with_tool_mapping(
             kwargs,
             drop_params=litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True,
+            tool_errors=_completion_caller_tool_errors(route_params),
         )
         if result is None:
             return None
@@ -543,6 +581,7 @@ class AnthropicAdapter:
         drop_params: bool = True,
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
+        tool_errors: ToolErrorCarry = "for_target",
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
         """
         Translate Anthropic request params to OpenAI format, returning tool name mapping.
@@ -578,7 +617,7 @@ class AnthropicAdapter:
         (
             translated_body,
             tool_name_mapping,
-        ) = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        ) = LiteLLMAnthropicMessagesAdapter(tool_errors=tool_errors).translate_anthropic_to_openai(
             anthropic_message_request=request_body,
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
@@ -674,16 +713,63 @@ EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
 )
 
 
+def _reads_tool_error_flag(
+    model: str | None,
+    custom_llm_provider: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    api_base: str | None,
+) -> bool:
+    base_model: Final = deployment_base_model(deployment_model_info)
+    match custom_llm_provider:
+        case "gemini":
+            return True
+        case "vertex_ai" | "vertex_ai_beta":
+            return (
+                model is not None
+                and get_vertex_ai_model_route(
+                    local_model_name(model, custom_llm_provider), {"base_model": base_model, "api_base": api_base}
+                )
+                is VertexAIModelRoute.GEMINI
+            )
+        case "opencode_go":
+            return model is not None and go_endpoint(model) == "/v1beta/models"
+        case "bedrock":
+            return model is not None and _bedrock_converse_reads_tool_result_status(
+                resolve_model_latest_alias(local_model_name(model, custom_llm_provider), custom_llm_provider),
+                base_model,
+                deployment_model_info,
+            )
+        case _:
+            return False
+
+
+def _bedrock_converse_reads_tool_result_status(
+    model: str, base_model: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    return BedrockModelInfo.get_bedrock_route(model) == "converse" and bedrock_converse_reads_tool_result_status(
+        model, base_model, deployment_model_info
+    )
+
+
+def _tool_error_content(content: ToolResultContent) -> ToolResultContent:
+    if isinstance(content, str):
+        return tool_error_text(content)
+    return [ChatCompletionTextObject(type="text", text=TOOL_ERROR_MARKER), *content]
+
+
 class LiteLLMAnthropicMessagesAdapter:
     def __init__(
         self,
         *,
         keep_cache_control: bool = False,
-        keep_tool_errors: bool = False,
+        tool_errors: ToolErrorCarry = "for_target",
+        keep_tool_errors: bool | None = None,
         only_claude_code_billing_fields: bool = False,
     ) -> None:
         self.keep_cache_control: Final = keep_cache_control
-        self.keep_tool_errors: Final = keep_tool_errors
+        self.tool_errors: Final[ToolErrorCarry] = (
+            tool_errors if keep_tool_errors is None else ("flag" if keep_tool_errors else "drop")
+        )
         self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support
@@ -810,6 +896,9 @@ class LiteLLMAnthropicMessagesAdapter:
             if keeps_midturn_system
             else (*replayable_messages[:leading_count], *convert_mid_conversation_system_turns(trailing_messages))
         )
+        tool_error_form: Final = self._tool_error_form(
+            model, custom_llm_provider, deployment_model_info, route.api_base
+        )
         for m in ordered_messages:
             user_message: ChatCompletionUserMessage | None = None
             tool_message_list: list[ChatCompletionToolMessage] = []
@@ -853,7 +942,7 @@ class LiteLLMAnthropicMessagesAdapter:
                                 self._add_cache_control_if_applicable(content, doc_obj, model)
                                 new_user_content_list.append(doc_obj)
                         elif content.get("type") == "tool_result":
-                            tool_result = self._tool_message(content)
+                            tool_result = self._tool_message(content, tool_error_form)
                             self._add_cache_control_if_applicable(content, tool_result, model)
                             tool_message_list.append(tool_result)
 
@@ -1925,14 +2014,44 @@ class LiteLLMAnthropicMessagesAdapter:
             return None
         return anthropic_image_source_to_openai_url(image_source)
 
-    def _tool_message(self, block: object) -> ChatCompletionToolMessage:
+    def _tool_error_form(
+        self,
+        model: str | None,
+        custom_llm_provider: str | None,
+        deployment_model_info: Mapping[str, object] | None,
+        api_base: str | None,
+    ) -> _ToolErrorForm:
+        match self.tool_errors:
+            case "for_target":
+                return (
+                    "flag"
+                    if _reads_tool_error_flag(
+                        model,
+                        _named_or_inferred_provider(model, custom_llm_provider),
+                        deployment_model_info,
+                        api_base,
+                    )
+                    else "text"
+                )
+            case "drop" | "flag" | "text" as form:
+                return form
+
+    def _tool_message(self, block: object, error_form: _ToolErrorForm) -> ChatCompletionToolMessage:
         fields: Final = as_str_mapping(block) or {}
         is_error: Final = fields.get("is_error")
         tool_call_id: Final = tool_use_id if isinstance(tool_use_id := fields.get("tool_use_id"), str) else ""
         content: Final = self._tool_result_content(fields.get("content"))
-        if self.keep_tool_errors and isinstance(is_error, bool):
-            return ChatCompletionToolMessage(role="tool", tool_call_id=tool_call_id, content=content, is_error=is_error)
-        return ChatCompletionToolMessage(role="tool", tool_call_id=tool_call_id, content=content)
+        match error_form, is_error:
+            case "flag", bool():
+                return ChatCompletionToolMessage(
+                    role="tool", tool_call_id=tool_call_id, content=content, is_error=is_error
+                )
+            case "text", True:
+                return ChatCompletionToolMessage(
+                    role="tool", tool_call_id=tool_call_id, content=_tool_error_content(content)
+                )
+            case _:
+                return ChatCompletionToolMessage(role="tool", tool_call_id=tool_call_id, content=content)
 
     def _tool_result_content(self, raw_content: object) -> ToolResultContent:
         if isinstance(raw_content, str):

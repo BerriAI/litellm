@@ -65,6 +65,7 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    bedrock_supports_converse_tool_result_status: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -370,6 +371,7 @@ provider_config! {
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_tool_result_status: bool,
         supports_converse_ultrafast_service_tier: bool,
         supports_converse_unsigned_reasoning_replay: bool,
         supports_embedding_image_input: bool,

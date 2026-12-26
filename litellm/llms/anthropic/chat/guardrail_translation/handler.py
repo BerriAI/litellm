@@ -1189,7 +1189,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             _tool_name_mapping,
         ) = LiteLLMAnthropicMessagesAdapter(
             keep_cache_control=keep_cache_control,
-            keep_tool_errors=keep_tool_errors,
+            tool_errors="flag" if keep_tool_errors else "drop",
             only_claude_code_billing_fields=True,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(

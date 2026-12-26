@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
@@ -88,6 +89,15 @@ def _configured_fallbacks(request_kwargs: Mapping[str, object]) -> object:
 
 def uses_fallbacks(request_kwargs: Mapping[str, object]) -> bool:
     return bool(_configured_fallbacks(request_kwargs))
+
+
+def hands_request_to_another_model(request_kwargs: Mapping[str, object], model: object) -> bool:
+    context_window_fallbacks: Final = as_str_mapping(request_kwargs.get("context_window_fallback_dict")) or {}
+    return (
+        uses_fallbacks(request_kwargs)
+        or bool(request_kwargs.get("model_list"))
+        or (isinstance(model, str) and model in context_window_fallbacks)
+    )
 
 
 def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | None:
