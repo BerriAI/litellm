@@ -6605,11 +6605,10 @@ def test_get_model_from_request(request_data, expected_model):
             "/vertex_ai/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-pro",
             "gemini-pro",  # Should match even without colon
         ),
-        # Request body model takes precedence over URL
         (
             {"model": "gpt-4o"},
             "/vertex_ai/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-1.5-pro:generateContent",
-            "gpt-4o",
+            "gemini-1.5-pro",
         ),
         # Non-vertex route should not extract from vertex pattern
         ({}, "/openai/v1/chat/completions", None),

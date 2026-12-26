@@ -6,7 +6,7 @@ so it never reads a request, a router or process state itself.
 """
 
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final, Protocol
@@ -33,6 +33,8 @@ class ModelSource(Enum):
     AZURE_PATH = "azure_path"
     NVIDIA_NIM_PATH = "nvidia_nim_path"
     FAL_AI_PATH = "fal_ai_path"
+    GEMINI_PATH = "gemini_path"
+    VERTEX_PATH = "vertex_path"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +52,8 @@ ROUTE_MODELS: Final = (
     RouteModels("/azure_ai/", (ModelSource.AZURE_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
     RouteModels("/nvidia_nim/", (ModelSource.NVIDIA_NIM_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
     RouteModels("/fal_ai/", (ModelSource.FAL_AI_PATH,), is_url_model_check=True),
+    RouteModels("/gemini/", (ModelSource.GEMINI_PATH, ModelSource.REQUEST), is_url_model_check=True),
+    RouteModels("/vertex", (ModelSource.VERTEX_PATH, ModelSource.REQUEST), is_url_model_check=True),
 )
 _ANY_OTHER_ROUTE: Final = RouteModels("", (ModelSource.REQUEST, ModelSource.MODEL_URL))
 
@@ -95,6 +99,10 @@ def _models_from(source: ModelSource, route: str, in_request: tuple[str, ...], g
             return _named(nvidia_nim_router_model_in_endpoint(_endpoint(route, "/nvidia_nim/"), groups.nvidia_nim()))
         case ModelSource.FAL_AI_PATH:
             return fal_ai_models_in_route(route)
+        case ModelSource.GEMINI_PATH:
+            return _named_in_forwarded_paths(route, lambda path: _first_group(_GEMINI_ACTION_MODEL, path))
+        case ModelSource.VERTEX_PATH:
+            return _named_in_forwarded_paths(route, lambda path: _first_group(_VERTEX_MODEL, path))
     return assert_never(source)
 
 
@@ -108,6 +116,22 @@ def _endpoint(route: str, *prefixes: str) -> str:
     return route[len(matched) :]
 
 
+_GEMINI_ACTION_MODEL: Final = re.compile(r"/models/(.+):")
+_VERTEX_MODEL: Final = re.compile(r"/models/([^:]+)")
+
+
+def _first_group(pattern: re.Pattern[str], path: str) -> str | None:
+    match: Final = pattern.search(path)
+    return None if match is None else match.group(1)
+
+
+def _named_in_forwarded_paths(route: str, model_in: Callable[[str], str | None]) -> tuple[str, ...]:
+    """What ``model_in`` finds in each path the upstream may resolve or decode ``route`` to."""
+    paths: Final = dict.fromkeys(RouteChecks.routes_forwarded_under(f"/{route.split('/', 2)[1]}", route))
+    named: Final = (model_in(path) for path in paths)
+    return tuple(dict.fromkeys(model for model in named if model is not None))
+
+
 def model_in_url(route: str) -> str | None:
     """
     Google generateContent-style routes allow "/" inside the model id, e.g.
@@ -117,8 +141,7 @@ def model_in_url(route: str) -> str | None:
     if azure_deployment:
         return azure_deployment.group(1)
     if route.lower().startswith("/vertex"):
-        vertex_model: Final = re.search(r"/models/([^:]+)", route)
-        return vertex_model.group(1) if vertex_model else None
+        return _first_group(_VERTEX_MODEL, route)
     gemini_v1_model: Final = GEMINI_V1_ACTION_ROUTE.match(route)
     if gemini_v1_model:
         return gemini_v1_model.group(1) or None
