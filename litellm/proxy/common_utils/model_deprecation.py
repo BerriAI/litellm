@@ -328,8 +328,11 @@ def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> 
 
 
 def _usage_is_looked_up_together(deployment: _DeploymentInfo, earlier: _DeploymentInfo) -> bool:
-    return deployment.info.litellm_model == earlier.info.litellm_model or (
-        deployment.own_usage_model is None and earlier.own_usage_model is None
+    if deployment.own_usage_model is None and earlier.own_usage_model is None:
+        return True
+    return (deployment.info.litellm_provider, deployment.info.litellm_model) == (
+        earlier.info.litellm_provider,
+        earlier.info.litellm_model,
     )
 
 

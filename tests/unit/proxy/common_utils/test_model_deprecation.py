@@ -970,3 +970,44 @@ def test_successor_set_on_one_deployment_reaches_the_groups_regional_bedrock_dep
         for model in ("bedrock/mistral.mistral-7b-instruct-v0:2", regional_model)
     }, snapshot.model_dump_json()
     assert len(snapshot.imminent) == len(listed)
+
+
+@pytest.mark.parametrize("regional_first", [False, True])
+def test_successor_set_on_one_deployment_reaches_a_regional_deployment_billed_under_another_provider(
+    monkeypatch: pytest.MonkeyPatch, regional_first: bool
+) -> None:
+    cost_map: Final[Mapping[str, Mapping[str, str]]] = {
+        "zai.glm-5": {"deprecation_date": "2027-01-20", "litellm_provider": "bedrock_converse"},
+        "bedrock/us-east-1/zai.glm-5": {"deprecation_date": "2027-01-20", "litellm_provider": "bedrock"},
+    }
+    monkeypatch.setattr(litellm, "model_cost", cost_map)
+    deployments: Final = [
+        {
+            "model_name": "glm-5",
+            "litellm_params": {"model": "bedrock/zai.glm-5"},
+            "model_info": {"id": "1", "successor_model": "admin-choice"},
+        },
+        {
+            "model_name": "glm-5",
+            "litellm_params": {"model": "bedrock/zai.glm-5", "aws_region_name": "us-east-1"},
+            "model_info": {"id": "2"},
+        },
+        {
+            "model_name": "admin-choice",
+            "litellm_params": {"model": "bedrock/zai.glm-5.4"},
+            "model_info": {"id": "3"},
+        },
+    ]
+    router: Final = _make_router([deployments[1], deployments[0], deployments[2]] if regional_first else deployments)
+
+    snapshot: Final = collect_model_deprecations(
+        llm_router=router, warn_within_days=30, today=date(2026, 12, 23), loaded_catalog=lambda: cost_map
+    )
+
+    listed: Final = sorted(
+        (m.litellm_provider, m.litellm_model, m.successor_model, m.successor_model_source) for m in snapshot.imminent
+    )
+    assert listed == [
+        ("bedrock", "zai.glm-5", "admin-choice", SuccessorModelSource.DEPLOYMENT_CONFIG),
+        ("bedrock_converse", "zai.glm-5", "admin-choice", SuccessorModelSource.DEPLOYMENT_CONFIG),
+    ], snapshot.model_dump_json()
