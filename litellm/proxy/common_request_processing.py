@@ -51,7 +51,12 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
-from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
+from litellm._logging import (
+    redact_aws_sigv4_echoes,
+    redact_aws_sigv4_echoes_in_fields,
+    redact_internal_details_from_client_message,
+    verbose_proxy_logger,
+)
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
 from litellm.constants import (
@@ -176,6 +181,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
     openai_error_body_code,
+    proxy_exception_status_code,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
@@ -1313,7 +1319,7 @@ def _logging_obj_model_id(logging_obj: object) -> object:
 
 def serialize_http_exception_detail(
     detail: object,
-) -> tuple[str, dict | None]:
+) -> tuple[str, dict[str, object] | None]:
     """
     Convert an HTTPException.detail value into (message, structured_fields)
     for ProxyException / SSE error frames.
@@ -1462,15 +1468,15 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     message: Final = attribute_of(exc, "message", str(exc))
     carried_code: Final = attribute_of(exc, "code")
     provider_fields: Final = attribute_of(exc, "provider_specific_fields")
+    client_message: Final = strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
     return ProxyException(
-        message=redact_internal_details_from_client_message(
-            strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
-        ),
+        message=redact_internal_details_from_client_message(client_message),
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc),
-        code=error_status,
+        code=proxy_exception_status_code(client_message, str(error_status)),
         openai_code=carried_code if isinstance(carried_code, str) else None,
         provider_specific_fields=redacted_provider_specific_fields(provider_fields),
+        keep_status=True,
     )
 
 
@@ -2073,18 +2079,18 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     raw_detail: Final = attribute_of(exc, "detail", "Error processing stream start")
     message, structured_fields = serialize_http_exception_detail(raw_detail)
 
-    existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
+    existing_fields: Final[Mapping[str, object]] = getattr(exc, "provider_specific_fields", None) or {}
     merged_fields: Final = {**existing_fields, **structured_fields} if structured_fields else (existing_fields or None)
 
     error_obj: Final = {
-        "message": message,
+        "message": redact_aws_sigv4_echoes(message),
         "type": openai_error_type(exc, error_status),
         "param": openai_error_param(exc) or detail_error_param(raw_detail),
         "code": openai_error_body_code(getattr(exc, "code", None), str(error_status)),
     }
     if not merged_fields:
         return error_status, error_obj
-    return error_status, {**error_obj, "provider_specific_fields": merged_fields}
+    return error_status, {**error_obj, "provider_specific_fields": redact_aws_sigv4_echoes_in_fields(merged_fields)}
 
 
 def _sse_error_frames(error_obj: Mapping[str, object]) -> tuple[str, str]:
@@ -2212,8 +2218,9 @@ def _stream_failure_frame(
             message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
             type=openai_error_type(failure, stream_error_status),
             param=openai_error_param(failure),
-            code=stream_error_status,
+            code=proxy_exception_status_code(str(getattr(failure, "message", failure)), str(stream_error_status)),
             provider_specific_fields=relayed_provider_specific_fields(failure),
+            keep_status=True,
         )
     )
     error_frame: Final = serialize_error(proxy_exception)
@@ -6293,8 +6300,9 @@ class ProxyBaseLLMRequestProcessing:
                 + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
                 type="invalid_request_error",
                 param=None,
-                code=status.HTTP_400_BAD_REQUEST,
+                code=proxy_exception_status_code(strip_bug_report_notice(error_msg), str(status.HTTP_400_BAD_REQUEST)),
                 headers=response_headers,
+                keep_status=True,
             )
         if own_status is not None:
             _code = own_status
@@ -6316,10 +6324,11 @@ class ProxyBaseLLMRequestProcessing:
                         )
                     )
                 )
-        client_message: Final = getattr(failure, "message", error_msg)
-        redacted_client_message: Final = redact_internal_details_from_client_message(
-            strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
+        carried_message: Final = getattr(failure, "message", error_msg)
+        client_message: Final = (
+            strip_bug_report_notice(carried_message) if isinstance(carried_message, str) else error_msg
         )
+        redacted_client_message: Final = redact_internal_details_from_client_message(client_message)
         provider_specific_fields: Final = relayed_provider_specific_fields(failure)
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
@@ -6333,9 +6342,10 @@ class ProxyBaseLLMRequestProcessing:
                 type=openai_error_type(failure, _code),
                 param=openai_error_param(failure),
                 openai_code=getattr(failure, "code", None),
-                code=_code,
+                code=proxy_exception_status_code(client_message, str(_code)),
                 provider_specific_fields=provider_specific_fields,
                 headers=response_headers,
+                keep_status=True,
             ),
             e,
             created,

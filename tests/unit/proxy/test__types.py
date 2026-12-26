@@ -1,9 +1,11 @@
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, ValidationError
 
 from litellm.proxy._types import (
@@ -30,6 +32,7 @@ from litellm.proxy._types import (
     NewUserResponse,
     OrganizationMemberUpdateRequest,
     OrganizationUpdateRequestV2,
+    ProxyException,
     RegenerateKeyRequest,
     ResetSpendRequest,
     UpdateCustomerRequest,
@@ -926,3 +929,85 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
     settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
+
+
+def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "GET\n/model-invocation-job/job-1\n\nhost:bedrock.us-west-2.amazonaws.com\n"
+        f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'').hexdigest()}"
+    )
+    aws_error: Final = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidSignatureException",
+                "Message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n",
+            }
+        },
+        "GetModelInvocationJob",
+    )
+
+    error: Final = ProxyException(message=str(aws_error), type="None", param="None", code=403)
+
+    reported: Final = (error.message, str(error), error.to_dict()["message"])
+    assert all(message.startswith("An error occurred (InvalidSignatureException)") for message in reported)
+    assert all("should have been\nREDACTED" in message for message in reported)
+    assert not [message for message in reported if session_token in message or canonical_request in message]
+
+
+def test_a_proxy_exception_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    cut_short_echo: Final = (
+        'litellm.PermissionDeniedError: BedrockException - {"message":"The request signature we calculated does not '
+        "match the signature you provided.\\n\\nThe Canonical String for this request should have been\\n'POST\\n"
+        "/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261224T000000Z\\n"
+        f"x-amz-security-token:{session_token}"
+    )
+    fallback_summary: Final = (
+        "\n\nLiteLLM: model group 'qa-chat' failed with the error above. Fallback to qa-chat-backup also failed: "
+        "litellm.RateLimitError: No healthy deployment available, passed model=qa-chat-backup"
+    )
+
+    error: Final = ProxyException(message=cut_short_echo + fallback_summary, type="None", param="None", code=403)
+
+    assert error.code == "429"
+    assert session_token not in error.message
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        "Invalid model name passed in model=asiapacificsalesassistant",
+        "End user AsiaPacificCustomer12345 is over budget",
+        "No deployment for team_alias=eastasiaproductiondeployment",
+        "Key alias 'akiainternalanalyticsbot' already exists",
+    ),
+)
+def test_a_proxy_exception_reports_a_name_holding_asia_or_akia_as_written(message: str) -> None:
+    error: Final = ProxyException(message=message, type="None", param="None", code=400)
+
+    assert (error.message, str(error), error.to_dict()["message"]) == (message, message, message)
+
+
+_KEY_ID_SHAPED_MODEL: Final = "".join(("AKIA", "IOSFODNN7EXAMPLE"))
+_KEY_ID_SHAPED_NAME: Final = "".join(("ASIA", "PACIFICSALES1234"))
+
+
+def test_a_proxy_exception_shows_key_id_shaped_names_the_same_in_its_message_and_fields() -> None:
+    message: Final = (
+        f"Model {_KEY_ID_SHAPED_MODEL} is not allowed for team {_KEY_ID_SHAPED_NAME}, "
+        f"key alias '{_KEY_ID_SHAPED_NAME}' or end user {_KEY_ID_SHAPED_MODEL}"
+    )
+    fields: Final = {
+        "error": message,
+        "model": _KEY_ID_SHAPED_MODEL,
+        "team_id": _KEY_ID_SHAPED_NAME,
+        "key_alias": _KEY_ID_SHAPED_NAME,
+        "end_user": _KEY_ID_SHAPED_MODEL,
+    }
+
+    error: Final = ProxyException(message=message, type="None", param="None", code=400, provider_specific_fields=fields)
+
+    assert (error.message, str(error), error.to_dict()["message"]) == (message, message, message)
+    assert error.to_dict()["provider_specific_fields"] == fields

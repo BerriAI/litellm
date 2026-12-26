@@ -7,6 +7,9 @@ Covers:
 - _raise_masked_sync_error and _raise_masked_async_error
 """
 
+import json
+import xml.etree.ElementTree as ET
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -260,6 +263,101 @@ class TestRaiseMaskedError:
             await _raise_masked_async_error(orig, stream=False)
 
         assert exc_info.value.__cause__ is None
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_S3_ACCESS_KEY_ID: Final = "".join(("ASIA", "EXAMPLEKEYID1234"))
+_S3_REJECTIONS: Final = (
+    pytest.param(
+        "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
+        f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0></Error>",
+        id="invalid_token",
+    ),
+    pytest.param(
+        f"<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{_S3_ACCESS_KEY_ID}</AWSAccessKeyId>"
+        "<StringToSign>AWS4-HMAC-SHA256\n20261222T072030Z</StringToSign><SignatureProvided>9f2c41d0b7e5a3c8"
+        f"</SignatureProvided><CanonicalRequest>PUT\n/b/k\nx-amz-security-token:{_AWS_SESSION_TOKEN}"
+        "</CanonicalRequest></Error>",
+        id="signature_mismatch",
+    ),
+)
+_S3_SIGNING_DETAILS: Final = (
+    _AWS_SESSION_TOKEN,
+    _S3_ACCESS_KEY_ID,
+    "AWS4-HMAC-SHA256",
+    "9f2c41d0b7e5a3c8",
+    "PUT\n/b/k",
+)
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
+@pytest.mark.parametrize("s3_rejection", _S3_REJECTIONS)
+def test_sync_provider_error_drops_the_echoed_aws_signing_details(stream: bool, s3_rejection: str) -> None:
+    with pytest.raises(MaskedHTTPStatusError) as exc_info:
+        _raise_masked_sync_error(_make_httpx_status_error(body=s3_rejection), stream=stream)
+
+    assert "<Error><Code>" in exc_info.value.text
+    assert not [detail for detail in _S3_SIGNING_DETAILS if detail in exc_info.value.text]
+    assert exc_info.value.message == exc_info.value.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
+@pytest.mark.parametrize("s3_rejection", _S3_REJECTIONS)
+async def test_async_provider_error_drops_the_echoed_aws_signing_details(stream: bool, s3_rejection: str) -> None:
+    with pytest.raises(MaskedHTTPStatusError) as exc_info:
+        await _raise_masked_async_error(_make_httpx_status_error(body=s3_rejection), stream=stream)
+
+    assert "<Error><Code>" in exc_info.value.text
+    assert not [detail for detail in _S3_SIGNING_DETAILS if detail in exc_info.value.text]
+    assert exc_info.value.message == exc_info.value.text
+
+
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_JSON_SERVICE_REJECTION: Final = json.dumps(
+    {
+        "message": "The request signature we calculated does not match the signature you provided.\n\n"
+        "The Canonical String for this request should have been\n'POST\n/model/m/converse\n\n"
+        f"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+        f"host;x-amz-security-token\n{_PAYLOAD_HASH}'\n\nThe String-to-Sign should have been\n'AWS4-HMAC-SHA256\n"
+        f"20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\n{_PAYLOAD_HASH}'\n"
+    }
+)
+
+
+def _kept_aws_error(body: str) -> str:
+    if body.startswith("<"):
+        return ET.fromstring(body).findtext("Code") or ""
+    return json.loads(body)["message"].split("\n")[0]
+
+
+async def _raised_masked_error(asynchronous: bool, stream: bool, body: str) -> MaskedHTTPStatusError:
+    try:
+        if asynchronous:
+            await _raise_masked_async_error(_make_httpx_status_error(status_code=403, body=body), stream=stream)
+        else:
+            _raise_masked_sync_error(_make_httpx_status_error(status_code=403, body=body), stream=stream)
+    except MaskedHTTPStatusError as raised:
+        return raised
+    raise AssertionError("no MaskedHTTPStatusError was raised")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True), ids=("sync", "async"))
+@pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
+@pytest.mark.parametrize(
+    "aws_rejection",
+    (*_S3_REJECTIONS, pytest.param(_JSON_SERVICE_REJECTION, id="json_service_signature_mismatch")),
+)
+async def test_the_raised_errors_response_keeps_the_aws_reply_without_its_signing_details(
+    asynchronous: bool, stream: bool, aws_rejection: str
+) -> None:
+    raised: Final = await _raised_masked_error(asynchronous, stream, aws_rejection)
+
+    assert raised.response.status_code == 403
+    assert _kept_aws_error(raised.response.text) == _kept_aws_error(aws_rejection)
+    signing_details: Final = (*_S3_SIGNING_DETAILS, "/model/m/converse", _PAYLOAD_HASH)
+    assert not [detail for detail in signing_details if detail in raised.response.text]
 
 
 class TestHTTPHandlerErrorPaths:

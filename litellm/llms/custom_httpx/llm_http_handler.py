@@ -50,7 +50,7 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
-from litellm._logging import redact_string, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -7379,7 +7379,7 @@ class BaseLLMHTTPHandler:
             return
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=response.text,
+                error_message=redact_aws_sigv4_echoes(response.text),
                 status_code=response.status_code,
                 headers=response.headers,
             )
@@ -7434,12 +7434,13 @@ class BaseLLMHTTPHandler:
             error_headers = dict(error_headers)
         else:
             error_headers = {}
+        error_message: Final = redact_aws_sigv4_echoes(error_text)
 
         if provider_config is None:
             raise with_provider_reply(
                 BaseLLMException(
                     status_code=status_code,
-                    message=error_text,
+                    message=error_message,
                     headers=error_headers,
                     status_code_is_synthesized=not isinstance(received_status_code, int),
                 ),
@@ -7448,7 +7449,7 @@ class BaseLLMHTTPHandler:
 
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=error_text,
+                error_message=error_message,
                 status_code=status_code,
                 headers=error_headers,
             )
