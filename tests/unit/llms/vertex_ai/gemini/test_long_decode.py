@@ -1376,7 +1376,7 @@ async def test_env_budget_applies_only_to_a_request_that_sets_no_output_limit_of
     [
         (["audio"], {}),
         (["text", "audio"], {}),
-        (["text", "image"], {}),
+        (["text", "video"], {}),
         (["text"], {"max_output_tokens": 50}),
     ],
 )
