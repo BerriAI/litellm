@@ -33,6 +33,7 @@ use crate::{
     },
     license::build_license,
     periodic::{self, PeriodicJob},
+    telemetry::GatewayTelemetry,
 };
 
 /// How long shutdown gives the calls still logging and the batching callbacks, together.
@@ -75,6 +76,8 @@ pub struct AppState {
     /// Where `prometheus_system` records the calls to services, when the config read at boot
     /// names it. A reload keeps it, as it keeps the clients and pools that report to it.
     pub services: Option<Arc<Services>>,
+    /// The process's telemetry, `None` unless `LITELLM_TELEMETRY_GROUPS` turns groups on.
+    pub telemetry: Option<Arc<GatewayTelemetry>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -120,6 +123,7 @@ impl AppState {
             ))
         });
         let flushes = FlushSupervisor::default();
+        let telemetry = GatewayTelemetry::start(resources)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -145,6 +149,7 @@ impl AppState {
             &flushes,
             Some(&metrics),
             services.clone(),
+            telemetry.as_ref(),
         )
         .await?;
         let (database, connected) = connected
@@ -190,6 +195,7 @@ impl AppState {
             mcp_servers,
             metrics,
             services,
+            telemetry,
         })
     }
 
@@ -220,6 +226,7 @@ impl AppState {
             &self.flushes,
             Some(&self.metrics),
             self.services.clone(),
+            self.telemetry.as_ref(),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
@@ -252,7 +259,7 @@ impl AppState {
 
     /// Waits for the calls still logging and drains the batching callbacks, of this config and of
     /// the ones it replaced, for up to [`CALLBACK_DRAIN_DEADLINE`] in all, drains the spend logs still queued, writes the gateway request counts
-    /// still in memory, then closes the database pools.
+    /// still in memory, closes the database pools, then sends the last telemetry report.
     pub async fn close(&self) {
         self.flushes
             .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE)
@@ -266,6 +273,9 @@ impl AppState {
         self.mcp_servers.close().await;
         if let Some(database) = &self.database {
             database.close().await;
+        }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.close().await;
         }
     }
 }

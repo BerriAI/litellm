@@ -464,6 +464,7 @@ version = "1.116.0"
 version_files = [
     "pyproject.toml:^version",
     "litellm/packaging/litellm-proxy/pyproject.toml:^version",
+    "litellm/rust/crates/gateway/src/telemetry.rs:^const LITELLM_VERSION",
 ]
 
 [tool.pytest.ini_options]
