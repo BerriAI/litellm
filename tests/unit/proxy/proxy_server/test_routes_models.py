@@ -323,6 +323,8 @@ class _AuthAs(Protocol):
         *,
         team_id: str | None = None,
         team_models: list[str] | None = None,
+        models: list[str] | None = None,
+        aliases: dict[str, str] | None = None,
     ) -> AbstractContextManager[UserAPIKeyAuth]: ...
 
 
@@ -333,28 +335,48 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
         model_list=[
             {
                 "model_name": "described",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {"description": "A configured model description"},
             },
-            {"model_name": "undescribed", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {"model_name": "undescribed", "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"}},
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {"team_id": "team-2", "description": "Another team's description"},
             },
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
                 "model_info": {"description": "A shared description"},
             },
             {
                 "model_name": "model_name_team-1_sonnet",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {
                     "team_id": "team-1",
                     "team_public_model_name": "team-sonnet",
                     "description": "A team model description",
                 },
+            },
+            {
+                "model_name": "model_name_team-3_coder",
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
+                "model_info": {
+                    "team_id": "team-3",
+                    "team_public_model_name": "team-coder",
+                    "description": "Only team 3 sees this",
+                },
+            },
+            {
+                "model_name": "model_name_team-4_shared",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+                "model_info": {"team_id": "team-4", "team_public_model_name": "shared", "description": "Team 4's copy"},
+            },
+            {"model_name": "balanced", "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"}},
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+                "model_info": {"description": "Set on the second deployment"},
             },
         ]
     )
@@ -364,38 +386,112 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
     return router
 
 
+_NO_DESCRIPTION_KEY: Final = "<no description key>"
+
+
+@dataclass(frozen=True, slots=True)
+class _DescribedListing:
+    params: Mapping[str, str]
+    headers: Mapping[str, str]
+    rows_field: str
+    id_field: str
+    unset_description: str | None
+
+    def get(self, client: TestClient, params: Mapping[str, str]) -> httpx.Response:
+        return client.get("/v1/models", params={**params, **self.params}, headers=dict(self.headers))
+
+    def descriptions(self, response: httpx.Response) -> Mapping[str, object]:
+        return {
+            row[self.id_field]: row.get("description", _NO_DESCRIPTION_KEY) for row in response.json()[self.rows_field]
+        }
+
+
+_DESCRIBED_LISTINGS: Final = (
+    pytest.param(
+        _DescribedListing({}, {"anthropic-version": "2023-06-01"}, "data", "id", _NO_DESCRIPTION_KEY), id="anthropic"
+    ),
+    pytest.param(_DescribedListing({"client_version": "0.166.0"}, {}, "models", "slug", None), id="codex"),
+)
+
+
 @pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
-def test_anthropic_format_only_includes_configured_descriptions(
-    client: TestClient, auth_as: _AuthAs, params: Mapping[str, str]
+def test_listing_only_includes_configured_descriptions(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing, params: Mapping[str, str]
 ) -> None:
     with auth_as():
-        response = client.get("/v1/models", params=params, headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, params)
 
     assert response.status_code == 200
-    rows = {row["id"]: row for row in response.json()["data"]}
-    assert rows["described"].get("description") == "A configured model description"
-    assert "description" not in rows["undescribed"]
+    descriptions = listing.descriptions(response)
+    assert descriptions["described"] == "A configured model description"
+    assert descriptions["undescribed"] == listing.unset_description
+    assert descriptions["balanced"] == "Set on the second deployment"
 
 
 @pytest.mark.usefixtures("router_with_model_descriptions")
-def test_anthropic_description_uses_internal_team_lookup_id(client: TestClient, auth_as: _AuthAs) -> None:
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_description_uses_internal_team_lookup_id(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
     with auth_as(team_id="team-1", team_models=["model_name_team-1_sonnet"]):
-        response = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, {})
 
     assert response.status_code == 200
-    (row,) = response.json()["data"]
-    assert (row["id"], row.get("description")) == ("team-sonnet", "A team model description")
+    assert listing.descriptions(response) == {"team-sonnet": "A team model description"}
 
 
 @pytest.mark.usefixtures("router_with_model_descriptions")
-def test_anthropic_description_uses_team_eligible_deployment(client: TestClient, auth_as: _AuthAs) -> None:
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_description_uses_team_eligible_deployment(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
     with auth_as(LitellmUserRoles.INTERNAL_USER, team_id="team-1", team_models=["shared"]):
-        response = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, {})
 
     assert response.status_code == 200
-    (row,) = response.json()["data"]
-    assert (row["id"], row.get("description")) == ("shared", "A shared description")
+    assert listing.descriptions(response) == {"shared": "A shared description"}
+
+
+@pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+@pytest.mark.parametrize(
+    ("team_id", "team_models", "expected"),
+    [
+        ("team-3", ["team-coder"], {"team-coder": "Only team 3 sees this"}),
+        ("team-4", ["shared"], {"shared": "Team 4's copy"}),
+    ],
+    ids=["team_only_model_under_its_public_name", "team_copy_of_a_shared_name"],
+)
+def test_a_team_key_reads_the_description_of_the_deployment_it_routes_to(
+    client: TestClient,
+    auth_as: _AuthAs,
+    listing: _DescribedListing,
+    team_id: str,
+    team_models: list[str],
+    expected: Mapping[str, str],
+) -> None:
+    with auth_as(LitellmUserRoles.INTERNAL_USER, team_id=team_id, team_models=team_models):
+        response = listing.get(client, {})
+
+    assert response.status_code == 200
+    assert listing.descriptions(response) == expected
+
+
+@pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_a_key_alias_the_key_lists_shows_its_targets_description(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["my-coder", "described"], aliases={"my-coder": "described"}):
+        response = listing.get(client, {})
+
+    assert response.status_code == 200
+    assert listing.descriptions(response) == {
+        "my-coder": "A configured model description",
+        "described": "A configured model description",
+    }
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])

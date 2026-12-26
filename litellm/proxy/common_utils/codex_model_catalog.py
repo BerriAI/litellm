@@ -14,9 +14,11 @@ declares (see ``codex_model_translation``). ``model_info.service_tiers`` becomes
 upstream. A ``model_info.max_input_tokens`` the operator sets replaces a known model's
 ``context_window``, up to the most Codex lets its own ``model_context_window`` raise that model to.
 A translated entry offers the model group's ``supported_reasoning_efforts`` as its reasoning levels,
-trimmed to the ones the requesting Codex release can parse. ``model_info.codex_priority`` orders this
-catalog alone, lowest first, with rows that set none after the rows that do in listing order, so an
-operator can put one vendor's models first for Codex without moving them in the other listing shapes.
+trimmed to the ones the requesting Codex release can parse. A ``model_info.description`` the operator sets is the
+entry's ``description``, which Codex shows beside the model in its picker, in place of Codex's own for a model it knows.
+``model_info.codex_priority`` orders this catalog alone, lowest first, with rows that set none after the rows that do
+in listing order, so an operator can put one vendor's models first for Codex without moving them in the other listing
+shapes.
 
 The stock entries are Codex 0.166.0's bundled catalog, vendored unchanged from
 https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/models-manager/models.json (Apache-2.0)
@@ -39,12 +41,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache
 from itertools import accumulate, pairwise
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Generic, Literal, Protocol, TypeAlias, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
@@ -80,12 +82,14 @@ CODEX_BEDROCK_MODELS_PATHS: Final[Mapping[CodexBedrockEndpoint, Path]] = Mapping
 )
 CODEX_CATALOG_BYTE_LIMIT: Final = 1024 * 1024
 _FIRST_CODEX_WITHOUT_CATALOG_BYTE_LIMIT: Final = "0.166.0-alpha.1"
+_FIRST_CODEX_WITH_DISCOVERY_BYTE_LIMIT: Final = "0.174.0-alpha.6"
 CODEX_CHAT_MODES: Final = frozenset({"chat", "responses"})
 
 _BODY_PREFIX: Final = '{"models":['
 _BODY_SUFFIX: Final = "]}"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, object], ...])
+_JSON_STRING: Final = TypeAdapter(str)
 _NO_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -124,6 +128,7 @@ class CodexStockModel(LiteLLMBaseModel):
 
     slug: str
     display_name: str
+    description: str | None = None
     priority: int
     visibility: str
     supported_in_api: bool = True
@@ -157,7 +162,8 @@ class CodexCatalogRow:
     value per deployment behind the id, None where a deployment sets none, and
     `configured_max_input_tokens` one `model_info.max_input_tokens` per deployment the same way.
     `deployment_capabilities` holds what each deployment's model info, merged with the cost map,
-    declares. `supported_reasoning_efforts` is the model group's, None when unknown. `codex_priority`
+    declares. `supported_reasoning_efforts` is the model group's, None when unknown. `description` is the
+    `model_info.description` the operator set, read the way the Anthropic listing reads it. `codex_priority`
     is the smallest `model_info.codex_priority` its routable deployments set, or the wildcard routes
     serving it when it has none of its own, None when none sets one."""
 
@@ -174,6 +180,7 @@ class CodexCatalogRow:
     search_tool_support: tuple[bool | None, ...] = ()
     configured_max_input_tokens: tuple[int | None, ...] = ()
     deployment_capabilities: tuple[CodexDeploymentCapabilities, ...] = ()
+    description: str | None = None
     codex_priority: int | None = None
 
 
@@ -515,6 +522,7 @@ def _entry(
             priority=index,
             capabilities=combined_capabilities(row.deployment_capabilities, row.max_input_tokens),
             instructions=instructions,
+            description=row.description,
             service_tiers=configured if configured is not None else (),
             supports_search_tool=search_tool is True,
             reasoning_efforts=row.supported_reasoning_efforts or (),
@@ -529,6 +537,7 @@ def _entry(
     listing: Final = {
         "slug": row.id,
         "display_name": row.display_name if row.display_name is not None else stock_name,
+        **({} if row.description is None else {"description": row.description}),
         "priority": index,
         "visibility": "list",
         "supported_in_api": True,
@@ -559,15 +568,12 @@ def _bytes_left_after(left: int, size: int) -> int:
     return left - size if size <= left else left
 
 
-def _fits(serialized: Sequence[str], budget: int | None) -> tuple[bool, ...]:
+def _fits(sizes: Sequence[int], budget: int | None) -> tuple[bool, ...]:
     """Whether each entry, taken in order, fits in what is left of `budget` bytes: an entry larger
-    than the bytes left is passed over and a smaller one after it is still taken, each entry
-    counted with its separating comma."""
+    than the bytes left is passed over and a smaller one after it is still taken."""
     if budget is None:
-        return (True,) * len(serialized)
-    left: Final = tuple(
-        accumulate((len(entry.encode()) + 1 for entry in serialized), _bytes_left_after, initial=budget)
-    )
+        return (True,) * len(sizes)
+    left: Final = tuple(accumulate(sizes, _bytes_left_after, initial=budget))
     return tuple(after < before for before, after in pairwise(left))
 
 
@@ -581,18 +587,28 @@ def _codex_ordered(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ..
     )
 
 
-def _kept_positions(
+@dataclass(frozen=True, slots=True)
+class _Packed:
+    """Each entry's bytes counted with its separating comma, in catalog order, and the positions the byte limit
+    kept."""
+
+    sizes: tuple[int, ...]
+    kept: frozenset[int]
+
+
+def _packed(
     rows: Sequence[CodexCatalogRow],
     entries: Sequence[CodexCatalogEntry],
     serialized: Sequence[str],
     budget: int | None,
-) -> frozenset[int]:
+) -> _Packed:
     """The catalog positions that survive the byte limit, rows already in catalog order: a row with a
     configured `codex_priority` is taken in catalog order ahead of every row without one, so the cut
     falls on the lowest Codex priority first, and among the rows without one an entry offering a
     service tier is taken ahead of one offering none, each group in listing order, since a model
     without a tier is driven by name just as well off Codex's bundled catalog; an entry too large for
     the bytes left never costs the smaller ones after it their place."""
+    sizes: Final = tuple(len(entry.encode()) + 1 for entry in serialized)
     survival: Final = sorted(
         range(len(entries)),
         key=lambda position: (
@@ -601,8 +617,8 @@ def _kept_positions(
             position,
         ),
     )
-    fits: Final = _fits(tuple(serialized[position] for position in survival), budget)
-    return frozenset(position for position, fit in zip(survival, fits, strict=True) if fit)
+    fits: Final = _fits(tuple(sizes[position] for position in survival), budget)
+    return _Packed(sizes, frozenset(position for position, fit in zip(survival, fits, strict=True) if fit))
 
 
 def _entries(
@@ -631,6 +647,166 @@ class CodexCatalogBody:
     left_out: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _PackedBody:
+    body: CodexCatalogBody
+    packed: _Packed
+
+
+_DESCRIPTIONS_OVER_BYTE_LIMIT: Final = (
+    "Codex model catalog left out %d of its %d configured model_info.description values, the longest first, "
+    "which would have pushed %d models past Codex's %d byte limit"
+)
+_DESCRIPTIONS_OVER_DISCOVERY_LIMIT: Final = (
+    "Codex model catalog left out the %d longest configured model_info.description values to stay within %d bytes, "
+    "the most Codex 0.174 and newer reads from a catalog it discovers without model_catalog_url"
+)
+_SHORTENING_ROUNDS: Final = 3
+_Built = TypeVar("_Built")
+
+
+class _HasPacked(Protocol):
+    @property
+    def packed(self) -> _Packed: ...
+
+
+_Limited = TypeVar("_Limited", bound=_HasPacked)
+
+
+@dataclass(frozen=True, slots=True)
+class _DescriptionFit(Generic[_Built]):
+    """How to rebuild a catalog from rows with fewer configured descriptions, whether a build fits, how many bytes a
+    build is over by, the row positions whose descriptions a round may leave out, the bytes a description takes in
+    the build's JSON, and the build without any."""
+
+    build: Callable[[Sequence[CodexCatalogRow]], _Built]
+    fits: Callable[[_Built], bool]
+    excess: Callable[[_Built], int]
+    candidates: frozenset[int]
+    description_bytes: Callable[[str], int]
+    bare: Callable[[], _Built]
+
+
+def _describes_any(rows: Sequence[CodexCatalogRow]) -> bool:
+    return any(row.description is not None for row in rows)
+
+
+def _without_descriptions(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ...]:
+    return tuple(replace(row, description=None) for row in rows)
+
+
+def _utf8_json_bytes(text: str) -> int:
+    return len(_JSON_STRING.dump_json(text))
+
+
+def _ascii_json_bytes(text: str) -> int:
+    return len(_compact_json(text).encode())
+
+
+def _without_longest_descriptions(
+    rows: Sequence[CodexCatalogRow], excess: int, candidates: frozenset[int], description_bytes: Callable[[str], int]
+) -> tuple[CodexCatalogRow, ...] | None:
+    """`rows` minus the fewest longest configured descriptions of the rows at `candidates` whose JSON, measured by
+    `description_bytes`, adds up to `excess` bytes, or None when all of them together fall short."""
+    sizes: Final = sorted(
+        (
+            (description_bytes(row.description), index)
+            for index, row in enumerate(rows)
+            if row.description and index in candidates
+        ),
+        reverse=True,
+    )
+    totals: Final = accumulate(size for size, _ in sizes)
+    count: Final = next((taken for taken, total in enumerate(totals, start=1) if total >= excess), None)
+    if count is None:
+        return None
+    dropped: Final = frozenset(index for _, index in sizes[:count])
+    return tuple(replace(row, description=None) if index in dropped else row for index, row in enumerate(rows))
+
+
+def _dropped_count(before: Sequence[CodexCatalogRow], after: Sequence[CodexCatalogRow]) -> int:
+    return sum(1 for old, new in zip(before, after, strict=True) if old.description != new.description)
+
+
+def _descriptions_shortened_to_fit(
+    rows: Sequence[CodexCatalogRow], built: _Built, fit: _DescriptionFit[_Built], rounds_left: int
+) -> tuple[Sequence[CodexCatalogRow], _Built] | None:
+    """`rows` and `built` once the fewest longest candidate descriptions are left out for it to fit, or None when
+    even all of them fall short of what it is over by. A JSON description's bytes misstate what leaving it out
+    saves when Codex's own text takes its place, so a round that falls short leaves out the longest of the rest,
+    and the last round leaves out all of them."""
+    if fit.fits(built):
+        return rows, built
+    longest: Final = (
+        None
+        if rounds_left == 0
+        else _without_longest_descriptions(rows, fit.excess(built), fit.candidates, fit.description_bytes)
+    )
+    if longest is None:
+        return None
+    if rounds_left == 1:
+        return _descriptions_shortened_to_fit(_without_descriptions(rows), fit.bare(), fit, 0)
+    return _descriptions_shortened_to_fit(longest, fit.build(longest), fit, rounds_left - 1)
+
+
+def _fitted_to_discovery_limit(
+    rows: Sequence[CodexCatalogRow],
+    built: _Built,
+    build: Callable[[Sequence[CodexCatalogRow]], _Built],
+    json_of: Callable[[_Built], str],
+    description_bytes: Callable[[str], int],
+) -> _Built:
+    fit: Final = _DescriptionFit(
+        build=build,
+        fits=lambda candidate: not _over_discovery_limit(json_of(candidate)),
+        excess=lambda candidate: len(json_of(candidate).encode()) - CODEX_CATALOG_BYTE_LIMIT,
+        candidates=frozenset(range(len(rows))),
+        description_bytes=description_bytes,
+        bare=lambda: build(_without_descriptions(rows)),
+    )
+    fitted: Final = _descriptions_shortened_to_fit(rows, built, fit, _SHORTENING_ROUNDS)
+    if fitted is None:
+        return built
+    verbose_proxy_logger.warning(
+        _DESCRIPTIONS_OVER_DISCOVERY_LIMIT, _dropped_count(rows, fitted[0]), CODEX_CATALOG_BYTE_LIMIT
+    )
+    return fitted[1]
+
+
+def _fitted_to_byte_limit(
+    rows: Sequence[CodexCatalogRow],
+    built: _Limited,
+    plain: _Limited,
+    build: Callable[[Sequence[CodexCatalogRow]], _Limited],
+    budget: int,
+    byte_limit: int,
+    description_bytes: Callable[[str], int],
+) -> _Limited:
+    """`built` when it lists every model `plain`, the build without any configured description, lists, else the
+    build that leaves out the longest descriptions of those models until it lists them all again, within a few
+    rebuilds, else `plain`."""
+    needed: Final = plain.packed.kept
+    fit: Final = _DescriptionFit(
+        build=build,
+        fits=lambda candidate: needed <= candidate.packed.kept,
+        excess=lambda candidate: sum(candidate.packed.sizes[position] for position in needed) - budget,
+        candidates=needed,
+        description_bytes=description_bytes,
+        bare=lambda: plain,
+    )
+    fitted: Final = _descriptions_shortened_to_fit(rows, built, fit, _SHORTENING_ROUNDS)
+    chosen_rows, chosen = (_without_descriptions(rows), plain) if fitted is None else fitted
+    if chosen is not built:
+        verbose_proxy_logger.warning(
+            _DESCRIPTIONS_OVER_BYTE_LIMIT,
+            _dropped_count(rows, chosen_rows),
+            sum(1 for row in rows if row.description is not None),
+            len(needed - built.packed.kept),
+            byte_limit,
+        )
+    return chosen
+
+
 def codex_catalog_byte_limit(client_version: str | None) -> int | None:
     """None, no limit, for a Codex that reads a catalog of any size since https://github.com/openai/codex/pull/56525.
     An older Codex, or one sending no version, drops a catalog over 1 MiB. 0.165.0 still has the limit."""
@@ -649,6 +825,7 @@ def codex_models_response_json(
     byte_limit: int | None = CODEX_CATALOG_BYTE_LIMIT,
     alias_defaults: CodexAliasDefaults = "codex",
     client_version: str | None = None,
+    fit_discovery_limit: bool = True,
 ) -> CodexCatalogBody:
     """Codex's `ModelsResponse` body for `rows`, in catalog order, cut to Codex's byte limit.
 
@@ -667,22 +844,80 @@ def codex_models_response_json(
     model's own name. Codex's own service tiers stay on a known model's entry only when no deployment
     behind the row prices tokens without pricing them, and only while the operator configures none. `client_version` is the
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
-    as a version too old for custom levels.
+    as a version too old for custom levels. A configured description never costs a model its place: when
+    configured descriptions push out a model the same rows without any of them list, the longest of the listed
+    models' descriptions are left out until every one of those models is listed again, else all of them, while
+    Codex's own text for a model it knows stays. With no byte limit, when configured descriptions push the body
+    past `CODEX_CATALOG_BYTE_LIMIT` for a `client_version` of 0.174 or newer, which applies that limit to a catalog
+    it discovers without `model_catalog_url`, the longest are left out until it fits, else all of them.
+    `fit_discovery_limit=False` keeps them for a catalog Codex reads from a `model_catalog_json` file, which no
+    Codex limits.
     """
     drivable: Final = _codex_ordered(tuple(row for row in rows if _codex_can_drive(row.id, row.mode)))
+    built: Final = _response_body(drivable, stock, instructions, byte_limit, alias_defaults, client_version)
+    discovery_limited: Final = fit_discovery_limit and _limits_discovery(client_version)
+    if not _describes_any(drivable) or not _may_drop_descriptions(built.body, byte_limit, discovery_limited):
+        return built.body
+    if byte_limit is None:
+        return _fitted_to_discovery_limit(
+            drivable,
+            built,
+            lambda shortened: _response_body(shortened, stock, instructions, None, alias_defaults, client_version),
+            lambda candidate: candidate.body.json,
+            _utf8_json_bytes,
+        ).body
+
+    def build(shortened: Sequence[CodexCatalogRow]) -> _PackedBody:
+        return _response_body(shortened, stock, instructions, byte_limit, alias_defaults, client_version)
+
+    return _fitted_to_byte_limit(
+        drivable,
+        built,
+        build(_without_descriptions(drivable)),
+        build,
+        _body_budget(byte_limit),
+        byte_limit,
+        _utf8_json_bytes,
+    ).body
+
+
+def _limits_discovery(client_version: str | None) -> bool:
+    """Codex reads at most 1 MiB of a catalog it discovers without `model_catalog_url` since 0.174.0-alpha.6,
+    `codex-rs/model-provider/src/models_endpoint.rs` at rust-v0.174.0-alpha.6 against rust-v0.174.0-alpha.5."""
+    return codex_version_at_least(client_version, _FIRST_CODEX_WITH_DISCOVERY_BYTE_LIMIT)
+
+
+def _over_discovery_limit(json_body: str) -> bool:
+    return len(json_body.encode()) > CODEX_CATALOG_BYTE_LIMIT
+
+
+def _may_drop_descriptions(body: CodexCatalogBody, byte_limit: int | None, discovery_limited: bool) -> bool:
+    if byte_limit is not None:
+        return bool(body.left_out)
+    return discovery_limited and _over_discovery_limit(body.json)
+
+
+def _response_body(
+    drivable: Sequence[CodexCatalogRow],
+    stock: Mapping[str, CodexStockModel] | None,
+    instructions: str | None,
+    byte_limit: int | None,
+    alias_defaults: CodexAliasDefaults,
+    client_version: str | None,
+) -> _PackedBody:
     entries: Final = _entries(drivable, stock, instructions, 0, alias_defaults, client_version)
     serialized: Final = tuple(_serialized(entry) for entry in entries)
-    kept: Final = _kept_positions(
-        drivable,
-        entries,
-        serialized,
-        None if byte_limit is None else byte_limit - len(_BODY_PREFIX) - len(_BODY_SUFFIX) + 1,
+    packed: Final = _packed(drivable, entries, serialized, None if byte_limit is None else _body_budget(byte_limit))
+    body: Final = CodexCatalogBody(
+        json=f"{_BODY_PREFIX}{','.join(serialized[position] for position in sorted(packed.kept))}{_BODY_SUFFIX}",
+        listed=tuple(row.id for position, row in enumerate(drivable) if position in packed.kept),
+        left_out=tuple(row.id for position, row in enumerate(drivable) if position not in packed.kept),
     )
-    return CodexCatalogBody(
-        json=f"{_BODY_PREFIX}{','.join(serialized[position] for position in sorted(kept))}{_BODY_SUFFIX}",
-        listed=tuple(row.id for position, row in enumerate(drivable) if position in kept),
-        left_out=tuple(row.id for position, row in enumerate(drivable) if position not in kept),
-    )
+    return _PackedBody(body, packed)
+
+
+def _body_budget(byte_limit: int) -> int:
+    return byte_limit - len(_BODY_PREFIX) - len(_BODY_SUFFIX) + 1
 
 
 def _priority(model: Mapping[str, object]) -> int:
@@ -707,6 +942,10 @@ def merged_codex_catalog(
     byte_limit: int | None = CODEX_CATALOG_BYTE_LIMIT,
     client_version: str | None = None,
 ) -> str | None:
+    """`upstream_body`'s catalog with the `rows` it lacks added after its own models, cut to the byte limit the way
+    `codex_models_response_json` cuts, so a configured description never costs an added model its place, the longest
+    left out first, and with no byte limit the longest configured descriptions left out the way it leaves them out
+    for a `client_version` of 0.174 or newer."""
     try:
         top: Final = _JSON_OBJECT.validate_json(upstream_body)
         upstream: Final = _JSON_OBJECTS.validate_python(top.get("models"))
@@ -717,21 +956,77 @@ def merged_codex_catalog(
         tuple(row for row in rows if _codex_can_drive(row.id, row.mode) and row.id not in slugs)
     )
     first_priority: Final = max((_priority(model) for model in upstream), default=-1) + 1
-    entries: Final = _entries(added, stock, instructions, first_priority, _NATIVE_ALIAS_DEFAULTS, client_version)
-    added_models: Final = tuple(_entry_json(entry) for entry in entries)
-    serialized: Final = tuple(_compact_json(model) for model in added_models)
-    budget: Final = None if byte_limit is None else byte_limit - len(_compact_json({**top, "models": upstream}))
-    kept: Final = tuple(sorted(_kept_positions(added, entries, serialized, budget)))
-    if len(kept) < len(entries):
+    upstream_bytes: Final = len(_compact_json({**top, "models": upstream}))
+    budget: Final = None if byte_limit is None else byte_limit - upstream_bytes
+    described: Final = _added_models(added, stock, instructions, first_priority, client_version, budget)
+
+    def build(shortened: Sequence[CodexCatalogRow]) -> _AddedModels:
+        return _added_models(shortened, stock, instructions, first_priority, client_version, budget)
+
+    chosen: Final = (
+        described
+        if byte_limit is None or len(described.kept) == len(added) or not _describes_any(added)
+        else _fitted_to_byte_limit(
+            added,
+            described,
+            build(_without_descriptions(added)),
+            build,
+            byte_limit - upstream_bytes,
+            byte_limit,
+            _ascii_json_bytes,
+        )
+    )
+    if len(chosen.kept) < len(added):
         verbose_proxy_logger.warning(
             "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit",
-            len(entries) - len(kept),
-            len(entries),
+            len(added) - len(chosen.kept),
+            len(added),
             byte_limit,
         )
-    if not kept:
+    if not chosen.kept:
         return None
-    return _compact_json({**top, "models": [*upstream, *(added_models[position] for position in kept)]})
+    merged: Final = _merged_json(top, upstream, chosen)
+    if byte_limit is not None or not _limits_discovery(client_version):
+        return merged
+    if not _describes_any(added) or not _over_discovery_limit(merged):
+        return merged
+    return _fitted_to_discovery_limit(
+        added,
+        merged,
+        lambda shortened: _merged_json(
+            top, upstream, _added_models(shortened, stock, instructions, first_priority, client_version, None)
+        ),
+        str,
+        _ascii_json_bytes,
+    )
+
+
+def _merged_json(top: Mapping[str, object], upstream: Sequence[Mapping[str, object]], added: _AddedModels) -> str:
+    return _compact_json({**top, "models": [*upstream, *(added.models[position] for position in added.kept)]})
+
+
+@dataclass(frozen=True, slots=True)
+class _AddedModels:
+    models: tuple[Mapping[str, object], ...]
+    packed: _Packed
+
+    @property
+    def kept(self) -> tuple[int, ...]:
+        return tuple(sorted(self.packed.kept))
+
+
+def _added_models(
+    added: Sequence[CodexCatalogRow],
+    stock: Mapping[str, CodexStockModel] | None,
+    instructions: str | None,
+    first_priority: int,
+    client_version: str | None,
+    budget: int | None,
+) -> _AddedModels:
+    entries: Final = _entries(added, stock, instructions, first_priority, _NATIVE_ALIAS_DEFAULTS, client_version)
+    models: Final = tuple(_entry_json(entry) for entry in entries)
+    serialized: Final = tuple(_compact_json(model) for model in models)
+    return _AddedModels(models, _packed(added, entries, serialized, budget))
 
 
 def _canonical_value(value: object) -> object:
@@ -799,7 +1094,12 @@ def _deployment_capabilities(
 
 
 def _catalog_row(
-    row: ModelInfoResponse, lookup_id: str, label_id: str, llm_router: Router | None, team_id: str | None
+    row: ModelInfoResponse,
+    lookup_id: str,
+    label_id: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    description: str | None = None,
 ) -> CodexCatalogRow:
     registry: Final = llm_router.registry() if llm_router is not None else None
     return CodexCatalogRow(
@@ -826,6 +1126,7 @@ def _catalog_row(
             registry.group(lookup_id, field="max_input_tokens", team_id=team_id) if registry is not None else ()
         ),
         deployment_capabilities=_deployment_capabilities(lookup_id, registry, team_id),
+        description=description,
         codex_priority=(
             min(
                 (
@@ -841,12 +1142,16 @@ def _catalog_row(
     )
 
 
+_NO_DESCRIPTIONS: Final[Mapping[str, str]] = MappingProxyType({})
+
+
 def codex_catalog_rows(
     rows: Sequence[ModelInfoResponse],
     entries: Sequence[tuple[str, str]],
     llm_router: Router | None,
     team_id: str | None = None,
     label_entries: Sequence[tuple[str, str]] | None = None,
+    descriptions: Mapping[str, str] = _NO_DESCRIPTIONS,
 ) -> tuple[CodexCatalogRow, ...]:
     """`rows` joined with the router's configured metadata, looked up by each entry's internal id so
     team-scoped rows resolve the way the Anthropic listing's display names do, a `model_group_alias`
@@ -854,12 +1159,18 @@ def codex_catalog_rows(
     upstream model that picks Codex's stock entry, the tiers, the configured input limits and each
     deployment's capabilities are read only off the deployments its requests can route to, and the
     reasoning efforts are the ones
-    `/model_group/info` reports for the entry. Display names are read under `label_entries`' ids when given."""
+    `/model_group/info` reports for the entry. Display names are read under `label_entries`' ids when given, and
+    `descriptions` maps a row's id to its configured `model_info.description`."""
     lookup_ids: Final = MappingProxyType(dict(entries))
     label_ids: Final = lookup_ids if label_entries is None else MappingProxyType(dict(label_entries))
     return tuple(
         _catalog_row(
-            row, lookup_ids.get(row["id"], row["id"]), label_ids.get(row["id"], row["id"]), llm_router, team_id
+            row,
+            lookup_ids.get(row["id"], row["id"]),
+            label_ids.get(row["id"], row["id"]),
+            llm_router,
+            team_id,
+            descriptions.get(row["id"]),
         )
         for row in rows
     )
@@ -875,12 +1186,14 @@ def codex_model_list_body(
     client_version: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
+    descriptions: Mapping[str, str] = _NO_DESCRIPTIONS,
 ) -> str:
     """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
-    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
+    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None, and
+    `descriptions` each listed id's configured `model_info.description`."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries, descriptions),
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,

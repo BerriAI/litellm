@@ -16,6 +16,7 @@ from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provide
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BEDROCK_MODELS_MINIMAL_CLIENT_VERSION,
     CODEX_CATALOG_BYTE_LIMIT,
+    CodexCatalogBody,
     CodexCatalogRow,
     CodexStockModel,
     CodexStockUpgrade,
@@ -484,6 +485,302 @@ def test_display_name_is_configured_then_stock_for_its_own_slug_then_the_id(row,
     assert entry["display_name"] == expected
 
 
+_DESCRIBED_STOCK: Final = MappingProxyType(
+    {**_STOCK, "gpt-5.5": _STOCK["gpt-5.5"].model_copy(update={"description": "Codex's own words"})}
+)
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (_row("gpt-5.5", description="Our 5.5"), "Our 5.5"),
+        (_row("gpt-5.5"), "Codex's own words"),
+        (_row("fast-55", upstream_model="gpt-5.5", description="Fast 5.5"), "Fast 5.5"),
+        (_row("mystery", description="Fast default for code review"), "Fast default for code review"),
+        (_row("mystery"), None),
+    ],
+)
+def test_description_is_configured_then_stock_then_none(row, expected):
+    (entry,) = json.loads(codex_models_response_json((row,), stock=_DESCRIBED_STOCK, instructions=_PROMPT).json)[
+        "models"
+    ]
+
+    assert entry.get("description") == expected
+
+
+_LIMITED_IDS: Final = ("gpt-5.5", *(f"model-{index}" for index in range(4)))
+
+
+def _limited_catalog(described: bool, byte_limit: int | None) -> CodexCatalogBody:
+    rows: Final = tuple(
+        _row(model_id, **({"description": f"About {model_id}"} if described else {})) for model_id in _LIMITED_IDS
+    )
+    return codex_models_response_json(rows, stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=byte_limit)
+
+
+def _descriptions(body: str) -> list[object]:
+    return [entry.get("description") for entry in json.loads(body)["models"]]
+
+
+def test_at_the_byte_limit_configured_descriptions_are_left_out_before_any_model() -> None:
+    limit: Final = len(_limited_catalog(described=False, byte_limit=None).json.encode())
+
+    capped: Final = _limited_catalog(described=True, byte_limit=limit)
+    unlimited: Final = _limited_catalog(described=True, byte_limit=None)
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS, ())
+    assert _descriptions(capped.json) == ["About gpt-5.5", None, None, None, None]
+    assert _descriptions(unlimited.json) == [f"About {model_id}" for model_id in _LIMITED_IDS]
+
+
+def test_descriptions_stay_when_leaving_them_out_would_keep_no_more_models() -> None:
+    four_plain: Final = codex_models_response_json(
+        tuple(_row(model_id) for model_id in _LIMITED_IDS[:4]),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=None,
+    )
+    limit: Final = len(four_plain.json.encode()) + 100
+
+    capped: Final = _limited_catalog(described=True, byte_limit=limit)
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS[:4], _LIMITED_IDS[4:])
+    assert _descriptions(capped.json) == [f"About {model_id}" for model_id in _LIMITED_IDS[:4]]
+
+
+
+def test_a_description_never_costs_its_own_model_its_place_at_the_byte_limit() -> None:
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(5))
+    four_plain: Final = codex_models_response_json(plain_rows[:4], stock=_STOCK, instructions=_PROMPT, byte_limit=None)
+    described: Final = tuple(replace(row, description="d" * 91) if row.id == "model-3" else row for row in plain_rows)
+
+    capped: Final = codex_models_response_json(
+        described, stock=_STOCK, instructions=_PROMPT, byte_limit=len(four_plain.json.encode())
+    )
+
+    assert capped.listed == ("model-0", "model-1", "model-2", "model-3")
+
+
+def test_merged_catalog_never_lets_a_description_cost_its_own_model_its_place() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(5))
+    limit: Final = len(
+        merged_codex_catalog(upstream, plain_rows[:4], stock=_STOCK, instructions=_PROMPT, byte_limit=None).encode()
+    )
+    described: Final = tuple(replace(row, description="d" * 91) if row.id == "model-3" else row for row in plain_rows)
+
+    capped: Final = merged_codex_catalog(upstream, described, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+
+    assert [entry["slug"] for entry in json.loads(capped)["models"][1:]] == ["model-0", "model-1", "model-2", "model-3"]
+
+def test_merged_catalog_leaves_out_configured_descriptions_before_any_added_model() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(4))
+    described_rows: Final = tuple(replace(row, description=f"About {row.id}") for row in plain_rows)
+    limit: Final = len(
+        merged_codex_catalog(upstream, plain_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=None).encode()
+    )
+
+    capped: Final = merged_codex_catalog(upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+    unlimited: Final = merged_codex_catalog(
+        upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        (row.id, None) for row in plain_rows
+    ]
+    assert _descriptions(unlimited)[1:] == [f"About {row.id}" for row in plain_rows]
+
+
+
+def test_merged_catalog_keeps_descriptions_when_leaving_them_out_keeps_no_more_models() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    described_rows: Final = tuple(_row(f"model-{index}", description=f"About model-{index}") for index in range(4))
+    limit: Final = (
+        len(
+            merged_codex_catalog(upstream, described_rows[:2], stock=_STOCK, instructions=_PROMPT, byte_limit=None)
+            .encode()
+        )
+        + 100
+    )
+
+    capped: Final = merged_codex_catalog(upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        ("model-0", "About model-0"),
+        ("model-1", "About model-1"),
+    ]
+
+
+_SHORT_DESCRIBED: Final = tuple(_row(f"model-{index}", description=f"About model-{index}") for index in range(4))
+_OVERSIZED_KNOWN: Final = _row("gpt-5.5", description="d" * 2_000)
+
+
+def test_at_the_byte_limit_only_an_oversized_description_is_left_out_and_every_model_stays_listed() -> None:
+    fitting: Final = codex_models_response_json(
+        (_row("gpt-5.5"), *_SHORT_DESCRIBED), stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+
+    capped: Final = codex_models_response_json(
+        (_OVERSIZED_KNOWN, *_SHORT_DESCRIBED),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=len(fitting.json.encode()),
+    )
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS, ())
+    assert _descriptions(capped.json) == ["Codex's own words", *(row.description for row in _SHORT_DESCRIBED)]
+
+
+def test_merged_catalog_at_the_byte_limit_leaves_out_only_an_oversized_description_and_lists_every_model() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    fitting: Final = merged_codex_catalog(
+        upstream, (_row("gpt-5.5"), *_SHORT_DESCRIBED), stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+    assert fitting is not None
+
+    capped: Final = merged_codex_catalog(
+        upstream,
+        (_OVERSIZED_KNOWN, *_SHORT_DESCRIBED),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=len(fitting.encode()),
+    )
+
+    assert capped is not None
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        ("gpt-5.5", "Codex's own words"),
+        *((row.id, row.description) for row in _SHORT_DESCRIBED),
+    ]
+
+
+_NON_ASCII_DESCRIBED: Final = tuple(
+    _row(f"model-{index}", description="说" * (100 + 10 * index)) for index in range(10)
+)
+
+
+def test_at_the_byte_limit_only_the_fewest_longest_non_ascii_descriptions_are_left_out() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    four_shortest: Final = tuple(
+        row if index < 4 else replace(row, description=None) for index, row in enumerate(_NON_ASCII_DESCRIBED)
+    )
+    expected: Final = [
+        (row.id, row.description if index < 4 else None) for index, row in enumerate(_NON_ASCII_DESCRIBED)
+    ]
+    merged_fitting: Final = merged_codex_catalog(
+        upstream, four_shortest, stock=_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+    assert merged_fitting is not None
+
+    direct: Final = _body(*_NON_ASCII_DESCRIBED, byte_limit=len(_body(*four_shortest, byte_limit=None).json.encode()))
+    merged: Final = merged_codex_catalog(
+        upstream, _NON_ASCII_DESCRIBED, stock=_STOCK, instructions=_PROMPT, byte_limit=len(merged_fitting.encode())
+    )
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(direct.json)["models"]] == expected
+    assert merged is not None
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(merged)["models"][1:]] == expected
+
+
+_LARGE_PROMPT: Final = "x" * 20_000
+
+
+def _discovered_rows(count: int) -> tuple[CodexCatalogRow, ...]:
+    return tuple(_row(f"model-{index}", description="d" * 1_000) for index in range(count))
+
+
+def _rows_just_under_the_discovery_limit() -> tuple[CodexCatalogRow, ...]:
+    one_plain: Final = codex_models_response_json(
+        (_row("model-0"),), stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+    )
+    return _discovered_rows(CODEX_CATALOG_BYTE_LIMIT // len(one_plain.json.encode()))
+
+
+_DISCOVERY_LIMITED_VERSIONS: Final = (
+    pytest.param("0.170.0", False, id="0.170.0_reads_any_size"),
+    pytest.param("0.174.0-alpha.5", False, id="0.174.0-alpha.5_reads_any_size"),
+    pytest.param("0.174.0-alpha.6", True, id="0.174.0-alpha.6_limits_discovery"),
+    pytest.param("0.174.0", True, id="0.174.0_limits_discovery"),
+)
+
+
+def _assert_descriptions_fit_what_discovery_reads(body: str, limits_discovery: bool, count: int) -> None:
+    descriptions: Final = _descriptions(body)[-count:]
+    kept: Final = descriptions.count("d" * 1_000)
+    assert kept + descriptions.count(None) == count
+    if not limits_discovery:
+        assert (kept, len(body.encode()) > CODEX_CATALOG_BYTE_LIMIT) == (count, True)
+        return
+    assert len(body.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert 0 < kept < count
+
+
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
+def test_without_a_byte_limit_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
+    client_version: str, limits_discovery: bool
+) -> None:
+    rows: Final = _rows_just_under_the_discovery_limit()
+
+    body: Final = codex_models_response_json(
+        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version=client_version
+    )
+
+    assert (len(body.listed), body.left_out) == (len(rows), ())
+    _assert_descriptions_fit_what_discovery_reads(body.json, limits_discovery, len(rows))
+
+
+_ONE_OVERSIZED: Final = (
+    *(_row(f"model-{index}", description=f"About model-{index}") for index in range(5)),
+    _row("model-huge", description="d" * CODEX_CATALOG_BYTE_LIMIT),
+)
+
+
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
+def test_one_oversized_description_is_the_only_one_left_out_for_a_codex_that_limits_discovery(
+    client_version: str, limits_discovery: bool
+) -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    expected: Final = [
+        None if limits_discovery and row.id == "model-huge" else row.description for row in _ONE_OVERSIZED
+    ]
+
+    direct: Final = codex_models_response_json(
+        _ONE_OVERSIZED, stock=_STOCK, instructions=_PROMPT, byte_limit=None, client_version=client_version
+    )
+    merged: Final = merged_codex_catalog(
+        upstream, _ONE_OVERSIZED, stock=_STOCK, instructions=_PROMPT, byte_limit=None, client_version=client_version
+    )
+
+    assert _descriptions(direct.json) == expected
+    assert merged is not None
+    assert _descriptions(merged)[1:] == expected
+
+
+def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_discovery_reads() -> None:
+    rows: Final = _rows_just_under_the_discovery_limit()[:10]
+
+    body: Final = codex_models_response_json(
+        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+    )
+
+    assert _descriptions(body.json) == ["d" * 1_000] * len(rows)
+
+
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
+def test_without_a_byte_limit_merged_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
+    client_version: str, limits_discovery: bool
+) -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    rows: Final = _rows_just_under_the_discovery_limit()
+
+    merged: Final = merged_codex_catalog(
+        upstream, rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version=client_version
+    )
+
+    assert merged is not None
+    assert [entry["slug"] for entry in json.loads(merged)["models"][1:]] == [row.id for row in rows]
+    _assert_descriptions_fit_what_discovery_reads(merged, limits_discovery, len(rows))
+
 def test_priority_is_listing_order():
     entries = _models(_row("gpt-6-sol"), _row("mystery"), _row("gpt-5.5"))
 
@@ -543,6 +840,52 @@ def test_merged_catalog_orders_added_rows_by_codex_priority_after_the_upstream_e
         ("gpt-b", 6),
         ("claude-first", 7),
     ]
+
+
+_PRIORITIZED_DESCRIBED: Final = (
+    _row("tiered-first", service_tiers=["ultrafast"], description="About tiered-first"),
+    _row("plain-middle", description="About plain-middle"),
+    _row("gpt-b", codex_priority=1, description="About gpt-b"),
+    _row("gpt-a", codex_priority=0, description="a" * 400),
+)
+
+
+@pytest.mark.parametrize(
+    ("room", "expected"),
+    [
+        pytest.param(
+            None,
+            (
+                ("gpt-a", "a" * 400),
+                ("gpt-b", "About gpt-b"),
+                ("tiered-first", "About tiered-first"),
+                ("plain-middle", "About plain-middle"),
+            ),
+            id="no_byte_limit",
+        ),
+        pytest.param("gpt-b", (("gpt-a", None), ("gpt-b", "About gpt-b")), id="longest_left_out"),
+        pytest.param("none", (("gpt-a", None), ("gpt-b", None)), id="all_left_out"),
+    ],
+)
+def test_described_rows_follow_codex_priority_and_the_byte_limit_lists_what_it_lists_without_descriptions(
+    room: Literal["gpt-b", "none"] | None, expected: tuple[tuple[str, str | None], ...]
+) -> None:
+    plain_rows: Final = tuple(replace(row, description=None) for row in _PRIORITIZED_DESCRIBED)
+    prioritized_plain: Final = len(_body(*plain_rows[2:], byte_limit=None).json.encode())
+    gpt_b_description: Final = len(_body(_PRIORITIZED_DESCRIBED[2]).json.encode()) - len(
+        _body(plain_rows[2]).json.encode()
+    )
+    limit: Final = (
+        None if room is None else prioritized_plain + (gpt_b_description + 50 if room == "gpt-b" else 0)
+    )
+
+    described: Final = _body(*_PRIORITIZED_DESCRIBED, byte_limit=limit)
+    plain: Final = _body(*plain_rows, byte_limit=limit)
+
+    assert described.listed == plain.listed == tuple(slug for slug, _ in expected)
+    assert [
+        (entry["slug"], entry["priority"], entry.get("description")) for entry in json.loads(described.json)["models"]
+    ] == [(slug, index, description) for index, (slug, description) in enumerate(expected)]
 
 
 def _chat_listing(*names: str) -> tuple[tuple[ModelInfoResponse, ...], tuple[tuple[str, str], ...]]:

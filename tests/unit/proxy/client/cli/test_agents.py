@@ -41,6 +41,7 @@ from litellm.proxy.client.cli.commands.auth import save_token
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError
 from litellm.proxy.client.cli.commands.config import save_config
 from litellm.proxy.client.cli.main import cli as lite
+from litellm.proxy.common_utils.codex_model_catalog import CODEX_CATALOG_BYTE_LIMIT
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -1961,6 +1962,37 @@ class TestCodexModelSync:
 
         assert self._written_order(tmp_path) == (("coder", 0), ("plain", 1))
 
+    def test_a_name_with_a_priority_and_a_description_takes_both_from_the_catalog_the_proxy_serves(
+        self, tmp_path: Path
+    ) -> None:
+        served: Final = (("prioritized-last", "Served first"), ("plain", "Served plain"), ("described", "Served text"))
+        self._sync(
+            self._listing(self._row("plain"), self._row("described"), self._row("prioritized-last")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("described", description="Configured"),
+                self._deployment("prioritized-last", codex_priority=0, description="Configured"),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": slug, "display_name": slug, "description": text, "priority": priority}
+                        | {"visibility": "list"}
+                        for priority, (slug, text) in enumerate(served)
+                    ]
+                },
+            ),
+        )
+
+        written: Final = json.loads((tmp_path / "litellm-models.json").read_text())["models"]
+        assert [(model["slug"], model["priority"], model["description"]) for model in written] == [
+            ("prioritized-last", 0, "Served first"),
+            ("plain", 1, None),
+            ("described", 2, "Served text"),
+        ]
+
     @pytest.mark.parametrize(
         "configured",
         [{"display_name": "Configured"}, {}],
@@ -1990,6 +2022,100 @@ class TestCodexModelSync:
             "GPT-5.5",
             [_STOCK_FAST_TIER],
         )
+
+    def test_a_configured_description_takes_the_one_the_proxy_serves_this_key(self, tmp_path):
+        names = ("mystery", "gpt-5.5", "plain", "empty", "paused")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("mystery", "anthropic/claude-opus-4-7", description="Configured"),
+                self._deployment("gpt-5.5", "openai/gpt-5.5", description="Configured"),
+                self._deployment("plain"),
+                self._deployment("empty", description=""),
+                self._deployment("paused", description="Configured", blocked=True),
+                self._deployment("paused"),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": name, "display_name": name, "description": f"Served {name}", "priority": 0}
+                        | {"visibility": "list"}
+                        for name in names
+                    ]
+                },
+            ),
+        )
+
+        entries = self._entries(tmp_path)
+        assert {name: entries[name]["description"] for name in names} == {
+            "mystery": "Served mystery",
+            "gpt-5.5": "Served gpt-5.5",
+            "plain": None,
+            "empty": None,
+            "paused": None,
+        }
+
+    def test_the_written_catalog_keeps_configured_descriptions_past_what_codex_discovery_reads(
+        self, tmp_path: Path
+    ) -> None:
+        names: Final = tuple(f"model-{index}" for index in range(20))
+        description: Final = "d" * (CODEX_CATALOG_BYTE_LIMIT // len(names))
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            run=_FakeRun(version="codex-cli 0.180.0"),
+            model_info=self._deployments(*(self._deployment(name, description="Configured") for name in names)),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": name, "display_name": name, "description": description, "priority": 0}
+                        | {"visibility": "list"}
+                        for name in names
+                    ]
+                },
+            ),
+        )
+
+        entries: Final = self._entries(tmp_path)
+        assert (tmp_path / "litellm-models.json").stat().st_size > CODEX_CATALOG_BYTE_LIMIT
+        assert [entries[name]["description"] for name in names] == [description] * len(names)
+
+    def test_a_description_only_a_teams_copy_sets_takes_the_one_the_proxy_serves_that_teams_key(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("shared-coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("shared-coder", "anthropic/claude-opus-4-7"),
+                self._deployment(
+                    "model_name_team-1_d1",
+                    "anthropic/claude-opus-4-7",
+                    team_id="team-1",
+                    team_public_model_name="shared-coder",
+                    description="Team copy only text",
+                ),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {
+                            "slug": "shared-coder",
+                            "display_name": "shared-coder",
+                            "description": "Team copy only text",
+                            "priority": 0,
+                            "visibility": "list",
+                        }
+                    ]
+                },
+            ),
+        )
+
+        assert self._entries(tmp_path)["shared-coder"]["description"] == "Team copy only text"
 
     def test_a_team_copy_of_a_shared_name_leaves_the_shared_name_on_the_installed_codex_values(self, tmp_path):
         self._sync(
@@ -2093,7 +2219,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "litellm: Codex keeps its own display names, descriptions, service tiers and model order: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -2102,7 +2228,7 @@ class TestCodexModelSync:
                 None,
                 _FakeRun(version=None),
                 [
-                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "litellm: Codex keeps its own display names, descriptions, service tiers and model order: "
                     "`codex --version` printed no version"
                 ],
             ),
