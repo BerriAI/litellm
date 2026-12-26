@@ -365,9 +365,7 @@ class CheckBatchCost:
                 },
             )
         except Exception as db_err:
-            verbose_proxy_logger.error(
-                f"CheckBatchCost: failed to claim job {job.id} for cost tracking: {db_err}"
-            )
+            verbose_proxy_logger.error(f"CheckBatchCost: failed to claim job {job.id} for cost tracking: {db_err}")
             return False
         return claimed > 0
 
@@ -406,10 +404,7 @@ class CheckBatchCost:
         )
 
         decoded: Final = convert_b64_uid_to_unified_uid(job.unified_object_id)
-        return (
-            decoded != job.unified_object_id
-            and get_model_id_from_unified_batch_id(decoded) is None
-        )
+        return decoded != job.unified_object_id and get_model_id_from_unified_batch_id(decoded) is None
 
     @staticmethod
     def _is_batch_gone_at_provider(error: Exception, batch_id: str) -> bool:
@@ -452,9 +447,7 @@ class CheckBatchCost:
         names: Final = (output_file_id, object_path, object_path.split("/", 1)[-1])
         return is_not_found and any(_error_names_resource(error, name) for name in names)
 
-    async def _finalize_unbilled_terminal_job(
-        self, job: "ManagedObjectRow", response: "LiteLLMBatch"
-    ) -> bool:
+    async def _finalize_unbilled_terminal_job(self, job: "ManagedObjectRow", response: "LiteLLMBatch") -> bool:
         """Persist a terminal batch that has nothing billable, converting any raw
         provider file ids to managed ids, and take it out of the poll page. Returns whether it was persisted."""
         try:
@@ -492,9 +485,7 @@ class CheckBatchCost:
             return False
 
     @staticmethod
-    def _record_error(
-        prom_logger: Optional["PrometheusLogger"], error_type: str
-    ) -> None:
+    def _record_error(prom_logger: Optional["PrometheusLogger"], error_type: str) -> None:
         if prom_logger is not None:
             prom_logger.record_check_batch_cost_error(error_type)
 
@@ -524,17 +515,13 @@ class CheckBatchCost:
         if decoded:
             model_id = get_model_id_from_unified_batch_id(decoded)
             if model_id is None:
-                verbose_proxy_logger.info(
-                    f"Skipping job {unified_object_id} because it is not a valid model id"
-                )
+                verbose_proxy_logger.info(f"Skipping job {unified_object_id} because it is not a valid model id")
                 self._record_error(prom_logger, "invalid_model_id")
                 return None
             return model_id, get_batch_id_from_unified_batch_id(decoded)
 
         if not self.tracks_unmanaged_batch_cost:
-            verbose_proxy_logger.info(
-                f"Skipping job {unified_object_id} because it is not a valid unified object id"
-            )
+            verbose_proxy_logger.info(f"Skipping job {unified_object_id} because it is not a valid unified object id")
             self._record_error(prom_logger, "invalid_unified_id")
             return None
 
@@ -610,23 +597,15 @@ class CheckBatchCost:
             return stored_model_id
         return self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
 
-    def _get_deployment_id_for_bare_model(
-        self, bare_model_name: str, llm_provider: str
-    ) -> Optional[str]:
+    def _get_deployment_id_for_bare_model(self, bare_model_name: str, llm_provider: str) -> Optional[str]:
         model_group = self.llm_router.registry().resolve(bare_model_name, kind="from_id")
-        deployment_id = (
-            self._get_deployment_id_for_provider(model_group, llm_provider) if model_group else None
-        )
+        deployment_id = self._get_deployment_id_for_provider(model_group, llm_provider) if model_group else None
         if deployment_id is not None:
             return deployment_id
 
-        return self._get_deployment_id_from_matching_deployments(
-            bare_model_name, llm_provider
-        )
+        return self._get_deployment_id_from_matching_deployments(bare_model_name, llm_provider)
 
-    def _get_deployment_id_from_matching_deployments(
-        self, bare_model_name: str, llm_provider: str
-    ) -> Optional[str]:
+    def _get_deployment_id_from_matching_deployments(self, bare_model_name: str, llm_provider: str) -> Optional[str]:
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
         for deployment in self.llm_router.registry().deployments() or []:
@@ -658,14 +637,9 @@ class CheckBatchCost:
         # a no-op for providers like vertex_ai whose model ids never contain a colon.
         normalized_actual = actual_model.replace(":", "-")
         normalized_bare = bare_model_name.replace(":", "-")
-        return (
-            normalized_actual == normalized_bare
-            or normalized_actual.endswith(f"/{normalized_bare}")
-        )
+        return normalized_actual == normalized_bare or normalized_actual.endswith(f"/{normalized_bare}")
 
-    def _get_deployment_id_for_provider(
-        self, model_group: str, llm_provider: str
-    ) -> Optional[str]:
+    def _get_deployment_id_for_provider(self, model_group: str, llm_provider: str) -> Optional[str]:
         """
         Returns the first deployment id for `model_group` whose provider is `llm_provider`,
         skipping deployments from other providers that happen to share the model group name.
@@ -781,9 +755,7 @@ class CheckBatchCost:
             _is_base64_encoded_unified_file_id,
         )
 
-        verbose_proxy_logger.info(
-            f"Batch ID: {batch_id} is complete, tracking cost and usage"
-        )
+        verbose_proxy_logger.info(f"Batch ID: {batch_id} is complete, tracking cost and usage")
 
         # aretrieve_batch is called with the raw provider batch ID, so response.id
         # is the raw provider value (e.g. "batch_20260223-0518.234"). We need the
@@ -835,9 +807,7 @@ class CheckBatchCost:
 
         deployment_info = self.llm_router.registry().deployment(model_id)
         if deployment_info is None:
-            verbose_proxy_logger.info(
-                f"Skipping job {job.unified_object_id} because it is not a valid deployment info"
-            )
+            verbose_proxy_logger.info(f"Skipping job {job.unified_object_id} because it is not a valid deployment info")
             self._record_error(prom_logger, "deployment_not_found")
             return None
         custom_llm_provider = deployment_info.litellm_params.custom_llm_provider
@@ -899,7 +869,7 @@ class CheckBatchCost:
             custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
         )
         batch_file_provider: Final = cast(
-            Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic"], llm_provider
+            Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock"], llm_provider
         )
         output_file_result: Final = await calculate_batch_cost_and_usage(
             file_content_dictionary=file_content_as_dict,
@@ -1243,9 +1213,7 @@ class CheckBatchCost:
                     raise
                 # Permanent schema gap — cache the result so future cycles skip straight to fallback
                 self._has_batch_processed_column = False
-                verbose_proxy_logger.warning(
-                    "CheckBatchCost: batch_processed column not found, querying without it"
-                )
+                verbose_proxy_logger.warning("CheckBatchCost: batch_processed column not found, querying without it")
                 jobs = await self._fallback_find_jobs()
         else:
             jobs = await self._fallback_find_jobs()
@@ -1256,9 +1224,7 @@ class CheckBatchCost:
                 continue
             model_id, batch_id = routing
 
-            verbose_proxy_logger.info(
-                f"Querying model ID: {model_id} for cost and usage of batch ID: {batch_id}"
-            )
+            verbose_proxy_logger.info(f"Querying model ID: {model_id} for cost and usage of batch ID: {batch_id}")
 
             try:
                 response = await self.llm_router.aretrieve_batch(
@@ -1309,8 +1275,7 @@ class CheckBatchCost:
                         await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
                         continue
                     verbose_proxy_logger.error(
-                        f"CheckBatchCost: failed to track cost for batch {batch_id} "
-                        f"(job {job.id}): {tracking_err}"
+                        f"CheckBatchCost: failed to track cost for batch {batch_id} (job {job.id}): {tracking_err}"
                     )
                     self._record_error(prom_logger, "cost_tracking_error")
                     continue
