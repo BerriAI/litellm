@@ -3941,10 +3941,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _message.provider_specific_fields = provider_specific_fields
 
         if json_mode_message is not None:
-            stop_reason_fields: Final = stop_reason_provider_specific_fields(
-                STOP_REASON_FIELDS.validate_python(completion_response)
-            )
-            completion_response["stop_reason"] = "stop"
+            provider_stop: Final = STOP_REASON_FIELDS.validate_python(completion_response)
+            stop_reason_fields: Final = stop_reason_provider_specific_fields(provider_stop)
+            if provider_stop.get("stop_reason") in (None, "tool_use"):
+                completion_response["stop_reason"] = "stop"
             input_transformations: Final = provider_specific_fields.get("input_transformations")
             json_mode_fields: Final = {
                 **stop_reason_fields,

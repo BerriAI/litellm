@@ -53,6 +53,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (
     VertexAIAnthropicConfig,
 )
@@ -11490,6 +11491,32 @@ def test_json_mode_refusal_keeps_stop_details_on_the_message():
     assert json.loads(message.content) == {"answer": "Hello"}
     assert message.provider_specific_fields == {"stop_reason": "refusal", "stop_details": stop_details}
     assert message.refusal == stop_details["explanation"]
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "finish_reason"),
+    [("tool_use", "stop"), ("max_tokens", "length"), ("refusal", "content_filter")],
+)
+def test_json_mode_finish_reason_says_why_the_provider_stopped(stop_reason: str, finish_reason: str):
+    def reply(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_json_mode_message_body(stop_reason, None))
+
+    result: Final = litellm.completion(
+        model="anthropic/claude-3-haiku-20240307",
+        messages=[{"role": "user", "content": "hi"}],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+            },
+        },
+        api_key="<API_KEY>",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+    )
+
+    assert json.loads(result.choices[0].message.content) == {"answer": "Hello"}
+    assert result.choices[0].finish_reason == finish_reason
 
 
 def test_json_mode_tool_use_turn_adds_no_stop_fields_to_the_message():
