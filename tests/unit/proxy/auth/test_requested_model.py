@@ -1,5 +1,6 @@
 from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Final
 
 import pytest
 
@@ -22,6 +23,9 @@ class Groups:
         return self.nim
 
 
+_VERTEX_MODELS: Final = "/vertex_ai/v1/projects/p/locations/l/publishers/google/models"
+
+
 def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> tuple[str, ...]:
     return requested_models(route, in_request, Groups(), checks_url_model=checks_url_model)
 
@@ -39,6 +43,13 @@ def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> t
         ("/NVIDIA_NIM/nim/llama/v1/chat/completions", ("nim/llama",)),
         ("/fal_ai/fal-ai/flux/schnell", ("fal_ai/fal-ai/flux/schnell",)),
         ("/fal_ai/fal-ai/flux/requests/job-1/status", ()),
+        ("/gemini/v1beta/models/gemini:generateContent", ("gemini",)),
+        ("/gemini/v1/models/gemini:generateContent", ("gemini",)),
+        ("/gemini/v1alpha/models/gemini:streamGenerateContent", ("gemini",)),
+        ("/gemini//v1beta//models//gemini:generateContent", ("gemini",)),
+        (f"{_VERTEX_MODELS}/gemini:generateContent", ("gemini",)),
+        (f"{_VERTEX_MODELS}/gemini", ("gemini",)),
+        ("/vertex-ai/v1/publishers/google/models/team/gemini:predict", ("team/gemini",)),
     ],
 )
 def test_a_provider_path_decides_the_model_over_the_request(route: str, expected: tuple[str, ...]) -> None:
@@ -54,6 +65,10 @@ def test_a_provider_path_decides_the_model_over_the_request(route: str, expected
         "/azure/plain/chat/completions",
         "/azure_ai/az-group",
         "/nvidia_nim/plain/v1/chat/completions",
+        "/gemini/v1beta/models/gemini",
+        "/gemini/v1beta/cachedContents",
+        "/gemini/v1beta/openai/chat/completions",
+        "/vertex_ai/v1/projects/p/locations/l/batchPredictionJobs",
         "/anthropic/v1/messages",
         "/v1/chat/completions",
     ],
@@ -77,6 +92,28 @@ def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, ex
     assert _requested(route) == expected
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/gemini/v1beta/models/allowed:countTokens/../secret:generateContent",
+        "/gemini/v1beta/models/allowed:countTokens/%2e%2e/secret:generateContent",
+        "/gemini/v1beta/models/allowed:countTokens/%252e%252e/secret:generateContent",
+        "/gemini/v1beta/models/secret%3AgenerateContent",
+        "/gemini/v1beta/models/secret%253AgenerateContent",
+        "/gemini/v1beta/%6dodels/secret:generateContent",
+        f"{_VERTEX_MODELS}/allowed:countTokens/../secret:generateContent",
+        f"{_VERTEX_MODELS}/allowed:countTokens/%2e%2e/secret:generateContent",
+        f"{_VERTEX_MODELS}/secret%3AgenerateContent",
+        "/vertex_ai/v1/projects/p/locations/l/publishers/google/%6dodels/secret:generateContent",
+    ],
+)
+def test_a_path_the_upstream_reads_differently_names_the_model_it_reaches(route: str) -> None:
+    assert "secret" in _requested(route, "allowed")
+
+
 def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
     assert _requested("/fal_ai/fal-ai/flux/schnell", "body-model", checks_url_model=False) == ("body-model",)
     assert _requested("/bedrock/model/claude/converse", "body-model", checks_url_model=False) == ("claude",)
+    for route in ("/gemini/v1beta/models/gemini:generateContent", f"{_VERTEX_MODELS}/gemini:generateContent"):
+        assert _requested(route, "body-model", checks_url_model=False) == ("body-model",)
+        assert _requested(route, checks_url_model=False) == ("gemini",)
