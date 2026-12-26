@@ -74,6 +74,7 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 - `PricingContext` is the immutable rest: the capability rules, `KnownNames` (the two lists only Python has, every provider name and the model names `get_model_info` renames) and litellm-cost's `CostConfig`, the discount and margin config
 - Nothing here versions, caches or swaps a table. A host whose table can change under it (python-bridge over `litellm.model_cost`) does that itself and hands in one view per call
 - `Catalog` is a `CatalogView` with no registrations, which is how the Rust host prices through the same path
+- `ScheduledCostMap` (`scheduled.rs`) is a `CostMap` read at one moment, with the due `scheduled_pricing` changes over its rows. The Rust host prices through it and builds it again once `is_current` says the next change is due
 - A row is lowered with `litellm_provider` replaced by the billed provider, as `RustPrices` does
 
 `pricing.rs` makes `CostLookup` litellm-cost's `PricingTable`: each row lowered for its billed provider, `row_at` and the context's `CostConfig`. `LoweredRow` is the core's `LoweredRow`, and its `RowFacts` (mode, max tokens, how main's `float()` reads `provider_specific_entry`, the raw keys the auth checks read) are read off the fields when the row is lowered. Which rows a query reads, and how they bill, is litellm-cost's (`candidates::priced`, `PricingRows`)
