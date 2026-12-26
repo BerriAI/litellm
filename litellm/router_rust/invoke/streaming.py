@@ -193,8 +193,10 @@ class StreamAttempt:
     # deferred and counts only the request and the tokens read so far (``counted_tokens``).
     reports_outcome: bool = False
     # Whether the logging object had logged a failure when the wrapper took the stream: an earlier
-    # attempt's failure blocks this one's report, the stream's own log of its failure does not.
+    # attempt's failure puts this one's report under the fallback path's exits, the stream's own log
+    # of its failure does not.
     failure_logged_before: frozenset[str] = frozenset()
+    generic: bool = False
     counted_tokens: int = 0
     counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
@@ -364,12 +366,18 @@ class StreamAttempt:
                 self.core.report_stream_success(logged, last, self._callbacks(sync=False), cached_tokens=cached)
             )
 
+    def _exempt(self, error: BaseException, event: str) -> bool:
+        """A failure after an earlier attempt's logged one takes the fallback path's exits, read from
+        the logging object as the wrapper took the stream: the stream's own failure log marks the same
+        object before this runs."""
+        return event in self.failure_logged_before and self.core.blocked_failure_exempt(
+            provider_error(error), self.kwargs, self.generic
+        )
+
     def report_failure(self, error: BaseException) -> None:
         """The stream failed after it opened: count the failure, cool down by the rules and count one
-        more request (``async_deployment_callback_on_failure``), in the background. A logging object
-        shared with an earlier failure blocks it, read when the wrapper took the stream: the stream's own
-        failure log marks the same object before this runs."""
-        if self._claim() and "async_failure" not in self.failure_logged_before:
+        more request (``async_deployment_callback_on_failure``), in the background."""
+        if self._claim() and not self._exempt(error, "async_failure"):
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
                     self.failure_logged(error), self._callbacks(sync=False), sent=self.request
@@ -399,7 +407,7 @@ class StreamAttempt:
 
     def report_failure_sync(self, error: BaseException) -> None:
         """A sync stream failed after it opened: counted and cooled down, with no request counted."""
-        if self._claim() and "sync_failure" not in self.failure_logged_before:
+        if self._claim() and not self._exempt(error, "sync_failure"):
             logged: Final = self.failure_logged(error)
             _record_now(
                 lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)

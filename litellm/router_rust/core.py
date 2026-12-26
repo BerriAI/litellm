@@ -5666,6 +5666,7 @@ class _Driver:
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
+            generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
         )
@@ -5755,18 +5756,9 @@ class _Driver:
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
     ) -> bool:
         """Record a failure the shared logging object skipped (a retry or later hop), like the first one."""
-        from litellm.router_utils.fallback_event_handlers import (
-            _failure_callbacks_blocked_logging_object,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
-        )
-
         if not in_call or call is None:
             return False
         if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
-            return False
-        if self._plan.sync:
-            if not failure_already_logged(call.kwargs, "sync_failure"):
-                return False
-        elif _failure_callbacks_blocked_logging_object(call.kwargs) is None:
             return False
         if not self._core.outcome_callbacks(call.kwargs, sync=self._plan.sync).get("failure", True):
             return False
