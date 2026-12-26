@@ -357,7 +357,7 @@ from .llms.cohere.embed import handler as cohere_embed
 from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from .llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
-from .llms.databricks.common_utils import DatabricksBase
+from .llms.databricks.common_utils import DatabricksBase, DeploymentOAuthParams
 from .llms.databricks.embed.handler import DatabricksEmbeddingHandler
 from .llms.deprecated_providers import aleph_alpha
 from .llms.gdc.chat.transformation import GDCGeminiConfig
@@ -6495,7 +6495,10 @@ def embedding(
             api_base = api_base or litellm.api_base or get_secret("DATABRICKS_API_BASE")
 
             # set API KEY
-            api_key = DatabricksBase.resolve_api_key(api_key)
+            databricks_oauth_params: Final = DeploymentOAuthParams.model_validate(litellm_params_dict)
+            api_key = DatabricksBase.resolve_api_key(
+                api_key, databricks_oauth_params.client_id, databricks_oauth_params.client_secret
+            )
 
             ## EMBEDDING CALL
             response = databricks_embedding.embedding(
@@ -6509,6 +6512,8 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                client_id=databricks_oauth_params.client_id,
+                client_secret=databricks_oauth_params.client_secret,
             )
         elif custom_llm_provider == "hosted_vllm":
             api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
