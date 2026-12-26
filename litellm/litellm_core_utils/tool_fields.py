@@ -1,7 +1,7 @@
 import hashlib
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
+from functools import lru_cache, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, TypeVar
@@ -416,10 +416,13 @@ def _with_only_the_named_drop_params(data: Mapping[str, object]) -> Mapping[str,
     return {**data, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
 
 
+@lru_cache(maxsize=1024)
+def _warn_once_about_ignored_drop_params(shown: str, model: str) -> None:
+    verbose_logger.warning(_IGNORED_DROP_PARAMS_WARNING, shown, model)
+
+
 def _warn_about_ignored_drop_params(ignored: tuple[object, ...], model: object) -> None:
-    verbose_logger.warning(
-        _IGNORED_DROP_PARAMS_WARNING, _one_log_line(", ".join(map(repr, ignored))), _one_log_line(str(model))
-    )
+    _warn_once_about_ignored_drop_params(_one_log_line(", ".join(map(repr, ignored))), _one_log_line(str(model)))
 
 
 def _with_a_configured_drop_list_the_call_can_read(kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -446,7 +449,15 @@ def resolve_deployment_request_fields(
     request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
     drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
-    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (drop_policy(request),))
+    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (_request_drop_policy(request),))
+
+
+def _request_drop_policy(request: Mapping[str, object]) -> DropPolicy:
+    policy: Final = drop_policy(request)
+    return DropPolicy(
+        drop_params=policy.drop_params,
+        additional_drop_params=policy.additional_drop_params - {"additional_drop_params"},
+    )
 
 
 _ToolT = TypeVar("_ToolT")

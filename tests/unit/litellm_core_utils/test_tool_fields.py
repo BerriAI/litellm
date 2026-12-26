@@ -1,7 +1,7 @@
 import datetime
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -14,6 +14,7 @@ from litellm import Router
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.tool_fields import (
+    _warn_once_about_ignored_drop_params,
     DropPolicy,
     MalformedField,
     resolve_tool_fields,
@@ -32,6 +33,13 @@ _MALFORMED_TOOLS: Final = (
     {"type": "function"},
     [{"type": "function", "function": {"name": "get_weather", "parameters": "object"}}],
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_drop_list_warnings() -> Iterator[None]:
+    _warn_once_about_ignored_drop_params.cache_clear()
+    yield
+    _warn_once_about_ignored_drop_params.cache_clear()
 
 
 def _deployment(name: str, **params: object) -> Mapping[str, object]:
@@ -334,6 +342,29 @@ async def test_a_configured_string_or_object_drop_list_reaches_the_call_as_confi
     )
 
     assert (sent["additional_drop_params"], warnings) == (configured, ())
+
+
+@pytest.mark.asyncio
+async def test_a_configured_drop_list_warns_once_per_model_and_value() -> None:
+    def configured(value: object) -> Mapping[str, object]:
+        return {**_proxy_request("configured"), "additional_drop_params": value}
+
+    first: Final = await _sent_and_drop_list_warnings(configured(["temperature", 5]))
+    repeat: Final = await _sent_and_drop_list_warnings(configured(["temperature", 5]))
+    other: Final = await _sent_and_drop_list_warnings(configured(["temperature", None]))
+
+    assert (first[1], repeat[1], other[1]) == ((_ignored_warning("5"),), (), (_ignored_warning("None"),))
+    assert repeat[0]["additional_drop_params"] == ["temperature"]
+
+
+@pytest.mark.asyncio
+async def test_a_client_drop_list_naming_itself_still_answers_400() -> None:
+    router: Final = Router(model_list=[_deployment("keeps")])
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await router.acompletion(**_proxy_request("keeps", additional_drop_params=["additional_drop_params", 5]))
+
+    assert (raised.value.status_code, raised.value.param) == (400, "additional_drop_params")
 
 
 @pytest.mark.asyncio
