@@ -136,10 +136,12 @@ const MANAGEMENT_APIS: [&[&str]; 24] = [
     &["deployment_jobs"],
 ];
 /// A provider API's resources sit right below its version (`v1`, `v1beta`, `v3.2`) or Azure's
-/// `openai`, or right below a Vertex `locations/{location}`. Matching only there keeps a model,
-/// deployment, or project the caller names (`/bedrock/model/files/converse`) from reading as a
-/// resource.
+/// `openai`, or right below the first Vertex `projects/{project}/locations/{location}`. Matching
+/// only there keeps a model, deployment, project, or location the caller names
+/// (`/bedrock/model/files/converse`) from reading as a resource, and the Vertex pass-through replaces
+/// the project and location ids, so neither may move where the resource sits.
 const AZURE_OPENAI_ROOT: &str = "openai";
+const VERTEX_PROJECTS: &str = "projects";
 const VERTEX_LOCATIONS: &str = "locations";
 /// The OpenAI pass-throughs add `/v1` when the path has none, so `/openai_passthrough/files` is
 /// `/v1/files` upstream.
@@ -223,14 +225,21 @@ fn is_api_version(part: &str) -> bool {
     })
 }
 
-fn is_resource_position(parts: &[&str], index: usize, adds_the_version: bool) -> bool {
+fn vertex_resource_position(parts: &[&str]) -> Option<usize> {
+    let projects = parts.iter().position(|part| *part == VERTEX_PROJECTS)?;
+    (parts.get(projects + 2) == Some(&VERTEX_LOCATIONS)).then_some(projects + 4)
+}
+
+fn is_resource_position(
+    parts: &[&str],
+    index: usize,
+    adds_the_version: bool,
+    vertex_resource: Option<usize>,
+) -> bool {
     let below_root = index
         .checked_sub(1)
         .is_some_and(|root| is_api_version(parts[root]) || parts[root] == AZURE_OPENAI_ROOT);
-    let below_location = index
-        .checked_sub(2)
-        .is_some_and(|collection| parts[collection] == VERTEX_LOCATIONS);
-    (index == 0 && adds_the_version) || below_root || below_location
+    (index == 0 && adds_the_version) || below_root || vertex_resource == Some(index)
 }
 
 fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
@@ -246,8 +255,9 @@ fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
         return false;
     };
     let adds_the_version = PREFIXES_THAT_ADD_THE_VERSION.contains(&prefix);
+    let vertex_resource = vertex_resource_position(&parts);
     let names_an_api = (0..parts.len())
-        .filter(|&index| is_resource_position(&parts, index, adds_the_version))
+        .filter(|&index| is_resource_position(&parts, index, adds_the_version, vertex_resource))
         .any(|index| {
             MANAGEMENT_APIS
                 .iter()
@@ -439,6 +449,18 @@ mod tests {
     #[case::inference_in_a_vertex_location_named_like_a_resource(
         "/vertex_ai/v1/projects/p/locations/files/publishers/google/models/text-embedding-005:predict",
         Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::inference_in_a_vertex_project_named_locations(
+        "/vertex_ai/v1/projects/locations/locations/cachedContents/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::inference_in_a_versionless_vertex_project_named_locations(
+        "/vertex_ai/projects/locations/locations/files/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::cache_create_in_a_vertex_project_named_projects(
+        "/vertex_ai/v1/projects/projects/locations/locations/cachedContents",
+        None
     )]
     #[case::vertex_dataset_create("/vertex_ai/v1/projects/p/locations/us-central1/datasets", None)]
     #[case::assemblyai_audio_upload("/assemblyai/v2/upload", None)]

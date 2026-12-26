@@ -146,7 +146,11 @@ def test_is_pure_asgi_not_base_http_middleware():
         # the pass-through ends the forwarded path at a decoded ? or #
         ("/anthropic/v1/messages?/files", (BillableCategory.LLM, "/anthropic")),
         ("/anthropic/v1/messages#/batches", (BillableCategory.LLM, "/anthropic")),
-        # the Vertex pass-through can replace the project the caller names
+        # the Vertex pass-through can replace the project and location the caller names
+        (
+            "/vertex_ai/v1/projects/locations/locations/cachedContents/publishers/google/models/text-embedding-005:predict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
         (
             "/vertex_ai/v1/projects/datasets/locations/us-central1/publishers/google/models/text-embedding-005:predict",
             (BillableCategory.LLM, "/vertex_ai"),
