@@ -159,6 +159,13 @@ def cost_per_token(
     if caller_priced is not None:
         return caller_priced
 
+    if custom_llm_provider == "acedatacloud":
+        from litellm.llms.openai_like.acedatacloud import request_price
+
+        ace_fee = request_price(model, requested_model_info_override)
+        if ace_fee is not None:
+            return ace_fee, 0.0
+
     if requested_model_info_override is not None:
         return _override_row_cost(
             requested_model_info_override,
