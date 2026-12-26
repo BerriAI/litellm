@@ -100,13 +100,39 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon", "thine"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
         entry: Final = next(server for server in data["servers"] if server["name"] == name)
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
+
+    def test_registry_entries_have_valid_schema(self, registry_path: str) -> None:
+        from litellm.types.mcp import MCPAuth
+
+        with open(registry_path, "r", encoding="utf-8") as f:
+            data: Final = json.load(f)
+        servers: Final = data["servers"]
+        valid_auth_types: Final = frozenset(auth.value for auth in MCPAuth)
+        assert isinstance(servers, list) and servers
+        for server in servers:
+            assert isinstance(server, dict)
+            name: Final = server.get("name")
+            assert isinstance(name, str) and name.strip()
+            transport: Final = server.get("transport")
+            if transport == "http":
+                url: Final = server.get("url")
+                assert isinstance(url, str) and url.strip(), name
+            elif transport == "stdio":
+                command: Final = server.get("command")
+                assert isinstance(command, str) and command.strip(), name
+            if "auth_type" in server:
+                assert server["auth_type"] in valid_auth_types, name
+            if "registry_url" in server and server["registry_url"] is not None:
+                assert isinstance(server["registry_url"], str) and server["registry_url"].strip(), name
+        names: Final = tuple(server["name"] for server in servers)
+        assert len(names) == len(set(names))
 
     def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
@@ -298,6 +324,30 @@ class TestMCPDiscoverEndpoint:
         assert self_hosted_names, "expected non-empty self_hosted catalog from shipped registry"
         assert remote_names.isdisjoint(self_hosted_names)
         assert remote_names | self_hosted_names == all_names
+
+    def test_discover_returns_thine_for_query_and_category(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+        from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", load_mcp_catalog)
+
+        query_resp: Final = client.get("/v1/mcp/discover", params={"query": "thine"})
+        category_resp: Final = client.get("/v1/mcp/discover", params={"category": "Productivity"})
+
+        assert query_resp.status_code == 200, query_resp.text
+        assert category_resp.status_code == 200, category_resp.text
+
+        query_matches: Final = tuple(s for s in query_resp.json()["servers"] if s["name"] == "thine")
+        category_names: Final = frozenset(s["name"] for s in category_resp.json()["servers"])
+        assert len(query_matches) == 1
+        assert "thine" in category_names
+        entry: Final = query_matches[0]
+        assert entry["category"] == "Productivity"
+        assert entry["transport"] == "http"
+        assert entry["auth_type"] == "oauth2"
+        assert "oauth2_flow" not in entry
+        assert entry["one_click"] is True
 
     def test_fallback_classifies_loopback_http_as_self_hosted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy.management_endpoints import mcp_management_endpoints
