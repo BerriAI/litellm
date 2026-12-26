@@ -1999,6 +1999,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
             if decoded_worker_config is not None:
                 await initialize_from_worker_config(decoded_worker_config, attach_coordination_redis=False)
+    start_reading_openai_api_base_from_secrets()
 
     if LensController.is_lens_setup():
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
@@ -7340,7 +7341,6 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
-        start_reading_openai_api_base_from_secrets()
         if environment_first:
             self._reload_bucket_environment(self._bucket_config_read)
 

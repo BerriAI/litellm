@@ -5199,3 +5199,54 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
         getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
 
     assert [error["type"] for error in raised.value.errors()] == ["model_type"]
+
+
+_OPENAI_BASE_READ_LOGGING_MANAGER: Final = '''
+import os
+
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+
+class OpenAIBaseReadLog(CustomSecretManager):
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        with open(os.environ["SECRET_READ_LOG"], "a") as log:
+            log.write(secret_name + "\\n")
+        return "https://gateway.example/v1" if secret_name == "OPENAI_BASE_URL" else None
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        return self.sync_read_secret(secret_name)
+'''
+
+
+def test_loading_the_config_leaves_no_openai_base_url_read_running_for_a_forked_worker_to_inherit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import threading
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    reads: Final = tmp_path / "secret_reads.log"
+    (tmp_path / "openai_base_read_log.py").write_text(_OPENAI_BASE_READ_LOGGING_MANAGER)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("SECRET_READ_LOG", str(reads))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", litellm._key_management_settings)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list: []\n"
+        "general_settings:\n"
+        "  key_management_system: custom\n"
+        "  key_management_settings:\n"
+        "    custom_secret_manager: openai_base_read_log.OpenAIBaseReadLog\n"
+        "    hosted_keys: [OPENAI_BASE_URL, OPENAI_API_BASE]\n"
+    )
+
+    asyncio.run(ProxyConfig().get_config(config_file_path=str(config_file)))
+    for thread in threading.enumerate():
+        if thread.name == "openai-api-base-secret-refresh":
+            thread.join(timeout=10)
+
+    assert "OPENAI_BASE_URL" not in (reads.read_text() if reads.exists() else "")
