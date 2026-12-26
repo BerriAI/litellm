@@ -13,7 +13,7 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { SimpleTooltip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TabsTrigger } from "@/components/ui/tabs";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { $api, backgroundFetchClient } from "@/lib/http/api";
@@ -329,7 +329,10 @@ function DataplaneLensCreateField({ policy, teamPolicy = null, onChange }: LensC
     <div className="mb-6 flex items-center gap-3 rounded-md border border-border p-3">
       <LensSymbol />
       <div>
-        <p className="text-sm font-medium">{t("lensControls.title")}</p>
+        <div className="flex items-center">
+          <p className="text-sm font-medium">{t("lensControls.title")}</p>
+          <SimpleTooltip content={t("lensControls.info")} />
+        </div>
         <p className="text-xs text-muted-foreground">{t("lensControls.tracing")}</p>
         {isError && <p className="text-xs text-muted-foreground">{t("lensControls.statusUnavailable")}</p>}
       </div>
