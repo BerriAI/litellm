@@ -1,3 +1,4 @@
+import io
 import json
 from typing import Final
 
@@ -7,10 +8,12 @@ import litellm
 from litellm.models.managed_files import BatchInputRowGroup
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
+    _COUNT_AT_UPLOAD_MAX_BYTES,
+    copy_readabilities,
     deployment_model_counted_at_upload,
-    no_copy_is_served_back,
     summarize_batch_input,
     summarize_upload_to_deployment,
+    summarize_uploaded_batch_input,
 )
 from litellm.types.llms.openai import BatchInputFormat
 
@@ -98,6 +101,7 @@ def test_an_upload_is_counted_as_the_deployment_copy_with_rows_renamed_to_the_de
     )
 
     row_tokens: Final = litellm.token_counter(model="gemini-3.8-flash", messages=messages)
+    assert summary is not None
     assert summary.row_groups == (
         BatchInputRowGroup(
             row_model="gemini-3.8-flash",
@@ -125,27 +129,45 @@ def test_a_row_that_is_not_an_object_still_counts_as_a_request_with_an_uncapped_
 
 
 @pytest.mark.parametrize(
-    ("model_ids", "unreadable"),
+    ("model_ids", "readabilities"),
     [
-        (("_provider_upload_gemini",), True),
-        (("_provider_upload_openai",), False),
-        (("gemini-batch",), True),
-        (("gemini-deployment",), True),
-        (("gemini-deployment", "openai-deployment"), False),
-        (("no-such-model",), False),
-        ((), False),
+        (("_provider_upload_gemini",), ("never_served",)),
+        (("_provider_upload_openai",), ("served",)),
+        (("_provider_upload_litellm_proxy",), ("maybe_served",)),
+        (("gemini-batch",), ("never_served",)),
+        (("gemini-deployment",), ("never_served",)),
+        (("next-proxy-deployment",), ("maybe_served",)),
+        (("gemini-deployment", "openai-deployment"), ("never_served", "served")),
+        (("no-such-model",), ("served",)),
+        ((), ()),
     ],
     ids=[
         "raw gemini upload",
         "raw openai upload",
+        "raw upload to another LiteLLM proxy",
         "gemini model name",
         "gemini deployment id",
+        "another LiteLLM proxy deployment",
         "mixed",
         "unknown",
         "none",
     ],
 )
-def test_a_recorded_upload_is_unreadable_only_when_every_copy_sits_with_a_provider_that_keeps_it(
-    model_ids: tuple[str, ...], unreadable: bool
+def test_each_recorded_copy_is_read_back_as_its_provider_allows(
+    model_ids: tuple[str, ...], readabilities: tuple[str, ...]
 ):
-    assert no_copy_is_served_back(_router(), model_ids) is unreadable
+    assert copy_readabilities(_router(), model_ids) == readabilities
+
+
+@pytest.mark.parametrize("as_stream", [False, True], ids=["bytes", "file object"])
+def test_an_upload_over_the_counting_cap_is_left_uncounted(as_stream: bool):
+    oversized: Final = b"\n" * (_COUNT_AT_UPLOAD_MAX_BYTES + 1)
+    content: Final = io.BytesIO(oversized) if as_stream else oversized
+
+    assert summarize_uploaded_batch_input(("rows.jsonl", content, "application/jsonl")) is None
+    assert (
+        summarize_upload_to_deployment(
+            {"file": ("rows.jsonl", content, "application/jsonl"), "purpose": "batch"}, "gemini-3.8-flash"
+        )
+        is None
+    )

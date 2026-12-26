@@ -85,8 +85,8 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_notice_when_the_file_or_batch_create_may_exist,
 )
 from litellm.proxy.hooks.batch_input_file_summary import (
+    counted_at_upload,
     deployment_model_counted_at_upload,
-    provider_serves_uploaded_file_content,
     summarize_upload_to_deployment,
     summarize_uploaded_batch_input,
 )
@@ -451,6 +451,10 @@ async def _deprecated_loadbalanced_create_file(
     return response
 
 
+def _keeps_upload_counts(proxy_logging_obj: ProxyLogging) -> bool:
+    return isinstance(proxy_logging_obj.get_proxy_hook("managed_files"), ManagedFileIdWriter)
+
+
 async def _with_recorded_owner(
     response: OpenAIFileObject,
     provider_file_id: str,
@@ -585,7 +589,9 @@ async def route_create_file(
             )
             batch_input_summary: Final = (
                 await asyncio.to_thread(summarize_uploaded_batch_input, upload_request["file"])
-                if purpose == "batch" and not provider_serves_uploaded_file_content(credentials["custom_llm_provider"])
+                if purpose == "batch"
+                and counted_at_upload(credentials["custom_llm_provider"])
+                and _keeps_upload_counts(proxy_logging_obj)
                 else None
             )
 
@@ -643,7 +649,9 @@ async def route_create_file(
         loadbalanced_model_id: Final = (get_hidden_params(loadbalanced_file) or {}).get("model_id")
         counted_model: Final = (
             deployment_model_counted_at_upload(llm_router, purpose, (loadbalanced_model_id,))
-            if llm_router is not None and isinstance(loadbalanced_model_id, str)
+            if llm_router is not None
+            and isinstance(loadbalanced_model_id, str)
+            and _keeps_upload_counts(proxy_logging_obj)
             else None
         )
         return await _with_recorded_owner(
@@ -683,7 +691,7 @@ async def route_create_file(
         user_api_key_dict,
         batch_input_summary=(
             await asyncio.to_thread(summarize_uploaded_batch_input, provider_upload_request["file"])
-            if purpose == "batch" and not provider_serves_uploaded_file_content(custom_llm_provider)
+            if purpose == "batch" and counted_at_upload(custom_llm_provider) and _keeps_upload_counts(proxy_logging_obj)
             else None
         ),
     )

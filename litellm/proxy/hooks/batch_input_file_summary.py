@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter
 
@@ -167,19 +167,28 @@ def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> Bat
     )
 
 
-def provider_serves_uploaded_file_content(custom_llm_provider: str | None) -> bool:
-    """Whether the batch limiter can read an uploaded file back from this provider.
+UploadReadability: TypeAlias = Literal["served", "never_served", "maybe_served"]
 
-    Another LiteLLM proxy may hold the file with a provider that never serves it back, so its files are counted at
-    upload like that provider's.
+_COUNT_AT_UPLOAD_MAX_BYTES: Final = 50 * 1024 * 1024
+_MIN_BATCH_ROW_BYTES: Final = 100
+
+
+def uploaded_file_readability(custom_llm_provider: str | None) -> UploadReadability:
+    """Whether the batch limiter can read an uploaded batch file back from this provider.
+
+    Another LiteLLM proxy may or may not, depending on the provider that holds the file behind it.
     """
     if custom_llm_provider == LlmProviders.LITELLM_PROXY.value:
-        return False
+        return "maybe_served"
     provider: Final = LlmProviders(custom_llm_provider) if custom_llm_provider in LlmProvidersSet else None
     files_config: Final = (
         ProviderConfigManager.get_provider_files_config(model="", provider=provider) if provider is not None else None
     )
-    return files_config is None or files_config.serves_uploaded_file_content
+    return "never_served" if files_config is not None and not files_config.serves_uploaded_file_content else "served"
+
+
+def counted_at_upload(custom_llm_provider: str | None) -> bool:
+    return uploaded_file_readability(custom_llm_provider) != "served"
 
 
 def deployment_model_and_provider(llm_router: "Router", model_id: str) -> tuple[str, str] | None:
@@ -193,11 +202,11 @@ def deployment_model_and_provider(llm_router: "Router", model_id: str) -> tuple[
 
 
 def deployment_model_counted_at_upload(llm_router: "Router", purpose: str, model_ids: Sequence[str]) -> str | None:
-    """The deployment model a batch upload is counted under, when no deployment holding a copy serves it back."""
+    """The deployment model a batch upload is counted under, when no deployment holding a copy surely serves it back."""
     if purpose != "batch":
         return None
     targets: Final = tuple(deployment_model_and_provider(llm_router, model_id) for model_id in model_ids)
-    if not targets or any(target is None or provider_serves_uploaded_file_content(target[1]) for target in targets):
+    if not targets or any(target is None or not counted_at_upload(target[1]) for target in targets):
         return None
     return targets[0][0] if targets[0] is not None else None
 
@@ -213,34 +222,49 @@ def _copy_provider(llm_router: "Router", model_id: str) -> str | None:
     return provider if isinstance(provider, str) else None
 
 
-def no_copy_is_served_back(llm_router: "Router", model_ids: Sequence[str]) -> bool:
-    """Whether every provider copy of a recorded upload sits with a provider that never serves an upload back."""
-    providers: Final = tuple(_copy_provider(llm_router, model_id) for model_id in model_ids)
-    return bool(providers) and all(
-        provider is not None and not provider_serves_uploaded_file_content(provider) for provider in providers
-    )
+def copy_readabilities(llm_router: "Router", model_ids: Sequence[str]) -> tuple[UploadReadability, ...]:
+    """How readable each provider copy of a recorded upload is, an unknown provider counting as one that serves it."""
+    return tuple(uploaded_file_readability(_copy_provider(llm_router, model_id)) for model_id in model_ids)
 
 
 def size_estimate_summary(size_bytes: int, row_model: str | None) -> BatchInputFileSummary:
-    """A file LiteLLM never counted and cannot read, estimated from its size as one request with no output cap."""
+    """A file LiteLLM never counted and cannot read, estimated from its size.
+
+    Tokens take the per-row size estimate over the whole file, and requests assume rows of 100 bytes, smaller than
+    nearly any real batch row, so the estimate errs high on every limit it is charged to.
+    """
+    rows: Final = max(1, size_bytes // _MIN_BATCH_ROW_BYTES)
     return BatchInputFileSummary(
         row_groups=(
             BatchInputRowGroup(
                 row_model=row_model,
-                request_count=1,
+                request_count=rows,
                 input_tokens=estimate_batch_size_tokens(size_bytes),
                 capped_output_tokens=0,
-                uncapped_outputs=1,
+                uncapped_outputs=rows,
             ),
         )
     )
 
 
+def _upload_size(file: FileTypes) -> int:
+    content: Final = file[1] if isinstance(file, tuple) else file
+    if isinstance(content, (bytes, bytearray)):
+        return len(content)
+    if not isinstance(content, io.IOBase):
+        return 0
+    size: Final = content.seek(0, io.SEEK_END)
+    content.seek(0)
+    return size
+
+
 def summarize_upload_to_deployment(
     create_file_request: CreateFileRequest, deployment_model: str
-) -> BatchInputFileSummary:
+) -> BatchInputFileSummary | None:
     """Count the copy of a managed upload a deployment holds, whose rows the router renamed to the deployment model."""
     file: Final = create_file_request["file"]
+    if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
+        return None
     rewrites_rows: Final = should_replace_model_in_jsonl(
         purpose=create_file_request["purpose"], passthrough=create_file_request.get("passthrough") is True
     )
@@ -249,8 +273,14 @@ def summarize_upload_to_deployment(
     )
 
 
-def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary:
-    """Count a batch input file from the bytes sent to the provider, which /v1/files has checked are OpenAI rows."""
+def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary | None:
+    """Count a batch input file from the bytes sent to the provider, which /v1/files has checked are OpenAI rows.
+
+    A file over the counting cap is left uncounted and held to the size estimate at batch create, since counting one
+    takes about half a second per megabyte and would outlast the caller's upload timeout.
+    """
+    if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
+        return None
     content: Final = file[1] if isinstance(file, tuple) else file
     if isinstance(content, io.IOBase):
         content.seek(0)

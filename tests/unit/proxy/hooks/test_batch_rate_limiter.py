@@ -904,6 +904,7 @@ async def _install_gemini_managed_file(
     summary: BatchInputFileSummary | None,
     uploaded_bytes: int = 0,
     model_mappings: dict[str, str] | None = None,
+    model_list: list[dict[str, object]] | None = None,
 ) -> respx.Route:
     from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
 
@@ -938,13 +939,18 @@ async def _install_gemini_managed_file(
     file_cache: Final = InternalUsageCache(dual_cache=DualCache())
     await file_cache.async_set_cache(key=file_id, value=row.model_dump(), litellm_parent_otel_span=None)
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=row)
+
+    async def stored_row(where: dict[str, object]) -> LiteLLM_ManagedFileTable | None:
+        return row if where.get("unified_file_id") == file_id else None
+
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(side_effect=stored_row)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.proxy_hook_mapping["managed_files"] = _PROXY_LiteLLMManagedFiles(
         internal_usage_cache=file_cache, prisma_client=prisma_client
     )
     router: Final = Router(
-        model_list=[
+        model_list=model_list
+        or [
             {
                 "model_name": "gemini-batch",
                 "litellm_params": {"model": f"gemini/{_GEMINI_DEPLOYMENT_MODEL}", "api_key": "gemini-test-key"},
@@ -966,10 +972,12 @@ def _gemini_managed_file_id(name: str) -> str:
 def _uploaded_gemini_summary() -> BatchInputFileSummary:
     from litellm.proxy.hooks.batch_input_file_summary import summarize_upload_to_deployment
 
-    return summarize_upload_to_deployment(
+    summary: Final = summarize_upload_to_deployment(
         {"file": ("rows.jsonl", _gemini_rows_as_uploaded(), "application/jsonl"), "purpose": "batch"},
         _GEMINI_DEPLOYMENT_MODEL,
     )
+    assert summary is not None
+    return summary
 
 
 def _caller_with_enqueued_allowance(limit: int) -> UserAPIKeyAuth:
@@ -1228,6 +1236,227 @@ async def test_a_model_routed_gemini_file_is_counted_from_its_upload(
     assert refused.value.status_code == 429
     assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
     assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_counted_gemini_file_sent_under_an_equivalent_spelling_of_its_id_keeps_its_count(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.litellm_core_utils.file_id_codec import decode_model_from_file_id
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    file_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
+    respelled_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, " gemini-batch")
+    summary: Final = _uploaded_gemini_summary()
+    refused_download: Final = await _install_gemini_managed_file(openai_files, monkeypatch, file_id, summary)
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = sum(group.input_tokens for group in summary.row_groups)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
+            cache=DualCache(),
+            data={"input_file_id": respelled_id, "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert respelled_id != file_id and decode_model_from_file_id(respelled_id) == "gemini-batch"
+    assert refused.value.status_code == 429
+    assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
+    assert not refused_download.called
+
+
+def _rows_jsonl(rows: Sequence[_BatchLine]) -> bytes:
+    return "\n".join(json.dumps(row) for row in rows).encode()
+
+
+@pytest.mark.asyncio
+async def test_a_file_with_no_count_is_charged_at_least_one_request_per_row_it_holds(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    rows: Final = _batch_rows(tuple(f"Say hi number {i}" for i in range(8)))
+    file_id: Final = _gemini_managed_file_id("uncounted-eight-rows")
+    await _install_gemini_managed_file(
+        openai_files, monkeypatch, file_id, None, uploaded_bytes=len(_rows_jsonl(rows))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-gemini-rpm"),
+                user_id="test-user-regression",
+                team_id="team-owner",
+                rpm_limit=len(rows) - 1,
+            ),
+            cache=DualCache(),
+            data={"input_file_id": file_id},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert "requests" in str(refused.value.detail)
+
+
+_NEXT_PROXY_FILE: Final = "file-next123"
+_NEXT_PROXY_DEPLOYMENTS: Final[list[dict[str, object]]] = [
+    {
+        "model_name": "chain-alias",
+        "litellm_params": {
+            "model": "litellm_proxy/gpt-batch",
+            "api_base": "https://next-proxy.example",
+            "api_key": "next-proxy-key",
+        },
+        "model_info": {"id": "chain-deployment", "mode": "batch"},
+    }
+]
+
+
+def _next_proxy_serves(
+    openai_files: respx.MockRouter, content: bytes, serves_content: bool
+) -> tuple[respx.Route, respx.Route]:
+    described: Final = openai_files.get(url__regex=rf"https://next-proxy\.example.*/files/{_NEXT_PROXY_FILE}$").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": _NEXT_PROXY_FILE,
+                "object": "file",
+                "bytes": len(content),
+                "created_at": 0,
+                "filename": "rows.jsonl",
+                "purpose": "batch",
+                "status": "processed",
+            },
+        )
+    )
+    content_read: Final = openai_files.get(
+        url__regex=rf"https://next-proxy\.example.*/files/{_NEXT_PROXY_FILE}/content$"
+    ).mock(
+        return_value=httpx.Response(200, content=content)
+        if serves_content
+        else httpx.Response(400, json={"error": {"message": "Only GENERATED files can be downloaded."}})
+    )
+    return described, content_read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serves_content", [True, False], ids=["next proxy serves the rows", "next proxy cannot"])
+async def test_an_uncounted_file_behind_another_litellm_proxy_is_read_through_it_before_it_is_estimated(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, serves_content: bool
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+    from litellm.proxy.utils import ProxyLogging
+
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    content: Final = _rows_jsonl(rows)
+    described, content_read = _next_proxy_serves(openai_files, content, serves_content)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=_NEXT_PROXY_DEPLOYMENTS))
+    _, _, batch_limiter = _make_limiters()
+    charged: Final = _token_counter_total(rows) if serves_content else estimate_batch_entry_tokens(content)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(charged - 1),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model(_NEXT_PROXY_FILE, "chain-alias"), "model": "chain-alias"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {charged} tokens" in str(refused.value.detail)
+    assert content_read.called
+    assert described.called is not serves_content
+
+
+@pytest.mark.asyncio
+async def test_rows_read_through_another_litellm_proxy_are_checked_against_the_key_model_list(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+    from litellm.proxy.utils import ProxyLogging
+
+    forbidden_row: Final = _BatchLine(
+        custom_id="request-1",
+        method="POST",
+        url="/v1/chat/completions",
+        body=_BatchBody(model="forbidden-model", messages=(ChatCompletionUserMessage(role="user", content="Hi"),)),
+    )
+    _next_proxy_serves(openai_files, _rows_jsonl((forbidden_row,)), serves_content=True)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=_NEXT_PROXY_DEPLOYMENTS))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-restricted"), models=["chain-alias"]),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model(_NEXT_PROXY_FILE, "chain-alias"), "model": "chain-alias"},
+            call_type="acreate_batch",
+        )
+
+    assert denied.value.status_code == 403
+    assert "forbidden-model" in str(denied.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serves_content", [True, False], ids=["next proxy serves the rows", "next proxy cannot"])
+async def test_an_uncounted_managed_file_behind_another_litellm_proxy_is_read_before_it_is_estimated(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, serves_content: bool
+):
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    content: Final = _rows_jsonl(rows)
+    _, content_read = _next_proxy_serves(openai_files, content, serves_content)
+    file_id: Final = base64.urlsafe_b64encode(
+        f"litellm_proxy:application/jsonl;unified_id,chain-{serves_content};target_model_names,chain-alias".encode()
+    ).decode()
+    await _install_gemini_managed_file(
+        openai_files,
+        monkeypatch,
+        file_id,
+        None,
+        uploaded_bytes=len(content),
+        model_mappings={"chain-deployment": _NEXT_PROXY_FILE},
+        model_list=_NEXT_PROXY_DEPLOYMENTS,
+    )
+    _, _, batch_limiter = _make_limiters()
+    charged: Final = _token_counter_total(rows) if serves_content else estimate_batch_entry_tokens(content)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(charged - 1),
+            cache=DualCache(),
+            data={"input_file_id": file_id},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {charged} tokens" in str(refused.value.detail)
+    assert content_read.called
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_naming_a_model_the_proxy_lacks_is_refused_as_an_invalid_model(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=_NEXT_PROXY_DEPLOYMENTS))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-unknown-model"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model("file-orig", "model-not-on-this-proxy")},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert "Invalid model name passed in model=model-not-on-this-proxy" in str(refused.value.detail)
 
 
 @pytest.mark.asyncio

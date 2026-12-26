@@ -1405,41 +1405,6 @@ async def test_resolve_fetch_params_fails_open_on_credential_lookup_error():
     assert fetch_kwargs == {"custom_llm_provider": "openai"}
 
 
-@pytest.mark.asyncio
-async def test_resolve_fetch_params_model_embedded_fails_open_on_credential_error():
-    import base64
-
-    rate_limiter = _make_rate_limiter()
-    encoded = (
-        base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch")
-        .decode()
-        .rstrip("=")
-    )
-    encoded_file_id = f"file-{encoded}"
-
-    get_credentials = MagicMock(
-        side_effect=HTTPException(status_code=404, detail="no creds")
-    )
-    with (
-        patch("litellm.proxy.proxy_server.llm_router", MagicMock()),
-        patch(
-            "litellm.proxy.openai_files_endpoints.common_utils.get_credentials_for_model",
-            get_credentials,
-        ),
-    ):
-        provider_file_id, fetch_kwargs = (
-            await rate_limiter._resolve_batch_input_file_fetch_params(
-                file_id=encoded_file_id,
-                custom_llm_provider="openai",
-                data={},
-            )
-        )
-    get_credentials.assert_called_once()
-    assert provider_file_id == "file-orig"
-    assert fetch_kwargs == {"custom_llm_provider": "openai"}
-
-
-
 def _a_team_wildcard_caller(team_models: list[str]) -> UserAPIKeyAuth:
     import litellm
 

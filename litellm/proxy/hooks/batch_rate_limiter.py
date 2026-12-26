@@ -35,6 +35,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import extract_file_access_credentials
 from litellm.constants import BATCH_TPD_DESCRIPTOR_SUFFIX, BATCH_TPD_WINDOW_SECONDS
 from litellm.exceptions import RateLimitErrorCategory
+from litellm.files.types import FileContentStreamingResult
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.file_id_codec import decode_model_from_file_id
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -63,10 +64,11 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     resolve_batch_enqueued_token_scopes,
 )
 from litellm.proxy.hooks.batch_input_file_summary import (
-    no_copy_is_served_back,
-    provider_serves_uploaded_file_content,
+    UploadReadability,
+    copy_readabilities,
     size_estimate_summary,
     summarize_batch_input,
+    uploaded_file_readability,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ITPM_DESCRIPTOR_KEYS,
@@ -219,6 +221,17 @@ def _summary_of_content(file_id: str, file_content: object) -> BatchInputFileSum
     )
 
 
+def _canonical_file_id(file_id: str) -> str:
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model, get_original_file_id
+
+    model: Final = decode_model_from_file_id(file_id)
+    return file_id if model is None else encode_file_id_with_model(get_original_file_id(file_id), model)
+
+
+def _estimated_when_unread(readabilities: Sequence[UploadReadability]) -> bool:
+    return bool(readabilities) and "served" not in readabilities
+
+
 async def _managed_file_row(file_id: str, parent_otel_span: "Span | None") -> LiteLLM_ManagedFileTable | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -296,6 +309,19 @@ async def _provider_file_size(file_id: str, provider_file_id: str, fetch_kwargs:
     except Exception as e:  # noqa: BLE001  # any failed lookup refuses the batch, with the provider's status kind
         raise _provider_read_refusal(file_id, e, reupload=True) from e
     return file_object.bytes or 0
+
+
+async def _downloaded_batch_input(
+    provider_file_id: str, fetch_kwargs: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth | None
+) -> HttpxBinaryResponseContent | FileContentStreamingResult | Exception:
+    try:
+        return await litellm.afile_content(
+            file_id=provider_file_id,
+            user_api_key_dict=user_api_key_dict,
+            **_FileContentFetchKwargs(**fetch_kwargs),
+        )
+    except Exception as e:  # noqa: BLE001  # the caller decides whether a failed read refuses or estimates
+        return e
 
 
 def _key_and_team_io_token_limits(
@@ -834,19 +860,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         model_from_file_id: Final = decode_model_from_file_id(file_id)
         if model_from_file_id:
             if llm_router is not None:
-                try:
-                    credentials = get_credentials_for_model(
-                        llm_router=llm_router,
-                        model_id=model_from_file_id,
-                        operation_context="batch input file read (rate limiting)",
-                    )
-                    fetch_kwargs.update(extract_file_access_credentials(credentials))
-                    fetch_kwargs["model"] = model_from_file_id
-                    provider = credentials.get("custom_llm_provider")
-                    if provider:
-                        fetch_kwargs["custom_llm_provider"] = provider
-                except HTTPException:
-                    pass
+                file_model_credentials: Final = get_credentials_for_model(
+                    llm_router=llm_router, model_id=model_from_file_id, operation_context="batch creation"
+                )
+                fetch_kwargs.update(extract_file_access_credentials(file_model_credentials))
+                fetch_kwargs["model"] = model_from_file_id
+                file_model_provider: Final = file_model_credentials.get("custom_llm_provider")
+                if file_model_provider:
+                    fetch_kwargs["custom_llm_provider"] = file_model_provider
             return get_original_file_id(file_id), fetch_kwargs
 
         request_model: Final = _batch_create_routing_model(data)
@@ -1353,29 +1374,27 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             user_api_key_dict=user_api_key_dict,
         )
         fetch_provider: Final = fetch_kwargs.get("custom_llm_provider")
-        serves_uploads: Final = provider_serves_uploaded_file_content(
-            fetch_provider if isinstance(fetch_provider, str) else None
+        readability: Final = uploaded_file_readability(fetch_provider if isinstance(fetch_provider, str) else None)
+        row: Final = (
+            None
+            if readability == "served"
+            else await _managed_file_row(
+                _canonical_file_id(file_id), user_api_key_dict.parent_otel_span if user_api_key_dict else None
+            )
         )
-        if not serves_uploads:
-            row: Final = await _managed_file_row(
-                file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None
-            )
-            if row is not None and row.batch_input_summary is not None:
-                return row.batch_input_summary
-            return _size_estimate(
-                file_id,
-                _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),
-                decode_model_from_file_id(file_id),
-            )
-        try:
-            file_content: Final = await litellm.afile_content(
-                file_id=provider_file_id,
-                user_api_key_dict=user_api_key_dict,
-                **_FileContentFetchKwargs(**fetch_kwargs),
-            )
-        except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
-            raise _provider_read_refusal(file_id, e, reupload=False) from e
-        return _summary_of_content(file_id, file_content)
+        if row is not None and row.batch_input_summary is not None:
+            return row.batch_input_summary
+        if readability != "never_served":
+            downloaded: Final = await _downloaded_batch_input(provider_file_id, fetch_kwargs, user_api_key_dict)
+            if not isinstance(downloaded, Exception):
+                return _summary_of_content(file_id, downloaded)
+            if readability == "served":
+                raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
+        return _size_estimate(
+            file_id,
+            _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),
+            decode_model_from_file_id(file_id),
+        )
 
     async def _enforce_batch_file_model_access(
         self,
@@ -1540,11 +1559,12 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         row: Final = await _managed_file_row(file_id, user_api_key_dict.parent_otel_span)
         if row is not None and row.batch_input_summary is not None:
             return row.batch_input_summary
-        if (
-            row is not None
-            and not row.storage_backend
-            and no_copy_is_served_back(llm_router, tuple(row.model_mappings))
-        ):
+        readabilities: Final = (
+            copy_readabilities(llm_router, tuple(row.model_mappings))
+            if row is not None and not row.storage_backend
+            else ()
+        )
+        if readabilities and all(readability == "never_served" for readability in readabilities):
             return _size_estimate(file_id, _recorded_size(row), None)
 
         try:
@@ -1553,7 +1573,9 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                 llm_router=llm_router,
             )
-        except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
+        except Exception as e:  # noqa: BLE001  # any failed read refuses the batch or, for copies no provider surely serves, estimates
+            if _estimated_when_unread(readabilities):
+                return _size_estimate(file_id, _recorded_size(row), None)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
