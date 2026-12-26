@@ -578,12 +578,16 @@ def _keeps_alternatives(schema: Mapping[str, JsonValue]) -> bool:
     )
 
 
+def _json_type_name(declared: str) -> str:
+    return declared.lower().replace("integer", "number")
+
+
 def _type_admits(declared_type: JsonValue, json_type: str) -> bool:
     match declared_type:
         case str() as single:
-            return single.lower().replace("integer", "number") == json_type
+            return _json_type_name(single) == json_type
         case list() as several:
-            return any(_type_admits(single, json_type) for single in several)
+            return any(isinstance(single, str) and _json_type_name(single) == json_type for single in several)
         case _:
             return True
 
