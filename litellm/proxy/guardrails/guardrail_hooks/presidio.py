@@ -345,7 +345,7 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
-_WHITESPACE_ESCAPE: Final = re.compile(r"\\[ntr]")
+_ESCAPES_BEFORE_A_VALUE: Final = re.compile(r"(?:\\[ntr])+(?=[(+]|[^\W_a-z])")
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -669,6 +669,10 @@ def _analyze_items(
     return analyze_results
 
 
+def _as_spaces(match: re.Match[str]) -> str:
+    return " " * len(match[0])
+
+
 def _detection_key(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
     return (item.get("entity_type"), item.get("start"), item.get("end"), item.get("score"))
 
@@ -927,10 +931,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         latency grows with payload size.
 
         Presidio skips a phone number that follows a letter, so it misses one
-        right after a literal ``\\n``, ``\\t`` or ``\\r`` escape. A text holding
-        such an escape is also analyzed with each one as two spaces, and the
-        detections of both readings are returned together, so a value is masked
-        as widely as either reading found it.
+        right after a literal ``\\n``, ``\\t`` or ``\\r`` escape. When such an
+        escape comes right before a character a value can start with (a digit,
+        an uppercase or non-ASCII letter, ``(`` or ``+``), the text is analyzed
+        again with each such run of escapes as spaces, and the detections of
+        that reading that start right after one are added. A lowercase letter
+        after the escape reads as the rest of a word, as in ``\\rho`` or
+        ``C:\\Users\\nancy``, so it is left to the first reading.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -956,13 +963,22 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if self.mock_redacted_text is not None:
             return self.mock_redacted_text
 
-        spaced: Final = _WHITESPACE_ESCAPE.sub("  ", text)
-        if spaced == text or not spaced.strip():
+        escape_ends: Final = frozenset(escapes.end() for escapes in _ESCAPES_BEFORE_A_VALUE.finditer(text))
+        if not escape_ends:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
-        found_as_spaced: Final = await self._analyze_text_once(spaced, presidio_config, request_data)
+        found_as_spaced: Final = await self._analyze_text_once(
+            _ESCAPES_BEFORE_A_VALUE.sub(_as_spaces, text), presidio_config, request_data
+        )
         already_found: Final = frozenset(map(_detection_key, found))
-        return [*found, *(item for item in found_as_spaced if _detection_key(item) not in already_found)]
+        return [
+            *found,
+            *(
+                item
+                for item in found_as_spaced
+                if item.get("start") in escape_ends and _detection_key(item) not in already_found
+            ),
+        ]
 
     async def _analyze_text_once(
         self,

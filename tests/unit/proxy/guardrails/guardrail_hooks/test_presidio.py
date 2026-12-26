@@ -3919,12 +3919,48 @@ async def test_a_value_both_readings_find_is_masked_whole_when_it_starts_with_an
 
 @pytest.mark.asyncio
 async def test_a_value_both_readings_find_is_reported_once():
-    async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
         found: Final = await guardrail.analyze_text(
-            text="To: jane@example.com\\n", presidio_config=None, request_data={}
+            text=f"Phone:\\n{_PHONE}", presidio_config=None, request_data={}
         )
 
-    assert [(item.get("start"), item.get("end")) for item in found] == [(4, 20)]
+    assert [(item.get("start"), item.get("end")) for item in found] == [(8, 20)]
+
+
+@pytest.mark.asyncio
+async def test_a_run_of_escapes_before_a_phone_is_blanked_whole_so_its_context_word_stays_next_to_it():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, re.compile(r"(?<=Phone:\s{4})\d{3}-\d{3}-\d{4}"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text=f"Phone:\\r\\n{_PHONE}", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "Phone:\\r\\n<PHONE_NUMBER>"
+
+
+@pytest.mark.asyncio
+async def test_an_escape_before_a_lowercase_letter_is_read_as_part_of_the_word():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"\b(?:heta|abla|ho)\b"), PiiAction.BLOCK
+    ) as guardrail:
+        checked: Final = await guardrail.check_pii(
+            text="\\theta = \\nabla \\rho", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert checked == "\\theta = \\nabla \\rho"
+
+
+@pytest.mark.asyncio
+async def test_a_detection_the_spaced_reading_finds_away_from_an_escape_is_not_added():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile("Email(?=:  )"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="Email:\\nJohn", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "Email:\\nJohn"
 
 
 @pytest.mark.asyncio
@@ -3940,7 +3976,7 @@ async def test_partly_overlapping_names_in_a_text_with_a_literal_escape_are_both
         )
         try:
             masked: Final = await guardrail.check_pii(
-                text="Name: Jane Doe Smithers\\n",
+                text="Name: Jane Doe Smithers\\nPhone",
                 output_parse_pii=output_parse_pii,
                 presidio_config=None,
                 request_data={},
