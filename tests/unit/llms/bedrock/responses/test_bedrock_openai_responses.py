@@ -1268,6 +1268,35 @@ def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_a_function_i
     assert "tool_choice" not in sent
 
 
+@pytest.mark.parametrize(
+    ("allowed", "sent_choice"),
+    [
+        ([{"type": "web_search"}], None),
+        (
+            [{"type": "web_search"}, {"type": "function", "name": "shell"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "shell"}]},
+        ),
+        (
+            [{"type": "function", "name": "shell"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "shell"}]},
+        ),
+    ],
+)
+def test_allowed_tools_choice_loses_the_dropped_web_search_with_a_function_in_additional_tools(
+    respx_mock: respx.MockRouter, allowed: list[dict[str, str]], sent_choice: dict[str, object] | None
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice={"type": "allowed_tools", "mode": "required", "tools": allowed},
+        drop_params=True,
+    )
+    assert sent.get("tool_choice") == sent_choice
+
+
 def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_the_tools_left(
     respx_mock: respx.MockRouter,
 ) -> None:
