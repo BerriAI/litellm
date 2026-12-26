@@ -3221,6 +3221,9 @@ heuristic_v1_tuning_baselines: Mapping[str, str] | None = None
 # than per-ProxyConfig because llm_router is a module global and a second ProxyConfig
 # instance must not get its own independent lock over it.
 DB_RECONCILE_LOCK: Final = asyncio.Lock()
+# Held by the periodic pass-through reload from its row read through its serve, and by an admin save's serve, so a
+# reload that read the row before the save landed cannot serve the old list after the save's.
+PASS_THROUGH_SERVE_LOCK: Final = asyncio.Lock()
 general_settings: dict = {}
 _GENERAL_SETTINGS_VIEW: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
@@ -11341,17 +11344,18 @@ class ProxyConfig:
     async def reload_pass_through_endpoints_from_db(self) -> None:
         if prisma_client is None or not self._should_load_db_object(object_type="pass_through_endpoints"):
             return
-        with _applying_db_setting("pass_through_endpoints"):
-            row: Final = await _config_param_table(prisma_client, use_writer=True).find_first(
-                where={"param_name": "general_settings"}
-            )
-            if not _general_settings_row_is_readable(row):
-                self._warn_about_unreadable_db_general_settings()
-                return
-            stored: Final = (
-                None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
-            )
-            await self.serve_pass_through_endpoints(stored if isinstance(stored, list) else ())
+        async with PASS_THROUGH_SERVE_LOCK:
+            with _applying_db_setting("pass_through_endpoints"):
+                row: Final = await _config_param_table(prisma_client, use_writer=True).find_first(
+                    where={"param_name": "general_settings"}
+                )
+                if not _general_settings_row_is_readable(row):
+                    self._warn_about_unreadable_db_general_settings()
+                    return
+                stored: Final = (
+                    None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
+                )
+                await self.serve_pass_through_endpoints(stored if isinstance(stored, list) else ())
 
     @staticmethod
     def _merge_config_and_db_search_tools(
@@ -23523,7 +23527,10 @@ async def update_config_general_settings(
     _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = general_settings.get("pass_through_endpoints")
-        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
+        async with PASS_THROUGH_SERVE_LOCK:
+            await proxy_config.serve_pass_through_endpoints(
+                stored_endpoints if isinstance(stored_endpoints, list) else ()
+            )
     asyncio.create_task(
         create_config_audit_log(
             "general_settings", "updated", before_general_settings, general_settings, user_api_key_dict
@@ -24189,7 +24196,10 @@ async def delete_config_general_settings(
     _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = remaining.get("pass_through_endpoints")
-        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
+        async with PASS_THROUGH_SERVE_LOCK:
+            await proxy_config.serve_pass_through_endpoints(
+                stored_endpoints if isinstance(stored_endpoints, list) else ()
+            )
     asyncio.create_task(
         create_config_audit_log("general_settings", "deleted", dict(stored), remaining, user_api_key_dict)
     )

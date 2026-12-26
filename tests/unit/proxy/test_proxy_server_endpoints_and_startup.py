@@ -1415,6 +1415,70 @@ async def test_pass_throughs_saved_through_another_worker_are_served_without_sto
 
 
 @pytest.mark.asyncio
+async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_saved_list_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ConfigFieldUpdate, LitellmUserRoles
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+    from litellm.proxy.proxy_server import update_config_general_settings
+
+    team_a: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example/decide"}
+    team_b: Final = {"id": "team-b", "path": "/team-b/decide", "target": "https://team-b.example/decide"}
+    reload_read_started: Final = asyncio.Event()
+    finish_reload_read: Final = asyncio.Event()
+
+    def stored_general_settings(*endpoints: dict[str, object]) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            param_name="general_settings", param_value={"pass_through_endpoints": list(endpoints)}
+        )
+
+    async def reload_read(*args: object, **kwargs: object) -> types.SimpleNamespace:
+        reload_read_started.set()
+        await finish_reload_read.wait()
+        return stored_general_settings(team_a)
+
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(side_effect=reload_read)
+    prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_general_settings(team_a))
+    prisma.db.litellm_config.upsert = AsyncMock()
+    worker_config: Final = proxy_server_module.ProxyConfig()
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "proxy_config", worker_config)
+    monkeypatch.setattr(proxy_server_module, "app", FastAPI())
+    monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    admin: Final = UserAPIKeyAuth(api_key="k", user_id="a", user_role=LitellmUserRoles.PROXY_ADMIN)
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        reload: Final = asyncio.create_task(worker_config.reload_pass_through_endpoints_from_db())
+        await reload_read_started.wait()
+        save: Final = asyncio.create_task(
+            update_config_general_settings(
+                data=ConfigFieldUpdate(
+                    field_name="pass_through_endpoints", field_value=[team_b], config_type="general_settings"
+                ),
+                user_api_key_dict=admin,
+            )
+        )
+        await asyncio.wait({save}, timeout=1.0)
+        finish_reload_read.set()
+        await asyncio.gather(reload, save)
+        served: Final = tuple(
+            InitPassThroughEndpointHelpers.is_registered_pass_through_route(team["path"]) for team in (team_a, team_b)
+        )
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+    assert served == (False, True)
+
+
+@pytest.mark.asyncio
 async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_only_in_the_db(monkeypatch):
     """With no config file, the startup DB sync rebinds general_settings to a store holding the
     retention period; the cleanup job must be registered from that live value, not the stale
