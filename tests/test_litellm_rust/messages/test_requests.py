@@ -1,11 +1,15 @@
+import json
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import litellm
-from litellm.types.utils import admin_api_key_secret_reference
+from litellm.types.utils import CredentialItem, admin_api_key_secret_reference
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_RESPONSE, call
-from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
+from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
 from tests.test_litellm_rust.support.routing import assert_served_natively
 
 pytestmark = pytest.mark.requires_rust_extension
@@ -254,3 +258,75 @@ async def test_a_deployment_model_info_decides_whether_message_output_config_is_
 
     body, _ = sent(server)
     assert body["messages"] == [*turns, *sent_system, {"role": "user", "content": "continue"}]
+
+
+@pytest.fixture
+def vertex_service_account() -> Iterator[str]:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    with recording_service() as google_token_endpoint:
+        google_token_endpoint.default_response = ResponseSpec(
+            {"access_token": "region-access-token", "expires_in": 3600, "token_type": "Bearer"}
+        )
+        google_token_endpoint.expected_requests = None
+        yield json.dumps(
+            {
+                "type": "service_account",
+                "project_id": "region-project",
+                "private_key_id": "region-key",
+                "private_key": private_key.decode(),
+                "client_email": "region@region-project.iam.gserviceaccount.com",
+                "client_id": "region-client",
+                "token_uri": f"{google_token_endpoint.base_url}/token",
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params"),
+    [
+        ({"vertex_location": "eu"}, {}),
+        ({"vertex_location": "eu"}, {"vertex_location": "us-east5"}),
+        ({"litellm_credential_name": "vertex-eu"}, {}),
+        ({"vertex_ai_location": "eu"}, {"vertex_location": "us-east5"}),
+    ],
+    ids=["deployment-region", "client-region", "credential-region", "alias-region"],
+)
+async def test_a_drop_listed_deployment_region_is_the_region_the_messages_route_calls(
+    server: RecordingServer,
+    vertex_service_account: str,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, str],
+    request_params: Mapping[str, str],
+) -> None:
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="vertex-eu", credential_info={}, credential_values={"vertex_location": "eu"})],
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-eu",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-haiku-5-5",
+                    "vertex_project": "region-project",
+                    "vertex_credentials": vertex_service_account,
+                    "api_base": server.base_url,
+                    "additional_drop_params": ["vertex_location", "vertex_ai_location"],
+                    **deployment_params,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    await router.aanthropic_messages(
+        model="claude-eu", messages=[{"role": "user", "content": "Say hi"}], max_tokens=20, **request_params
+    )
+
+    assert_served_natively(server)
+    assert "/locations/eu/" in server.requests[0].path
