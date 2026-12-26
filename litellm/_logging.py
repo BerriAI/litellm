@@ -1211,6 +1211,7 @@ _REDACTED_THIRD_PARTY_LOGGERS: Final[tuple[str, ...]] = (
     "asyncio",
     "backoff",
     "httpx",
+    "httpx2",
     "uvicorn.error",
 )
 
