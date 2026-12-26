@@ -53,6 +53,7 @@ pub(crate) enum Key {
     Gssencmode,
     Krbsrvname,
     TargetSessionAttrs,
+    ChannelBinding,
 }
 
 impl Key {
@@ -74,7 +75,8 @@ impl Key {
             | Self::Service
             | Self::Krbsrvname
             | Self::TargetSessionAttrs => true,
-            Self::Sslaccept
+            Self::ChannelBinding
+            | Self::Sslaccept
             | Self::LibpqSslmode
             | Self::Sslidentity
             | Self::Schema
@@ -84,6 +86,42 @@ impl Key {
             | Self::MaxIdleConnectionLifetime
             | Self::StatementCacheSize
             | Self::Pgbouncer => false,
+        }
+    }
+}
+
+impl Key {
+    /// Whether the pooled url keeps the key. The hop to Postgres is PgBouncer's, which carries its TLS and
+    /// `options` in the ini, and the listener speaks plain TCP, so Prisma must not read them. The planner
+    /// writes `pgbouncer` itself.
+    // FIXME: `host`, `sslkey` and `requirepeer` describe that hop too, and Prisma dials `host` past PgBouncer
+    pub(crate) const fn kept_on_pooled_url(self) -> bool {
+        match self {
+            Self::Sslmode
+            | Self::Sslcert
+            | Self::Sslaccept
+            | Self::Sslidentity
+            | Self::Sslpassword
+            | Self::ChannelBinding
+            | Self::Gssencmode
+            | Self::LibpqSslmode
+            | Self::Options
+            | Self::Pgbouncer => false,
+            Self::Host
+            | Self::Sslrootcert
+            | Self::Sslkey
+            | Self::Schema
+            | Self::ConnectionLimit
+            | Self::PoolTimeout
+            | Self::SocketTimeout
+            | Self::MaxIdleConnectionLifetime
+            | Self::StatementCacheSize
+            | Self::ConnectTimeout
+            | Self::ApplicationName
+            | Self::ClientEncoding
+            | Self::Service
+            | Self::Krbsrvname
+            | Self::TargetSessionAttrs => true,
         }
     }
 }
@@ -113,6 +151,14 @@ impl Query {
             .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
             .collect::<Vec<_>>()
             .join("&")
+    }
+
+    /// Every key's last pair, empty or not.
+    pub(crate) fn last_of_each(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pairs().enumerate().filter_map(|(index, pair)| {
+            let repeated = self.0[index + 1..].iter().any(|(name, _)| name == pair.0);
+            (!repeated).then_some(pair)
+        })
     }
 
     /// The last value the url gives `key`, empty or not.

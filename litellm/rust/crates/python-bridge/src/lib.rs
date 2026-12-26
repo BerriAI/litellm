@@ -82,8 +82,8 @@ mod _rust {
     use crate::cost::{billable_service_tier, cost_per_second};
     #[pymodule_export]
     use crate::db::{
-        DatabaseEndpoint, RustDatabase, RustDatabaseFailure, libpq_url, pgbouncer_server_tls,
-        quaint_url,
+        DatabaseEndpoint, PgBouncerConfig, RustDatabase, RustDatabaseFailure, libpq_url,
+        pgbouncer_config, pgbouncer_userlist, quaint_url,
     };
     #[pymodule_export]
     use crate::db_repository::{
@@ -295,7 +295,9 @@ mod tests {
                 "RustDatabase",
                 "RustDatabaseFailure",
                 "libpq_url",
-                "pgbouncer_server_tls",
+                "PgBouncerConfig",
+                "pgbouncer_config",
+                "pgbouncer_userlist",
                 "quaint_url",
                 "RustKeyRepository",
                 "RustKeyOwnersRepository",
