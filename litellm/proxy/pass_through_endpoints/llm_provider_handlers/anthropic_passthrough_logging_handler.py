@@ -936,16 +936,16 @@ class AnthropicPassthroughLoggingHandler:
                 # Create a mock user API key dict for the managed object storage
                 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
-                _request_metadata: Final = (kwargs.get("litellm_params", {}) or {}).get("metadata", {}) or {}
-                attribution_metadata: Final = cast(  # cast-ok: request metadata is free-form JSON
-                    "Mapping[str, object]", _request_metadata
+                _request_metadata: Final = _JSON_OBJECT.validate_python(
+                    (kwargs.get("litellm_params", {}) or {}).get("metadata", {}) or {}
                 )
 
                 user_api_key_dict: Final = UserAPIKeyAuth(
-                    user_id=_request_metadata.get("user_api_key_user_id", "default-user"),
+                    user_id=optional_str(_request_metadata.get("user_api_key_user_id", "default-user")),
                     api_key=optional_str(_request_metadata.get("user_api_key")),
-                    team_id=_request_metadata.get("user_api_key_team_id"),
-                    end_user_id=end_user_id_from_metadata(attribution_metadata),
+                    team_id=optional_str(_request_metadata.get("user_api_key_team_id")),
+                    project_id=optional_str(_request_metadata.get("user_api_key_project_id")),
+                    end_user_id=end_user_id_from_metadata(_request_metadata),
                     team_alias=None,
                     user_role=LitellmUserRoles.CUSTOMER,  # Use proper enum value
                     user_email=None,
@@ -974,7 +974,7 @@ class AnthropicPassthroughLoggingHandler:
                         model_object_id=model_object_id,
                         file_purpose="batch",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=request_tags_from_metadata(attribution_metadata),
+                        request_tags=request_tags_from_metadata(_request_metadata),
                         persist_attribution=True,
                     )
                 )
