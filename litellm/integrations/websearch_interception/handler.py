@@ -106,7 +106,7 @@ from litellm.types.utils import (
     LlmProviders,
     StandardLoggingUserAPIKeyMetadata,
 )
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, add_dummy_tool
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -302,6 +302,7 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
         LlmProviders.ANTHROPIC.value,
         LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
+        LlmProviders.BEDROCK.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
         LlmProviders.VERTEX_AI.value,
@@ -348,6 +349,23 @@ def _tools_without_search(
     tools: object, is_search_tool: Callable[[Mapping[str, object]], bool]
 ) -> tuple[Mapping[str, object], ...]:
     return tuple(tool for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if not is_search_tool(tool))
+
+
+def _chat_dummy_tool() -> Mapping[str, object]:
+    return {**add_dummy_tool(custom_llm_provider="bedrock_converse")[0]}
+
+
+def _responses_dummy_tool() -> Mapping[str, object]:
+    return {"type": "function", **add_dummy_tool(custom_llm_provider="bedrock_converse")[0]["function"]}
+
+
+def _anthropic_dummy_tool() -> Mapping[str, object]:
+    function: Final = add_dummy_tool(custom_llm_provider="bedrock_converse")[0]["function"]
+    return {
+        "name": function["name"],
+        "description": function.get("description", ""),
+        "input_schema": function.get("parameters", {}),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -770,10 +788,15 @@ class WebSearchInterceptionLogger(CustomLogger):
         is_search_tool: Callable[[Mapping[str, object]], bool],
         no_tools_choice: str | Mapping[str, str],
         auto_choice: str | Mapping[str, str],
+        custom_llm_provider: object,
+        dummy_tool: Callable[[], Mapping[str, object]],
     ) -> Mapping[str, object]:
         remaining_tools: Final = _tools_without_search(tools, is_search_tool)
         remaining_choice: Final = allowed_tools_tool_choice_without(tool_choice, is_search_tool)
         if not remaining_tools or remaining_choice == "none":
+            if custom_llm_provider == LlmProviders.BEDROCK.value:
+                # Converse has no tool_choice "none" and rejects tool history sent without tools
+                return MappingProxyType({"tools": [dummy_tool()], "tool_choice": None})
             return MappingProxyType({"tools": None, "tool_choice": no_tools_choice})
         return MappingProxyType(
             {
@@ -1788,7 +1811,13 @@ class WebSearchInterceptionLogger(CustomLogger):
                 {
                     **optional_params_clean,
                     **self._final_followup_tool_params(
-                        tools_param, optional_params.get("tool_choice"), is_web_search_tool_responses, "none", "auto"
+                        tools_param,
+                        optional_params.get("tool_choice"),
+                        is_web_search_tool_responses,
+                        "none",
+                        "auto",
+                        call_kwargs.get("custom_llm_provider"),
+                        _responses_dummy_tool,
                     ),
                 }
                 if capped
@@ -1986,6 +2015,8 @@ class WebSearchInterceptionLogger(CustomLogger):
                         is_web_search_tool,
                         {"type": "none"},
                         {"type": "auto"},
+                        call_kwargs.get("custom_llm_provider"),
+                        _anthropic_dummy_tool,
                     ),
                 }
                 if capped
@@ -2523,6 +2554,8 @@ class WebSearchInterceptionLogger(CustomLogger):
                     is_web_search_tool_chat_completion,
                     "none",
                     "auto",
+                    kwargs.get("custom_llm_provider"),
+                    _chat_dummy_tool,
                 )
             )
             if capped
