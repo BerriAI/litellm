@@ -2444,6 +2444,124 @@
       }
     }
   },
+  "services": {
+    "title": "Services",
+    "intro": "APIs and databases agents can use during a session. LiteLLM adds the key to each request, so the agent never sees it.",
+    "add": "Add Service",
+    "edit": "Edit",
+    "view": "View",
+    "delete": "Delete",
+    "actions": "Open actions for {{name}}",
+    "loading": "Loading services…",
+    "inConfigFile": "Config file",
+    "on": "On",
+    "off": "Off",
+    "turnOn": "To use services, set {{setting}} in the proxy's config file and restart it.",
+    "columns": {
+      "service": "Service",
+      "type": "Type",
+      "address": "Address",
+      "key": "Key",
+      "status": "Status",
+      "actions": "Actions"
+    },
+    "types": {
+      "http": "HTTP API",
+      "postgres": "Postgres database"
+    },
+    "sources": {
+      "default": "Proxy's secret manager",
+      "user": "Each person's own"
+    },
+    "places": {
+      "header": "Header",
+      "basic": "Basic auth",
+      "query": "Query parameter"
+    },
+    "empty": {
+      "title": "No services yet",
+      "body": "Add an API or a database, then allow it for an agent and a team."
+    },
+    "sections": {
+      "key": "Key",
+      "requests": "Allowed requests"
+    },
+    "fields": {
+      "name": "Name",
+      "type": "Type",
+      "url": "URL",
+      "extraHosts": "Other hosts",
+      "host": "Host",
+      "database": "Database",
+      "tls": "Encrypt the connection with TLS",
+      "caCert": "CA certificate",
+      "source": "Where the key comes from",
+      "place": "Where the key goes",
+      "headerName": "Header name",
+      "queryName": "Parameter name",
+      "prefix": "Text before the key",
+      "username": "Username",
+      "ref": "Secret name",
+      "usernameRef": "Secret name of the username",
+      "passwordRef": "Secret name of the password",
+      "methods": "Methods",
+      "paths": "Paths",
+      "needsApproval": "Ask the person before each request",
+      "howToUse": "Instructions for the agent",
+      "enabled": "Turned on"
+    },
+    "hints": {
+      "name": "Lowercase letters, numbers, hyphens, and underscores. It can't be changed later.",
+      "extraHosts": "More hosts of the same API, one per line. The key is sent to these too.",
+      "host": "Add a port unless it is 5432.",
+      "tls": "Turn this off only for a database on a trusted network.",
+      "caCert": "PEM text. Leave empty if the proxy already trusts the certificate.",
+      "prefixes": "Enter the name of a stored secret, never the key itself. Names must start with one of: {{prefixes}}",
+      "noPrefixes": "No secret can be used from here yet. Set service_secret_prefixes in general_settings first.",
+      "eachPerson": "Each person is asked to connect their own key the first time an agent needs it.",
+      "eachPersonEdit": "Changing the address or where the key goes disconnects everyone who connected their key.",
+      "username": "Leave empty if the secret holds both, as user:password.",
+      "requests": "Agents can send only requests that match one of these rules.",
+      "paths": "One per line. * matches one part of the path, or everything below when it comes last.",
+      "howToUse": "Shown to the agent, for example what to use it for."
+    },
+    "editor": {
+      "createTitle": "Add Service",
+      "readOnly": "This service is set in the proxy's config file and can only be changed there.",
+      "cancel": "Cancel",
+      "close": "Close",
+      "save": "Save",
+      "addKey": "Add another key",
+      "removeKey": "Remove key {{number}}",
+      "addRule": "Add another rule",
+      "removeRule": "Remove rule {{number}}"
+    },
+    "errors": {
+      "required": "Required",
+      "name": "Use lowercase letters, numbers, hyphens, and underscores, up to 64 characters",
+      "url": "Enter an https address",
+      "refPrefix": "Must start with one of: {{prefixes}}",
+      "noPrefixes": "No secret names are allowed for this source yet",
+      "methods": "Choose at least one method",
+      "paths": "Enter at least one path. Each must start with /"
+    },
+    "deleteModal": {
+      "title": "Delete Service",
+      "message": "Agents lose access to it right away, and keys people connected for it are removed.",
+      "information": "Service Information"
+    },
+    "toasts": {
+      "saved": "Saved {{name}}",
+      "deleted": "Deleted {{name}}"
+    },
+    "grant": {
+      "label": "Allowed Services",
+      "agentHint": "APIs and databases this agent can use during a session. The team it works for must be allowed to use them too.",
+      "teamHint": "APIs and databases agents can use when they work for this team. The agent must be allowed to use them too.",
+      "placeholder": "Select services (empty for none)",
+      "title": "Services"
+    }
+  },
   "artifacts": {
     "browse": {
       "library": "Library",
@@ -9722,6 +9840,7 @@
         "agentic": "Agentic",
         "agents": "Agents",
         "workflowRuns": "Workflow Runs",
+        "services": "Services",
         "memory": "Memory",
         "artifacts": "Artifacts",
         "mcpServers": "MCP Servers",
@@ -9775,6 +9894,7 @@
       "guardrails": "Set up content moderation and safety guardrails",
       "policies": "Define access control and usage policies",
       "searchTools": "Configure RAG search and retrieval tools",
+      "services": "APIs and databases agents can use without seeing the key",
       "toolPolicies": "Configure tool use policies and permissions",
       "vectorStores": "Manage vector databases for embeddings",
       "newUsage": "View usage analytics and metrics",

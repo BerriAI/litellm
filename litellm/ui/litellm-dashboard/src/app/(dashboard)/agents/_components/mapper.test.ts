@@ -71,3 +71,23 @@ describe("agent request identity validation", () => {
     expect(result).not.toHaveProperty("agentData.agent_card_params");
   });
 });
+
+describe("services an agent may use", () => {
+  const plain = { agent_name: "Test agent" };
+  const granted: Agent = { ...existing, object_permission: { services: ["stripe"] } };
+
+  it("grants the chosen ones to a new agent", () => {
+    const result = mapAgentCreate({ ...plain, allowed_services: ["stripe"] }, createContext, createOptions);
+    expect(result).toMatchObject({ agentData: { object_permission: { services: ["stripe"] } } });
+  });
+
+  it("takes the last one away from an existing agent", () => {
+    const result = mapAgentEdit({ ...plain, allowed_services: [] }, granted, editOptions);
+    expect(result).toMatchObject({ object_permission: { services: [] } });
+  });
+
+  it("leaves an unchanged grant out, since only a proxy admin may send one", () => {
+    const result = mapAgentEdit({ ...plain, allowed_services: ["stripe"] }, granted, editOptions);
+    expect(result).not.toHaveProperty("object_permission.services");
+  });
+});

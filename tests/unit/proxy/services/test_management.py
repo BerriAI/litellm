@@ -11,7 +11,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_helpers.object_permission_utils import reject_admin_only_grant_change
 from litellm.proxy.services.configured import load_configured_services, refuse_names_in_config_and_database
-from litellm.proxy.services.endpoints import router
+from litellm.proxy.services.endpoints import management_router, router
 from litellm.repositories.service_repository import ServiceRepository
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.agent_sessions.conftest import platform_key
@@ -38,6 +38,7 @@ MANAGING: Final = [("POST", ""), ("GET", "/stripe"), ("PUT", "/stripe"), ("DELET
 def services(proxy: Proxy, monkeypatch: pytest.MonkeyPatch) -> object:
     catch_all: Final = proxy.app.router.routes.pop()
     proxy.app.include_router(router)
+    proxy.app.include_router(management_router)
     proxy.app.router.routes.append(catch_all)
     monkeypatch.setitem(server.general_settings, "service_secret_prefixes", ["agent/"])
     yield
@@ -158,6 +159,32 @@ async def test_a_service_from_the_config_file_is_only_changed_there(proxy: Proxy
     assert (await admin(proxy, "GET", "/v1/services/stripe")).status_code == 200
     for method, path in (("POST", ""), ("PUT", "/stripe"), ("DELETE", "/stripe")):
         assert (await admin(proxy, method, f"/v1/services{path}", STRIPE)).status_code == 409
+
+
+async def test_an_admin_sees_every_service_and_where_new_keys_may_be_stored(proxy: Proxy) -> None:
+    ops: Final = {"name": "ops-1password", "type": "onepassword_connect", "url": "http://connect", "prefixes": ["ops/"]}
+    load_configured_services([DATABASE], [{**ops, "token": "<TOKEN>"}])
+    await admin(proxy, "POST", "/v1/services", {**STRIPE, "enabled": False})
+
+    seen: Final = await admin(proxy, "GET", "/management/v1/services")
+
+    assert [
+        (service["definition"]["name"], service["definition"]["enabled"], service["in_config_file"])
+        for service in seen.json()["services"]
+    ] == [("analytics", True, True), ("stripe", False, False)]
+    stored: Final = seen.json()["services"][1]["definition"]
+    assert (await admin(proxy, "PUT", "/v1/services/stripe", stored)).status_code == 200
+    assert seen.json()["sources"] == [
+        {"name": "default", "prefixes": ["agent/"]},
+        {"name": "ops-1password", "prefixes": ["ops/"]},
+    ]
+    assert "<TOKEN>" not in seen.text
+
+
+async def test_only_a_proxy_admin_sees_where_keys_are_stored(proxy: Proxy) -> None:
+    path: Final = "/management/v1/services"
+    assert (await as_platform(proxy, "GET", path)).status_code == 403
+    assert (await proxy.call("GET", path, token=TOKEN)).status_code == 403
 
 
 async def test_a_proxy_does_not_start_with_one_name_in_both_places(proxy: Proxy) -> None:

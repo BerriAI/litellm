@@ -259,6 +259,29 @@ class ServicesResponse(BaseModel):
     services: tuple[ServiceListing, ...]
 
 
+class ManagedService(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    definition: ServiceDefinition
+    in_config_file: bool = Field(description="Set in the config file, so it can only be changed there")
+
+
+class ServiceKeySource(BaseModel):
+    """A place where the shared keys of services can be stored."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(description="What a service writes as its `source`")
+    prefixes: tuple[str, ...] = Field(description="Every `ref` has to start with one of these")
+
+
+class ManagedServicesResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    services: tuple[ManagedService, ...]
+    sources: tuple[ServiceKeySource, ...]
+
+
 class ConnectServiceRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

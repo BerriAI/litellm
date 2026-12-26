@@ -56,6 +56,16 @@ const ORG_ADMIN_BACKEND_ACCESS: ReadonlyArray<readonly [Capability, string, bool
   ["viewAuditLogs", "GET /audit -> 401", false],
 ];
 
+describe("manageServices", () => {
+  it.each(["Admin", "proxy_admin"])("is granted to %s", (role) => {
+    expect(hasCapability(role, "manageServices")).toBe(true);
+  });
+
+  it.each(["Admin Viewer", "proxy_admin_viewer", "Org Admin", "Internal User", null])("is denied to %s", (role) => {
+    expect(hasCapability(role, "manageServices", true)).toBe(false);
+  });
+});
+
 describe("hasCapability for organization admins", () => {
   it.each(ORG_ADMIN_BACKEND_ACCESS)("%s matches the backend: %s", (capability, _endpoint, isEntitled) => {
     expect(hasCapability(SESSION_ROLE_AN_ORG_ADMIN_ACTUALLY_CARRIES, capability, true)).toBe(isEntitled);

@@ -6,7 +6,9 @@ import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import type { components } from "@/lib/http/schema";
+import { useGrantableServices } from "@/app/(dashboard)/hooks/services/useServices";
 import useCan from "@/app/(dashboard)/hooks/useCan";
+import { serviceGrantChange } from "@/components/services/serviceGrant";
 import { organizationKeys, useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { invalidateTeamQueries } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { teamMemberBudgetQueryKey } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
@@ -506,6 +508,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
     agents_and_groups: z.object({ agents: z.array(z.string()), accessGroups: z.array(z.string()) }).optional(),
     object_permission_search_tools: z.array(z.string()).optional(),
     object_permission_skills: z.array(z.string()).optional(),
+    object_permission_services: z.array(z.string()).optional(),
     organization_id: z.string().nullish(),
     logging_settings: z.array(z.unknown()).optional(),
     secret_manager_settings: z.string().optional(),
@@ -556,6 +559,7 @@ const EMPTY_TEAM_UPDATE_VALUES: TeamUpdateFormValues = {
   agents_and_groups: { agents: [], accessGroups: [] },
   object_permission_search_tools: [],
   object_permission_skills: [],
+  object_permission_services: [],
   organization_id: null,
   logging_settings: [],
   secret_manager_settings: "",
@@ -635,6 +639,7 @@ const toTeamFormValues = (
   },
   object_permission_search_tools: info.object_permission?.search_tools || [],
   object_permission_skills: info.object_permission?.skills || [],
+  object_permission_services: info.object_permission?.services || [],
   organization_id: info.organization_id,
   logging_settings: info.metadata?.logging || [],
   secret_manager_settings: info.metadata?.secret_manager_settings
@@ -689,6 +694,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     append: appendModelLimit,
     remove: removeModelLimit,
   } = useFieldArray({ control: form.control, name: "modelLimits" });
+  const grantableServices = useGrantableServices();
   const [searchToolSettingsOpen, setSearchToolSettingsOpen] = useState(false);
   const [isEditMemberModalVisible, setIsEditMemberModalVisible] = useState(false);
   const [selectedEditMember, setSelectedEditMember] = useState<Member | null>(null);
@@ -1377,6 +1383,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       if (Array.isArray(values.object_permission_skills)) {
         updateData.object_permission.skills = values.object_permission_skills;
       }
+
+      Object.assign(
+        updateData.object_permission,
+        serviceGrantChange(teamData?.team_info.object_permission?.services, values.object_permission_services),
+      );
 
       // Pass access_group_ids to the update request
       if (values.access_group_ids !== undefined) {
@@ -2662,6 +2673,24 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       </FormField>
                     </CollapsibleContent>
                   </Collapsible>
+
+                  {grantableServices && (
+                    <FormField
+                      control={form.control}
+                      name="object_permission_services"
+                      label={labelWithHint(t("services.grant.label"), t("services.grant.teamHint"))}
+                    >
+                      {({ id, value, onChange }) => (
+                        <MultiSelect
+                          id={id}
+                          options={grantableServices.map((name) => ({ label: name, value: name }))}
+                          value={value ?? []}
+                          onValueChange={onChange}
+                          placeholder={t("services.grant.placeholder")}
+                        />
+                      )}
+                    </FormField>
+                  )}
 
                   <FormField
                     control={form.control}

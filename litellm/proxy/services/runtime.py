@@ -1,7 +1,8 @@
 """Joins services to the running proxy: its secret manager, settings, HTTP client, and spend logs."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -41,9 +42,12 @@ def secret_prefixes() -> tuple[str, ...]:
 
 
 def key_source(name: str) -> KeySource | None:
-    if name == DEFAULT_MANAGER:
-        return KeySource(async_read_secret_without_env_fallback, secret_prefixes())
-    return named_managers().get(name)
+    return key_sources().get(name)
+
+
+def key_sources() -> Mapping[str, KeySource]:
+    default: Final = KeySource(async_read_secret_without_env_fallback, secret_prefixes())
+    return MappingProxyType({DEFAULT_MANAGER: default, **named_managers()})
 
 
 def proxy_master_key() -> str | None:

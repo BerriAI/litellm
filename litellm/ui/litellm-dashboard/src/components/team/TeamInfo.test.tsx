@@ -2671,6 +2671,31 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     expect(objectPermission.skills).toStrictEqual([]);
   });
 
+  it("sends services only after a proxy admin changes them", async () => {
+    const user = userEvent.setup({ delay: null });
+    testQueryClient.clear();
+    can.mockReturnValue(true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ services: [{ definition: { name: "stripe" } }], sources: [] })),
+    );
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ models: ["gpt-4"], object_permission: { services: ["stripe"] } }),
+    );
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" } as any);
+
+    renderWithProviders(<TeamInfoView {...props} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    expect(wireBody(await save(user)).object_permission).not.toHaveProperty("services");
+
+    vi.mocked(networking.teamUpdateCall).mockClear();
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(within(await screen.findByLabelText("stripe")).getByRole("button"));
+    expect(wireBody(await save(user)).object_permission).toMatchObject({ services: [] });
+    vi.unstubAllGlobals();
+  });
+
   it("sends an empty vector_stores array after the last vector store chip is removed", async () => {
     const user = userEvent.setup({ delay: null });
     await openEditor(user);

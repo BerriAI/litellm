@@ -2,6 +2,8 @@ import { all_admin_roles, old_admin_roles } from "./roles";
 
 const proxyAdminOnlyRoles = [...old_admin_roles, "proxy_admin", "proxy_admin_viewer"];
 
+const proxyAdminWriteRoles: readonly string[] = ["Admin", "proxy_admin"];
+
 const CAPABILITY_ROLES = {
   viewToolPolicies: all_admin_roles,
   viewAuditLogs: all_admin_roles,
@@ -15,6 +17,7 @@ const CAPABILITY_ROLES = {
   viewMemory: proxyAdminOnlyRoles,
   viewGuardrailUsage: proxyAdminOnlyRoles,
   viewProxyWideCostData: proxyAdminOnlyRoles,
+  manageServices: proxyAdminWriteRoles,
 } as const satisfies Record<string, readonly string[]>;
 
 export type Capability = keyof typeof CAPABILITY_ROLES;

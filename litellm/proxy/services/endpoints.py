@@ -26,19 +26,25 @@ from litellm.proxy.services.catalog import (
 from litellm.proxy.services.configured import configured_services, find_service
 from litellm.proxy.services.connections import connect_url, given_for
 from litellm.proxy.services.dependencies import AdminOnly, Keys, Stored
-from litellm.proxy.services.runtime import SECRET_PREFIXES_SETTING, key_source
+from litellm.proxy.services.runtime import SECRET_PREFIXES_SETTING, key_source, key_sources
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.types.proxy.agent_sessions import OnBehalfOf
 from litellm.types.proxy.services import (
     SERVICES_ROUTE,
     DeleteServiceResponse,
+    ManagedService,
+    ManagedServicesResponse,
     ServiceDefinition,
+    ServiceKeySource,
     ServicesResponse,
     secret_refs,
 )
 from litellm.types.secret_managers.named import DEFAULT_MANAGER
 
 router: Final = APIRouter(prefix=SERVICES_ROUTE, tags=["services"], dependencies=[Depends(require_agent_sessions)])
+management_router: Final = APIRouter(
+    prefix="/management/v1", tags=["services"], dependencies=[Depends(require_agent_sessions)]
+)
 
 _NOT_ADMITTED: Final = SessionRefusal("route_not_allowed", "Only a live agent session can list its services")
 
@@ -100,8 +106,7 @@ async def _visible(
             usable: Final = usable_services(session.standing, configured_services(), grant.user_id, grant.services)
             return usable.values(), grant.user_id
         case Admin():
-            rows: Final = tuple(map(read_stored_service, await stored.find()))
-            return (*configured_services().values(), *filter(None, rows)), None
+            return (*configured_services().values(), *await _stored_services(stored)), None
         case Person(user_id=user_id):
             person: Final = await stored.find_for_person(user_id)
             if not person.usable:
@@ -113,6 +118,26 @@ async def _visible(
             )
         case _:
             assert_never(kind)
+
+
+async def _stored_services(stored: ServiceRepository) -> tuple[Service, ...]:
+    return tuple(filter(None, map(read_stored_service, await stored.find())))
+
+
+@management_router.get("/services")
+async def manage_services(_: AdminOnly, stored: Stored) -> ManagedServicesResponse:
+    """Every service with its settings, and where the keys of new ones may be stored. Never a key."""
+    configured: Final = tuple(
+        ManagedService(definition=service.definition, in_config_file=True) for service in configured_services().values()
+    )
+    added: Final = tuple(
+        ManagedService(definition=service.definition, in_config_file=False)
+        for service in await _stored_services(stored)
+    )
+    sources: Final = tuple(
+        ServiceKeySource(name=name, prefixes=tuple(source.prefixes)) for name, source in key_sources().items()
+    )
+    return ManagedServicesResponse(services=(*configured, *added), sources=sources)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
