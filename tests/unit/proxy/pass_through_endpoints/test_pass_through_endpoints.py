@@ -16657,3 +16657,17 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "query", "logged"),
+    [
+        ("https://upstream.example/a", None, "https://upstream.example/a"),
+        ("https://upstream.example/a", {"b": 1, "c": "d"}, "https://upstream.example/a?b=1&c=d"),
+        ("https://upstream.example/a?x=y", {"b": 1}, "https://upstream.example/a?x=y&b=1"),
+    ],
+)
+def test_the_logged_url_carries_the_forwarded_query(url: str, query: dict[str, object] | None, logged: str) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _logging_url
+
+    assert _logging_url(url, query) == logged

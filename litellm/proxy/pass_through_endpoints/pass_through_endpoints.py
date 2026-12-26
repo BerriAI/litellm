@@ -25,7 +25,7 @@ from collections.abc import (
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cache, reduce
+from functools import cache, partial, reduce
 from itertools import chain, count, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
@@ -138,7 +138,7 @@ from litellm.proxy.auth.auth_utils import (
     request_dispatched_to_pass_through_endpoint,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import is_model_allowed_for_key, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     OPENAI_LATE_SSE_FRAMING,
     LateSseFraming,
@@ -200,6 +200,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
+from litellm.proxy.pass_through_endpoints.model_list_log import log_models_outside_list
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
     VectorStorePassthroughPlan,
@@ -1533,6 +1534,26 @@ def _check_customer_passthrough_model_access(
     check_customer_request_model_access({**body, "model": model}, auth, llm_router)
 
 
+def _logging_url(url: str, query_params: Mapping[str, object] | None) -> str:
+    if not query_params:
+        return url
+    query: Final = "&".join(f"{name}={value}" for name, value in query_params.items())
+    return f"{url}{'&' if '?' in url else '?'}{query}"
+
+
+def _log_models_outside_list(
+    request: Request, body: object, auth: UserAPIKeyAuth, llm_router: litellm.Router | None
+) -> None:
+    if request_dispatched_to_pass_through_endpoint(request):
+        return
+    log_models_outside_list(
+        get_request_route(request),
+        body,
+        auth,
+        partial(is_model_allowed_for_key, user_api_key_dict=auth, llm_router=llm_router),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _CustomerPassthroughAuth:
     auth: UserAPIKeyAuth
@@ -2302,16 +2323,10 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        requested_query_params_str = None
-        if requested_query_params:
-            requested_query_params_str = "&".join(f"{k}={v}" for k, v in requested_query_params.items())
-
-        logging_url = str(url)
-        if requested_query_params_str:
-            if "?" in str(url):
-                logging_url = str(url) + "&" + requested_query_params_str
-            else:
-                logging_url = str(url) + "?" + requested_query_params_str
+        logging_url: Final = _logging_url(
+            str(url),
+            requested_query_params,  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        )
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json
         outbound_headers, upstream_body = _filtered_upstream_request(
@@ -2330,7 +2345,7 @@ async def pass_through_request(
             api_key="",
             additional_args={
                 "complete_input_dict": upstream_body,
-                "api_base": str(logging_url),
+                "api_base": logging_url,
                 "headers": redact_credential_headers(outbound_headers),
             },
         )
@@ -2348,6 +2363,7 @@ async def pass_through_request(
             ),
             outbound_headers,
         )
+        _log_models_outside_list(request, forwarded_json_body, user_api_key_dict, llm_router)
 
         if stream:
             logging_obj.stream = True

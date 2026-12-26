@@ -1,6 +1,6 @@
 """
 Which models a request asks for. ``identify`` is the one answer, and ``ROUTE_MODELS`` and ``REQUEST_MODELS`` are the
-whole policy.
+whole policy. ``LOGGED_MODELS`` lists more places a forwarded body names a model, which are only logged.
 
 This is the rule the Rust auth core will own. ``ModelRequest`` holds every fact it needs as plain data, so it never reads
 a request, a router or process state itself.
@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache, reduce
-from itertools import chain
+from itertools import chain, islice
 from types import MappingProxyType
 from typing import Final
 
@@ -19,7 +19,7 @@ from typing_extensions import assert_never
 
 from litellm.constants import EMPTY_MAPPING
 from litellm.cost.image.providers.fal_ai import fal_ai_job_endpoint
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.bedrock.passthrough.transformation import (
     extract_model_from_bedrock_endpoint,
@@ -160,6 +160,45 @@ _OSS_DECISION_ROUTES: Final[Mapping[str, OssDecisionProvider]] = MappingProxyTyp
 )
 
 
+EACH: Final = "*"
+
+
+@dataclass(frozen=True, slots=True)
+class LoggedModels:
+    """A place a forwarded body names a model that ``identify`` does not answer with."""
+
+    provider: LlmProviders
+    prefixes: tuple[str, ...]
+    endpoint: str
+    """What the path the upstream receives ends with."""
+    field: tuple[str, ...]
+    """The path of keys to the name, where one ``EACH`` stands for every entry of a list."""
+
+
+_OPENAI_PREFIXES: Final = ("/openai/", "/openai_passthrough/")
+LOGGED_MODELS: Final = (
+    LoggedModels(LlmProviders.ANTHROPIC, ("/anthropic/",), "/messages/batches", ("requests", EACH, "params", "model")),
+    LoggedModels(LlmProviders.OPENROUTER, ("/openrouter/",), "/completions", ("models", EACH)),
+    LoggedModels(LlmProviders.OPENROUTER, ("/openrouter/",), "/responses", ("models", EACH)),
+    LoggedModels(LlmProviders.OPENROUTER, ("/openrouter/",), "/messages", ("models", EACH)),
+    LoggedModels(LlmProviders.ASSEMBLYAI, ("/assemblyai/", "/eu.assemblyai/"), "/transcript", ("speech_models", EACH)),
+    LoggedModels(LlmProviders.WATSONX, ("/watsonx/ml/v1/",), "", ("model_id",)),
+    LoggedModels(LlmProviders.OPENAI, _OPENAI_PREFIXES, "/images/generations", ("svg", "model")),
+    LoggedModels(LlmProviders.OPENAI, _OPENAI_PREFIXES, "/responses", ("tools", EACH, "model")),
+    LoggedModels(LlmProviders.OPENAI, _OPENAI_PREFIXES, "/responses", ("tools", EACH, "svg", "model")),
+)
+MAX_LOGGED_ENTRIES: Final = 10_000
+MAX_LOGGED_MODELS: Final = 20
+MAX_LOGGED_MODEL_LENGTH: Final = 256
+
+
+@dataclass(frozen=True, slots=True)
+class LoggedModel:
+    provider: str
+    name: str
+    """As the body spells it."""
+
+
 @dataclass(frozen=True, slots=True)
 class RouterGroups:
     """The model groups a proxy serves, as far as a pass-through path can name one."""
@@ -208,6 +247,33 @@ def identify(asked: ModelRequest) -> RequestedModels | InvalidModel:
     if asked.url_model is not None:
         return RequestedModels(unique_models(model_names((*in_request, asked.url_model.target))))
     return RequestedModels(_by_route(asked, in_request))
+
+
+def logged_models(route: str, body: Mapping[str, object]) -> tuple[LoggedModel, ...]:
+    """The first distinct models the body names in the places ``LOGGED_MODELS`` lists for ``route``."""
+    named: Final = chain.from_iterable(_named_at(row, body) for row in _logged_rows(route, body))
+    return tuple(islice(dict.fromkeys(named), MAX_LOGGED_MODELS))
+
+
+def _named_at(row: LoggedModels, body: Mapping[str, object]) -> Iterable[LoggedModel]:
+    values: Final = _values_at(body, row.field)
+    names: Final = (value[:MAX_LOGGED_MODEL_LENGTH] for value in values if isinstance(value, str) and value)
+    return (LoggedModel(row.provider.value, name) for name in dict.fromkeys(names))
+
+
+def _logged_rows(route: str, body: Mapping[str, object]) -> tuple[LoggedModels, ...]:
+    mount: Final = f"/{route.split('/', 2)[1].lower()}"
+    rows: Final = tuple(
+        row
+        for row in LOGGED_MODELS
+        if row.field[0] in body and any(prefix.startswith(f"{mount}/") for prefix in row.prefixes)
+    )
+    if not rows:
+        return ()
+    paths: Final = frozenset(path.lower().rstrip("/") for path in RouteChecks.routes_forwarded_under(mount, route))
+    return tuple(
+        row for row in rows if any(path.startswith(row.prefixes) and path.endswith(row.endpoint) for path in paths)
+    )
 
 
 def reads_part(route: str, part: RequestPart) -> bool:
@@ -306,6 +372,14 @@ def _value_at(value: object, path: tuple[str, ...]) -> object:
 def _child(value: object, key: str) -> object:
     fields: Final = as_str_mapping(value)
     return None if fields is None else fields.get(key)
+
+
+def _values_at(body: Mapping[str, object], path: tuple[str, ...]) -> Iterable[object]:
+    if EACH not in path:
+        return (_value_at(body, path),)
+    before: Final = path.index(EACH)
+    entries: Final = as_object_list(_value_at(body, path[:before])) or ()
+    return (_value_at(entry, path[before + 1 :]) for entry in islice(entries, MAX_LOGGED_ENTRIES))
 
 
 def _by_route(asked: ModelRequest, in_request: tuple[str, ...]) -> tuple[str, ...]:
