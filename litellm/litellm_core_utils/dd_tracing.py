@@ -149,6 +149,8 @@ class _UrlTaggedSpan(Protocol):
 
 
 class _TraceProcessorConfigurable(Protocol):
+    enabled: bool
+
     def configure(self, *, trace_processors: Sequence[object]) -> object: ...
 
 
@@ -189,7 +191,10 @@ def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...]
 
 def mask_key_queries_in_dd_traces() -> None:
     dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
-    if has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure"):
+    if (
+        has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure", "enabled")
+        and dd_global_tracer.enabled
+    ):
         dd_global_tracer.configure(
             trace_processors=[KeyQueryMaskTraceFilter(), *_registered_trace_processors(dd_global_tracer)]
         )

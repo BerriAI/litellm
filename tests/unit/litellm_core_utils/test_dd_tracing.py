@@ -206,6 +206,21 @@ def test_dd_tracer_startup_masks_span_urls_when_ddtrace_run_loaded_ddtrace_witho
     assert span.get_tag("http.url") == f"http://proxy.test/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
 
 
+def test_dd_tracer_startup_leaves_tracing_off_when_the_operator_disabled_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    monkeypatch.setenv("USE_DDTRACE", "true")
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(ddtrace, "patch_all", lambda **_: None)
+    monkeypatch.setattr(dd_global_tracer, "enabled", False)
+    ProxyStartupEvent.init_dd_tracer()
+
+    assert dd_global_tracer.enabled is False
+
+
 def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeypatch: pytest.MonkeyPatch) -> None:
     import ddtrace
     from ddtrace.trace import tracer as dd_global_tracer
