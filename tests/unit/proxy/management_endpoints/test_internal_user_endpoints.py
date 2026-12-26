@@ -3497,6 +3497,8 @@ async def test_bulk_all_users_update_audits_each_user_whose_stored_row_changed(
         litellm_changed_by=None,
     )
     audits: Final = await _exported_user_audits(export)
+    old_time: Final = "2020-01-01T00:00:00Z"
+    new_time: Final = "2026-01-01T00:00:00Z"
 
     assert response.successful_updates == 3
     assert {
@@ -3507,12 +3509,12 @@ async def test_bulk_all_users_update_audits_each_user_whose_stored_row_changed(
         for user_id, (before, after) in audits.items()
     } == {
         "user-spruce": (
-            {"user_id": "user-spruce", "metadata": {"team": "infra"}, "max_budget": 5.0, "updated_at": None},
-            {"user_id": "user-spruce", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": None},
+            {"user_id": "user-spruce", "metadata": {"team": "infra"}, "max_budget": 5.0, "updated_at": old_time},
+            {"user_id": "user-spruce", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": new_time},
         ),
         "user-fir": (
-            {"user_id": "user-fir", "metadata": None, "max_budget": None, "updated_at": None},
-            {"user_id": "user-fir", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": None},
+            {"user_id": "user-fir", "metadata": None, "max_budget": None, "updated_at": old_time},
+            {"user_id": "user-fir", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": new_time},
         ),
     }
 

@@ -2280,8 +2280,12 @@ def _prepare_bulk_all_users_update_data(
     }
 
 
-def _audit_snapshot(row: "prisma_models.LiteLLM_UserTable") -> str:
-    return LiteLLM_UserTable.model_validate(row.model_dump(exclude_none=True)).model_dump_json(
+def _audit_row(row: "prisma_models.LiteLLM_UserTable") -> LiteLLM_UserTable:
+    return LiteLLM_UserTable.model_validate(row.model_dump(exclude_none=True))
+
+
+def _stored_values_changed(before: LiteLLM_UserTable, after: LiteLLM_UserTable) -> bool:
+    return before.model_dump_json(exclude_none=True, exclude={"updated_at"}) != after.model_dump_json(
         exclude_none=True, exclude={"updated_at"}
     )
 
@@ -2291,15 +2295,19 @@ def _bulk_user_audit_changes(
     stored_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
 ) -> tuple[UserAuditChange, ...]:
     stored_by_id: Final = MappingProxyType({row.user_id: row for row in stored_rows})
-    snapshots: Final = (
-        (prior.user_id, _audit_snapshot(prior), _audit_snapshot(stored_by_id[prior.user_id]))
+    rows: Final = (
+        (_audit_row(prior), _audit_row(stored_by_id[prior.user_id]))
         for prior in prior_rows
         if prior.user_id in stored_by_id
     )
     return tuple(
-        UserAuditChange(user_id=user_id, before_value=before, after_value=after)
-        for user_id, before, after in snapshots
-        if before != after
+        UserAuditChange(
+            user_id=before.user_id,
+            before_value=before.model_dump_json(exclude_none=True),
+            after_value=after.model_dump_json(exclude_none=True),
+        )
+        for before, after in rows
+        if _stored_values_changed(before, after)
     )
 
 
@@ -2385,7 +2393,7 @@ async def bulk_user_update(
     }'
     ```
     """
-    from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client, user_api_key_cache
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name, premium_user, prisma_client, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -2505,7 +2513,7 @@ async def bulk_user_update(
                     )
                 stored_rows: Final = (
                     await find_many_in(user_tx_db(transaction), "user_id", (user.user_id for user in locked_users))
-                    if is_audit_logging_enabled()
+                    if premium_user is True and is_audit_logging_enabled()
                     else ()
                 )
 
