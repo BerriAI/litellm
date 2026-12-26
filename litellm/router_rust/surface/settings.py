@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
+
 from litellm._logging import verbose_router_logger
 from litellm.constants import RUNTIME_UPDATABLE_ROUTER_SETTINGS
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
@@ -29,6 +31,9 @@ MISSING: Final = object()
 # `update_settings` casts these with `int(value)`.
 _INT_SETTINGS: Final = frozenset({"timeout", "num_retries", "retry_after", "allowed_fails", "cooldown_time"})
 CONTINUATION_SETTING: Final = "enable_mid_stream_fallback_continuation"
+_MODEL_GROUP_AFFINITY: Final[TypeAdapter[Mapping[str, tuple[str, ...]] | None]] = TypeAdapter(
+    Mapping[str, tuple[str, ...]] | None
+)
 
 # Settings the Python core keeps as plain router attributes and `update_settings` sets as given,
 # with their constructor defaults. ``max_retries`` has none: it exists once a changeset sets it.
@@ -55,6 +60,7 @@ _VIEW_ORDER: Final = (
     "model_group_retry_policy",
     "retry_policy",
     "model_group_alias",
+    "model_group_affinity_config",
     "enable_weighted_failover",
     "enable_mid_stream_fallback_continuation",
     "enable_tag_filtering",
@@ -94,6 +100,7 @@ class SettingsUpdate:
     continuation: object = MISSING  # the continuation flag, when given
     routing_groups: object = MISSING  # the routing groups input, when given
     optional_pre_call_checks: object = MISSING  # the optional pre-call checks, when given
+    model_group_affinity_config: Mapping[str, tuple[str, ...]] | None = None
     failure: Exception | None = None  # what stopped the reading; the settings before it stay applied
 
 
@@ -108,6 +115,7 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
     continuation: object = MISSING  # rebind-ok: set when the flag is given
     routing_groups: object = MISSING  # rebind-ok: set when routing groups are given
     optional_checks: object = MISSING  # rebind-ok: set when the optional pre-call checks are given
+    affinity_config: Mapping[str, tuple[str, ...]] | None = None  # rebind-ok: set when per-group affinity is given
     failure: Exception | None = None  # rebind-ok: set when a setting raises
     try:
         for name, value in settings.items():
@@ -121,6 +129,8 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
                 # `set_optional_pre_call_checks` reads a list it is given as a set.
                 _ = frozenset[object](value) if value is not None else None  # pyright: ignore[reportArgumentType]  # as given: a bad value raises frozenset's own error
                 optional_checks = value
+            elif name == "model_group_affinity_config":
+                affinity_config = _MODEL_GROUP_AFFINITY.validate_python(value) or {}
             elif name == CONTINUATION_SETTING:
                 continuation = value
             elif name == "retry_policy":
@@ -141,6 +151,7 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
         continuation=continuation,
         routing_groups=routing_groups,
         optional_pre_call_checks=optional_checks,
+        model_group_affinity_config=affinity_config,
         failure=failure,
     )
 
