@@ -24,6 +24,7 @@ from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -904,7 +905,7 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
         assert (access.user_id, access.team_id) == (user_id, default_team)
         if case == "existing-member":
             with pytest.MonkeyPatch.context() as env:
-                env.setenv("LITELLM_SALT_KEY", _TOKEN_SALT)
+                env.setattr(proxy_server, "master_key", gateway.key)
                 claims: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(access.access_token)
             assert claims is not None and claims.user_role == "internal_user"
         refresh: Final = gateway.client.post(

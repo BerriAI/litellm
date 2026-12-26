@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     _V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    LITELLM_SESSION_TOKEN_PREFIX,
     V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage]  # reuse the encrypted credential's format discriminator
 )
 from litellm.proxy.mcp_server.oauth_utils import TOKEN_NO_CACHE_HEADERS
@@ -103,21 +104,18 @@ def jwt_issuer_may_be_litellm(token: str) -> bool:
 
 
 def is_sealed_gateway_bearer(token: str) -> bool:
-    """True for a bearer only the gateway issues: a bridge or refresh envelope, a v2 GCM blob, or a
-    dashboard UI token. A UI token that cannot be read still counts, so a lookup fault never reads as foreign."""
-    from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken  # noqa: PLC0415  # proxy import cycle
+    """True for a bearer only the gateway issues: a bridge or refresh envelope, a v2 GCM blob, or a login token,
+    whether or not this proxy can open it."""
     from litellm.proxy.mcp_server.outbound_credentials.envelope import (  # noqa: PLC0415  # envelope imports bridge types
         is_envelope,
         is_refresh_envelope,
     )
 
-    if is_envelope(token) or is_refresh_envelope(token) or token.startswith(V2_GCM_PREFIX):
-        return True
-    try:
-        return ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(token) is not None
-    except Exception as exc:  # noqa: BLE001  # an identity lookup fault must not permit cookie fallback
-        verbose_logger.debug("OAuth bearer ownership could not be checked (%s)", type(exc).__name__)
-        return True
+    return (
+        is_envelope(token)
+        or is_refresh_envelope(token)
+        or token.startswith((V2_GCM_PREFIX, LITELLM_SESSION_TOKEN_PREFIX))
+    )
 
 
 async def virtual_key_may_exist(token: str) -> bool:

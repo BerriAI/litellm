@@ -208,7 +208,7 @@ def test_native_session_is_encrypted_personal_and_bounded(monkeypatch: pytest.Mo
 
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "local-test-only-encryption-key")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "local-test-only-master-key")
     before: Final = datetime.now(timezone.utc).timestamp()
     session: Final = mint_admin_session(LiteLLM_UserTable(user_id="alice", user_role="proxy_admin"))
     decoded: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(session.credential.get_secret_value())

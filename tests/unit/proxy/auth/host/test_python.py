@@ -207,7 +207,7 @@ async def test_a_role_change_is_stored_and_the_stored_user_is_cached_and_returne
 async def test_a_session_token_carries_the_email_on_its_user_row(
     rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, user_role: str
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-email")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master-session-email")
     rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": user_role, "user_email": "stored@example.com"}
     minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
         user_info=LiteLLM_UserTable(user_id="u1", user_role=user_role)
