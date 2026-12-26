@@ -603,10 +603,18 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
-        for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
-            if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
-                return True
+        if RouteChecks.is_mapped_pass_through_route(route=route):
+            return True
         return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    def is_mapped_pass_through_route(route: str) -> bool:
+        """A provider pass-through route such as `/anthropic/v1/messages`, read off the route itself, so a route with
+        the server root path already stripped still matches."""
+        return any(
+            route == pass_through_route or route.startswith(pass_through_route + "/")
+            for pass_through_route in LiteLLMRoutes.mapped_pass_through_routes.value
+        )
 
     @staticmethod
     def is_router_llm_route(route: str) -> bool:
