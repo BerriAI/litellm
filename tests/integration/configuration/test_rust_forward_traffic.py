@@ -322,15 +322,15 @@ def test_internal_only_mcp_server_judges_the_connecting_peer_not_its_forwarded_f
 def test_oauth_metadata_names_the_origin_the_client_used(rust_proxy: RustProxy) -> None:
     with httpx.Client(base_url=rust_proxy.url, trust_env=False, timeout=10) as client:
         direct: Final = client.get("/.well-known/oauth-protected-resource")
-        balanced: Final = client.get(
+        claimed_https: Final = client.get(
             "/.well-known/oauth-protected-resource",
             headers={"Host": "gateway.example.test", "X-Forwarded-Proto": "https"},
         )
     assert direct.status_code == 200, direct.text
     assert direct.json()["resource"] == rust_proxy.url
     assert direct.json()["authorization_servers"] == [f"{rust_proxy.url}/mcp"]
-    assert balanced.status_code == 200, balanced.text
-    assert balanced.json()["resource"] == "https://gateway.example.test"
+    assert claimed_https.status_code == 200, claimed_https.text
+    assert claimed_https.json()["resource"] == "http://gateway.example.test"
 
 
 def _chat_stream(client: httpx.Client, prompt: str) -> AbstractContextManager[httpx.Response]:

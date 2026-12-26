@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import ipaddress
 from collections.abc import Sequence
 from typing import Final
@@ -69,6 +70,24 @@ def ip_in_networks(client_ip: str | None, networks: list[TrustedProxyNetwork]) -
     return any(candidate in network for candidate in candidates for network in networks)
 
 
+def _is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        return _unmapped(ipaddress.ip_address(host.strip())).is_loopback
+    except ValueError:
+        return False
+
+
+@functools.cache
+def warn_untrusted_loopback_forwarding() -> None:
+    verbose_proxy_logger.warning(
+        "A request from a loopback address carried X-Forwarded-For, but no forwarder is trusted, so LiteLLM treats "
+        "the loopback address as the client. If a reverse proxy on this host fronts LiteLLM, set "
+        "FORWARDED_ALLOW_IPS=127.0.0.1,::1 or general_settings.trusted_proxy_ranges."
+    )
+
+
 def _is_valid_ip(value: str) -> bool:
     try:
         ipaddress.ip_address(value)
@@ -85,6 +104,8 @@ def resolve_client_ip(request: Request, config: TrustedProxyConfig) -> tuple[str
     peer: Final = request.client.host if request.client else None
     networks: Final = parse_trusted_proxy_ranges(config.trusted_proxy_cidrs)
     if not config.use_forwarded_for or not ip_in_networks(peer, networks):
+        if "x-forwarded-for" in request.headers and _is_loopback(peer):
+            warn_untrusted_loopback_forwarding()
         return peer, False
     forwarded: Final = request.headers.get("x-forwarded-for", "")
     hops: Final = [h.strip() for h in forwarded.split(",") if h.strip()]

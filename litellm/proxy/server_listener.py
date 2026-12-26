@@ -7,6 +7,11 @@ from typing_extensions import assert_never
 
 LOOPBACK_HOST: Final = "127.0.0.1"
 NO_TRUSTED_PROXIES: Final = ""
+FORWARDED_ALLOW_IPS_ENV: Final = "FORWARDED_ALLOW_IPS"
+
+
+def forwarded_allow_ips(environ: Mapping[str, str]) -> str:
+    return environ.get(FORWARDED_ALLOW_IPS_ENV, NO_TRUSTED_PROXIES)
 
 
 @dataclass(frozen=True, slots=True)
