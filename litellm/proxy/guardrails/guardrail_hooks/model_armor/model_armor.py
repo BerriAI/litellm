@@ -773,6 +773,98 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
+    @staticmethod
+    def _extract_request_messages(
+        data: dict,
+        call_type: CallTypesLiteral | None = None,
+    ) -> tuple[list[AllMessageValues] | None, bool]:
+        """Return chat-style messages for pre-call/moderation hooks.
+
+        Supports both Chat Completions (``messages``) and Responses API (``input``)
+        request payloads so ``/v1/responses`` cannot bypass Model Armor. On Responses
+        API call types, prefer ``input`` even if ``messages`` is also supplied.
+        """
+        responses_input = data.get("input")
+        is_responses_call = call_type in (CallTypes.responses.value, CallTypes.aresponses.value)
+        if is_responses_call and isinstance(responses_input, (str, list)):
+            from litellm.responses.utils import ResponsesAPIRequestUtils
+
+            converted = ResponsesAPIRequestUtils.responses_input_to_chat_messages(responses_input)
+            return (converted or None), True
+
+        messages = data.get("messages")
+        if messages:
+            return messages, False
+        if not isinstance(responses_input, (str, list)):
+            return None, False
+        from litellm.responses.utils import ResponsesAPIRequestUtils
+
+        converted = ResponsesAPIRequestUtils.responses_input_to_chat_messages(responses_input)
+        return (converted or None), True
+
+    @staticmethod
+    def _write_sanitized_user_content(
+        data: dict,
+        messages: list[AllMessageValues],
+        sanitized_content: str,
+        *,
+        is_responses_input: bool,
+    ) -> None:
+        """Write sanitized user prompt text back to ``messages`` or Responses API ``input``."""
+        if not is_responses_input:
+            from litellm.litellm_core_utils.prompt_templates.common_utils import (
+                set_last_user_message,
+            )
+
+            data["messages"] = set_last_user_message(messages, sanitized_content)
+            return
+
+        raw_input = data.get("input")
+        if isinstance(raw_input, str):
+            data["input"] = sanitized_content
+            return
+        if not isinstance(raw_input, list):
+            return
+
+        # Match get_last_user_message(): walk backward over user items until a
+        # non-user role message is reached, skipping non-role items (e.g.
+        # function_call_output) so earlier scanned user text is never left
+        # unmasked. Keep every non-user item in its original order and preserve
+        # non-text content parts (e.g. input_image, input_file).
+        trailing_user_indices: list[int] = []
+        last_user_item: dict[str, object] | None = None
+        for idx in range(len(raw_input) - 1, -1, -1):
+            item = raw_input[idx]
+            if isinstance(item, dict) and item.get("role") == "user":
+                trailing_user_indices.append(idx)
+                if last_user_item is None:
+                    last_user_item = item
+            elif isinstance(item, dict) and "role" in item:
+                break
+        if not trailing_user_indices or last_user_item is None:
+            return
+
+        replace_idx = trailing_user_indices[0]
+        remove_indices = set(trailing_user_indices[1:])
+        preserved_non_text_parts: list[object] = []
+        for idx in reversed(trailing_user_indices):
+            content = raw_input[idx].get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not (isinstance(part, dict) and part.get("type") in ("input_text", "text")):
+                        preserved_non_text_parts.append(part)
+
+        replacement = dict(last_user_item)
+        if preserved_non_text_parts or isinstance(last_user_item.get("content"), list):
+            replacement["content"] = [{"type": "input_text", "text": sanitized_content}, *preserved_non_text_parts]
+        else:
+            replacement["content"] = sanitized_content
+        data["input"] = [
+            replacement if idx == replace_idx else item
+            for idx, item in enumerate(raw_input)
+            if idx not in remove_indices
+        ]
+
     @log_guardrail_information
     async def async_pre_call_hook(
         self,
@@ -794,9 +886,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages: Final = data.get("messages")
+        messages, is_responses_input = self._extract_request_messages(data, call_type=call_type)
         if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or input in data")
             return data
 
         # Extract content from messages using helper from common_utils
@@ -850,16 +942,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
-            # If mask_request_content is enabled, update messages with sanitized content
+            # If mask_request_content is enabled, update messages or Responses input with sanitized content
             if self.mask_request_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
-                    # Use the helper to set the last user message with sanitized content
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
+                    self._write_sanitized_user_content(
+                        data,
+                        messages,
+                        sanitized_content,
+                        is_responses_input=is_responses_input,
                     )
-
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -893,9 +985,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages: Final = data.get("messages")
+        messages, is_responses_input = self._extract_request_messages(data, call_type=call_type)
         if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or input in data")
             return data
 
         # Extract content from messages
@@ -942,15 +1034,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
-            # If mask_request_content is enabled, update messages with sanitized content
+            # If mask_request_content is enabled, update messages or Responses input with sanitized content
             if self.mask_request_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
+                    self._write_sanitized_user_content(
+                        data,
+                        messages,
+                        sanitized_content,
+                        is_responses_input=is_responses_input,
                     )
-
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)

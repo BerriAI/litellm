@@ -98,8 +98,17 @@ class _DocumentBlock(LiteLLMBaseModel):
     source: _DocumentSource
 
 
-_AttachmentBlock = Annotated[_FileBlock | _DocumentBlock, Field(discriminator="type")]
-_BLOCK_ADAPTER: Final[TypeAdapter[_FileBlock | _DocumentBlock]] = TypeAdapter(_AttachmentBlock)
+class _InputFileBlock(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore")
+    type: Literal["input_file"]
+    file_data: str | None = None
+    filename: str | None = None
+    file_id: str | None = None
+    file_url: str | None = None
+
+
+_AttachmentBlock = Annotated[_FileBlock | _DocumentBlock | _InputFileBlock, Field(discriminator="type")]
+_BLOCK_ADAPTER: Final[TypeAdapter[_FileBlock | _DocumentBlock | _InputFileBlock]] = TypeAdapter(_AttachmentBlock)
 
 
 def plan_file_scans(messages: Sequence[AllMessageValues]) -> FileScanPlan:
@@ -143,14 +152,17 @@ def _classify_block(block: object) -> tuple[ModelArmorFileAttachment | None, boo
     return ModelArmorFileAttachment(file_bytes=decoded, byte_data_type=byte_data_type), False
 
 
-def _is_reference(block: _FileBlock | _DocumentBlock) -> bool:
+def _is_reference(block: _FileBlock | _DocumentBlock | _InputFileBlock) -> bool:
     if isinstance(block, _DocumentBlock):
         return not block.source.data
-    raw: Final = block.file.file_data
+    if isinstance(block, _InputFileBlock):
+        raw: Final = block.file_data
+        return bool(block.file_id or block.file_url) or not raw or _is_remote_uri(raw)
+    raw = block.file.file_data
     return not raw or _is_remote_uri(raw)
 
 
-def _parse_block(block: object) -> _FileBlock | _DocumentBlock | None:
+def _parse_block(block: object) -> _FileBlock | _DocumentBlock | _InputFileBlock | None:
     try:
         return _BLOCK_ADAPTER.validate_python(block)
     except ValidationError:
@@ -158,12 +170,19 @@ def _parse_block(block: object) -> _FileBlock | _DocumentBlock | None:
 
 
 def _block_byte_data_type_and_data(
-    block: _FileBlock | _DocumentBlock,
+    block: _FileBlock | _DocumentBlock | _InputFileBlock,
 ) -> tuple[ModelArmorByteDataType | None, str | None]:
     if isinstance(block, _DocumentBlock):
         return _mime_to_byte_data_type(block.source.media_type), block.source.data
 
-    raw: Final = block.file.file_data
+    if isinstance(block, _InputFileBlock):
+        raw = block.file_data
+        declared_format: str | None = None
+        filename = block.filename
+    else:
+        raw = block.file.file_data
+        declared_format = block.file.format
+        filename = block.file.filename
     if not raw:
         return None, None
     uri_mime, data = _parse_data_uri(raw)
@@ -173,7 +192,7 @@ def _block_byte_data_type_and_data(
     # or mislabeled (text/plain for a PDF). Prefer the explicit format and filename, falling back to
     # the header only when neither resolves, and warn rather than let a conflicting header downgrade a
     # recognized document to the wrong filter.
-    declared: Final = _first_supported_byte_data_type((block.file.format, _mime_from_filename(block.file.filename)))
+    declared: Final = _first_supported_byte_data_type((declared_format, _mime_from_filename(filename)))
     header: Final = _mime_to_byte_data_type(uri_mime)
     if declared is None:
         return header, data
