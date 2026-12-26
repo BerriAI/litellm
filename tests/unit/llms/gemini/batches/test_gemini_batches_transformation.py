@@ -199,6 +199,69 @@ def test_retrieve_request_prefers_litellm_params_api_key(config, api_key):
     assert req["headers"]["x-goog-api-key"] == "AIza-deployment"
 
 
+def test_cancel_request_names_the_cancel_and_the_read_around_it(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={"api_base": "https://proxy.example"}, headers={"X-Gateway-Token": "t"}
+    )
+    assert req == {
+        "cancel": {
+            "method": "POST",
+            "url": "https://proxy.example/v1beta/batches/la6:cancel",
+            "headers": {"X-Gateway-Token": "t", "x-goog-api-key": api_key},
+        },
+        "read": {
+            "method": "GET",
+            "url": "https://proxy.example/v1beta/batches/la6",
+            "headers": {"X-Gateway-Token": "t", "x-goog-api-key": api_key},
+        },
+    }
+
+
+def test_cancel_request_refuses_a_gemini_resource_name_instead_of_rewriting_it(config, api_key):
+    """The proxy checks who owns a batch by the id as the caller sent it, so the cancel never
+    rewrites that id into another one; a `batches/` name gets a 400 naming the bare id."""
+    with pytest.raises(GeminiError) as excinfo:
+        config.transform_cancel_batch_request(batch_id="batches/la6", litellm_params={}, headers={})
+    assert excinfo.value.status_code == 400
+    assert "'la6'" in excinfo.value.message
+
+
+@pytest.mark.parametrize("caller_header", ["x-goog-api-key", "X-Goog-Api-Key", "X-GOOG-API-KEY"])
+def test_cancel_request_auth_header_wins_over_a_caller_header_of_the_same_name(config, api_key, caller_header):
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={}, headers={caller_header: "AIza-caller", "X-Gateway-Token": "t"}
+    )
+    assert req["cancel"]["headers"] == {"X-Gateway-Token": "t", "x-goog-api-key": api_key}
+    assert req["read"]["headers"] == {"X-Gateway-Token": "t", "x-goog-api-key": api_key}
+
+
+def test_cancel_request_prefers_litellm_params_api_key(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={"api_key": "AIza-deployment"}, headers={}
+    )
+    assert req["cancel"]["headers"]["x-goog-api-key"] == "AIza-deployment"
+    assert req["read"]["headers"]["x-goog-api-key"] == "AIza-deployment"
+
+
+@pytest.mark.parametrize(
+    "gemini_state,openai_status",
+    [
+        ("BATCH_STATE_PENDING", "validating"),
+        ("BATCH_STATE_RUNNING", "in_progress"),
+        ("BATCH_STATE_CANCELLED", "cancelled"),
+        ("BATCH_STATE_SUCCEEDED", "completed"),
+        ("BATCH_STATE_FAILED", "failed"),
+        ("BATCH_STATE_EXPIRED", "expired"),
+    ],
+)
+def test_cancel_response_reports_gemini_state_as_retrieve_does(config, gemini_state, openai_status):
+    batch = config.transform_cancel_batch_response(
+        model=None, raw_response=_response(_operation(state=gemini_state)), logging_obj=None, litellm_params={}
+    )
+    assert batch.id == "la6uw1zzqrect7ugge7te7fueeslt1ms9xiw"
+    assert batch.status == openai_status
+
+
 @pytest.mark.parametrize("gemini_state,openai_status", sorted(STATUS_MAP.items()))
 def test_retrieve_response_status_mapping(config, gemini_state, openai_status):
     batch = config.transform_retrieve_batch_response(

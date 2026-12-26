@@ -4676,6 +4676,300 @@ async def test_async_retrieve_batch_masks_presigned_auth_header_in_raw_request_l
     assert provider_key not in json.dumps(raw_request_body)
 
 
+def _mistral_batch_logging_obj(call_type: str):
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+
+    logging_obj = LitellmLogging(
+        model="mistral/mistral-ocr-latest",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=time.time(),
+        litellm_call_id=f"{call_type}-call-id",
+        function_id=f"{call_type}-function-id",
+        log_raw_request_response=True,
+    )
+    logging_obj.update_environment_variables(
+        model="mistral/mistral-ocr-latest",
+        optional_params={},
+        litellm_params={"litellm_call_id": f"{call_type}-call-id", "metadata": {}},
+    )
+    return logging_obj
+
+
+def _mistral_job(job_id: str, status: str) -> dict:
+    return {
+        "id": job_id,
+        "input_files": ["file-1"],
+        "endpoint": "/v1/ocr",
+        "model": "mistral-ocr-latest",
+        "status": status,
+        "created_at": 1_757_400_000,
+    }
+
+
+def _mock_batch_client(handler, is_async: bool):
+    sent_requests = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        sent_requests.append(request)
+        return handler(request)
+
+    if is_async:
+        client = AsyncHTTPHandler()
+        client.client = httpx.AsyncClient(transport=httpx.MockTransport(_respond))
+    else:
+        client = HTTPHandler()
+        client.client = httpx.Client(transport=httpx.MockTransport(_respond))
+    return client, sent_requests
+
+
+async def _maybe_await(value):
+    return await value if asyncio.iscoroutine(value) else value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_posts_provider_cancel_request_and_maps_job(is_async):
+    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
+
+    provider_key = "mistral-s3cret-provider-key-123456"
+    client, sent_requests = _mock_batch_client(
+        lambda request: httpx.Response(200, json=_mistral_job("job-1", "CANCELLATION_REQUESTED"), request=request),
+        is_async,
+    )
+    logging_obj = _mistral_batch_logging_obj("batch_cancel")
+
+    result = await _maybe_await(
+        BaseLLMHTTPHandler().cancel_batch(
+            batch_id="job-1",
+            litellm_params={"api_key": provider_key},
+            provider_config=MistralBatchesConfig(),
+            logging_obj=logging_obj,
+            headers={},
+            _is_async=is_async,
+            client=client,
+            model="mistral/mistral-ocr-latest",
+        )
+    )
+
+    assert sent_requests[0].method == "POST"
+    assert str(sent_requests[0].url) == "https://api.mistral.ai/v1/batch/jobs/job-1/cancel"
+    assert sent_requests[0].headers["Authorization"] == f"Bearer {provider_key}"
+    assert result.id == "job-1"
+    assert result.status == "cancelling"
+    raw_request_body = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"]
+    assert provider_key not in json.dumps(raw_request_body)
+
+
+def _gemini_operation(state: str) -> dict:
+    return {
+        "name": "batches/la6",
+        "metadata": {
+            "displayName": "nightly-eval",
+            "inputConfig": {"fileName": "files/in1"},
+            "createTime": "2026-12-25T01:39:30.822056074Z",
+            "batchStats": {"requestCount": "1", "pendingRequestCount": "1"},
+            "state": state,
+        },
+    }
+
+
+def _gemini_batch_client(states_by_read: list[str], cancel_status: int, is_async: bool):
+    reads = iter(states_by_read)
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(cancel_status, json={} if cancel_status == 200 else {"error": {}}, request=request)
+        return httpx.Response(200, json=_gemini_operation(next(reads)), request=request)
+
+    return _mock_batch_client(_respond, is_async)
+
+
+async def _cancel_gemini_batch(client, is_async: bool):
+    from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
+
+    return await _maybe_await(
+        BaseLLMHTTPHandler().cancel_batch(
+            batch_id="la6",
+            litellm_params={"api_key": "AIza-test"},
+            provider_config=GeminiBatchesConfig(),
+            logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+            headers={},
+            _is_async=is_async,
+            client=client,
+            model="gemini/gemini-3.8-flash",
+        )
+    )
+
+
+_GEMINI_BATCH_URL: Final = "https://generativelanguage.googleapis.com/v1beta/batches/la6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "read_after,expected_status", [("BATCH_STATE_CANCELLED", "cancelled"), ("BATCH_STATE_RUNNING", "in_progress")]
+)
+async def test_cancel_batch_reads_the_batch_around_a_cancel_that_answers_none(is_async, read_after, expected_status):
+    """Gemini answers a cancel with an empty object, so the handler returns the batch it reads
+    after the cancel, never a parse of the empty cancel answer."""
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_RUNNING", read_after], 200, is_async)
+
+    result = await _cancel_gemini_batch(client, is_async)
+
+    assert [(r.method, str(r.url)) for r in sent_requests] == [
+        ("GET", _GEMINI_BATCH_URL),
+        ("POST", f"{_GEMINI_BATCH_URL}:cancel"),
+        ("GET", _GEMINI_BATCH_URL),
+    ]
+    assert result.id == "la6"
+    assert result.input_file_id == "in1"
+    assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "finished_state,status",
+    [
+        ("BATCH_STATE_SUCCEEDED", "completed"),
+        ("BATCH_STATE_FAILED", "failed"),
+        ("BATCH_STATE_EXPIRED", "expired"),
+    ],
+)
+async def test_cancel_batch_refuses_a_batch_that_already_finished_without_cancelling_it(
+    is_async, finished_state, status
+):
+    """Gemini accepts a cancel on a succeeded batch and drops its results, so a batch the first
+    read finds finished gets OpenAI's 409 with no cancel sent, and nothing about it changes."""
+    from litellm.llms.gemini.common_utils import GeminiError
+
+    client, sent_requests = _gemini_batch_client([finished_state], 200, is_async)
+
+    with pytest.raises(GeminiError) as excinfo:
+        await _cancel_gemini_batch(client, is_async)
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.message == f"Cannot cancel a batch with status '{status}'."
+    assert [r.method for r in sent_requests] == ["GET"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_cancels_again_a_batch_already_cancelled(is_async):
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_CANCELLED", "BATCH_STATE_CANCELLED"], 200, is_async)
+
+    result = await _cancel_gemini_batch(client, is_async)
+
+    assert [r.method for r in sent_requests] == ["GET", "POST", "GET"]
+    assert result.status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("finished_status,status", [("SUCCESS", "completed"), ("FAILED", "failed")])
+async def test_cancel_batch_refuses_a_cancel_the_provider_answered_with_a_finished_batch(
+    is_async, finished_status, status
+):
+    """Mistral answers a cancel on a finished job with the job unchanged, so the handler reports
+    OpenAI's 409 for it rather than a batch a caller would save as the cancel's result."""
+    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
+    from litellm.llms.mistral.common_utils import MistralError
+
+    client, sent_requests = _mock_batch_client(
+        lambda request: httpx.Response(200, json=_mistral_job("job-1", finished_status), request=request), is_async
+    )
+
+    with pytest.raises(MistralError) as excinfo:
+        await _maybe_await(
+            BaseLLMHTTPHandler().cancel_batch(
+                batch_id="job-1",
+                litellm_params={"api_key": "sk-test"},
+                provider_config=MistralBatchesConfig(),
+                logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+                headers={},
+                _is_async=is_async,
+                client=client,
+                model="mistral/mistral-small-latest",
+            )
+        )
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.message == f"Cannot cancel a batch with status '{status}'."
+    assert [r.method for r in sent_requests] == ["POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_raises_the_provider_error_and_skips_the_read_after_a_failed_cancel(is_async):
+    from litellm.llms.gemini.common_utils import GeminiError
+
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_RUNNING"], 400, is_async)
+
+    with pytest.raises(GeminiError) as excinfo:
+        await _cancel_gemini_batch(client, is_async)
+
+    assert excinfo.value.status_code == 400
+    assert [r.method for r in sent_requests] == ["GET", "POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_maps_provider_errors_through_config(is_async):
+    """A non-2xx provider reply (a GET never raises on its own in HTTPHandler) becomes the
+    config's error class with the provider's status and body, not a parse failure."""
+    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
+    from litellm.llms.mistral.common_utils import MistralError
+
+    client, _ = _mock_batch_client(
+        lambda request: httpx.Response(404, json={"detail": "job not found"}, request=request), is_async
+    )
+
+    with pytest.raises(MistralError) as excinfo:
+        await _maybe_await(
+            BaseLLMHTTPHandler().cancel_batch(
+                batch_id="job-missing",
+                litellm_params={"api_key": "sk-test"},
+                provider_config=MistralBatchesConfig(),
+                logging_obj=_mistral_batch_logging_obj("batch_error"),
+                headers={},
+                _is_async=is_async,
+                client=client,
+                model="mistral/mistral-ocr-latest",
+            )
+        )
+
+    assert excinfo.value.status_code == 404
+    assert "job not found" in excinfo.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_sends_through_the_shared_client_when_none_is_injected(
+    is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cancel_route: Final = respx_mock.post("https://api.mistral.ai/v1/batch/jobs/job-1/cancel").mock(
+        return_value=httpx.Response(200, json=_mistral_job("job-1", "CANCELLATION_REQUESTED"))
+    )
+    cancelled = await _maybe_await(
+        BaseLLMHTTPHandler().cancel_batch(
+            batch_id="job-1",
+            litellm_params={"api_key": "sk-test"},
+            provider_config=MistralBatchesConfig(),
+            logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+            headers={},
+            _is_async=is_async,
+        )
+    )
+
+    assert cancelled.status == "cancelling"
+    assert cancel_route.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_async_anthropic_messages_handler_carries_deployment_vertex_location_for_pricing(monkeypatch):
     """
@@ -7642,7 +7936,13 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
     ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
         ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            None,
+            "caller-override",
+            "x-opencode-session",
+            "caller-override",
+        ),
         ("https://other.example", None, None, "x-opencode-session", None),
         ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
         ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),

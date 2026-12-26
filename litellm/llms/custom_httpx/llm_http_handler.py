@@ -155,7 +155,13 @@ from litellm.llms.base_llm.base_model_iterator import (
     BaseModelResponseIterator,
     MockResponseIterator,
 )
-from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
+from litellm.llms.base_llm.batches.transformation import (
+    UNCANCELLABLE_BATCH_STATUSES,
+    BaseBatchesCancelConfig,
+    BaseBatchesConfig,
+    BatchCancelRequest,
+    BatchHttpRequest,
+)
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.base_llm.containers.transformation import BaseContainerConfig
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
@@ -984,6 +990,25 @@ def _mask_presigned_request_headers(transformed_request: bytes | str | dict) -> 
         **transformed_request,
         "headers": get_masked_values(request_headers),
     }
+
+
+def _log_batch_http_request(logging_obj: "LiteLLMLoggingObj", request: BatchHttpRequest) -> None:
+    logging_obj.pre_call(  # pyright: ignore[reportUnknownMemberType]  # Logging.pre_call is untyped
+        input="",
+        api_key="",
+        additional_args={
+            "complete_input_dict": _mask_presigned_request_headers({**request, "headers": dict(request["headers"])}),
+            "api_base": request["url"],
+        },
+    )
+
+
+def _raise_when_uncancellable(batch: LiteLLMBatch, provider_config: BaseBatchesConfig) -> LiteLLMBatch:
+    if batch.status in UNCANCELLABLE_BATCH_STATUSES:
+        raise provider_config.get_error_class(
+            error_message=f"Cannot cancel a batch with status '{batch.status}'.", status_code=409, headers={}
+        )
+    return batch
 
 
 def _aws_signing_overrides(
@@ -5616,6 +5641,185 @@ class BaseLLMHTTPHandler:
             logging_obj=logging_obj,
             litellm_params=litellm_params,
         )
+
+    def cancel_batch(
+        self,
+        batch_id: str,
+        litellm_params: Mapping[str, object],
+        provider_config: BaseBatchesCancelConfig,
+        logging_obj: "LiteLLMLoggingObj",
+        headers: Mapping[str, str],
+        _is_async: bool = False,
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        model: str | None = None,
+    ) -> LiteLLMBatch | Coroutine[object, object, LiteLLMBatch]:
+        request: Final = provider_config.transform_cancel_batch_request(
+            batch_id=batch_id, litellm_params=litellm_params, headers=headers
+        )
+        if _is_async:
+            return self.async_cancel_batch(
+                request=request,
+                litellm_params=litellm_params,
+                provider_config=provider_config,
+                logging_obj=logging_obj,
+                client=client,
+                timeout=timeout,
+                model=model,
+            )
+        read: Final = request.get("read")
+        if read is not None:
+            _raise_when_uncancellable(
+                provider_config.transform_cancel_batch_response(
+                    model=model,
+                    raw_response=self._send_batch_http_request(
+                        request=read,
+                        provider_config=provider_config,
+                        logging_obj=logging_obj,
+                        client=client,
+                        timeout=timeout,
+                    ),
+                    logging_obj=logging_obj,
+                    litellm_params=litellm_params,
+                ),
+                provider_config,
+            )
+        cancel_response: Final = self._send_batch_http_request(
+            request=request["cancel"],
+            provider_config=provider_config,
+            logging_obj=logging_obj,
+            client=client,
+            timeout=timeout,
+        )
+        if read is not None:
+            return provider_config.transform_cancel_batch_response(
+                model=model,
+                raw_response=self._send_batch_http_request(
+                    request=read,
+                    provider_config=provider_config,
+                    logging_obj=logging_obj,
+                    client=client,
+                    timeout=timeout,
+                ),
+                logging_obj=logging_obj,
+                litellm_params=litellm_params,
+            )
+        return _raise_when_uncancellable(
+            provider_config.transform_cancel_batch_response(
+                model=model, raw_response=cancel_response, logging_obj=logging_obj, litellm_params=litellm_params
+            ),
+            provider_config,
+        )
+
+    async def async_cancel_batch(
+        self,
+        request: BatchCancelRequest,
+        litellm_params: Mapping[str, object],
+        provider_config: BaseBatchesCancelConfig,
+        logging_obj: "LiteLLMLoggingObj",
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        model: str | None = None,
+    ) -> LiteLLMBatch:
+        read: Final = request.get("read")
+        if read is not None:
+            _raise_when_uncancellable(
+                provider_config.transform_cancel_batch_response(
+                    model=model,
+                    raw_response=await self._async_send_batch_http_request(
+                        request=read,
+                        provider_config=provider_config,
+                        logging_obj=logging_obj,
+                        client=client,
+                        timeout=timeout,
+                    ),
+                    logging_obj=logging_obj,
+                    litellm_params=litellm_params,
+                ),
+                provider_config,
+            )
+        cancel_response: Final = await self._async_send_batch_http_request(
+            request=request["cancel"],
+            provider_config=provider_config,
+            logging_obj=logging_obj,
+            client=client,
+            timeout=timeout,
+        )
+        if read is not None:
+            return provider_config.transform_cancel_batch_response(
+                model=model,
+                raw_response=await self._async_send_batch_http_request(
+                    request=read,
+                    provider_config=provider_config,
+                    logging_obj=logging_obj,
+                    client=client,
+                    timeout=timeout,
+                ),
+                logging_obj=logging_obj,
+                litellm_params=litellm_params,
+            )
+        return _raise_when_uncancellable(
+            provider_config.transform_cancel_batch_response(
+                model=model, raw_response=cancel_response, logging_obj=logging_obj, litellm_params=litellm_params
+            ),
+            provider_config,
+        )
+
+    def _send_batch_http_request(
+        self,
+        request: BatchHttpRequest,
+        provider_config: BaseBatchesConfig,
+        logging_obj: "LiteLLMLoggingObj",
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        timeout: float | httpx.Timeout | None,
+    ) -> httpx.Response:
+        sync_httpx_client: Final = client if isinstance(client, HTTPHandler) else get_httpx_client()
+        _log_batch_http_request(logging_obj, request)
+        try:
+            response: Final = (
+                sync_httpx_client.get(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                    url=request["url"], headers=request["headers"], timeout=timeout
+                )
+                if request["method"] == "GET"
+                else sync_httpx_client.post(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                    url=request["url"], headers=dict(request["headers"]), timeout=timeout
+                )
+            )
+        except httpx.HTTPError as e:
+            verbose_logger.exception("Error on batch request %s %s: %s", request["method"], request["url"], e)
+            raise self._handle_error(e=e, provider_config=provider_config) from e
+        self._raise_for_provider_error_status(response=response, provider_config=provider_config)
+        return response
+
+    async def _async_send_batch_http_request(
+        self,
+        request: BatchHttpRequest,
+        provider_config: BaseBatchesConfig,
+        logging_obj: "LiteLLMLoggingObj",
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        timeout: float | httpx.Timeout | None,
+    ) -> httpx.Response:
+        async_httpx_client: Final = (
+            client
+            if isinstance(client, AsyncHTTPHandler)
+            else get_async_httpx_client(llm_provider=provider_config.custom_llm_provider)
+        )
+        _log_batch_http_request(logging_obj, request)
+        try:
+            response: Final = (
+                await async_httpx_client.get(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                    url=request["url"], headers=dict(request["headers"]), timeout=timeout
+                )
+                if request["method"] == "GET"
+                else await async_httpx_client.post(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                    url=request["url"], headers=dict(request["headers"]), timeout=timeout
+                )
+            )
+        except httpx.HTTPError as e:
+            verbose_logger.exception("Error on batch request %s %s: %s", request["method"], request["url"], e)
+            raise self._handle_error(e=e, provider_config=provider_config) from e
+        self._raise_for_provider_error_status(response=response, provider_config=provider_config)
+        return response
 
     def cancel_response_api_handler(
         self,

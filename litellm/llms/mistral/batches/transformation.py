@@ -19,7 +19,11 @@ from pydantic import ConfigDict
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
+from litellm.llms.base_llm.batches.transformation import (
+    BaseBatchesCancelConfig,
+    BatchCancelRequest,
+    BatchHttpRequest,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues, CreateBatchRequest
@@ -55,14 +59,6 @@ class MistralCreateBatchJobRequest(TypedDict):
     endpoint: ReadOnly[str]
     model: ReadOnly[str]
     metadata: NotRequired[ReadOnly[Mapping[str, str]]]
-
-
-class MistralPresignedRequest(TypedDict):
-    """A fully-formed request the shared HTTP handler sends as-is (its ``method`` branch)."""
-
-    method: ReadOnly[Literal["GET"]]
-    url: ReadOnly[str]
-    headers: ReadOnly[Mapping[str, str]]
 
 
 class MistralBatchError(LiteLLMBaseModel):
@@ -130,7 +126,22 @@ def _to_litellm_batch(job: MistralBatchJob) -> LiteLLMBatch:
     )
 
 
-class MistralBatchesConfig(BaseBatchesConfig):
+def _batch_http_request(
+    method: Literal["GET", "POST"], path: str, litellm_params: Mapping[str, object], headers: Mapping[str, str]
+) -> BatchHttpRequest:
+    api_base: Final = litellm_params.get("api_base")
+    api_key: Final = litellm_params.get("api_key")
+    return BatchHttpRequest(
+        method=method,
+        url=join_api_base(get_mistral_api_base(api_base if isinstance(api_base, str) else None), path),
+        headers=get_mistral_auth_headers(
+            {name: value for name, value in headers.items() if name.lower() != "authorization"},
+            api_key if isinstance(api_key, str) else None,
+        ),
+    )
+
+
+class MistralBatchesConfig(BaseBatchesCancelConfig):
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.MISTRAL
@@ -195,19 +206,30 @@ class MistralBatchesConfig(BaseBatchesConfig):
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: BaseBatchesConfig signature
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
-        api_base: Final = litellm_params.get("api_base")
-        api_key: Final = litellm_params.get("api_key")
-        request: Final = MistralPresignedRequest(
-            method="GET",
-            url=join_api_base(
-                get_mistral_api_base(api_base if isinstance(api_base, str) else None),
-                f"v1/batch/jobs/{encoded_batch_id}",
-            ),
-            headers=get_mistral_auth_headers(_NO_HEADERS, api_key if isinstance(api_key, str) else None),
-        )
+        request: Final = _batch_http_request("GET", f"v1/batch/jobs/{encoded_batch_id}", litellm_params, _NO_HEADERS)
         return dict(request)
 
     def transform_retrieve_batch_response(
+        self,
+        model: str | None,
+        raw_response: httpx.Response,
+        logging_obj: object,
+        litellm_params: Mapping[str, object],
+    ) -> LiteLLMBatch:
+        return _to_litellm_batch(MistralBatchJob.model_validate(raw_response.json()))
+
+    def transform_cancel_batch_request(
+        self,
+        batch_id: str,
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, str],
+    ) -> BatchCancelRequest:
+        encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
+        return BatchCancelRequest(
+            cancel=_batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params, headers)
+        )
+
+    def transform_cancel_batch_response(
         self,
         model: str | None,
         raw_response: httpx.Response,

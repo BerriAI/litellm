@@ -12,6 +12,7 @@ https://platform.openai.com/docs/api-reference/batch
 
 import asyncio
 import contextvars
+import datetime
 import os
 from collections.abc import Coroutine, Mapping
 from functools import partial
@@ -28,6 +29,10 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
 from litellm.llms.azure.common_utils import resolve_azure_api_key
+from litellm.llms.base_llm.batches.transformation import (
+    BaseBatchesCancelConfig,
+    BaseBatchesConfig,
+)
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -69,6 +74,52 @@ anthropic_batches_instance: Final = AnthropicBatchesHandler()
 xai_batches_instance: Final = XAIBatchesHandler()
 _EXTRA_BODY: Final = TypeAdapter(object)
 base_llm_http_handler = BaseLLMHTTPHandler()
+_BATCH_KWARGS: Final = TypeAdapter(dict[str, object])
+
+
+def _provider_batches_config(custom_llm_provider: str) -> BaseBatchesConfig | None:
+    provider: Final = next((p for p in LlmProviders if p.value == custom_llm_provider), None)
+    if provider is None:
+        return None
+    return ProviderConfigManager.get_provider_batches_config(model=None, provider=provider)
+
+
+def _batch_logging_obj(
+    kwargs: Mapping[str, object],
+    model: str | None,
+    custom_llm_provider: str,
+    call_type: str,
+    call_id: str,
+    optional_params: GenericLiteLLMParams,
+    litellm_params: Mapping[str, object],
+) -> LiteLLMLoggingObj:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.update_from_kwargs(  # pyright: ignore[reportUnknownMemberType]  # Logging.update_from_kwargs is untyped
+            kwargs=dict(kwargs),
+            model=model,
+            user=None,
+            optional_params=optional_params.model_dump(),
+            litellm_params=dict(litellm_params),
+            custom_llm_provider=custom_llm_provider,
+        )
+        return logging_obj
+    return LiteLLMLoggingObj(
+        model=model or f"{custom_llm_provider}/unknown",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.datetime.now(),  # noqa: DTZ005  # Logging subtracts naive datetime.now() end times
+        litellm_call_id=call_id,
+        function_id=call_type,
+    )
+
+
+def _batch_http_client(kwargs: Mapping[str, object]) -> HTTPHandler | AsyncHTTPHandler | None:
+    client: Final = kwargs.get("client")
+    return client if isinstance(client, (HTTPHandler, AsyncHTTPHandler)) else None
+
+
 #################################################
 
 
@@ -960,6 +1011,29 @@ def cancel_batch(
         )
 
         _is_async: Final = kwargs.pop("acancel_batch", False) is True
+        provider_config: Final = _provider_batches_config(custom_llm_provider)
+        if isinstance(provider_config, BaseBatchesCancelConfig):
+            batch_kwargs: Final = _BATCH_KWARGS.validate_python(kwargs)
+            batch_litellm_params: Final = _BATCH_KWARGS.validate_python(litellm_params)
+            return base_llm_http_handler.cancel_batch(
+                batch_id=batch_id,
+                litellm_params=batch_litellm_params,
+                provider_config=provider_config,
+                headers=extra_headers or {},
+                logging_obj=_batch_logging_obj(
+                    batch_kwargs,
+                    model=model,
+                    custom_llm_provider=custom_llm_provider,
+                    call_type="batch_cancel",
+                    call_id="batch_cancel_" + batch_id,
+                    optional_params=optional_params,
+                    litellm_params=batch_litellm_params,
+                ),
+                _is_async=_is_async,
+                client=_batch_http_client(batch_kwargs),
+                timeout=timeout,
+                model=model,
+            )
         if custom_llm_provider == LlmProviders.XAI.value:
             return xai_batches_instance.cancel_batch(
                 _is_async=_is_async,

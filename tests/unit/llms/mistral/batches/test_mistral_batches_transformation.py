@@ -4,7 +4,8 @@ behind ``custom_llm_provider="mistral"`` on /v1/batches.
 
 Locks the request shape Mistral's ``POST /v1/batch/jobs`` accepts (input_files list,
 model set on the job, endpoint passed through untouched so ``/v1/ocr`` batches work),
-the Mistral -> OpenAI status mapping, request-count and file-id mapping, and auth.
+the Mistral -> OpenAI status mapping, request-count and file-id mapping, auth, and
+``POST /v1/batch/jobs/{id}/cancel``.
 Everything runs for real against canned httpx responses; only the API key env var is
 set.
 """
@@ -256,3 +257,48 @@ def test_get_error_class(config):
     assert isinstance(err, MistralError)
     assert err.status_code == 401
     assert err.message == "nope"
+
+
+def test_cancel_request_posts_to_cancel_with_auth(config, api_key):
+    req = config.transform_cancel_batch_request(batch_id="job/with slash", litellm_params={}, headers={})
+    assert req == {
+        "cancel": {
+            "method": "POST",
+            "url": "https://api.mistral.ai/v1/batch/jobs/job%2Fwith%20slash/cancel",
+            "headers": {"Authorization": f"Bearer {api_key}"},
+        }
+    }
+
+
+def test_cancel_request_prefers_litellm_params_credentials(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="job-1",
+        litellm_params={"api_key": "sk-from-deployment", "api_base": "https://mistral.local"},
+        headers={},
+    )
+    assert req["cancel"]["url"] == "https://mistral.local/v1/batch/jobs/job-1/cancel"
+    assert req["cancel"]["headers"]["Authorization"] == "Bearer sk-from-deployment"
+
+
+@pytest.mark.parametrize("caller_header", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_cancel_request_sends_caller_headers_beside_its_own_auth(config, api_key, caller_header):
+    req = config.transform_cancel_batch_request(
+        batch_id="job-1", litellm_params={}, headers={"X-Gateway-Token": "t", caller_header: "Bearer caller"}
+    )
+    assert req["cancel"]["headers"] == {"X-Gateway-Token": "t", "Authorization": f"Bearer {api_key}"}
+
+
+@pytest.mark.parametrize(
+    "mistral_status,openai_status", [("CANCELLATION_REQUESTED", "cancelling"), ("CANCELLED", "cancelled")]
+)
+def test_cancel_response_maps_job_onto_openai_batch(config, mistral_status, openai_status):
+    batch = config.transform_cancel_batch_response(
+        model=None,
+        raw_response=_response(_job(status=mistral_status, completed_at=1_757_400_600)),
+        logging_obj=None,
+        litellm_params={},
+    )
+    assert isinstance(batch, LiteLLMBatch)
+    assert batch.id == "8ff5e0d1-6bc2-4c3a-9f7d-0d1c2e3f4a5b"
+    assert batch.status == openai_status
+    assert batch.cancelled_at == (1_757_400_600 if openai_status == "cancelled" else None)

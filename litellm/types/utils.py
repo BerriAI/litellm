@@ -5116,6 +5116,8 @@ CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.VERTEX_AI.value,
         LlmProviders.BEDROCK.value,
         LlmProviders.XAI.value,
+        LlmProviders.MISTRAL.value,
+        LlmProviders.GEMINI.value,
     }
 )
 
