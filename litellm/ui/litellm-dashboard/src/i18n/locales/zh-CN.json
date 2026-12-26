@@ -3943,15 +3943,15 @@
         },
         "daily": {
           "label": "每天",
-          "resetHint": "每天 UTC 00:00 重置"
+          "resetHint": "按代理服务器时区每日重置"
         },
         "weekly": {
           "label": "每周",
-          "resetHint": "每周一 UTC 00:00 重置"
+          "resetHint": "按代理服务器时区每周一重置"
         },
         "monthly": {
           "label": "每月",
-          "resetHint": "每月 1 日 UTC 00:00 重置"
+          "resetHint": "按代理服务器时区每月 1 日重置"
         }
       },
       "maxSpend": "预算上限（USD）",

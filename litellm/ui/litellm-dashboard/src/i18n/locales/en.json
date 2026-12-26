@@ -4238,15 +4238,15 @@
         },
         "daily": {
           "label": "Daily",
-          "resetHint": "Resets daily at midnight UTC"
+          "resetHint": "Resets daily in the proxy's time zone"
         },
         "weekly": {
           "label": "Weekly",
-          "resetHint": "Resets every Monday at midnight UTC"
+          "resetHint": "Resets every Monday in the proxy's time zone"
         },
         "monthly": {
           "label": "Monthly",
-          "resetHint": "Resets on the 1st of every month at midnight UTC"
+          "resetHint": "Resets on the 1st of every month in the proxy's time zone"
         }
       },
       "maxSpend": "Max Budget",
