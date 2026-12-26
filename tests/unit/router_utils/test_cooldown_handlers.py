@@ -41,6 +41,7 @@ from litellm.router_utils.cooldown_handlers import (
     get_cooldown_deployments,
     is_deployment_stream_ttft_expiry,
     is_failure_outside_selected_deployment,
+    is_no_endpoint_for_request,
     is_response_lookup_not_found,
     is_stream_stall,
     mark_advisor_orchestration_failure,
@@ -3502,3 +3503,113 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+NO_TOOL_USE: Final = (
+    "No endpoints found that support tool use. To learn more about provider routing, "
+    "visit: https://openrouter.ai/docs/provider-routing"
+)
+NO_REQUESTED_PARAMETERS: Final = "No endpoints found that can handle the requested parameters."
+REFUSED_FOR_THE_REQUEST: Final = (NO_TOOL_USE, NO_REQUESTED_PARAMETERS)
+REFUSED_FOR_EVERY_REQUEST: Final = (
+    "No endpoints found for example/retired-model.",
+    "No endpoints found matching your data policy.",
+    "No allowed providers are available for the selected model.",
+)
+
+
+def _openrouter_deployment(model_name: str, host: str, deployment_id: str) -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "openrouter/example/model",
+            "api_key": "k",
+            "api_base": f"https://{host}/api/v1",
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _openrouter_404(message: str) -> httpx.Response:
+    return httpx.Response(404, json={"error": {"message": message, "code": 404}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", REFUSED_FOR_THE_REQUEST)
+@pytest.mark.parametrize("deployment_ids", [("only",), ("first", "second")])
+async def test_a_request_no_openrouter_provider_supports_is_not_held_against_the_deployment(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_ids: tuple[str, ...],
+    message: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(return_value=_openrouter_404(message))
+    router: Final = Router(
+        model_list=[_openrouter_deployment("group", "openrouter.test", each) for each in deployment_ids],
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.NotFoundError, match="No endpoints found that"):
+            await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    ctx: Final = RoutingContext(router)
+    assert await async_get_cooldown_deployments(ctx=ctx, parent_otel_span=None) == []
+    assert [get_deployment_failures_for_current_minute(ctx, each) for each in deployment_ids] == [0] * len(
+        deployment_ids
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", REFUSED_FOR_EVERY_REQUEST)
+async def test_an_openrouter_404_that_is_not_about_the_request_still_cools_the_deployment_down(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(return_value=_openrouter_404(message))
+    router: Final = Router(model_list=[_openrouter_deployment("group", "openrouter.test", "only")], num_retries=0)
+
+    with pytest.raises(litellm.NotFoundError):
+        await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    assert await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None) == ["only"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "cooled"),
+    [
+        *((message, []) for message in REFUSED_FOR_THE_REQUEST),
+        *((message, ["backup-dep"]) for message in REFUSED_FOR_EVERY_REQUEST),
+    ],
+)
+async def test_a_fallback_deployment_is_cooled_down_only_by_a_404_that_is_not_about_the_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str, cooled: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://primary.test/api/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "down", "code": 500}})
+    )
+    respx_mock.post("https://backup.test/api/v1/chat/completions").mock(return_value=_openrouter_404(message))
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("primary", "primary.test", "primary-dep"),
+            _openrouter_deployment("backup", "backup.test", "backup-dep"),
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.APIError, match="down"):
+        await _complete_like_the_proxy(router, "primary")
+
+    assert await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None) == cooled
+
+
+@pytest.mark.parametrize(("status_code", "expected"), [(404, True), (429, False), (503, False)])
+def test_only_a_404_says_no_endpoint_supports_the_request(status_code: int, expected: bool) -> None:
+    error: Final = litellm.NotFoundError(message=NO_TOOL_USE, llm_provider="openrouter", model="example/model")
+    error.status_code = status_code
+
+    assert is_no_endpoint_for_request(error) is expected
