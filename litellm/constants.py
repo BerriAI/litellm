@@ -1052,6 +1052,7 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
         "chatgpt",
     }
 )
+REPLAYED_REASONING_GUARDRAIL_SCOPE: Final = "replayed_reasoning"
 
 PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60

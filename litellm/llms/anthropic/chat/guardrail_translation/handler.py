@@ -1359,11 +1359,13 @@ class AnthropicMessagesHandler(BaseTranslation):
             original_tool_names: Final = _original_tool_names(
                 cast(Mapping[str, object], data)  # cast-ok: Anthropic request body
             )
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data if request_data is None else request_data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
+            guardrailed_inputs: Final = await reasoning_scan.alongside(
+                guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=data if request_data is None else request_data,
+                    input_type="request",
+                    logging_obj=litellm_logging_obj,
+                )
             )
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])

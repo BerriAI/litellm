@@ -1793,11 +1793,13 @@ class OpenAIResponsesHandler(BaseTranslation):
             return data
         if scoped_structured_messages:
             extracted.inputs["structured_messages"] = scoped_structured_messages
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=extracted.inputs,
-            request_data=data,
-            input_type="request",
-            logging_obj=litellm_logging_obj,
+        guardrailed_inputs: Final = await reasoning_scan.alongside(
+            guardrail_to_apply.apply_guardrail(
+                inputs=extracted.inputs,
+                request_data=data,
+                input_type="request",
+                logging_obj=litellm_logging_obj,
+            )
         )
         self._apply_guardrailed_tools_to_data(
             data,

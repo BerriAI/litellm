@@ -17,7 +17,11 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
+from litellm.constants import (
+    REPLAYED_REASONING_GUARDRAIL_SCOPE,
+    SPEND_LOG_WRITE_BATCH_MAX_BYTES,
+    SPEND_LOG_WRITE_BATCH_MAX_ROWS,
+)
 from litellm.cost.shared.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
@@ -85,6 +89,17 @@ def _usage_unit_increment(units: int, cost: float | None) -> UsageUnitIncrement:
 class _MetricsKey(NamedTuple):
     guardrail_id: str
     date: str
+
+
+class _Evaluation(NamedTuple):
+    guardrail_id: str
+    mode: str
+    action: str
+    duration: float | None
+    replayed_reasoning: bool
+
+
+_ACTION_SEVERITY: Final = MappingProxyType({"passed": 0, "flagged": 1, "blocked": 2})
 
 
 class _UsageUnitCompoundKey(TypedDict):
@@ -247,6 +262,63 @@ def _parse_guardrail_info_from_payload(payload: Mapping[str, object]) -> Sequenc
     if not isinstance(info, list):
         return []
     return info
+
+
+def _entry_guardrail_id(entry: Mapping[str, object], ids_by_name: Mapping[object, object]) -> str | None:
+    raw_name: Final = entry.get("guardrail_name")
+    guardrail_name: Final = raw_name if isinstance(raw_name, str) else ""
+    guardrail_id: Final = entry.get("guardrail_id") or ids_by_name.get(guardrail_name) or guardrail_name
+    return guardrail_id if isinstance(guardrail_id, str) and guardrail_id else None
+
+
+def _timed_duration(entry: Mapping[str, object]) -> float | None:
+    duration: Final = entry.get("duration")
+    if isinstance(duration, int | float) and 0 <= duration <= _MAX_TIMED_DURATION_SECONDS:
+        return float(duration)
+    return None
+
+
+def _evaluation(entry: Mapping[str, object], guardrail_id: str) -> _Evaluation:
+    return _Evaluation(
+        guardrail_id=guardrail_id,
+        mode=json.dumps(entry.get("guardrail_mode"), sort_keys=True, default=str),
+        action=guardrail_status_to_action(entry.get("guardrail_status")),
+        duration=_timed_duration(entry),
+        replayed_reasoning=entry.get("guardrail_scope") == REPLAYED_REASONING_GUARDRAIL_SCOPE,
+    )
+
+
+def _with_reasoning_scan(evaluation: _Evaluation, reasoning_scans: Sequence[_Evaluation]) -> _Evaluation:
+    evaluations: Final = (evaluation, *reasoning_scans)
+    durations: Final = tuple(scan.duration for scan in evaluations if scan.duration is not None)
+    return evaluation._replace(
+        action=max((scan.action for scan in evaluations), key=_ACTION_SEVERITY.__getitem__),
+        duration=max(durations) if durations else None,
+    )
+
+
+def _evaluation_key(evaluation: _Evaluation) -> tuple[str, str]:
+    return evaluation.guardrail_id, evaluation.mode
+
+
+def _request_evaluations(evaluations: Sequence[_Evaluation]) -> tuple[_Evaluation, ...]:
+    """One evaluation per guardrail run on a request: a guardrail's separate replayed reasoning scan
+    counts as part of its main run, a block in either scope blocking the request."""
+    ran: Final = tuple(evaluation for evaluation in evaluations if evaluation.action != "not_run")
+    main: Final = tuple(evaluation for evaluation in ran if not evaluation.replayed_reasoning)
+    reasoning: Final = tuple(evaluation for evaluation in ran if evaluation.replayed_reasoning)
+    first_main: Final = MappingProxyType(
+        {_evaluation_key(evaluation): index for index, evaluation in reversed(tuple(enumerate(main)))}
+    )
+    return (
+        *(
+            _with_reasoning_scan(
+                evaluation, tuple(scan for scan in reasoning if first_main.get(_evaluation_key(scan)) == index)
+            )
+            for index, evaluation in enumerate(main)
+        ),
+        *(scan for scan in reasoning if _evaluation_key(scan) not in first_main),
+    )
 
 
 def _date_str(dt: datetime) -> str:
@@ -460,27 +532,26 @@ async def _record_guardrail_usage(
                 if e.get("guardrail_id") and isinstance(e.get("guardrail_name"), str) and e["guardrail_name"]
             }
         )
-        for entry in entries:
-            raw_name = entry.get("guardrail_name")
-            guardrail_name = raw_name if isinstance(raw_name, str) else ""
-            guardrail_id = entry.get("guardrail_id") or ids_by_name.get(guardrail_name) or guardrail_name
-            if not isinstance(guardrail_id, str) or not guardrail_id:
-                continue
-            action = guardrail_status_to_action(entry.get("guardrail_status"))
-            if action != "not_run":
-                key = _MetricsKey(guardrail_id, date_key)
-                daily_guardrail[key]["requests_evaluated"] += 1
-                if action == "passed":
-                    daily_guardrail[key]["passed_count"] += 1
-                elif action == "blocked":
-                    daily_guardrail[key]["blocked_count"] += 1
-                else:
-                    daily_guardrail[key]["flagged_count"] += 1
-                if isinstance(duration := entry.get("duration"), int | float) and (
-                    0 <= duration <= _MAX_TIMED_DURATION_SECONDS
-                ):
-                    daily_guardrail[key]["total_latency_ms"] += duration * 1000
-                    daily_guardrail[key]["latency_count"] += 1
+        identified = tuple(
+            (entry, guardrail_id)
+            for entry in entries
+            if (guardrail_id := _entry_guardrail_id(entry, ids_by_name)) is not None
+        )
+        for evaluation in _request_evaluations(
+            tuple(_evaluation(entry, guardrail_id) for entry, guardrail_id in identified)
+        ):
+            key = _MetricsKey(evaluation.guardrail_id, date_key)
+            daily_guardrail[key]["requests_evaluated"] += 1
+            if evaluation.action == "passed":
+                daily_guardrail[key]["passed_count"] += 1
+            elif evaluation.action == "blocked":
+                daily_guardrail[key]["blocked_count"] += 1
+            else:
+                daily_guardrail[key]["flagged_count"] += 1
+            if evaluation.duration is not None:
+                daily_guardrail[key]["total_latency_ms"] += evaluation.duration * 1000
+                daily_guardrail[key]["latency_count"] += 1
+        for entry, guardrail_id in identified:
             policy_id = entry.get("policy_id")
             prior = index_rows_by_key.get((request_id, guardrail_id))
             if prior is None or (prior["policy_id"] is None and policy_id is not None):

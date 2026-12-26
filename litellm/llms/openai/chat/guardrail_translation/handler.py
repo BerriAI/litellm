@@ -253,11 +253,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 inputs["model"] = model
 
             original_structured_messages: Final = inputs.get("structured_messages")
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
+            guardrailed_inputs: Final = await reasoning_scan.alongside(
+                guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=data,
+                    input_type="request",
+                    logging_obj=litellm_logging_obj,
+                )
             )
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])

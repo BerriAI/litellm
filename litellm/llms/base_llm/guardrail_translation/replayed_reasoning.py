@@ -1,19 +1,22 @@
 import asyncio
 import contextvars
+import copy
 import json
 import logging
+import re
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import reduce
-from itertools import chain
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Final,
     Protocol,
     TypeAlias,
+    TypeVar,
     cast,  # noqa: TID251  # transform entry points take typed JSON, and validating a message union drops its untyped keys
     runtime_checkable,
 )
@@ -22,6 +25,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
+from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE
 from litellm.integrations.custom_guardrail import guardrail_scope
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
@@ -54,7 +58,10 @@ _BODY_NEUTRAL_PARAMS: Final = frozenset(
     {"api_key", "rpm", "tpm", "max_parallel_requests", "timeout", "stream_timeout", "num_retries", "max_retries"}
 )
 _FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
-REPLAYED_REASONING_SCOPE: Final = "replayed_reasoning"
+REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
+_MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
+_OFF_LOOP_ENTRIES: Final = 64
+_MainResult = TypeVar("_MainResult")
 _probing: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_replayed_reasoning_probe", default=False
 )
@@ -318,17 +325,23 @@ def _reasoning_detail_texts(msg_idx: int, details: object) -> Iterator[ReplayedR
 def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
     if message.get("role") != "assistant":
         return
+    thinking: Final = (
+        *thinking_texts(msg_idx, "thinking_blocks", message.get("thinking_blocks")),
+        *thinking_texts(msg_idx, "content", message.get("content")),
+    )
+    copies_signed_thinking: Final = any(item.signed for item in thinking)
     for field in ("reasoning_content", "reasoning", "thinking"):
         if (top_level := _optional_str(message.get(field))) is not None:
-            yield ReplayedReasoningText(msg_idx, (), field, top_level)
+            yield ReplayedReasoningText(
+                msg_idx, (), field, top_level, signed=field == "reasoning_content" and copies_signed_thinking
+            )
     yield from _reasoning_detail_texts(msg_idx, message.get("reasoning_details"))
     stored: Final = _optional_str(
         (as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS).get("reasoning_content")
     )
     if stored is not None:
         yield ReplayedReasoningText(msg_idx, ("provider_specific_fields",), "reasoning_content", stored)
-    yield from thinking_texts(msg_idx, "thinking_blocks", message.get("thinking_blocks"))
-    yield from thinking_texts(msg_idx, "content", message.get("content"))
+    yield from thinking
     yield from _think_chunk_texts(msg_idx, message.get("content"))
 
 
@@ -370,19 +383,6 @@ def _with_marker(entry: object, item: ReplayedReasoningText, marker: str) -> obj
             )
         case _:
             return _replaced(entry, item.path, item.field, marker)
-
-
-def _marked(entries: Sequence[object], texts: Sequence[ReplayedReasoningText]) -> tuple[Mapping[str, object], ...]:
-    plain: Final = _JSON_OBJECTS.validate_python(json.loads(json.dumps(list(entries), default=str)))
-    marked: Final = reduce(
-        lambda current, indexed: tuple(
-            _with_marker(entry, indexed[1], _marker(indexed[0])) if position == indexed[1].msg_idx else entry
-            for position, entry in enumerate(current)
-        ),
-        enumerate(texts),
-        tuple[object, ...](plain),
-    )
-    return _JSON_OBJECTS.validate_python(marked)
 
 
 def _placeholder_part(part: object) -> object | None:
@@ -436,10 +436,39 @@ def _skeleton_entry(entry: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def _skeleton_of(entry: object) -> object:
+    fields: Final = as_str_mapping(entry)
+    return entry if fields is None else _skeleton_entry(fields)
+
+
+def _marked_entry(entry: object, marks: Sequence[tuple[int, ReplayedReasoningText]]) -> object:
+    return reduce(lambda current, mark: _with_marker(current, mark[1], _marker(mark[0])), marks, entry)
+
+
+def _entry_of_mark(mark: tuple[int, ReplayedReasoningText]) -> int:
+    return mark[1].msg_idx
+
+
+def _skeleton_json(entries: Sequence[object], texts: Sequence[ReplayedReasoningText]) -> str:
+    marks: Final = MappingProxyType(
+        {index: tuple(group) for index, group in groupby(enumerate(texts), key=_entry_of_mark)}
+    )
+    return json.dumps(
+        tuple(_skeleton_of(_marked_entry(entry, marks.get(index, ()))) for index, entry in enumerate(entries)),
+        default=str,
+    )
+
+
+def _detached_params(target: _Target) -> dict[str, object]:  # mutable-ok: transforms take and may edit a dict
+    return copy.deepcopy(dict(target.litellm_params))
+
+
 def _chat_params(config: "BaseConfig", model: str, request: Mapping[str, object]) -> Mapping[str, object]:
     try:
         supported: Final = frozenset(map(str, config.get_supported_openai_params(model)))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the config API returns an untyped list
-        picked: Final = {key: value for key, value in request.items() if key in supported - _UNPROBED_PARAMS}
+        picked: Final = copy.deepcopy(
+            {key: value for key, value in request.items() if key in supported - _UNPROBED_PARAMS}
+        )
         return _JSON_OBJECT.validate_python(config.map_openai_params(picked, {}, model, True))  # pyright: ignore[reportUnknownMemberType]  # the config API takes and returns untyped dicts
     except (litellm.BadRequestError, litellm.UnsupportedParamsError, ValueError, TypeError, KeyError):
         return _NO_FIELDS
@@ -466,7 +495,7 @@ async def _chat_body(
         model=target.model,
         messages=_chat_messages(messages),
         optional_params=dict(_chat_params(config, target.model, {**target.litellm_params, **request})),
-        litellm_params=dict(target.litellm_params),
+        litellm_params=_detached_params(target),
     )
 
 
@@ -478,21 +507,45 @@ def _scannable(target: _Target, texts: Sequence[ReplayedReasoningText], primary_
     return frozenset(index for index, item in enumerate(texts) if not (item.signed and skips_signed))
 
 
+async def _built(target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body) -> object:
+    probing: Final = _probing.set(True)
+    try:
+        return await body(target, _JSON_OBJECTS.validate_python(json.loads(skeleton_json)), request)
+    except Exception as error:  # noqa: BLE001  # a transform that cannot build this shape fails the real call too
+        return error
+    finally:
+        _probing.reset(probing)
+
+
 async def _probe(
-    target: _Target,
-    scannable: frozenset[int],
-    build: Callable[[_Target], Awaitable[object]],
+    target: _Target, scannable: frozenset[int], skeleton_json: str, request: Mapping[str, object], body: _Body
 ) -> frozenset[int]:
     if not target.resolved:
         return scannable
-    probing: Final = _probing.set(True)
-    try:
-        wire: Final = json.dumps(await build(target), default=str)
-    except Exception:  # noqa: BLE001  # a transform that cannot build this shape fails the real call too, so scan everything
+    built: Final = await _built(target, skeleton_json, request, body)
+    if isinstance(built, Exception):
+        verbose_logger.warning(
+            "Scanned all replayed reasoning for %s on %s because its request body could not be built: %r",
+            target.model,
+            target.provider,
+            built,
+        )
         return scannable
-    finally:
-        _probing.reset(probing)
-    return frozenset(index for index in scannable if _marker(index) in wire)
+    sent: Final = frozenset(map(int, _MARKER_PATTERN.findall(json.dumps(built, default=str))))
+    return scannable & sent
+
+
+async def _probed(
+    probed: Sequence[tuple[_Target, frozenset[int]]], skeleton_json: str, request: Mapping[str, object], body: _Body
+) -> frozenset[int]:
+    probes: Final = [await _probe(target, scannable, skeleton_json, request, body) for target, scannable in probed]
+    return frozenset[int]().union(*probes)
+
+
+def _probed_in_thread(
+    probed: Sequence[tuple[_Target, frozenset[int]]], skeleton_json: str, request: Mapping[str, object], body: _Body
+) -> frozenset[int]:
+    return asyncio.run(_probed(probed, skeleton_json, request, body))
 
 
 def _distinct(targets: Sequence[_Target]) -> tuple[_Target, ...]:
@@ -517,11 +570,12 @@ async def _sent_texts(
     )
     if not probed:
         return ()
-    skeleton: Final = tuple(map(_skeleton_entry, _marked(entries, texts)))
-    probes: Final = [
-        await _probe(target, scannable, lambda t: body(t, skeleton, request)) for target, scannable in probed
-    ]
-    sent: Final = frozenset[int]().union(*probes)
+    skeleton_json: Final = _skeleton_json(entries, texts)
+    sent: Final = (
+        await asyncio.to_thread(_probed_in_thread, probed, skeleton_json, request, body)
+        if len(entries) > _OFF_LOOP_ENTRIES
+        else await _probed(probed, skeleton_json, request, body)
+    )
     return tuple(item for index, item in enumerate(texts) if index in sent)
 
 
@@ -546,7 +600,7 @@ async def _messages_body(
     params: Final = {
         "max_tokens": max_tokens if isinstance(max_tokens, int) else 1024,
         **(
-            {"thinking": thinking}
+            {"thinking": copy.deepcopy(thinking)}
             if (thinking := request.get("thinking", target.litellm_params.get("thinking")))
             else {}
         ),
@@ -557,7 +611,7 @@ async def _messages_body(
             model=target.model,
             messages=[dict(message) for message in skeleton],
             anthropic_messages_optional_request_params=dict(params),
-            litellm_params=GenericLiteLLMParams.model_validate(dict(target.litellm_params)),
+            litellm_params=GenericLiteLLMParams.model_validate(_detached_params(target)),
             headers={},
         )
     anthropic_request: Final = cast(  # cast-ok: the skeleton keeps each message's Anthropic shape
@@ -583,10 +637,13 @@ async def sent_messages_thinking(
 def _reasoning_item_texts(item_idx: int, item: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
     if item.get("type") != "reasoning":
         return
+    beside_encrypted_thinking: Final = _optional_str(item.get("encrypted_content")) is not None
     for part_idx, part in enumerate(as_object_list(item.get("summary")) or ()):
         match part:
             case {"text": str(text)} if text:
-                yield ReplayedReasoningText(item_idx, ("summary", part_idx), "text", text)
+                yield ReplayedReasoningText(
+                    item_idx, ("summary", part_idx), "text", text, signed=beside_encrypted_thinking
+                )
             case _:
                 pass
     for block_idx, text in thinking_block_texts(item.get("encrypted_content")).items():
@@ -620,10 +677,10 @@ async def _responses_body(
             model=target.model,
             input=items,
             response_api_optional_request_params={},
-            litellm_params=GenericLiteLLMParams.model_validate(dict(target.litellm_params)),
+            litellm_params=GenericLiteLLMParams.model_validate(_detached_params(target)),
             headers={},
         )
-    reasoning: Final = request.get("reasoning", target.litellm_params.get("reasoning"))
+    reasoning: Final = copy.deepcopy(request.get("reasoning", target.litellm_params.get("reasoning")))
     responses_request: Final = cast(  # cast-ok: only the reasoning setting changes how replayed reasoning bridges
         "ResponsesAPIOptionalRequestParams", {"reasoning": reasoning} if reasoning is not None else {}
     )
@@ -773,6 +830,14 @@ def _retrieve_exception(task: "asyncio.Task[tuple[str, ...] | None]") -> None:
 class ReasoningScan:
     texts: tuple[ReplayedReasoningText, ...]
     task: "asyncio.Task[tuple[str, ...] | None] | None"
+
+    async def alongside(self, main_call: Awaitable[_MainResult]) -> _MainResult:
+        try:
+            return await main_call
+        except BaseException:
+            if self.task is not None:
+                self.task.cancel()
+            raise
 
     async def write_back(self, messages: Sequence[object], guardrail: "CustomGuardrail") -> None:
         if self.task is None:

@@ -1,6 +1,8 @@
+import asyncio
 import json
 import logging
 from copy import deepcopy
+from itertools import chain
 from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
@@ -8,7 +10,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
-from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries
+from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
@@ -1344,3 +1346,238 @@ async def test_the_probe_logs_no_warnings_for_requests_litellm_never_sends(targe
         verbose_logger.removeHandler(recorded)
 
     assert [message for message in recorded.messages if "budget_tokens" in message] == []
+
+
+class PassThroughGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="pass-through")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+def _snapshot(value: object) -> str:
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+WEATHER_SCHEMA: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+CHAT_TOOLS_AND_FORMAT: Final = {
+    "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": WEATHER_SCHEMA}}],
+    "tool_choice": "auto",
+    "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": WEATHER_SCHEMA}},
+    "reasoning_effort": "high",
+}
+MESSAGES_TOOLS: Final = {
+    "tools": [{"name": "get_weather", "input_schema": WEATHER_SCHEMA}],
+    "tool_choice": {"type": "auto"},
+}
+RESPONSES_TOOLS_AND_FORMAT: Final = {
+    "tools": [{"type": "function", "name": "get_weather", "parameters": WEATHER_SCHEMA}],
+    "text": {"format": {"type": "json_schema", "name": "answer", "schema": WEATHER_SCHEMA}},
+    "reasoning": {"effort": "high", "summary": "auto"},
+}
+EVERY_GROUP: Final = (*DEPLOYMENTS, *dict.fromkeys(str(deployment["model_name"]) for deployment in MORE_DEPLOYMENTS))
+
+
+def _every_endpoint_request(endpoint: str, group: str) -> dict[str, object]:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    if endpoint == "chat":
+        return _chat_request(group, deepcopy(EVERY_SHAPE), **deepcopy(CHAT_TOOLS_AND_FORMAT))
+    if endpoint == "messages":
+        return {**_messages_request(group, signed_block), **deepcopy(MESSAGES_TOOLS)}
+    return {
+        **_responses_request(group, {**_minted_item(f"Plan {CANARY}"), **_summary_item(f"Plan {CANARY}")}),
+        **deepcopy(RESPONSES_TOOLS_AND_FORMAT),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "handler"),
+    [("chat", _chat_handler), ("messages", _messages_handler), ("responses", _responses_handler)],
+)
+async def test_the_reasoning_check_leaves_every_providers_request_and_deployment_unchanged(
+    endpoint: str, handler: Callable[[litellm.Router], _ReasoningHandler]
+) -> None:
+    router: Final = _router()
+    deployments_before: Final = _snapshot(router.get_model_list())
+    requests: Final = {group: _every_endpoint_request(endpoint, group) for group in EVERY_GROUP}
+    sent: Final = {group: deepcopy(request) for group, request in requests.items()}
+
+    for data in sent.values():
+        await handler(router).process_input_messages(data=data, guardrail_to_apply=PassThroughGuardrail())
+
+    changed: Final = [
+        group
+        for group, request in requests.items()
+        if _snapshot({key: sent[group][key] for key in request}) != _snapshot(request)
+    ]
+    assert changed == []
+    assert _snapshot(router.get_model_list()) == deployments_before
+
+
+CLAUDE_CHAT_REPLY: Final = _turn(
+    reasoning_content=f"Plan {CANARY}",
+    thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}],
+)
+CLAUDE_REASONING_ITEM: Final = {**_minted_item(f"Plan {CANARY}"), **_summary_item(f"Plan {CANARY}")}
+FORWARDING_FALLBACKS: Final = [
+    ({}, {"fallbacks": ["deepseek"]}),
+    ({"fallbacks": [{"claude": ["openai"]}]}, {}),
+    ({"default_fallbacks": ["deepseek"]}, {}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("router_settings", "request_params"), FORWARDING_FALLBACKS)
+async def test_a_blocking_guardrail_lets_claude_chat_continue_from_its_own_reply_despite_a_forwarding_fallback(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = _chat_request("claude", deepcopy(CLAUDE_CHAT_REPLY), **request_params)
+
+    await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+        data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+    )
+
+    assert data["messages"][1] == CLAUDE_CHAT_REPLY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_params"),
+    [
+        ({}, {"fallbacks": ["deepseek"]}),
+        ({"fallbacks": [{"claude": ["deepseek"]}]}, {}),
+        ({"default_fallbacks": ["deepseek"]}, {}),
+    ],
+)
+async def test_a_blocking_guardrail_lets_claude_responses_continue_from_its_own_reasoning_despite_a_fallback(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = {**_responses_request("claude", deepcopy(CLAUDE_REASONING_ITEM)), **request_params}
+
+    await _responses_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+        data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+    )
+
+    assert data["input"][1] == CLAUDE_REASONING_ITEM
+
+
+@pytest.mark.asyncio
+async def test_chat_still_masks_the_copy_of_claudes_thinking_for_a_group_that_sends_it(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _chat_request("deepseek", deepcopy(CLAUDE_CHAT_REPLY))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["reasoning_content"] == f"Plan {MASKED}"
+
+
+@pytest.mark.asyncio
+async def test_responses_still_masks_the_summary_beside_claudes_thinking_for_a_group_that_sends_it(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _responses_request("deepseek", deepcopy(CLAUDE_REASONING_ITEM))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1]["summary"] == [{"type": "summary_text", "text": f"Plan {MASKED}"}]
+
+
+class BlocksWhileTheReasoningScanRuns(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="block-main")
+        self.reasoning_scan_cancelled = False
+        self.reasoning_scan_finished = False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if guardrail_scope.get() != REPLAYED_REASONING_SCOPE:
+            await asyncio.sleep(0.01)
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="blocked")
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            self.reasoning_scan_cancelled = True
+            raise
+        self.reasoning_scan_finished = True
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "request_body"),
+    [
+        (_chat_handler, _chat_request("deepseek", REASONING_CONTENT)),
+        (_messages_handler, _messages_request("deepseek", {"type": "thinking", "thinking": f"Plan {CANARY}"})),
+        (_responses_handler, _responses_request("deepseek", _summary_item(CANARY))),
+    ],
+)
+async def test_the_reasoning_scan_is_cancelled_as_soon_as_the_main_call_blocks(
+    handler: Callable[[litellm.Router], _ReasoningHandler], request_body: dict[str, object], targets: litellm.Router
+) -> None:
+    guardrail: Final = BlocksWhileTheReasoningScanRuns()
+
+    with pytest.raises(GuardrailRaisedException):
+        await handler(targets).process_input_messages(data=deepcopy(request_body), guardrail_to_apply=guardrail)
+    await asyncio.sleep(0.05)
+
+    assert (guardrail.reasoning_scan_cancelled, guardrail.reasoning_scan_finished) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_target_whose_request_body_cannot_be_built_is_named_in_one_warning(targets: litellm.Router) -> None:
+    from litellm._logging import verbose_logger
+
+    recorded: Final = _RecordedWarnings()
+    verbose_logger.addHandler(recorded)
+    try:
+        await _chat_handler(targets).process_input_messages(
+            data=_chat_request("voyage-embeddings", deepcopy(REASONING_CONTENT)),
+            guardrail_to_apply=CanaryMaskingGuardrail(),
+        )
+    finally:
+        verbose_logger.removeHandler(recorded)
+
+    assert [
+        message for message in recorded.messages if "Scanned all replayed reasoning for voyage-3.5 on voyage" in message
+    ] == [message for message in recorded.messages if "voyage-3.5" in message]
+    assert len([message for message in recorded.messages if "voyage-3.5" in message]) == 1
+
+
+def _long_conversation(model_group: str, turns: int) -> dict[str, object]:
+    return {
+        "model": model_group,
+        "messages": [
+            *chain.from_iterable(
+                ({"role": "user", "content": f"Question {turn}"}, _turn(reasoning_content=f"Plan {turn} {CANARY}"))
+                for turn in range(turns)
+            ),
+            {"role": "user", "content": "Go on."},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model_group", "masked"), [("vllm", True), ("claude", False)])
+async def test_a_long_conversation_scans_exactly_the_reasoning_its_target_sends(
+    model_group: str, masked: bool, targets: litellm.Router
+) -> None:
+    request: Final = _long_conversation(model_group, 60)
+    data: Final = deepcopy(request)
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"] == (_with_canary_masked(request)["messages"] if masked else request["messages"])
