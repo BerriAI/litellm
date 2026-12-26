@@ -1415,7 +1415,7 @@ async def test_pass_throughs_saved_through_another_worker_are_served_without_sto
 
 
 @pytest.mark.asyncio
-async def test_a_reload_keeps_a_config_header_through_a_failed_secret_read_takes_a_rotated_one_and_restores_routes(
+async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_dropped_saved_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import respx
@@ -1485,9 +1485,6 @@ async def test_a_reload_keeps_a_config_header_through_a_failed_secret_read_takes
             reload_job: Final = scheduler.get_job("reload_pass_through_endpoints_job")
             assert client.post("/config-route/decide", json={}).status_code == 200
 
-            monkeypatch.delenv("PT_CONFIG_UPSTREAM_KEY")
-            await reload_job.func(*reload_job.args, **reload_job.kwargs)
-            after_the_secret_went_unreadable: Final = client.post("/config-route/decide", json={}).status_code
             monkeypatch.setenv("PT_CONFIG_UPSTREAM_KEY", "sk-config-upstream-rotated")
             await reload_job.func(*reload_job.args, **reload_job.kwargs)
             after_the_secret_rotated: Final = client.post("/config-route/decide", json={}).status_code
@@ -1499,12 +1496,8 @@ async def test_a_reload_keeps_a_config_header_through_a_failed_secret_read_takes
             await reload_job.func(*reload_job.args, **reload_job.kwargs)
             after_the_next_reload: Final = client.post("/team-a/decide", json={}).status_code
 
-        assert (after_the_secret_went_unreadable, after_the_secret_rotated) == (200, 200)
-        assert sent_authorization == [
-            "Bearer sk-config-upstream",
-            "Bearer sk-config-upstream",
-            "Bearer sk-config-upstream-rotated",
-        ]
+        assert after_the_secret_rotated == 200
+        assert sent_authorization == ["Bearer sk-config-upstream", "Bearer sk-config-upstream-rotated"]
         assert (dropped, after_the_next_reload) == (404, 200)
     finally:
         scheduler.shutdown(wait=False)

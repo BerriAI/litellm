@@ -341,9 +341,6 @@ def get_response_body(response: httpx.Response) -> dict | None:
         return None
 
 
-_last_read_header_secrets: Final[dict[str, str]] = {}  # mutable-ok: last good read per header secret reference
-
-
 async def set_env_variables_in_header(custom_headers: Mapping[str, object] | None) -> dict[str, object] | None:
     """
     checks if any headers on config.yaml are defined as os.environ/COHERE_API_KEY etc
@@ -386,12 +383,8 @@ async def set_env_variables_in_header(custom_headers: Mapping[str, object] | Non
                 )
                 _secret_value = get_secret_str(_variable_name)
                 if _secret_value is not None:
-                    _last_read_header_secrets[_variable_name] = _secret_value
-                known_value = (
-                    _secret_value if _secret_value is not None else _last_read_header_secrets.get(_variable_name)
-                )
-                if known_value is not None:
-                    headers[key] = value.replace(_variable_name, known_value)
+                    new_value = value.replace(_variable_name, _secret_value)
+                    headers[key] = new_value
     return headers
 
 
