@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
+    tool_references_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
@@ -723,60 +724,58 @@ class TestCustomToolFormatShapeConversion:
 # --- x-litellm-model upload-path decoding (litellm #29830) -------------------
 
 
-def test_drop_tool_reference_parts_keeps_text_parts():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
-    )
-
-    messages = [
-        _assistant_tool_call_msg("call_1"),
-        _tool_msg(
-            [
-                {"type": "text", "text": "WebFetch tool loaded successfully."},
-                {"type": "tool_reference", "tool_name": "WebFetch"},
-            ]
+@pytest.mark.parametrize(
+    "parts, expected",
+    [
+        (
+            [{"type": "tool_reference", "tool_name": "Grep"}, {"type": "tool_reference", "tool_name": "WebFetch"}],
+            "Loaded tool Grep.\nLoaded tool WebFetch.",
         ),
-    ]
+        (
+            [{"type": "text", "text": "1 match"}, {"type": "tool_reference", "tool_name": "WebFetch"}],
+            "1 match\nLoaded tool WebFetch.",
+        ),
+        (
+            [
+                {"type": "text", "text": "1 match", "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            [
+                {"type": "text", "text": "1 match", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Loaded tool WebFetch."},
+            ],
+        ),
+        (
+            [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            ],
+            [
+                {"type": "text", "text": "Loaded tool WebFetch."},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            ],
+        ),
+        ([{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}], ""),
+    ],
+    ids=["references_only", "beside_text", "beside_cached_text", "beside_image", "nameless"],
+)
+def test_tool_references_in_a_tool_message_become_text_naming_each_loaded_tool(parts, expected):
+    messages = [_assistant_tool_call_msg("call_1"), _tool_msg(parts)]
+    original = copy.deepcopy(messages)
 
-    result = drop_tool_reference_parts_from_tool_messages(messages)
+    result = tool_references_as_text_in_tool_messages(messages)
 
-    assert result[1]["content"] == [{"type": "text", "text": "WebFetch tool loaded successfully."}]
-    assert result[1]["tool_call_id"] == "call_1"
-
-
-def test_drop_tool_reference_parts_reference_only_becomes_empty_text():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
-    )
-
-    messages = [
-        _assistant_tool_call_msg("call_1"),
-        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}]),
-    ]
-
-    result = drop_tool_reference_parts_from_tool_messages(messages)
-
-    assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert result == [original[0], {**original[1], "content": expected}]
+    assert messages == original
 
 
-def test_drop_tool_reference_parts_without_references_passes_through():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
-    )
+def test_tool_messages_without_references_pass_through():
+    messages = [_assistant_tool_call_msg("call_1"), _tool_msg([{"type": "text", "text": "plain result"}])]
 
-    messages = [
-        _assistant_tool_call_msg("call_1"),
-        _tool_msg([{"type": "text", "text": "plain result"}]),
-    ]
-
-    assert drop_tool_reference_parts_from_tool_messages(messages) is messages
+    assert tool_references_as_text_in_tool_messages(messages) == messages
 
 
-def test_drop_tool_reference_parts_leaves_non_tool_messages_alone():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
-    )
-
+def test_tool_references_outside_tool_messages_are_left_alone():
     user_message = {"role": "user", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}
     messages = [
         user_message,
@@ -784,10 +783,10 @@ def test_drop_tool_reference_parts_leaves_non_tool_messages_alone():
         _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}]),
     ]
 
-    result = drop_tool_reference_parts_from_tool_messages(messages)
+    result = tool_references_as_text_in_tool_messages(messages)
 
     assert result[0] == user_message
-    assert result[2]["content"] == ""
+    assert result[2]["content"] == "Loaded tool WebFetch."
 
 
 class TestSystemMessagesFirst:

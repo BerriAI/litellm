@@ -2476,7 +2476,7 @@ def test_azure_ai_reshapes_breakpoints_for_foundry_only_under_drop_params(
     assert request["messages"][0]["content"] == [wire_part]
 
 
-def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
+def test_azure_ai_tool_result_names_the_tools_a_tool_search_loaded():
     messages: Final = [
         {"role": "user", "content": "load the WebFetch tool"},
         {
@@ -2499,7 +2499,11 @@ def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
         headers={},
     )
 
-    assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.",
+    }
 
 
 @pytest.mark.parametrize(
