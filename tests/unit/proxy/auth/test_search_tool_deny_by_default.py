@@ -377,3 +377,78 @@ async def test_search_preserves_missing_real_team_error_without_deny_by_default(
     with pytest.raises(HTTPException) as exc_info:
         await can_caller_call_search_tool("search-a", _caller(team_id="team-1"), {}, load_team)
     assert exc_info.value is missing_team
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("general_settings", [{}, _DENY_ON], ids=["deny-off", "deny-on"])
+@pytest.mark.parametrize(
+    "project_tools, expected",
+    [
+        pytest.param(["search-b"], ProxyErrorTypes.project_search_tool_access_denied, id="project excludes tool"),
+        pytest.param(["search-a"], None, id="project allows tool"),
+        pytest.param([], None, id="project empty list allows all"),
+        pytest.param(None, None, id="project null list allows all"),
+    ],
+)
+async def test_project_search_tool_allowlist_enforced(
+    cache: UserApiKeyCache,
+    general_settings: Mapping[str, object],
+    project_tools: list[str] | None,
+    expected: ProxyErrorTypes | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    project: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="op-proj" if project_tools is not None else None,
+        object_permission=_grant(project_tools, "op-proj") if project_tools is not None else None,
+    )
+    cache.set_cache(key=AuthObject.project("proj-1"), value=project)
+    caller: Final = _caller(key_tools=["search-a", "search-b"]).model_copy(update={"project_id": "proj-1"})
+    assert await _denied_by(general_settings, caller) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "has_db, cache_project, expected",
+    [
+        pytest.param(
+            True, "missing", ProxyErrorTypes.project_search_tool_access_denied, id="missing project fails closed"
+        ),
+        pytest.param(
+            True,
+            "unreadable-perm",
+            ProxyErrorTypes.project_search_tool_access_denied,
+            id="unreadable perm fails closed",
+        ),
+        pytest.param(False, "missing", None, id="no db skips project fail-closed"),
+    ],
+)
+async def test_project_search_tool_lookup_failure_and_no_db(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: UserApiKeyCache,
+    has_db: bool,
+    cache_project: str,
+    expected: ProxyErrorTypes | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    if not has_db:
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+    elif cache_project == "missing":
+        missing_prisma: Final = MagicMock()
+        missing_prisma.db.litellm_projecttable.find_unique = AsyncMock(return_value=None)
+        monkeypatch.setattr(proxy_server, "prisma_client", missing_prisma)
+    else:
+        unreadable_prisma: Final = MagicMock()
+        unreadable_prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=RuntimeError("db down"))
+        monkeypatch.setattr(proxy_server, "prisma_client", unreadable_prisma)
+        cache.set_cache(
+            key=AuthObject.project("proj-1"),
+            value=LiteLLM_ProjectTableCachedObj(
+                project_id="proj-1", object_permission_id="op-proj", object_permission=None
+            ),
+        )
+
+    caller: Final = _caller(key_tools=["search-a"]).model_copy(update={"project_id": "proj-1"})
+    assert await _denied_by({}, caller) == expected
