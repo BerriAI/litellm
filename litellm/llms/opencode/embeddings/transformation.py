@@ -61,11 +61,10 @@ class OpenCodeEmbeddingConfig(BaseEmbeddingConfig):
         optional_params: Mapping[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: BaseEmbeddingConfig contract returns a plain dict
-        normalized_input: Final = [input] if isinstance(input, str) else input
         normalized_model: Final = model.removeprefix(f"{self.llm_provider}/")
         return {
             "model": normalized_model,
-            "input": normalized_input,
+            "input": input,
             **optional_params,
         }
 

@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpe
 from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
 from litellm.llms.opencode.audio_transcription.transformation import OpenCodeAudioTranscriptionConfig
 from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
+from litellm.llms.opencode.common_utils import opencode_api_base
 from litellm.llms.opencode.decisions.transformation import OpenCodeDecisionsConfig, OpenCodeGoDecisionsConfig
 from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
 from litellm.types.utils import LlmProviders
@@ -852,7 +853,7 @@ def test_opencode_go_audio_calls_are_unsupported(opencode_catalog: None) -> None
             file=("audio.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
             api_key="console-key",
         )
-    with pytest.raises(Exception, match="Unable to map"):
+    with pytest.raises(litellm.UnsupportedEndpointError):
         litellm.speech(model="opencode_go/kokoro-82m", input="hello", voice="eve", api_key="console-key")
 
 
@@ -990,7 +991,7 @@ def test_token_priced_speech_reports_audio_usage_and_cost(
     events: Final = (
         {"type": "speech.audio.delta", "audio": base64.b64encode(streamed_wav).decode()},
         {"type": "speech.audio.delta", "audio": base64.b64encode(samples).decode()},
-        {"type": "speech.audio.done", "usage": {"input_tokens": 12, "output_tokens": 82, "cost": 0.000744}},
+        {"type": "speech.audio.done", "usage": {"input_tokens": 12, "output_tokens": 82, "cost": 0.0005}},
     )
     body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
     with respx.mock(using="httpx") as transport:
@@ -1011,7 +1012,16 @@ def test_token_priced_speech_reports_audio_usage_and_cost(
     assert response.response.headers["content-type"] == "audio/wav"
     assert response.usage is not None
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (12, 82)
-    assert response.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == pytest.approx(0.000744)
+    assert response.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == pytest.approx(0.0005)
+    billed: Final = litellm.completion_cost(
+        completion_response=response,
+        model="opencode/fixture-token-speech",
+        custom_llm_provider="opencode",
+        call_type="speech",
+        prompt="hello",
+    )
+    assert billed == pytest.approx(0.0005)
+    assert billed != pytest.approx(12 * 5e-07 + 82 * 9e-06)
 
 
 def test_character_priced_speech_does_not_ask_for_events(opencode_catalog: None) -> None:
@@ -1037,6 +1047,16 @@ def test_character_priced_speech_does_not_ask_for_events(opencode_catalog: None)
             "https://opencode.ai/inference/us/openai/v1/decisions",
         ),
         (OpenCodeDecisionsConfig(), "https://opencode.ai/custom/v1", "https://opencode.ai/custom/v1/decisions"),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/systemone/v1",
+            "https://opencode.ai/inference/openai/v1/decisions",
+        ),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/openai/v1/decisions",
+            "https://opencode.ai/inference/openai/v1/decisions",
+        ),
         (
             OpenCodeGoDecisionsConfig(),
             "https://opencode.ai/inference/go/anthropic/v1",
@@ -1102,3 +1122,175 @@ def test_token_priced_speech_cannot_opt_out_of_usage(opencode_catalog: None, mon
             )
     assert json.loads(route.calls.last.request.content)["stream_format"] == "sse"
     assert "without usage" in str(unbilled.value)
+
+
+def test_transcription_rejects_stream_before_calling_opencode(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx", assert_all_called=False) as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/transcriptions").mock(
+            return_value=httpx.Response(200, json={"text": "hello"})
+        )
+        with pytest.raises(litellm.BadRequestError, match="stream"):
+            litellm.transcription(
+                model="opencode/fixture-transcription",
+                file=("audio.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
+                api_key="console-key",
+                extra_body={"stream": True},
+            )
+    assert not route.called
+
+
+def test_embeddings_send_a_single_string_as_the_caller_wrote_it(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/embeddings").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+                    "model": "fixture-embedding",
+                    "usage": {"prompt_tokens": 0, "total_tokens": 0},
+                },
+            )
+        )
+        litellm.embedding(model="opencode/fixture-embedding", input="", api_key="console-key")
+    assert json.loads(route.calls.last.request.content)["input"] == ""
+
+
+def test_transcription_sends_lists_as_bracketed_form_fields(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/transcriptions").mock(
+            return_value=httpx.Response(200, json={"text": "hello"})
+        )
+        litellm.transcription(
+            model="opencode/fixture-transcription",
+            file=("audio.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
+            api_key="console-key",
+            timestamp_granularities=["word", "segment"],
+        )
+    sent: Final = route.calls.last.request.content
+    assert sent.count(b'name="timestamp_granularities[]"') == 2
+    assert b'name="timestamp_granularities"' not in sent
+
+
+def test_character_priced_speech_bills_every_character_sent(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx") as transport:
+        transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
+            return_value=httpx.Response(200, content=b"audio-bytes", headers={"content-type": "audio/mpeg"})
+        )
+        response: Final = litellm.speech(
+            model="opencode/fixture-speech", input="Hi  there  you.", voice="eve", api_key="console-key"
+        )
+    assert response.hidden_params["billed_characters"] == len("Hi  there  you.")
+
+
+_BLOCK_CONTENT_REPLY: Final = {
+    "id": "chatcmpl-fixture",
+    "object": "chat.completion",
+    "model": "fixture-chat",
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "considering"}]},
+                    {"type": "text", "text": "pong"},
+                ],
+            },
+        }
+    ],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "cost": 0.0001},
+}
+
+
+def test_chat_reply_sent_as_content_blocks_is_returned_as_text_and_reasoning(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx") as transport:
+        transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_BLOCK_CONTENT_REPLY)
+        )
+        response: Final = litellm.completion(
+            model="opencode/fixture-chat", messages=[{"role": "user", "content": "ping"}], api_key="console-key"
+        )
+    assert response.choices[0].message.content == "pong"
+    assert response.choices[0].message.reasoning_content == "considering"
+    assert response._hidden_params["response_cost"] == 0.0001
+
+
+def test_chat_stream_sent_as_content_blocks_keeps_the_text_and_reasoning(opencode_catalog: None) -> None:
+    deltas: Final = (
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": [{"type": "text", "text": "considering"}]}]},
+        {"content": [{"type": "text", "text": "pong"}]},
+    )
+    events: Final = "".join(
+        "data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-fixture",
+                "object": "chat.completion.chunk",
+                "model": "fixture-chat",
+                "choices": [{"index": 0, "delta": delta}],
+            }
+        )
+        + "\n\n"
+        for delta in deltas
+    )
+    with respx.mock(using="httpx") as transport:
+        transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200, content=f"{events}data: [DONE]\n\n".encode(), headers={"content-type": "text/event-stream"}
+            )
+        )
+        chunks: Final = list(
+            litellm.completion(
+                model="opencode/fixture-chat",
+                messages=[{"role": "user", "content": "ping"}],
+                api_key="console-key",
+                stream=True,
+            )
+        )
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "pong"
+    assert (
+        "".join(getattr(chunk.choices[0].delta, "reasoning_content", None) or "" for chunk in chunks) == "considering"
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "expected"),
+    [
+        ("opencode/fixture-chat", "https://opencode.ai/inference", "https://opencode.ai/inference/openai/v1"),
+        ("opencode_go/fixture-chat", "https://opencode.ai/inference/go/", "https://opencode.ai/inference/go/openai/v1"),
+        (
+            "opencode/fixture-chat",
+            "https://opencode.ai/inference/google/v1beta",
+            "https://opencode.ai/inference/openai/v1",
+        ),
+        ("opencode/fixture-chat", "https://gateway.example.com/inference", "https://gateway.example.com/inference"),
+    ],
+)
+def test_a_bare_opencode_service_root_gets_the_model_family_path(
+    opencode_catalog: None, model: str, api_base: str, expected: str
+) -> None:
+    provider, _, name = model.partition("/")
+    assert opencode_api_base(api_base, model=name, provider=provider) == expected
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_gemini_format_chat_sends_gemini_only_params_inside_generation_config(
+    opencode_catalog: None, provider: str
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("gemini", "fixture-gemini"))
+        )
+        litellm.completion(
+            model=f"{provider}/fixture-gemini",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="console-key",
+            top_k=5,
+            reasoning_summary="auto",
+            extra_headers={"x-opencode-session": "conversation-1"},
+        )
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["generationConfig"]["top_k"] == 5
+    assert sent.keys() <= {"contents", "generationConfig", "system_instruction", "tools", "toolConfig"}

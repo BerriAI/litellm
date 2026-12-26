@@ -20,7 +20,7 @@ from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _STRING_HEADERS: Final = TypeAdapter(dict[str, str])
 _OPENCODE_FAMILY_PATH: Final = re.compile(
-    r"(?P<service>/inference(?:/(?:go|us))?)(?:/(?:openai|anthropic|google))?(?:/v1|/v1beta)?"
+    r"(?P<service>/inference(?:/(?:go|us))?)(?:/(?:openai|anthropic|google|systemone))?(?:/v1|/v1beta)?(?:/(?:decisions|systemone))?"
 )
 
 

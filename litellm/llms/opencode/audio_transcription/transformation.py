@@ -102,15 +102,33 @@ class OpenCodeAudioTranscriptionConfig(OpenAIWhisperAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
-        processed_audio: Final = process_audio_file(audio_file)
+        import litellm
+
         extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
-        fields: Final = {
-            "model": model,
-            **{key: value for key, value in extra_body.items() if value is not None and key != "extra_headers"},
+        if any(str(source.get("stream")).lower() == "true" for source in (extra_body, optional_params)):
+            raise litellm.BadRequestError(
+                message="OpenCode audio transcription through LiteLLM does not support stream.",
+                model=model,
+                llm_provider=self.llm_provider,
+            )
+        processed_audio: Final = process_audio_file(audio_file)
+        options: Final = {
+            **{
+                key: value
+                for key, value in extra_body.items()
+                if value is not None and key not in ("extra_headers", "stream")
+            },
             **{
                 key: value
                 for key, value in optional_params.items()
-                if value is not None and key not in ("extra_headers", "extra_body")
+                if value is not None and key not in ("extra_headers", "extra_body", "stream")
+            },
+        }
+        fields: Final[dict[str, object]] = {  # mutable-ok: httpx form data contract takes a dict
+            "model": model,
+            **{
+                (f"{key}[]" if isinstance(value, (list, tuple)) and not key.endswith("[]") else key): value
+                for key, value in options.items()
             },
         }
         files: Final = {"file": (processed_audio.filename, processed_audio.file_content, processed_audio.content_type)}

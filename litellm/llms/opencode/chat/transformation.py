@@ -13,6 +13,7 @@ from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
+from litellm.llms.mistral.chat.transformation import MistralChatResponseIterator
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.llms.opencode.common_utils import (
     OPENCODE_GO_PROVIDER,
@@ -25,8 +26,12 @@ from litellm.llms.opencode.common_utils import (
     opencode_headers,
     opencode_model_info,
 )
+from litellm.llms.vertex_ai.gemini.transformation import (
+    _get_equivalent_key,  # pyright: ignore[reportPrivateUsage]  # shared Gemini key matcher
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.vertex_ai import GenerationConfig
 from litellm.types.utils import ModelResponse, Usage
 
 if TYPE_CHECKING:
@@ -78,6 +83,63 @@ class _OpenCodeReportedCostMixin:
         return priced
 
 
+_CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_OBJECT: Final = TypeAdapter(Mapping[str, object])
+
+
+def _block_text(blocks: object, block_type: str) -> str:
+    return "".join(
+        text
+        for block in _CONTENT_BLOCKS.validate_python(blocks)
+        if block.get("type") == block_type and isinstance(text := block.get("text"), str)
+    )
+
+
+def _message_with_text_content(message: Mapping[str, object]) -> Mapping[str, object]:
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return message
+    blocks: Final = _CONTENT_BLOCKS.validate_python(content)
+    reasoning: Final = "".join(
+        _block_text(block.get("thinking"), "text") for block in blocks if block.get("type") == "thinking"
+    )
+    return {
+        **message,
+        "content": _block_text(blocks, "text"),
+        **({"reasoning_content": reasoning} if reasoning else {}),
+    }
+
+
+def _with_text_content(raw_response: httpx.Response) -> httpx.Response:
+    body: Final = TypeAdapter(dict[str, object]).validate_json(raw_response.content)
+    raw_choices: Final = body.get("choices")
+    choices: Final = _CONTENT_BLOCKS.validate_python(raw_choices) if isinstance(raw_choices, list) else ()
+    messages: Final = tuple(
+        _OBJECT.validate_python(raw_message) if isinstance(raw_message := choice.get("message"), dict) else None
+        for choice in choices
+    )
+    if not any(message is not None and isinstance(message.get("content"), list) for message in messages):
+        return raw_response
+    return httpx.Response(
+        status_code=raw_response.status_code,
+        headers=httpx.Headers(
+            tuple(
+                (name, value)
+                for name, value in raw_response.headers.multi_items()
+                if name.lower() not in ("content-length", "content-encoding", "transfer-encoding")
+            )
+        ),
+        json={
+            **body,
+            "choices": [
+                {**choice, "message": _message_with_text_content(message)} if message is not None else choice
+                for choice, message in zip(choices, messages, strict=True)
+            ],
+        },
+        request=raw_response.request,
+    )
+
+
 class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
     llm_provider: ClassVar[str] = OPENCODE_PROVIDER
 
@@ -114,6 +176,44 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
         return opencode_headers(headers, litellm_params, api_key, model, self.llm_provider)
+
+    def transform_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        model_response: ModelResponse,
+        logging_obj: "Logging",
+        request_data: Mapping[str, object],
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        encoding: object,
+        api_key: str | None = None,
+        json_mode: bool | None = None,
+    ) -> ModelResponse:
+        return super().transform_response(
+            model=model,
+            raw_response=_with_text_content(raw_response),
+            model_response=model_response,
+            logging_obj=logging_obj,
+            request_data=request_data,
+            messages=messages,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            encoding=encoding,
+            api_key=api_key,
+            json_mode=json_mode,
+        )
+
+    def get_model_response_iterator(
+        self,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
+        sync_stream: bool,
+        json_mode: bool | None = False,
+    ) -> BaseModelResponseIterator:
+        return MistralChatResponseIterator(
+            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
+        )
 
     def get_models(
         self, api_key: str | None = None, api_base: str | None = None
@@ -382,6 +482,31 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
             cached_content=cached_content if isinstance(cached_content, str) else None,
         )
         return TypeAdapter(dict[str, object]).validate_python(body)
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        generation_fields: Final = GenerationConfig.__annotations__.keys()
+        generation_params: Final = {
+            key: value for key, value in extra_body.items() if _get_equivalent_key(key, generation_fields)
+        }
+        existing: Final = request.get("generationConfig")
+        return {
+            **{
+                key: value
+                for key, value in extra_body.items()
+                if key not in generation_params and key not in ("reasoning_summary", "reasoningSummary")
+            },
+            **(
+                {"generationConfig": {**(_OBJECT.validate_python(existing) if existing else {}), **generation_params}}
+                if generation_params
+                else {}
+            ),
+        }
 
 
 class OpenCodeGoGeminiChatConfig(OpenCodeGeminiChatConfig):

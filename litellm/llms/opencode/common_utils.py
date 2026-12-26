@@ -55,11 +55,23 @@ def _opencode_family(endpoint: str) -> str:
     return "openai/v1"
 
 
+_OPENCODE_SERVICE_BASE: Final = re.compile(
+    r"(?P<service>https://opencode\.ai/inference(?:/(?:go|us))?)(?:/(?:openai|anthropic|google))?(?:/v1|/v1beta)?/?",
+    re.IGNORECASE,
+)
+
+
+def _with_family(api_base: str, family: str) -> str:
+    service: Final = _OPENCODE_SERVICE_BASE.fullmatch(api_base)
+    return f"{service['service']}/{family}" if service else api_base
+
+
 def opencode_api_base(api_base: str | None, model: str = "", provider: str = OPENCODE_PROVIDER) -> str:
     family: Final = _opencode_family(opencode_endpoint(model, provider))
     if provider == OPENCODE_GO_PROVIDER:
-        return api_base or get_secret_str("OPENCODE_GO_API_BASE") or f"https://opencode.ai/inference/go/{family}"
-    return api_base or get_secret_str("OPENCODE_API_BASE") or f"https://opencode.ai/inference/{family}"
+        configured_go: Final = api_base or get_secret_str("OPENCODE_GO_API_BASE") or "https://opencode.ai/inference/go"
+        return _with_family(configured_go, family)
+    return _with_family(api_base or get_secret_str("OPENCODE_API_BASE") or "https://opencode.ai/inference", family)
 
 
 def opencode_api_key(api_key: str | None, provider: str = OPENCODE_PROVIDER) -> str | None:

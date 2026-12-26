@@ -97,12 +97,12 @@ def _token_usage(usage: Mapping[str, object]) -> Usage | None:
     )
 
 
-def _requested_format(request: httpx.Request) -> str | None:
+def _requested_field(request: httpx.Request, field: str) -> str | None:
     try:
-        response_format: Final = _JSON_OBJECT.validate_json(request.content).get("response_format")
+        value: Final = _JSON_OBJECT.validate_json(request.content).get(field)
     except ValidationError:
         return None
-    return response_format if isinstance(response_format, str) else None
+    return value if isinstance(value, str) else None
 
 
 class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
@@ -199,7 +199,14 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
         if not self._bills_audio_tokens(model):
-            return HttpxBinaryResponseContent(raw_response)
+            spoken_text: Final = _requested_field(raw_response.request, "input")
+            character_priced: Final = HttpxBinaryResponseContent(raw_response)
+            if spoken_text is not None:
+                character_priced.hidden_params = {
+                    **character_priced.hidden_params,
+                    "billed_characters": len(spoken_text),
+                }
+            return character_priced
         events: Final = _speech_events(raw_response.content)
         usage: Final = next((event.usage for event in reversed(events) if event.usage is not None), None)
         if usage is None:
@@ -209,7 +216,9 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 headers=raw_response.headers,
             )
         audio: Final = _with_wav_sizes(b"".join(base64.b64decode(event.audio) for event in events if event.audio))
-        media_type: Final = _AUDIO_MEDIA_TYPES.get(_requested_format(raw_response.request) or "", "audio/wav")
+        media_type: Final = _AUDIO_MEDIA_TYPES.get(
+            _requested_field(raw_response.request, "response_format") or "", "audio/wav"
+        )
         kept_headers: Final = tuple(
             (name, value)
             for name, value in raw_response.headers.multi_items()
