@@ -59,7 +59,7 @@ def _litellm_param(deployment: Mapping[str, object], key: str) -> object:
 def _embedding_batch_limit(deployment: Mapping[str, object]) -> int | None:
     model_info: Final = deployment.get("model_info")
     limit: Final = model_info.get("max_embedding_batch_size") if _is_str_keyed_mapping(model_info) else None
-    return limit if isinstance(limit, int) else None
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) else None
 
 
 def _requested_embedding_count(
