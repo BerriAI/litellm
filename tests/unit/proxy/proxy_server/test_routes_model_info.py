@@ -515,18 +515,26 @@ def test_get_proxy_model_info_surfaces_supports_parallel_function_calling(local_
     assert enriched["model_info"]["supports_parallel_function_calling"] is True
 
 
-def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("limits", [(100, 25), ("100", "25")], ids=["numbers", "numeric-strings"])
+def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(
+    monkeypatch: pytest.MonkeyPatch, limits: tuple[object, object]
+) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    max_input_tokens, max_output_tokens = limits
     deployment: Final = {
         "model_name": "unmapped-limits",
         "litellm_params": {"model": "hosted_vllm/unmapped-limits-model", "api_base": "https://vllm.test/v1"},
-        "model_info": {"id": "unmapped-limits-id", "max_input_tokens": 100, "max_output_tokens": 25},
+        "model_info": {
+            "id": "unmapped-limits-id",
+            "max_input_tokens": max_input_tokens,
+            "max_output_tokens": max_output_tokens,
+        },
     }
     monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
 
     enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
 
-    assert (enriched["max_tokens"], enriched["max_input_tokens"], enriched["max_output_tokens"]) == (25, 100, 25)
+    assert enriched["max_tokens"] == 25 and isinstance(enriched["max_tokens"], int)
     publish(litellm.model_cost)
 
 

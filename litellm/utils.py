@@ -274,6 +274,8 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
+    DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS,
+    DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     OPENAI_RESPONSE_HEADERS,
     AdminApiKeySecretReference,
     CallTypes,
@@ -4547,6 +4549,24 @@ def _convert_stringified_numbers(value: object):
             # If conversion fails, return the original string
             return value
     return value
+
+
+_DEPLOYMENT_LIMIT_FIELDS: Final = DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS | DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS
+
+
+def numeric_limits(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    """``model_info`` with each token and rate limit read the way registration stores it: a numeric string
+    becomes its number."""
+    return {
+        key: _convert_stringified_numbers(value) if key in _DEPLOYMENT_LIMIT_FIELDS else value
+        for key, value in model_info.items()
+    }
+
+
+def derived_max_tokens(model_info: Mapping[str, object]) -> object:
+    """``max_tokens`` as ``get_model_info`` derives it: the output limit, else the input limit."""
+    limits: Final = numeric_limits(model_info)
+    return limits.get("max_output_tokens") or limits.get("max_input_tokens")
 
 
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

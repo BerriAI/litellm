@@ -4510,9 +4510,11 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 
-DEPLOYMENT_SCOPED_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
-    {"max_input_tokens", "max_output_tokens", "max_tokens", "tpm", "rpm"}
+DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
+    {"max_input_tokens", "max_output_tokens", "max_tokens"}
 )
+
+DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS: Final[frozenset[str]] = frozenset({"tpm", "rpm"})
 
 DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -4530,7 +4532,8 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_PRICING_FIELDS
     - DEPLOYMENT_SCOPED_CAPABILITY_FIELDS
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
-    - DEPLOYMENT_SCOPED_LIMIT_FIELDS
+    - DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
+    - DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS
 )
 
 SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(

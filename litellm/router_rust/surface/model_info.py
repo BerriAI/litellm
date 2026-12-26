@@ -78,8 +78,10 @@ from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_
 from litellm.types.utils import ModelInfo as ModelMapInfo
 from litellm.utils import (
     catalog_with_runtime_registrations,
+    derived_max_tokens,
     get_utc_datetime,
     is_generalized_model_info,
+    numeric_limits,
 )
 
 if TYPE_CHECKING:
@@ -232,10 +234,9 @@ def _provider_base_model_rows(
 def _priced_under_its_provider(
     deployment: Mapping[str, object], provider_row: Mapping[str, str]
 ) -> Mapping[str, object]:
-    if not provider_row:
-        return deployment
-    model_info: Final = _configured_model_info(deployment)
-    return {**deployment, "model_info": {**model_info, "base_model": provider_row[str(model_info["base_model"])]}}
+    model_info: Final = numeric_limits(_configured_model_info(deployment))
+    base_model: Final = {"base_model": provider_row[str(model_info["base_model"])]} if provider_row else {}
+    return {**deployment, "model_info": {**model_info, **base_model}}
 
 
 def _without_unreadable_mode(entry: object) -> object:
@@ -761,6 +762,8 @@ class HostModelInfo:
         # The deployment's own values are its objects, as the Python router merges them.
         for key in cast(list[str], done["user_keys"]):  # cast-ok: router-core's key list
             merged[key] = user_model_info[key]
+        if merged.get("max_tokens") is None:
+            merged["max_tokens"] = derived_max_tokens(merged)
         return merged  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
     def _core_get_deployment_model_info(
@@ -993,7 +996,8 @@ class HostModelInfo:
             return (None, None)
         wire: Final = _Wire()
         configured: Final = {
-            key: wire.to_wire(value) for key, value in deployment.model_info.model_dump(exclude_none=True).items()
+            key: wire.to_wire(value)
+            for key, value in numeric_limits(deployment.model_info.model_dump(exclude_none=True)).items()
         }
         call: Final = self._core_handle().configured_token_limits(wire.to_wire(deployment.model_info.id), configured)
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))

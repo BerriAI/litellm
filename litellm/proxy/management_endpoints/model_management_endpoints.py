@@ -231,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime
+from litellm.utils import derived_max_tokens, get_utc_datetime
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1676,12 +1676,17 @@ def update_db_model(
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
+        discovered_limits: Final = _discovered_limits(db_model, incoming_model_info, listed_row)
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
             _displayed_entry(db_model, incoming_model_info, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
-            *_discovered_limits(db_model, incoming_model_info, listed_row),
+            *discovered_limits,
+            *(
+                {"max_tokens": derived_max_tokens({**limits, **stored_model_info})}
+                for limits in (MappingProxyType({}), *discovered_limits)
+            ),
         )
         echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)

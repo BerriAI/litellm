@@ -4203,6 +4203,43 @@ def provider_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Req
         yield received
 
 
+def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_the_deployments_own_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/unlisted-{uuid.uuid4().hex}"
+
+    def deployment(model_info: Mapping[str, object]) -> Deployment:
+        return Deployment(
+            model_name="own-limits",
+            litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+            model_info=ModelInfo.model_validate({**model_info, "id": "own-limits-id"}),
+        )
+
+    def shown(db_model: Deployment) -> tuple[Router, Mapping[str, object]]:
+        router: Final = Router(model_list=[db_model.to_json()])
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        return router, proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    first: Final = deployment({"max_input_tokens": 60, "max_output_tokens": 30})
+    router, displayed = shown(first)
+    assert displayed["max_tokens"] == 30
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=first,
+            updated_patch=updateDeployment(model_info={**echoed, "max_output_tokens": 100}),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (None, 100)
+    assert shown(deployment(stored))[1]["max_tokens"] == 100
+
+
 @pytest.mark.parametrize("provider", ["ollama", "ollama_chat", "lemonade", "huggingface"])
 def test_storing_a_model_info_price_never_asks_a_provider_server_about_the_model(
     provider: str, provider_lookups: list[httpx.Request]

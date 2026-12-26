@@ -4257,6 +4257,60 @@ def test_unmapped_backend_token_limits_stay_on_the_deployment_that_set_them(capp
         litellm.get_model_info.cache_clear()
 
 
+def test_an_unmapped_deployment_reports_max_tokens_from_its_own_limits_and_its_sibling_none() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-capped-deployment", "unmapped-plain-deployment")
+    }
+    try:
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-capped", "unmapped-capped-deployment", max_input_tokens=60, max_output_tokens=30
+                ),
+                _unmapped_deployment("unmapped-plain", "unmapped-plain-deployment"),
+            ]
+        ).registry()
+
+        def reported_max_tokens(name: str) -> object:
+            return registry.router_model_info(deployment=None, received_model_name=name, id=f"{name}-deployment")[
+                "max_tokens"
+            ]
+
+        assert (reported_max_tokens("unmapped-capped"), reported_max_tokens("unmapped-plain")) == (30, None)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "written, listed", [("1.5", 1), ("1e9", 1_000_000_000)], ids=["decimal-string", "exponent-string"]
+)
+def test_a_deployments_numeric_string_limit_is_listed_as_the_number_it_spells(written: str, listed: int) -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_UNMAPPED_BACKEND, "unmapped-string-limit-deployment")
+    }
+    try:
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-string-limit",
+                    "unmapped-string-limit-deployment",
+                    max_input_tokens=written,
+                    max_output_tokens=written,
+                )
+            ]
+        ).registry()
+
+        listing: Final = registry.group("unmapped-string-limit", field="listing_info")
+
+        assert listing is not None
+        assert (listing.max_input_tokens, listing.max_output_tokens) == (listed, listed)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 def test_unmapped_backend_deployments_with_different_limits_each_keep_their_own() -> None:
     first_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
     second_limits: Final = {"max_input_tokens": 1234, "max_output_tokens": 456, "max_tokens": 456}
@@ -4338,8 +4392,9 @@ def test_deleting_one_of_two_unmapped_deployments_leaves_no_limit_on_the_shared_
         litellm.get_model_info.cache_clear()
 
 
+@pytest.mark.parametrize("own_limit", [30, "30", 30.0, "3e1"], ids=["int", "quoted", "decimal", "exponent-string"])
 def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: object
 ) -> None:
     api_base: Final = "http://localhost:12362/v1"
     route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
@@ -4366,7 +4421,7 @@ def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
                 {
                     "model_name": "unmapped-clamped",
                     "litellm_params": {"model": _UNMAPPED_BACKEND, "api_base": api_base, "api_key": "fake-key"},
-                    "model_info": {"id": "unmapped-clamped-deployment", "max_output_tokens": 30},
+                    "model_info": {"id": "unmapped-clamped-deployment", "max_output_tokens": own_limit},
                 },
                 {
                     "model_name": "unmapped-unclamped",
