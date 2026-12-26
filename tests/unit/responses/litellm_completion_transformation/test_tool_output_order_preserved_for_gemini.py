@@ -5,9 +5,51 @@ Gemini/Vertex requires tool outputs to immediately follow the assistant tool cal
 The ResponsesAPI->Chat conversion must not move tool outputs to the end.
 """
 
+from typing import Final, cast
+
+import pytest
+from openai.types.responses.response_create_params import ResponseInputParam
+
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+
+
+@pytest.mark.parametrize("complete", (True, False), ids=("complete_tool_batch", "missing_tool_result"))
+def test_only_completed_tool_batches_precede_queued_follow_ups(complete: bool) -> None:
+    calls: Final = [
+        {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"} for call_id in ("a", "b")
+    ]
+    first: Final = {"role": "user", "content": "Include hidden files"}
+    second: Final = {"role": "user", "content": "Summarize both results"}
+    result_b: Final = {"type": "function_call_output", "call_id": "b", "output": "output of b"}
+    result_a: Final = {"type": "function_call_output", "call_id": "a", "output": "output of a"}
+    items: Final = [
+        {"role": "user", "content": "list the files"},
+        *calls,
+        first,
+        result_b,
+        second,
+        *([result_a] if complete else []),
+    ]
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="qwen4-xfast",
+        input=cast(ResponseInputParam, items),
+        responses_api_request={},
+        custom_llm_provider="custom_openai",
+    )
+    messages: Final = request["messages"]
+    expected: Final = (
+        [("tool", "output of b"), ("tool", "output of a"), ("user", first["content"]), ("user", second["content"])]
+        if complete
+        else [("user", first["content"]), ("tool", "output of b"), ("user", second["content"])]
+    )
+    assert message_field(messages[1], "role") == "assistant"
+    assert [(message_field(message, "role"), message_field(message, "content")) for message in messages[2:]] == expected
+    assert [
+        message_field(message, "tool_call_id") for message in messages if message_field(message, "role") == "tool"
+    ] == (["b", "a"] if complete else ["b"])
 
 
 def test_function_call_output_stays_adjacent_to_tool_call():
