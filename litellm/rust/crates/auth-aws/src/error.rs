@@ -45,6 +45,13 @@ pub enum Error {
         #[source]
         source: Source,
     },
+    #[error("this call's AWS settings give {set} without {missing}, set both or neither")]
+    PartialCallKeys {
+        set: &'static str,
+        missing: &'static str,
+        #[source]
+        source: Source,
+    },
     #[error(
         "the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither"
     )]
@@ -177,6 +184,7 @@ impl Error {
             | Self::SelectedProfileNotFound { .. }
             | Self::SsoLoginRequired { .. }
             | Self::PartialProfileKeys { .. }
+            | Self::PartialCallKeys { .. }
             | Self::PartialEnvironmentKeys { .. }
             | Self::NoCredentialsFound { .. }
             | Self::ProfileWithoutCredentials { .. }
@@ -207,6 +215,7 @@ impl Error {
             | Self::SsoLoginRequired { .. }
             | Self::PartialProfileKeys { .. }
             | Self::NoCredentialsFound { .. }
+            | Self::PartialCallKeys { .. }
             | Self::PartialEnvironmentKeys { .. }
             | Self::ProfileWithoutCredentials { .. }
             | Self::MissingWebIdentityToken
@@ -306,6 +315,14 @@ mod tests {
     )]
     #[case::no_credentials_found(Error::NoCredentialsFound { source: process_failure() }, true)]
     #[case::partial_environment_keys(Error::PartialEnvironmentKeys { source: process_failure() }, true)]
+    #[case::partial_call_keys(
+        Error::PartialCallKeys {
+            set: "an access key ID",
+            missing: "a secret access key",
+            source: process_failure(),
+        },
+        true
+    )]
     #[case::selected_profile_not_found(
         Error::SelectedProfileNotFound { profile: "absent".into(), source: process_failure() },
         true
