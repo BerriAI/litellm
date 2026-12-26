@@ -1017,3 +1017,118 @@ def test_admin_set_customer_reset_keeps_a_derived_window_start(
     )
     assert response.status_code == 200, response.text
     assert response.json()["budget_limits"] == [window]
+
+
+def _set_admin_auth() -> None:
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="admin_user",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+
+def test_assign_budget_upserts_end_users_and_user_agent_tags_and_evicts_caches(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_admin_auth()
+    client, database, table = client_and_mocks
+    table.find_unique.return_value = _budget_record({"budget_id": "cap-1", "max_budget": 25.0})
+    team_table: Final = types.SimpleNamespace(
+        find_many=AsyncMock(return_value=[types.SimpleNamespace(team_id="team-alpha")])
+    )
+    end_user_table: Final = types.SimpleNamespace(upsert=AsyncMock())
+    tag_table: Final = types.SimpleNamespace(upsert=AsyncMock())
+    database.db.litellm_teamtable = team_table
+    database.reader_db = types.SimpleNamespace(
+        litellm_teamtable=types.SimpleNamespace(find_many=AsyncMock(return_value=[]))
+    )
+    database.writer_db = database.db
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    tx.litellm_endusertable = end_user_table
+    tx.litellm_tagtable = tag_table
+
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    tag_name: Final = "LITELLM_AI_TOOL:claude-code:team:team-alpha"
+    cache.set_cache(value={"stale": True}, key=AuthObject.end_user("cust-1"), local_only=True)
+    cache.set_cache(value=False, key=AuthObject.end_user_validation("cust-2"), local_only=True)
+    cache.set_cache(value={"stale": True}, key=AuthObject.end_user_restricted_registry(), local_only=True)
+    cache.set_cache(value={"stale": True}, key=AuthObject.tag(tag_name), local_only=True)
+    cache.set_cache(value={"stale": True}, key=AuthObject.tag_registry(), local_only=True)
+
+    response: Final = client.post(
+        "/budget/assign",
+        json={
+            "budget_id": "cap-1",
+            "end_user_ids": ["cust-1", "cust-2", "cust-1"],
+            "user_agent_assignments": [{"user_agent": "claude-code", "team_id": "team-alpha"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "budget_id": "cap-1",
+        "assigned_end_user_ids": ["cust-1", "cust-2"],
+        "assigned_user_agents": [
+            {
+                "user_agent": "claude-code",
+                "tool_id": "claude-code",
+                "team_id": "team-alpha",
+                "user_id": None,
+                "tag_name": tag_name,
+            }
+        ],
+    }
+    assert end_user_table.upsert.await_count == 2
+    assert tag_table.upsert.await_count == 1
+    assert cache.get_cache(AuthObject.end_user("cust-1"), local_only=True) is None
+    assert cache.get_cache(AuthObject.end_user_validation("cust-2"), local_only=True) is None
+    assert cache.get_cache(AuthObject.end_user_restricted_registry(), local_only=True) is None
+    assert cache.get_cache(AuthObject.tag(tag_name), local_only=True) is None
+    assert cache.get_cache(AuthObject.tag_registry(), local_only=True) is None
+
+
+def test_assign_budget_rejects_missing_budget_and_missing_team(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock],
+) -> None:
+    _set_admin_auth()
+    client, database, table = client_and_mocks
+    table.find_unique.return_value = None
+    missing_budget: Final = client.post(
+        "/budget/assign", json={"budget_id": "missing", "end_user_ids": ["cust-1"]}
+    )
+    assert missing_budget.status_code == 404, missing_budget.text
+
+    table.find_unique.return_value = _budget_record({"budget_id": "cap-1", "max_budget": 10.0})
+    database.db.litellm_teamtable = types.SimpleNamespace(find_many=AsyncMock(return_value=[]))
+    database.writer_db = database.db
+    missing_team: Final = client.post(
+        "/budget/assign",
+        json={"budget_id": "cap-1", "user_agent_assignments": [{"user_agent": "claude-code", "team_id": "no-team"}]},
+    )
+    assert missing_team.status_code == 404, missing_team.text
+
+
+def test_assign_budget_rejects_empty_targets_and_invalid_user_agent(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock],
+) -> None:
+    _set_admin_auth()
+    client, _, table = client_and_mocks
+    table.find_unique.return_value = _budget_record({"budget_id": "cap-1", "max_budget": 10.0})
+
+    empty: Final = client.post("/budget/assign", json={"budget_id": "cap-1"})
+    assert empty.status_code == 400, empty.text
+
+    bad_ua: Final = client.post(
+        "/budget/assign",
+        json={"budget_id": "cap-1", "user_agent_assignments": [{"user_agent": "!!!", "team_id": "team-1"}]},
+    )
+    assert bad_ua.status_code == 400, bad_ua.text
+
+
+def test_assign_budget_forbids_non_admin(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock],
+) -> None:
+    client, _, _ = client_and_mocks
+    response: Final = client.post(
+        "/budget/assign", json={"budget_id": "cap-1", "end_user_ids": ["cust-1"]}
+    )
+    assert response.status_code == 403, response.text

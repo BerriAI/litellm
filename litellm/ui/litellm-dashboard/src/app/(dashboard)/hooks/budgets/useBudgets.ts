@@ -13,6 +13,8 @@ import { useResourceList, type ResourceListQuery, type ResourceListResult } from
 import { serializeBudgetFilters } from "./budgetFilters";
 
 export type budgetItem = components["schemas"]["BudgetListItem"];
+export type BudgetAssignRequest = components["schemas"]["BudgetAssignRequest"];
+export type BudgetAssignResponse = components["schemas"]["BudgetAssignResponse"];
 
 type BudgetListResponse = components["schemas"]["ListResponse_BudgetListItem_"];
 
@@ -90,6 +92,27 @@ export const useDeleteBudget = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: budgetKeys.all });
+    },
+  });
+};
+
+export const useAssignBudget = () => {
+  const { accessToken } = useAuthorized();
+  const queryClient = useQueryClient();
+
+  return useMutation<BudgetAssignResponse, Error, BudgetAssignRequest>({
+    mutationFn: async (payload) => {
+      if (!accessToken) {
+        throw new Error("Access token is required");
+      }
+      return apiClient.post<BudgetAssignResponse>("/budget/assign", { accessToken, body: payload });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: budgetKeys.all });
+      queryClient.invalidateQueries({ queryKey: ["get", "/customer/list"] });
+      queryClient.invalidateQueries({ queryKey: ["get", "/customer/info"] });
+      queryClient.invalidateQueries({ queryKey: ["tags"] });
+      queryClient.invalidateQueries({ queryKey: ["get", "/tag/summary"] });
     },
   });
 };

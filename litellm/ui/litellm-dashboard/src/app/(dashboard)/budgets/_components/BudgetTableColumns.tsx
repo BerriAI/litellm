@@ -2,7 +2,7 @@
 
 import { ColumnDef, FilterFn } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
-import { MoreHorizontal, Pencil, Trash2 } from "lucide-react";
+import { MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
@@ -70,11 +70,12 @@ function BudgetLimitsCell({ budget }: { budget: budgetItem }) {
 
 interface BudgetRowActionsProps {
   budget: budgetItem;
+  onAssignClick?: (budget: budgetItem) => void;
   onEditClick: (budget: budgetItem) => void;
   onDeleteClick: (budget: budgetItem) => void;
 }
 
-function BudgetRowActions({ budget, onEditClick, onDeleteClick }: BudgetRowActionsProps) {
+function BudgetRowActions({ budget, onAssignClick, onEditClick, onDeleteClick }: BudgetRowActionsProps) {
   const { t } = useTranslation();
   return (
     <DropdownMenu>
@@ -86,6 +87,12 @@ function BudgetRowActions({ budget, onEditClick, onDeleteClick }: BudgetRowActio
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
+        {onAssignClick && !budget.budget_limits?.length && (
+          <DropdownMenuItem data-testid="budget-action-assign" onClick={() => onAssignClick(budget)}>
+            <UserPlus />
+            {t("budgets.table.rowActions.assign")}
+          </DropdownMenuItem>
+        )}
         <DropdownMenuItem data-testid="budget-action-edit" onClick={() => onEditClick(budget)}>
           <Pencil />
           {t("budgets.table.rowActions.edit")}
@@ -112,12 +119,13 @@ export const BUDGET_TABLE_HIDDEN_COLUMNS: Record<string, boolean> = {
 
 interface BudgetTableColumnsDeps {
   canModify: boolean;
+  onAssignClick?: (budget: budgetItem) => void;
   onEditClick: (budget: budgetItem) => void;
   onDeleteClick: (budget: budgetItem) => void;
 }
 
 export const getBudgetTableColumns = (
-  { canModify, onEditClick, onDeleteClick }: BudgetTableColumnsDeps,
+  { canModify, onAssignClick, onEditClick, onDeleteClick }: BudgetTableColumnsDeps,
   t: TFunction,
 ): ColumnDef<budgetItem>[] => [
   {
@@ -192,7 +200,12 @@ export const getBudgetTableColumns = (
           enableHiding: false,
           cell: ({ row }) => (
             <div className="flex justify-end">
-              <BudgetRowActions budget={row.original} onEditClick={onEditClick} onDeleteClick={onDeleteClick} />
+              <BudgetRowActions
+                budget={row.original}
+                onAssignClick={onAssignClick}
+                onEditClick={onEditClick}
+                onDeleteClick={onDeleteClick}
+              />
             </div>
           ),
         } satisfies ColumnDef<budgetItem>,

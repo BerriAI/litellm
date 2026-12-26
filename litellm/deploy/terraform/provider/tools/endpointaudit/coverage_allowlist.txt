@@ -91,6 +91,7 @@ GET /user/available_users
 GET /cache/ping
 GET /cache/redis/info
 GET /credentials/migrate-encryption/check
+POST /budget/assign # Bulk imperative assignment across end-users and team-scoped user-agent tags; individual end-users and tags are declarative state
 POST /cache/delete
 POST /cache/flushall
 POST /cache/settings/test

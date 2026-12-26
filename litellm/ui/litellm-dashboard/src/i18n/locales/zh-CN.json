@@ -4410,6 +4410,7 @@
       "title": "预算",
       "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
       "createButton": "创建预算",
+      "assignButton": "分配预算",
       "tabs": {
         "budgets": "预算",
         "examples": "示例"
@@ -4497,6 +4498,7 @@
       },
       "rowActions": {
         "open": "打开预算操作菜单",
+        "assign": "分配预算",
         "edit": "编辑预算",
         "delete": "删除预算"
       },
@@ -4509,6 +4511,41 @@
         "reset": "重置",
         "created": "创建时间",
         "actions": "操作"
+      }
+    },
+    "assignModal": {
+      "title": "分配预算",
+      "description": "将此预算关联到一个或多个终端用户/客户，或按团队范围关联到 User-Agent。",
+      "budgetLabel": "预算",
+      "endUsers": {
+        "label": "终端用户 / 客户",
+        "hint": "选择现有客户，或输入以逗号分隔的新终端用户 ID。",
+        "manualLabel": "添加新终端用户 ID",
+        "manualPlaceholder": "例如：customer-1, customer-2"
+      },
+      "userAgents": {
+        "label": "User-Agent",
+        "hint": "每个 User-Agent 预算都会限定在所选团队范围内，仅对该团队的请求生效。",
+        "agentPlaceholder": "选择或输入 User-Agent（例如 claude-code）",
+        "agentAriaLabel": "User-Agent",
+        "teamPlaceholder": "选择团队",
+        "teamAriaLabel": "团队",
+        "emptyTeams": "未找到团队",
+        "addRow": "添加 User-Agent",
+        "removeRow": "移除 User-Agent 行"
+      },
+      "errors": {
+        "budgetRequired": "请选择要分配的预算。",
+        "targetRequired": "请至少选择一个终端用户或 User-Agent。",
+        "teamRequiredForUserAgent": "请为每个 User-Agent 分配选择一个团队。",
+        "userAgentRequiredForTeam": "请为每个已选团队输入 User-Agent。"
+      },
+      "cancel": "取消",
+      "submit": "分配预算",
+      "submitting": "正在分配…",
+      "toast": {
+        "assigned": "预算已分配。",
+        "failed": "分配预算失败：{{error}}"
       }
     },
     "form": {

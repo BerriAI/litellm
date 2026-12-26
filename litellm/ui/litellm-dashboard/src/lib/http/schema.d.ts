@@ -2367,6 +2367,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budget/assign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Assign Budget
+         * @description Assign an existing budget to one or more end-users and/or team-scoped user-agents.
+         */
+        post: operations["assign_budget_budget_assign_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/budget/delete": {
         parameters: {
             query?: never;
@@ -30492,6 +30512,19 @@ export interface components {
          * @enum {string}
          */
         ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
+        /** AssignedUserAgentBudget */
+        AssignedUserAgentBudget: {
+            /** Tag Name */
+            tag_name: string;
+            /** Team Id */
+            team_id: string;
+            /** Tool Id */
+            tool_id: string;
+            /** User Agent */
+            user_agent: string;
+            /** User Id */
+            user_id?: string | null;
+        };
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -32080,6 +32113,24 @@ export interface components {
             /** Tpm Limit */
             tpm_limit?: number | null;
         };
+        /** BudgetAssignRequest */
+        BudgetAssignRequest: {
+            /** Budget Id */
+            budget_id: string;
+            /** End User Ids */
+            end_user_ids?: string[];
+            /** User Agent Assignments */
+            user_agent_assignments?: components["schemas"]["BudgetUserAgentAssignment"][];
+        };
+        /** BudgetAssignResponse */
+        BudgetAssignResponse: {
+            /** Assigned End User Ids */
+            assigned_end_user_ids: string[];
+            /** Assigned User Agents */
+            assigned_user_agents: components["schemas"]["AssignedUserAgentBudget"][];
+            /** Budget Id */
+            budget_id: string;
+        };
         /** BudgetConfig */
         BudgetConfig: {
             /** Budget Duration */
@@ -32302,6 +32353,15 @@ export interface components {
             soft_budget?: number | null;
             /** Tpm Limit */
             tpm_limit?: number | null;
+        };
+        /** BudgetUserAgentAssignment */
+        BudgetUserAgentAssignment: {
+            /** Team Id */
+            team_id: string;
+            /** User Agent */
+            user_agent: string;
+            /** User Id */
+            user_id?: string | null;
         };
         /** BudgetWriteRequest */
         BudgetWriteRequest: {
@@ -64278,6 +64338,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    assign_budget_budget_assign_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetAssignRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetAssignResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

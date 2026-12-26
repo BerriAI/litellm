@@ -4707,6 +4707,7 @@
       "title": "Budgets",
       "description": "Create reusable budget templates with spend, TPM, and RPM limits for your keys, customers, organizations, projects, and tags. Build it once, assign it everywhere.",
       "createButton": "Create Budget",
+      "assignButton": "Assign Budget",
       "tabs": {
         "budgets": "Budgets",
         "examples": "Examples"
@@ -4794,6 +4795,7 @@
       },
       "rowActions": {
         "open": "Open budget actions",
+        "assign": "Assign budget",
         "edit": "Edit budget",
         "delete": "Delete budget"
       },
@@ -4806,6 +4808,41 @@
         "reset": "Reset",
         "created": "Created",
         "actions": "Actions"
+      }
+    },
+    "assignModal": {
+      "title": "Assign Budget",
+      "description": "Attach this budget to one or more end-users/customers or to a team-scoped User-Agent.",
+      "budgetLabel": "Budget",
+      "endUsers": {
+        "label": "End-Users / Customers",
+        "hint": "Select existing customers or enter new end-user IDs separated by commas.",
+        "manualLabel": "Add new end-user IDs",
+        "manualPlaceholder": "e.g. customer-1, customer-2"
+      },
+      "userAgents": {
+        "label": "User-Agents",
+        "hint": "Each User-Agent budget is scoped to a team so it only applies to that team's requests.",
+        "agentPlaceholder": "Select or enter User-Agent (e.g. claude-code)",
+        "agentAriaLabel": "User-Agent",
+        "teamPlaceholder": "Select a team",
+        "teamAriaLabel": "Team",
+        "emptyTeams": "No teams found",
+        "addRow": "Add User-Agent",
+        "removeRow": "Remove User-Agent row"
+      },
+      "errors": {
+        "budgetRequired": "Select a budget to assign.",
+        "targetRequired": "Select at least one end-user or User-Agent to assign.",
+        "teamRequiredForUserAgent": "Select a team for every User-Agent assignment.",
+        "userAgentRequiredForTeam": "Enter a User-Agent for every selected team."
+      },
+      "cancel": "Cancel",
+      "submit": "Assign Budget",
+      "submitting": "Assigning…",
+      "toast": {
+        "assigned": "Budget assigned.",
+        "failed": "Failed to assign budget: {{error}}"
       }
     },
     "form": {
