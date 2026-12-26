@@ -344,6 +344,9 @@ class UserAPIKeyAuthExceptionHandler:
                     requester_ip,
                     extra=log_extra,
                 )
-            raise final_exception
+            try:
+                raise final_exception
+            finally:
+                del e, final_exception, transformed_exception  # rebind-ok: the traceback holds this frame
 
     _handle_authentication_error = handle_authentication_error
