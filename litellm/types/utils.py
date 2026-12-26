@@ -5140,6 +5140,7 @@ class SearchProviders(str, Enum):
     DUCKDUCKGO = "duckduckgo"
     SEARCHAPI = "searchapi"
     SERPER = "serper"
+    SERPWIZ = "serpwiz"
     SELTZ = "seltz"
     YOU_COM = "you_com"
     APISERPENT = "apiserpent"
