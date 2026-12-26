@@ -206,6 +206,7 @@ from litellm.types.llms.anthropic import (
     AnthropicResponseContentBlockThinking,
     AnthropicResponseContentBlockToolUse,
     AnthropicThinkingParam,
+    AnthropicUsageOutputTokensDetails,
     AppliedEdit,
     ContentBlockDelta,
     ContentJsonBlockDelta,
@@ -2098,6 +2099,22 @@ class LiteLLMAnthropicMessagesAdapter:
         return cls._first_positive_prompt_tokens_detail_value(usage, ("cache_creation_tokens", "cache_write_tokens"))
 
     @classmethod
+    def _get_thinking_tokens(cls, usage: Usage) -> int:
+        for detail_name in ("completion_tokens_details", "output_tokens_details"):
+            details: Final = _optional_attr(usage, detail_name)
+            if details is None:
+                continue
+            details_mapping: Final = as_str_mapping(details)
+            for field_name in ("reasoning_tokens", "thinking_tokens"):
+                if isinstance(details_mapping, dict):
+                    value = cls._positive_int(details_mapping.get(field_name))
+                else:
+                    value = cls._positive_int(_optional_attr(details, field_name))
+                if value > 0:
+                    return value
+        return 0
+
+    @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
         from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
@@ -2110,6 +2127,7 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_openai_usage_to_anthropic_usage_delta(cls, usage: Usage) -> UsageDelta:
         cache_read_input_tokens: Final = cls._get_cache_read_input_tokens(usage)
         cache_creation_input_tokens: Final = cls._get_cache_creation_input_tokens(usage)
+        thinking_tokens: Final = cls._get_thinking_tokens(usage)
         web_search_requests: Final = cls._get_web_search_request_count(usage)
         input_tokens: Final = max(
             (usage.prompt_tokens or 0) - cache_read_input_tokens - cache_creation_input_tokens,
@@ -2124,6 +2142,8 @@ class LiteLLMAnthropicMessagesAdapter:
             usage_delta["cache_creation_input_tokens"] = cache_creation_input_tokens
         if cache_read_input_tokens > 0:
             usage_delta["cache_read_input_tokens"] = cache_read_input_tokens
+        if thinking_tokens > 0:
+            usage_delta["output_tokens_details"] = AnthropicUsageOutputTokensDetails(thinking_tokens=thinking_tokens)
         if web_search_requests > 0:
             return UsageDelta(
                 **usage_delta,
