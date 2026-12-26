@@ -925,6 +925,31 @@ async def test_perform_health_check_targets_a_name_the_way_a_request_for_it_rout
     assert unhealthy == []
 
 
+@pytest.mark.asyncio
+async def test_health_check_skips_video_generation_probe():
+    """A video_generation probe starts a billed generation, so video deployments are reported without probing."""
+    from litellm.proxy.health_check import _perform_health_check
+
+    video_deployment = {
+        "model_name": "happywan_prime",
+        "litellm_params": {"model": "runwayml/happywan_prime", "api_key": "sk-test"},
+        "model_info": {"id": "id-video", "mode": "video_generation"},
+    }
+    chat_deployment = {
+        "model_name": "gpt-5.4-mini",
+        "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-test"},
+        "model_info": {"id": "id-chat", "mode": "chat"},
+    }
+
+    with patch("litellm.ahealth_check", new=AsyncMock(return_value={})) as probe:
+        healthy, unhealthy, _ = await _perform_health_check([video_deployment, chat_deployment])
+
+    probe.assert_awaited_once()
+    assert probe.call_args.kwargs["mode"] == "chat"
+    assert [ep["model_id"] for ep in healthy] == ["id-video", "id-chat"]
+    assert unhealthy == []
+
+
 def test_parse_background_health_check_model_groups_unset_returns_none():
     from litellm.proxy.health_check import parse_background_health_check_model_groups
 

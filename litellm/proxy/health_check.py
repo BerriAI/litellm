@@ -697,6 +697,12 @@ async def _run_model_health_check(model: dict):
         model_info,
         litellm_params,  # any-ok: untyped router config dict
     )
+    if mode == "video_generation":
+        # Probing a video deployment starts a real, billed async generation
+        # (e.g. Runway text-to-video), and background checks would pay it on
+        # every interval. Report the deployment without calling upstream,
+        # like strategy-router deployments above.
+        return {}
     litellm_params = update_litellm_params_for_health_check(  # rebind-ok: pre-existing rebinding on a rename-only line
         model_info, litellm_params
     )
