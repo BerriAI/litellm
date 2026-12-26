@@ -13496,7 +13496,9 @@ def return_raw_request(endpoint: CallTypes, kwargs: Mapping[str, object]) -> Raw
         raw_request_only=True,
     )
 
-    llm_api_endpoint: Final = _OPAQUE_VALUE.validate_python(getattr(litellm, endpoint.value))
+    llm_api_endpoint: Final = _OPAQUE_VALUE.validate_python(
+        getattr(litellm, endpoint.value.removeprefix("a"), None) or getattr(litellm, endpoint.value)
+    )
 
     received_exception = ""
 

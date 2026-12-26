@@ -1795,6 +1795,26 @@ def test_return_raw_request_does_not_call_provider(respx_mock: respx.MockRouter)
     assert request["raw_request_body"]["messages"] == [{"role": "user", "content": "hi"}]
 
 
+@pytest.mark.parametrize(
+    ("call_type", "kwargs"),
+    [
+        ("completion", {"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "hi"}]}),
+        ("text_completion", {"model": "gpt-3.5-turbo-instruct", "prompt": "hi"}),
+        ("embedding", {"model": "text-embedding-3-small", "input": ["hi"]}),
+        ("responses", {"model": "gpt-6.2-sol", "input": "hi"}),
+    ],
+)
+def test_return_raw_request_async_call_type_matches_sync(call_type: str, kwargs: dict[str, object]):
+    from litellm.types.utils import CallTypes
+    from litellm.utils import return_raw_request
+
+    async_request: Final = return_raw_request(endpoint=CallTypes(f"a{call_type}"), kwargs=kwargs)
+
+    assert async_request.get("error") is None
+    assert async_request["raw_request_body"]["model"] == kwargs["model"]
+    assert async_request == return_raw_request(endpoint=CallTypes(call_type), kwargs=kwargs)
+
+
 def test_return_raw_request_ignores_turn_off_message_logging(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
