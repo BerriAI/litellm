@@ -58,16 +58,26 @@ def _never_called(request: Request) -> Reply:
 
 
 @pytest.mark.parametrize(
-    ("aws_profile_name", "status", "error_type"),
+    ("aws_profile_name", "status", "error_type", "cause"),
     (
-        ("litellm-qa-missing-profile", 401, "authentication_error"),
-        ("litellm-qa-sso-session-logged-out", 401, "authentication_error"),
-        ("litellm-qa-cred-process-fails", 500, "internal_server_error"),
+        (
+            "litellm-qa-missing-profile",
+            401,
+            "authentication_error",
+            "the AWS profile litellm-qa-missing-profile is not in the AWS config or credentials files",
+        ),
+        (
+            "litellm-qa-sso-session-logged-out",
+            401,
+            "authentication_error",
+            "run `aws sso login --profile litellm-qa-sso-session-logged-out`",
+        ),
+        ("litellm-qa-cred-process-fails", 500, "internal_server_error", "could not load AWS profile credentials"),
     ),
     ids=("missing-profile", "sso-logged-out", "credential-process-outage"),
 )
 def test_textract_ocr_answers_401_for_unusable_aws_credentials_and_500_for_a_credential_outage(
-    textract_proxy: OwnedProxy, aws_profile_name: str, status: int, error_type: str
+    textract_proxy: OwnedProxy, aws_profile_name: str, status: int, error_type: str, cause: str
 ) -> None:
     gateway: Final = textract_proxy.gateway
     with wire_server(_never_called) as textract, gateway.scenario() as scenario:
@@ -82,4 +92,5 @@ def test_textract_ocr_answers_401_for_unusable_aws_credentials_and_500_for_a_cre
         error: Final = _JSON_OBJECT.validate_json(response.content)["error"]
         assert isinstance(error, dict), response.text
         assert (response.status_code, error["type"]) == (status, error_type), response.text
+        assert cause in str(error["message"]), response.text
         assert textract.drain() == (), response.text

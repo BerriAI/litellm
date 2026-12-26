@@ -301,6 +301,12 @@ impl Error {
         {
             return Some(status);
         }
+        if let Self::Auth(error) = self
+            && litellm_error::find::<litellm_auth_aws::Error>(error)
+                .is_some_and(litellm_auth_aws::Error::is_unusable_caller_credentials)
+        {
+            return Some(401);
+        }
         self.is_request().then_some(400)
     }
 
@@ -392,5 +398,53 @@ impl Error {
             | Self::Headers(_)
             | Self::DocumentDownload(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn aws(failure: litellm_auth_aws::Error) -> Error {
+        Error::Auth(litellm_auth::Error::from(failure))
+    }
+
+    fn process_failure() -> Source {
+        Source::new(io::Error::other("credential process exited with status 1"))
+    }
+
+    #[rstest]
+    #[case::missing_profile(
+        aws(litellm_auth_aws::Error::ProfileNotFound { profile: "absent".into() }),
+        Some(401)
+    )]
+    #[case::sso_login(
+        aws(litellm_auth_aws::Error::SsoLoginRequired {
+            profile: "sso".into(),
+            source: process_failure(),
+        }),
+        Some(401)
+    )]
+    #[case::credential_process(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::Profile,
+            source: process_failure(),
+        }),
+        None
+    )]
+    #[case::missing_azure_key(
+        Error::Auth(litellm_auth::Error::MissingApiKey {
+            provider: "Azure AI",
+            environment_variable: "AZURE_AI_API_KEY",
+        }),
+        None
+    )]
+    fn only_aws_credentials_the_caller_must_fix_answer_401(
+        #[case] error: Error,
+        #[case] status: Option<u16>,
+    ) {
+        assert_eq!(error.http_status_code(), status);
     }
 }

@@ -54,11 +54,30 @@ credential_process = /bin/false
 region = us-east-1
 """
 UNUSABLE_AWS_PROFILES: Final = (
-    ("litellm-qa-missing-profile", "The config profile (litellm-qa-missing-profile) could not be found"),
-    ("litellm-qa-region-only", "Unable to locate credentials"),
-    ("litellm-qa-partial-keys", "Partial credentials found in config-file"),
-    ("litellm-qa-sso-logged-out", "Error loading SSO Token"),
-    ("litellm-qa-sso-session-logged-out", "Error loading SSO Token"),
+    (
+        "litellm-qa-missing-profile",
+        "the AWS profile litellm-qa-missing-profile is not in the AWS config or credentials files",
+    ),
+    (
+        "litellm-qa-region-only",
+        "the AWS profile litellm-qa-region-only has no credentials, add aws_access_key_id and "
+        "aws_secret_access_key, an SSO login or another credential source to it",
+    ),
+    (
+        "litellm-qa-partial-keys",
+        "the AWS profile litellm-qa-partial-keys sets aws_access_key_id without aws_secret_access_key, "
+        "set both keys or neither",
+    ),
+    (
+        "litellm-qa-sso-logged-out",
+        "the AWS profile litellm-qa-sso-logged-out uses AWS SSO and has no valid login, "
+        "run `aws sso login --profile litellm-qa-sso-logged-out`",
+    ),
+    (
+        "litellm-qa-sso-session-logged-out",
+        "the AWS profile litellm-qa-sso-session-logged-out uses AWS SSO and has no valid login, "
+        "run `aws sso login --profile litellm-qa-sso-session-logged-out`",
+    ),
 )
 
 
@@ -395,9 +414,9 @@ async def test_native_failures_raise_the_public_exception_class(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("aws_config_file")
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize(("aws_profile_name", "botocore_message"), UNUSABLE_AWS_PROFILES)
+@pytest.mark.parametrize(("aws_profile_name", "cause"), UNUSABLE_AWS_PROFILES)
 async def test_ocr_contract_unusable_textract_credentials_are_authentication_errors(
-    server: RecordingServer, asynchronous: bool, aws_profile_name: str, botocore_message: str
+    server: RecordingServer, asynchronous: bool, aws_profile_name: str, cause: str
 ) -> None:
     server.expected_requests = 0
     with pytest.raises(litellm.AuthenticationError) as caught:
@@ -412,16 +431,16 @@ async def test_ocr_contract_unusable_textract_credentials_are_authentication_err
         )
     assert caught.value.status_code == 401
     assert caught.value.llm_provider == "aws_textract"
-    assert f"Aws_textractException Invalid Authentication - {botocore_message}" in str(caught.value)
+    assert cause in str(caught.value)
     assert server.requests == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("aws_config_file")
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-async def test_ocr_contract_a_textract_role_without_source_credentials_is_an_authentication_error(
-    server: RecordingServer, asynchronous: bool
+async def test_ocr_contract_an_aws_profile_env_naming_a_logged_out_sso_profile_is_an_authentication_error(
+    server: RecordingServer, asynchronous: bool, aws_config_file: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "litellm-qa-sso-session-logged-out")
     server.expected_requests = 0
     with pytest.raises(litellm.AuthenticationError) as caught:
         await call(
@@ -429,13 +448,11 @@ async def test_ocr_contract_a_textract_role_without_source_credentials_is_an_aut
             asynchronous,
             model=TEXTRACT_MODEL,
             document=dict(TEXTRACT_DOCUMENT),
-            aws_role_name="arn:aws:iam::123456789012:role/litellm-qa",
             aws_region_name="us-east-1",
             num_retries=0,
         )
     assert caught.value.status_code == 401
-    assert caught.value.llm_provider == "aws_textract"
-    assert "Aws_textractException Invalid Authentication - Unable to locate credentials" in str(caught.value)
+    assert "run `aws sso login --profile litellm-qa-sso-session-logged-out`" in str(caught.value)
     assert server.requests == []
 
 
@@ -465,7 +482,12 @@ async def test_ocr_contract_a_textract_credential_process_outage_stays_a_server_
 @pytest.mark.parametrize(
     ("aws_profile_name", "public_error_type", "status", "message"),
     [
-        ("litellm-qa-sso-session-logged-out", litellm.AuthenticationError, 401, "Error loading SSO Token"),
+        (
+            "litellm-qa-sso-session-logged-out",
+            litellm.AuthenticationError,
+            401,
+            "run `aws sso login --profile litellm-qa-sso-session-logged-out`",
+        ),
         ("litellm-qa-cred-process-fails", litellm.APIConnectionError, 500, "could not load AWS profile credentials"),
     ],
     ids=["sso-logged-out", "credential-process-outage"],

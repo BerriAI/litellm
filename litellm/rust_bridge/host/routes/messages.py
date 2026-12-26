@@ -973,6 +973,25 @@ def _complete_url(call: _ProviderCall, request: Mapping[str, object]) -> str:
     )
 
 
+def _signing_failure(kind: str, profile: str | None) -> Exception | None:
+    """The exception Python's AWS signing raises for a credential failure whose outcome needs no STS,
+    IMDS or secret manager call. botocore's environment provider raises `PartialCredentialsError`
+    for an access key without its secret, where Rust's default chain finds nothing."""
+    from botocore.exceptions import NoCredentialsError, ProfileNotFound
+
+    from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+
+    if kind == "web_identity_reference":
+        return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
+    if kind == "missing_web_identity_token":
+        return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
+    if kind == "no_credentials" and not os.environ.get("AWS_ACCESS_KEY_ID"):
+        return NoCredentialsError()
+    if kind == "profile_not_found" and profile is not None:
+        return ProfileNotFound(profile=profile)
+    return None
+
+
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
@@ -1023,7 +1042,7 @@ def _bedrock_credential_failure(
     kind: Final = getattr(error, "messages_credential_failure", None)
     if not isinstance(kind, str):
         return None
-    known: Final = failures.aws_signing_failure(kind, optional_str(getattr(error, "messages_missing_profile", None)))
+    known: Final = _signing_failure(kind, optional_str(getattr(error, "messages_missing_profile", None)))
     if request_provider == "bedrock_mantle":
         sts: Final = _sts_failure(getattr(error, "messages_sts_failure", None))
         if sts is not None:

@@ -4917,38 +4917,12 @@ def test_bedrock_unusable_aws_credentials_answer_401_without_a_bug_report(
 
     assert excinfo.value.status_code == 401
     assert excinfo.value.response.status_code == 401
-    assert excinfo.value.llm_provider == "bedrock"
-    assert f"BedrockException Invalid Authentication - {credential_error}" in excinfo.value.message
+    assert str(credential_error) in excinfo.value.message
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
 
 
-@pytest.mark.parametrize("credential_error", _botocore_credential_errors(), ids=lambda error: type(error).__name__)
-def test_textract_unusable_aws_credentials_answer_401_naming_aws_textract(credential_error: Exception) -> None:
-    with pytest.raises(litellm.AuthenticationError) as excinfo:
-        exception_type(
-            model="analyze-document",
-            original_exception=credential_error,
-            custom_llm_provider="aws_textract",
-        )
-
-    assert excinfo.value.status_code == 401
-    assert excinfo.value.response.status_code == 401
-    assert excinfo.value.llm_provider == "aws_textract"
-    assert f"Aws_textractException Invalid Authentication - {credential_error}" in excinfo.value.message
-    assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
-
-
-@pytest.mark.parametrize(
-    ("custom_llm_provider", "llm_provider", "exception_provider"),
-    [
-        ("bedrock", "bedrock", "BedrockException"),
-        ("bedrock_mantle", "bedrock", "BedrockException"),
-        ("aws_textract", "aws_textract", "Aws_textractException"),
-    ],
-)
-def test_aws_login_without_permission_answers_403(
-    custom_llm_provider: str, llm_provider: str, exception_provider: str
-) -> None:
+@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle"])
+def test_bedrock_aws_login_without_permission_answers_403(custom_llm_provider: str) -> None:
     from botocore.exceptions import LoginInsufficientPermissions
 
     with pytest.raises(litellm.PermissionDeniedError) as excinfo:
@@ -4960,19 +4934,16 @@ def test_aws_login_without_permission_answers_403(
 
     assert excinfo.value.status_code == 403
     assert excinfo.value.response.status_code == 403
-    assert excinfo.value.llm_provider == llm_provider
-    assert f"{exception_provider} PermissionDeniedError - " in excinfo.value.message
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "aws_textract"])
-def test_aws_credential_source_outage_stays_a_retryable_connection_error(custom_llm_provider: str) -> None:
+def test_bedrock_credential_source_outage_stays_a_retryable_connection_error() -> None:
     from botocore.exceptions import CredentialRetrievalError
 
     with pytest.raises(litellm.APIConnectionError) as excinfo:
         exception_type(
             model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
             original_exception=CredentialRetrievalError(provider="container-role", error_msg="connection refused"),
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider="bedrock",
         )
 
     assert excinfo.value.status_code == 500

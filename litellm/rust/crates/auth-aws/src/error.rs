@@ -23,6 +23,30 @@ pub enum Error {
     #[error("the AWS profile {profile} is not in the AWS config or credentials files")]
     ProfileNotFound { profile: String },
     #[error(
+        "the AWS profile {profile} uses AWS SSO and has no valid login, run `aws sso login --profile {profile}`"
+    )]
+    SsoLoginRequired {
+        profile: String,
+        #[source]
+        source: Source,
+    },
+    #[error("the AWS profile {profile} sets {set} without {missing}, set both keys or neither")]
+    PartialProfileKeys {
+        profile: String,
+        set: &'static str,
+        missing: &'static str,
+        #[source]
+        source: Source,
+    },
+    #[error(
+        "the AWS profile {profile} has no credentials, add aws_access_key_id and aws_secret_access_key, an SSO login or another credential source to it"
+    )]
+    ProfileWithoutCredentials {
+        profile: String,
+        #[source]
+        source: Source,
+    },
+    #[error(
         "the AWS web identity token must name a secret or an oidc/ provider, not an environment variable"
     )]
     WebIdentityTokenReference,
@@ -125,6 +149,24 @@ impl Error {
         )
     }
 
+    pub fn is_unusable_caller_credentials(&self) -> bool {
+        match self {
+            Self::ProfileNotFound { .. }
+            | Self::SsoLoginRequired { .. }
+            | Self::PartialProfileKeys { .. }
+            | Self::ProfileWithoutCredentials { .. } => true,
+            Self::Credentials { .. } => self.is_empty_default_chain(),
+            Self::ExpiredCredentials
+            | Self::WebIdentityTokenReference
+            | Self::MissingWebIdentityToken
+            | Self::WebIdentityToken(_)
+            | Self::MissingWebIdentityCredentials
+            | Self::WebIdentityExpiration(_)
+            | Self::NonAsciiHeader { .. }
+            | Self::Signing { .. } => false,
+        }
+    }
+
     pub(crate) fn credentials<E: std::error::Error + Send + Sync + 'static>(
         flow: CredentialFlow,
     ) -> impl FnOnce(E) -> Self {
@@ -184,5 +226,57 @@ mod tests {
     #[test]
     fn a_web_identity_failure_is_not_an_empty_default_chain() {
         assert!(!Error::MissingWebIdentityToken.is_empty_default_chain());
+    }
+
+    fn process_failure() -> Source {
+        Source::new(CredentialsError::provider_error(
+            "credential process exited with status 1",
+        ))
+    }
+
+    #[rstest::rstest]
+    #[case::missing_profile(Error::ProfileNotFound { profile: "absent".into() }, true)]
+    #[case::sso_login(
+        Error::SsoLoginRequired { profile: "sso".into(), source: process_failure() },
+        true
+    )]
+    #[case::partial_keys(
+        Error::PartialProfileKeys {
+            profile: "partial".into(),
+            set: "aws_access_key_id",
+            missing: "aws_secret_access_key",
+            source: process_failure(),
+        },
+        true
+    )]
+    #[case::no_credentials(
+        Error::ProfileWithoutCredentials { profile: "region-only".into(), source: process_failure() },
+        true
+    )]
+    #[case::empty_default_chain(
+        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::not_loaded(
+            "no providers in chain provided credentials"
+        )),
+        true
+    )]
+    #[case::credential_process(
+        Error::credentials(CredentialFlow::Profile)(CredentialsError::provider_error(
+            "credential process exited with status 1"
+        )),
+        false
+    )]
+    #[case::failed_default_chain(
+        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::provider_error(
+            "IMDS answered 500"
+        )),
+        false
+    )]
+    #[case::missing_web_identity_token(Error::MissingWebIdentityToken, false)]
+    #[case::expired(Error::ExpiredCredentials, false)]
+    fn only_credentials_the_caller_must_fix_are_unusable(
+        #[case] error: Error,
+        #[case] unusable: bool,
+    ) {
+        assert_eq!(error.is_unusable_caller_credentials(), unusable);
     }
 }
