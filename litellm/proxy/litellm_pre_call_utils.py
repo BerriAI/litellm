@@ -53,6 +53,7 @@ from litellm.constants import (
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    MINIMUM_CUSTOM_KEY_LENGTH,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
@@ -2428,7 +2429,9 @@ def configured_proxy_key_header() -> str | None:
 
 _LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/.#?&*\\"""
 _LOGGED_TOKEN_END: Final = "(?=$|[" + _LOGGED_TOKEN_SEPARATORS + "])"
-_GENERATED_KEY_BODY_LENGTH: Final = math.ceil(LENGTH_OF_LITELLM_GENERATED_KEY * 4 / 3)
+_VIRTUAL_KEY_BODY_LENGTH: Final = min(
+    MINIMUM_CUSTOM_KEY_LENGTH - len("sk-"), math.ceil(LENGTH_OF_LITELLM_GENERATED_KEY * 4 / 3)
+)
 _LOGGED_VALUE_SCAN_LIMIT: Final = 8192
 _JWT_CHECKS_PER_LOGGED_HEADERS: Final = 8
 
@@ -2461,7 +2464,7 @@ def _litellm_credential_markers() -> tuple[tuple[str, re.Pattern[str]], ...]:
         SESSION_REFRESH_PREFIX,
     )
     virtual_key: Final = _token_start_pattern(
-        LITELLM_VIRTUAL_KEY_PREFIX, "[A-Za-z0-9_-]{" + str(_GENERATED_KEY_BODY_LENGTH) + ",}"
+        LITELLM_VIRTUAL_KEY_PREFIX, "[^\\s,;\"'()\\[\\]{}<>]{" + str(_VIRTUAL_KEY_BODY_LENGTH) + ",}"
     )
     return ((LITELLM_VIRTUAL_KEY_PREFIX, virtual_key), *((prefix, _token_start_pattern(prefix)) for prefix in prefixes))
 

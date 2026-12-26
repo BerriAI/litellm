@@ -9580,6 +9580,8 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         return SESSION_TOKEN_PREFIX + jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
     return {
         "virtual-key": virtual_key,
+        "shortest-custom-virtual-key": "-".join(("sk", "team", uuid.uuid4().hex[:8])),
+        "dotted-custom-virtual-key": "-".join(("sk", f"team.alpha.{uuid.uuid4().hex[:8]}")),
         "bearer-virtual-key": f"Bearer {virtual_key}",
         "token-scheme-virtual-key": f"Token {virtual_key}",
         "named-virtual-key": f"key={virtual_key}",
@@ -9597,6 +9599,8 @@ def _litellm_credential(kind: str, master_key: str) -> str:
 
 _LITELLM_CREDENTIAL_KINDS: Final = (
     "virtual-key",
+    "shortest-custom-virtual-key",
+    "dotted-custom-virtual-key",
     "bearer-virtual-key",
     "token-scheme-virtual-key",
     "named-virtual-key",
