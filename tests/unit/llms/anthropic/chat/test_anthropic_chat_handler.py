@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -5,7 +6,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +19,7 @@ from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_from_retry_policy
 from litellm.litellm_core_utils.prompt_templates import image_handling
@@ -5273,6 +5275,173 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+class _UsageRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_tokens: tuple[int, int] | None = None
+        self.logged: Final = threading.Event()
+
+    def log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, int]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        self.logged_tokens = (payload["prompt_tokens"], payload["completion_tokens"])
+        self.logged.set()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, int]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BodyThenTransportFailure(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes, failure: httpx.TransportError | None) -> None:
+        self.body: Final = body
+        self.failure: Final = failure
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+        if self.failure is not None:
+            raise self.failure
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        if self.failure is not None:
+            raise self.failure
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize(
+    ("events_after_last_usage", "transport_failure"),
+    [
+        pytest.param([{"type": "message_stop"}], None, id="clean_end"),
+        pytest.param([{"type": "message_stop"}], httpx.ReadError("dropped"), id="connection_drops_after_message_stop"),
+        pytest.param([], httpx.ReadTimeout("idle"), id="read_times_out_without_message_stop"),
+        pytest.param(
+            [{"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}],
+            None,
+            id="error_event_without_message_stop",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_usage_is_the_last_message_delta_usage_however_the_stream_ends_after_the_stop_reason(
+    is_async: bool,
+    include_usage: bool,
+    events_after_last_usage: Sequence[Mapping[str, object]],
+    transport_failure: httpx.TransportError | None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _UsageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    prompt_tokens: Final = 1234
+    final_output_tokens: Final = 2702
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_BodyThenTransportFailure(
+                _anthropic_sse(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_two_deltas",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-haiku-4-5",
+                            "content": [],
+                            "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+                        },
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+                    {"type": "message_delta", "delta": {}, "usage": {"output_tokens": final_output_tokens}},
+                    *events_after_last_usage,
+                ),
+                transport_failure,
+            ),
+        )
+    )
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "<API_KEY>",
+        "messages": [{"role": "user", "content": "count these input tokens please"}],
+        "stream": True,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+
+    if is_async:
+        chunks = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        chunks = list(litellm.completion(**request))
+
+    streamed_usages: Final = [
+        (chunk.usage.prompt_tokens, chunk.usage.completion_tokens) for chunk in chunks if getattr(chunk, "usage", None)
+    ]
+    assert streamed_usages == ([(prompt_tokens, final_output_tokens)] if include_usage else [])
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "stop"
+    assert await asyncio.to_thread(recorder.logged.wait, 10)
+    assert recorder.logged_tokens == (prompt_tokens, final_output_tokens)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.asyncio
+async def test_a_read_timeout_after_a_usage_update_with_no_stop_reason_ends_the_stream_with_that_usage(
+    is_async: bool, include_usage: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_BodyThenTransportFailure(
+                _anthropic_sse(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_cut_short",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-haiku-4-5",
+                            "content": [],
+                            "usage": {"input_tokens": 1234, "output_tokens": 1},
+                        },
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+                    {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 10}},
+                ),
+                httpx.ReadTimeout("idle"),
+            ),
+        )
+    )
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "<API_KEY>",
+        "messages": [{"role": "user", "content": "count these input tokens please"}],
+        "stream": True,
+        "num_retries": 0,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+
+    recorder: Final = _UsageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    if is_async:
+        chunks = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        chunks = list(litellm.completion(**request))
+
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "stop"
+    assert await asyncio.to_thread(recorder.logged.wait, 10)
+    assert recorder.logged_tokens == (1234, 10)
 
 
 _MISSING_SIGNATURE_REJECTION: Final = "messages.1.content.0.thinking.signature: Field required"
