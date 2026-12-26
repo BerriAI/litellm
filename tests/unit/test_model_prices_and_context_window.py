@@ -613,6 +613,41 @@ def test_every_sonnet_5_6_row_thinks_like_the_anthropic_row(path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_github_copilot_gemini_rows_keep_their_reasoning_effort_flags(path: Path) -> None:
+    effort_keys: Final = (
+        "supports_none_reasoning_effort",
+        "supports_minimal_reasoning_effort",
+        "supports_low_reasoning_effort",
+        "supports_medium_reasoning_effort",
+        "supports_high_reasoning_effort",
+        "supports_xhigh_reasoning_effort",
+        "supports_max_reasoning_effort",
+    )
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    gemini_rows: Final = tuple(
+        key
+        for key, value in prices.items()
+        if key.startswith("github_copilot/gemini-")
+        and isinstance(value, dict)
+        and value.get("supports_reasoning") is True
+        and f"gemini/{key.removeprefix('github_copilot/')}" in prices
+    )
+    assert gemini_rows
+    for key in gemini_rows:
+        copilot_row = prices[key]
+        gemini_row = prices[f"gemini/{key.removeprefix('github_copilot/')}"]
+        assert isinstance(copilot_row, dict)
+        assert isinstance(gemini_row, dict)
+        for effort_key in effort_keys:
+            if gemini_row.get(effort_key) is not None:
+                assert copilot_row.get(effort_key) == gemini_row[effort_key], (key, effort_key)
+    neon_row: Final = prices["github_copilot/gemini-4-neon"]
+    hydrogen_row: Final = prices["github_copilot/gemini-4-hydrogen"]
+    assert isinstance(neon_row, dict) and neon_row.get("supports_xhigh_reasoning_effort") is True
+    assert isinstance(hydrogen_row, dict) and hydrogen_row.get("supports_xhigh_reasoning_effort") is True
+
+
 def find_duplicate_keys(path: Path) -> list[str]:
     duplicates: list[str] = []
 

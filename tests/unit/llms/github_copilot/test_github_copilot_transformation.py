@@ -1075,6 +1075,51 @@ def test_openai_handler_repairs_github_copilot_empty_choices(mock_request, mock_
     mock_request.assert_called_once()
 
 
+class TestGithubCopilotReasoningEffort:
+    """Tests for reasoning_effort discovery and forwarding on GitHub Copilot chat models."""
+
+    @pytest.mark.parametrize(
+        "model",
+        (
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "mai-code-2",
+            "mai-code-2-flash",
+            "claude-haiku-5.5",
+            "gpt-6-sol",
+        ),
+    )
+    def test_get_supported_openai_params_includes_reasoning_effort_for_reasoning_models(self, model: str) -> None:
+        params: Final = GithubCopilotConfig().get_supported_openai_params(model=model)
+        assert "reasoning_effort" in params
+
+    def test_get_supported_openai_params_excludes_reasoning_effort_for_non_reasoning_model(self) -> None:
+        params: Final = GithubCopilotConfig().get_supported_openai_params(model="gpt-4o")
+        assert "reasoning_effort" not in params
+
+    @pytest.mark.parametrize("model", ("gemini-4-neon", "gemini-4-hydrogen", "mai-code-2", "claude-haiku-5.5"))
+    def test_map_openai_params_preserves_reasoning_effort_when_drop_params_enabled(self, model: str) -> None:
+        mapped: Final = GithubCopilotConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh", "max_tokens": 64},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+        assert mapped["reasoning_effort"] == "xhigh"
+        assert mapped["max_tokens"] == 64
+
+    def test_map_openai_params_drops_reasoning_effort_for_non_reasoning_model(self) -> None:
+        mapped: Final = GithubCopilotConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "high", "max_tokens": 64},
+            optional_params={},
+            model="gpt-4o",
+            drop_params=True,
+        )
+        assert "reasoning_effort" not in mapped
+        assert mapped["max_tokens"] == 64
+
+
 def test_validate_environment_uses_per_user_session_and_skips_authenticator():
     from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
 

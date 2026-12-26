@@ -43481,6 +43481,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
         "supports_sampling_params": false,
         "supports_vision": true
     },
@@ -43502,6 +43503,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
         "supports_sampling_params": false,
         "supports_vision": true
     },
@@ -103058,6 +103060,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
         "supports_vision": true
     },
     "openinfer/@oi/GLM-5.3-Flash": {
@@ -113794,6 +113797,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
         "supports_vision": true
     },
     "fal_ai/alibaba/happy-horse/reference-to-video": {
@@ -127095,6 +127099,8 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_xhigh_reasoning_effort": true,
         "supports_vision": true
     },
     "fal_ai/bytedance/seedream/v5/pro/us/edit": {
@@ -149909,6 +149915,8 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_xhigh_reasoning_effort": true,
         "supports_vision": true
     },
     "openrouter/openai/gpt-6.2-astra": {
@@ -155648,6 +155656,8 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "supports_minimal_reasoning_effort": true,
+        "supports_xhigh_reasoning_effort": true,
         "supports_vision": true
     },
     "databricks/databricks-deepseek-v4-1-flash-1214-fast": {
