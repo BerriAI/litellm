@@ -31,6 +31,9 @@ class ModelSource(Enum):
     """An OpenAI deployment, Vertex or Google ``:action`` URL."""
     BEDROCK_PATH = "bedrock_path"
     AZURE_PATH = "azure_path"
+    """The model group a path names, relayed with that group's credentials when Azure serves it."""
+    AZURE_GROUP_OR_DEPLOYMENT_PATH = "azure_group_or_deployment_path"
+    """Also names a deployment that is no model group, which the proxy forwards with its own Azure key."""
     NVIDIA_NIM_PATH = "nvidia_nim_path"
     FAL_AI_PATH = "fal_ai_path"
     GEMINI_PATH = "gemini_path"
@@ -43,11 +46,21 @@ class RouteModels:
     sources: tuple[ModelSource, ...]
     """In order. The first that names a model decides."""
     is_url_model_check: bool = False
-    """Applies only while ``litellm.check_url_model_against_key_models`` is on."""
+    """Applies only while ``litellm.check_url_model_against_key_models`` is on. The next match applies otherwise."""
 
 
 ROUTE_MODELS: Final = (
     RouteModels("/bedrock", (ModelSource.BEDROCK_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
+    RouteModels(
+        "/azure/",
+        (ModelSource.AZURE_GROUP_OR_DEPLOYMENT_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL),
+        is_url_model_check=True,
+    ),
+    RouteModels(
+        "/azure_ai/",
+        (ModelSource.AZURE_GROUP_OR_DEPLOYMENT_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL),
+        is_url_model_check=True,
+    ),
     RouteModels("/azure/", (ModelSource.AZURE_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
     RouteModels("/azure_ai/", (ModelSource.AZURE_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
     RouteModels("/nvidia_nim/", (ModelSource.NVIDIA_NIM_PATH, ModelSource.REQUEST, ModelSource.MODEL_URL)),
@@ -95,6 +108,11 @@ def _models_from(source: ModelSource, route: str, in_request: tuple[str, ...], g
             return _named(_bedrock_model(_endpoint(route, "/bedrock/")))
         case ModelSource.AZURE_PATH:
             return _named(_azure_group(route, groups))
+        case ModelSource.AZURE_GROUP_OR_DEPLOYMENT_PATH:
+            relayed_group: Final = _azure_relayed_group(route, groups)
+            if relayed_group is not None:
+                return (relayed_group,)
+            return _named_in_forwarded_paths(route, lambda path: _first_group(_AZURE_DEPLOYMENT, path))
         case ModelSource.NVIDIA_NIM_PATH:
             return _named(nvidia_nim_router_model_in_endpoint(_endpoint(route, "/nvidia_nim/"), groups.nvidia_nim()))
         case ModelSource.FAL_AI_PATH:
@@ -160,9 +178,16 @@ def _bedrock_model(endpoint: str) -> str | None:
         return None
 
 
-def _azure_group(route: str, groups: RouterGroups) -> str | None:
+_AZURE_DEPLOYMENT: Final = re.compile(r"/deployments/([^/]+)", re.IGNORECASE)
+
+
+def _azure_relayed_group(route: str, groups: RouterGroups) -> str | None:
     endpoint: Final = _endpoint(route, "/azure/", "/azure_ai/")
-    group: Final = azure_router_model_in_endpoint(endpoint, groups.azure_among(endpoint.split("/")))
+    return azure_router_model_in_endpoint(endpoint, groups.azure_among(endpoint.split("/")))
+
+
+def _azure_group(route: str, groups: RouterGroups) -> str | None:
+    group: Final = _azure_relayed_group(route, groups)
     if group is not None:
         return group
     deployment: Final = AZURE_DEPLOYMENT_SEGMENT.search(route)

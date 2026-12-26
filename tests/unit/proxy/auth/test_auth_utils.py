@@ -2133,7 +2133,7 @@ def _azure_relay_router():
         ("/azure_ai/other-group/models/chat/completions", {}, "other-group"),
         ("/azure/openai/deployments/gpt/chat/completions", {"model": "other-group"}, "gpt"),
         ("/azure/openai/deployments/gpt/chat/completions", {}, "gpt"),
-        ("/azure/openai/deployments/my-azure-deployment/chat/completions", {"model": "gpt"}, "gpt"),
+        ("/azure/openai/deployments/my-azure-deployment/chat/completions", {"model": "gpt"}, "my-azure-deployment"),
         ("/azure_ai/gpt", {"model": "other-group"}, "other-group"),
     ],
 )
