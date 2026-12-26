@@ -2519,6 +2519,25 @@ class RustAgentIdentityRepository:
     def record_authentication(self, agent_id: str, revision: str) -> Future[bool]: ...
 
 @final
+class RustAgentApprovalRepository:
+    def __new__(cls, database: RustDatabase) -> RustAgentApprovalRepository: ...
+    def claim(
+        self,
+        new_id: str,
+        *,
+        agent_id: str,
+        team_id: str,
+        user_id: str,
+        service_id: str,
+        request_hash: str,
+        waits: timedelta,
+    ) -> Future[str]: ...
+    def find(self, approval_id: str, agent_id: str) -> Future[str | None]: ...
+    def decide(
+        self, approval_id: str, agent_id: str, status: str, decided_by: str, lasts: timedelta
+    ) -> Future[str | None]: ...
+
+@final
 class RustAgentSessionRepository:
     def __new__(cls, database: RustDatabase) -> RustAgentSessionRepository: ...
     def insert(
@@ -2924,6 +2943,7 @@ __all__ = [
     "RouterSessionPins",
     "RustAccessGroupRepository",
     "RustAdmission",
+    "RustAgentApprovalRepository",
     "RustAgentIdentityRepository",
     "RustAgentSessionRepository",
     "RustAuditLogRepository",

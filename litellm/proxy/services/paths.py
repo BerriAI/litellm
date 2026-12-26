@@ -63,5 +63,19 @@ def rule_covers(rule: ServiceRule, method: str, path: ServicePath) -> bool:
     return method in rule.methods and any(_pattern(allowed).fullmatch(path.plain) for allowed in rule.paths)
 
 
+def _covers_loosely(rule: ServiceRule, method: str, path: ServicePath) -> bool:
+    """Like ``rule_covers``, for an API that ignores case or a slash at the end."""
+    plain: Final = path.plain.casefold().rstrip("/") or "/"
+    return method in rule.methods and any(_pattern(asked.casefold()).fullmatch(plain) for asked in rule.paths)
+
+
+def approval_needed(rules: Sequence[ServiceRule], method: str, path: ServicePath) -> bool:
+    return any(
+        rule_covers(rule, method, path) or _covers_loosely(rule, method, path)
+        for rule in rules
+        if rule.approval == "required"
+    )
+
+
 def request_allowed(rules: Sequence[ServiceRule], method: str, path: ServicePath) -> bool:
     return any(rule_covers(rule, method, path) for rule in rules)

@@ -12,6 +12,7 @@ from starlette.responses import Response
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_sessions.errors import SessionRefusal, refusal_status
 from litellm.proxy.agent_sessions.gate import AdmittedSession
+from litellm.proxy.services.approvals import Approvals
 from litellm.proxy.services.call_log import ServiceCall
 from litellm.proxy.services.catalog import Service, usable_services
 from litellm.proxy.services.connections import connect_url
@@ -27,6 +28,7 @@ _NOT_GIVEN: Final = SessionRefusal("service_not_in_session", "Not given to this 
 @dataclass(frozen=True, slots=True)
 class ServiceRelay:
     keys: ServiceKeys
+    approvals: Approvals
     configured: Callable[[], Mapping[str, Service]]
     client: Callable[[], httpx.AsyncClient]
     log: Callable[[UserAPIKeyAuth, ServiceCall], Awaitable[None]]
@@ -65,11 +67,24 @@ class ServiceRelay:
             return _NOT_GIVEN
         if isinstance(path, SessionRefusal):
             return path
-        call: Final = await outgoing_call(request, service, path, key_header)
+        call: Final = await outgoing_call(
+            request, service, path, for_a_person=grant.user_id is not None, key_header=key_header
+        )
         if isinstance(call, SessionRefusal):
             return call
         keys: Final = await self.keys.place(service, grant.user_id)
         if isinstance(keys, SessionRefusal):
             connects: Final = keys.code == "credential_not_connected"
             return replace(keys, connect_url=connect_url(request, name)) if connects else keys
+        if call.needs_approval:
+            refusal: Final = await self.approvals.refusal(
+                grant,
+                service.service_id,
+                method=call.method,
+                url=f"{call.url}?{call.query}",
+                headers=call.headers,
+                body=call.body,
+            )
+            if refusal is not None:
+                return refusal
         return await send_call(self.client(), call, keys)

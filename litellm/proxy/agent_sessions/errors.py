@@ -22,6 +22,8 @@ SessionErrorCode: TypeAlias = Literal[
     "service_not_in_session",
     "invalid_path",
     "body_too_large",
+    "approval_required",
+    "approval_not_found",
     "credential_not_connected",
     "credential_unavailable",
     "api_unreachable",
@@ -41,6 +43,8 @@ _STATUS: Final[Mapping[SessionErrorCode, int]] = MappingProxyType(
         "service_not_in_session": 403,
         "invalid_path": 400,
         "body_too_large": 413,
+        "approval_required": 403,
+        "approval_not_found": 404,
         "credential_not_connected": 412,
         "credential_unavailable": 503,
         "api_unreachable": 502,
@@ -54,6 +58,7 @@ class SessionRefusal:
     code: SessionErrorCode
     message: str
     connect_url: str | None = None
+    approval_id: str | None = None
 
 
 class _SessionException(ProxyException):
@@ -68,7 +73,8 @@ class _SessionException(ProxyException):
             headers={SESSION_ERROR_HEADER: refusal.code, ANSWERED_BY_HEADER: "litellm"},
             keep_status=True,
         )
-        self.next_step: Final = {"connect_url": refusal.connect_url} if refusal.connect_url else {}
+        named: Final = (("connect_url", refusal.connect_url), ("approval_id", refusal.approval_id))
+        self.next_step: Final = MappingProxyType({name: value for name, value in named if value is not None})
 
     def to_dict(self) -> dict[str, object]:  # mutable-ok: the base class hands out a dict
         return {**super().to_dict(), **self.next_step}  # pyright: ignore[reportUnknownMemberType]  # untyped in the base

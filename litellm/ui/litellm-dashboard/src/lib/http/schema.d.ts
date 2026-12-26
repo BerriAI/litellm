@@ -21911,6 +21911,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agent_approvals/{approval_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Agent Approval
+         * @description Say what the person decided. After a yes, exactly the same request passes once within 15 minutes, in this
+         *     session or a later one. After a no, it stays refused for 15 minutes. A yes can still be changed to a no.
+         */
+        post: operations["decide_agent_approval_v1_agent_approvals__approval_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agent_sessions": {
         parameters: {
             query?: never;
@@ -37014,6 +37035,32 @@ export interface components {
             month: number;
             /** Year */
             year: number;
+        };
+        /** DecideApprovalRequest */
+        DecideApprovalRequest: {
+            /** @description Who decided. It has to be the person the call is for */
+            decided_by: components["schemas"]["OnBehalfOf"];
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approved" | "denied";
+        };
+        /** DecideApprovalResponse */
+        DecideApprovalResponse: {
+            /** Approval Id */
+            approval_id: string;
+            /**
+             * Expires At
+             * Format: date-time
+             * @description Until when the same request passes, once, or stays turned down
+             */
+            expires_at: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "approved" | "denied";
         };
         /**
          * DecisionModelCheck
@@ -53208,6 +53255,11 @@ export interface components {
          * @description Requests a session may send. ``*`` stands for one path segment, or for everything below when it comes last.
          */
         ServiceRule: {
+            /**
+             * Approval
+             * @description `required` when the person has to agree to each request first. It wins over any other rule that allows the same request
+             */
+            approval?: "required" | null;
             /** Methods */
             methods: ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS")[];
             /** Paths */
@@ -93354,6 +93406,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_agent_approval_v1_agent_approvals__approval_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                approval_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecideApprovalResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

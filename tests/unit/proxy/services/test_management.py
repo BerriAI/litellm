@@ -59,7 +59,10 @@ async def as_platform(
 
 async def test_an_admin_adds_changes_and_removes_a_service(proxy: Proxy) -> None:
     created: Final = await admin(proxy, "POST", "/v1/services", STRIPE)
-    assert (created.status_code, created.json()["allow"]) == (201, [{"methods": ["GET", "HEAD"], "paths": ["/*"]}])
+    assert (created.status_code, created.json()["allow"]) == (
+        201,
+        [{"methods": ["GET", "HEAD"], "paths": ["/*"], "approval": None}],
+    )
     assert (await admin(proxy, "POST", "/v1/services", STRIPE)).status_code == 409
 
     changed: Final = await admin(proxy, "PUT", "/v1/services/stripe", {**STRIPE, "url": "https://new.example.com"})

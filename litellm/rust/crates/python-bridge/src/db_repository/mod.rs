@@ -2,6 +2,7 @@
 //! hands its answers to Python as plain values or JSON text for `model_validate_json`.
 
 mod access_group;
+mod agent_approval;
 mod agent_identity;
 mod agent_session;
 mod audit_log;
@@ -23,6 +24,7 @@ mod team_membership;
 mod user;
 
 pub(crate) use access_group::RustAccessGroupRepository;
+pub(crate) use agent_approval::RustAgentApprovalRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
 pub(crate) use agent_session::RustAgentSessionRepository;
 pub(crate) use audit_log::RustAuditLogRepository;
