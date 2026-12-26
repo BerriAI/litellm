@@ -9,6 +9,8 @@ from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_cost,
     fal_ai_queue_base,
 )
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.fal_ai_passthrough_logging_handler import fal_ai_bill
+from litellm.proxy.pass_through_endpoints.provider_bills import Reads
 from litellm.proxy.pass_through_endpoints.provider_pass_through import (
     BuiltRequest,
     IncomingRequest,
@@ -58,4 +60,4 @@ def _build(incoming: IncomingRequest) -> BuiltRequest | Refused:
     return BuiltRequest(url=target, headers=fal_ai_key_headers(incoming.api_key), stream=False)
 
 
-FAL_AI: Final = ProviderPassThrough(provider=LlmProviders.FAL_AI, models=(), build=_build)
+FAL_AI: Final = ProviderPassThrough(provider=LlmProviders.FAL_AI, models=(), build=_build, bills=(Reads(fal_ai_bill),))

@@ -1,20 +1,18 @@
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlparse
 
 import httpx
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.cost.image.providers.fal_ai import (
     fal_ai_job_endpoint,
     fal_ai_passthrough_cost,
     fal_ai_passthrough_result_cost,
     fal_ai_queue_base,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
+from litellm.proxy.pass_through_endpoints.provider_bills import Bill, Reply
 from litellm.types.utils import ImageObject, ImageResponse
 
 FAL_AI_PROVIDER: Final[str] = litellm.LlmProviders.FAL_AI.value
@@ -39,53 +37,27 @@ class FalAIPassthroughLoggingHandler:
     def is_fal_ai_route(url_route: str, custom_llm_provider: str | None) -> bool:
         return custom_llm_provider == FAL_AI_PROVIDER
 
-    def fal_ai_passthrough_handler(
-        self,
-        response_body: Mapping[str, object],
-        request_body: Mapping[str, object],
-        logging_obj: LiteLLMLoggingObj,
-        url_route: str,
-        kwargs: Mapping[str, object],
-        response_headers: Mapping[str, str] = MappingProxyType({}),
-        settles_job: bool = False,
-    ) -> PassThroughEndpointLoggingTypedDict:
-        upstream_path: Final = _upstream_path(url_route)
-        job: Final = fal_ai_job_endpoint(upstream_path)
-        app: Final = upstream_path if job is None else job.app
-        submitted_model: Final = request_body.get("model")
-        model: Final = submitted_model if settles_job and isinstance(submitted_model, str) else app
-        response: Final = ImageResponse(
-            data=tuple(
-                ImageObject(url=url)
-                for value in response_body.values()
-                for part in _url_parts(value)
-                if isinstance((url := part.get("url")), str)
-            )
+
+def fal_ai_bill(reply: Reply) -> Bill:
+    upstream_path: Final = _upstream_path(reply.url)
+    job: Final = fal_ai_job_endpoint(upstream_path)
+    app: Final = upstream_path if job is None else job.app
+    settles_job: Final = reply.logging_obj.model_call_details.get(USAGE_ONLY_SETTLEMENT_KEY) is True
+    submitted_model: Final = reply.request_body.get("model")
+    model: Final = submitted_model if settles_job and isinstance(submitted_model, str) else app
+    response: Final = ImageResponse(
+        data=tuple(
+            ImageObject(url=url)
+            for value in reply.body.values()
+            for part in _url_parts(value)
+            if isinstance((url := part.get("url")), str)
         )
-        response_cost: Final = (
-            fal_ai_passthrough_cost(model, request_body)
-            if job is None
-            else fal_ai_passthrough_result_cost(app, response_headers)
-            if settles_job and job.is_result
-            else None
-        )
-        response._hidden_params["response_cost"] = response_cost  # pyright: ignore[reportPrivateUsage]  # the logger reads a precomputed cost off the response's hidden params
-        logging_obj.model = model  # rebind-ok: the spend logger reads model and cost off the shared logging object
-        logging_obj.model_call_details["model"] = model  # rebind-ok: same shared logging object
-        logging_obj.model_call_details["custom_llm_provider"] = FAL_AI_PROVIDER  # rebind-ok: same shared logging object
-        logging_obj.model_call_details["response_cost"] = response_cost  # rebind-ok: same shared logging object
-        verbose_proxy_logger.debug(
-            "Fal AI passthrough cost tracking: model %s, cost %s",
-            model,
-            response_cost,
-        )
-        logging_result: Final[PassThroughEndpointLoggingTypedDict] = {
-            "result": response,
-            "kwargs": {
-                **kwargs,
-                "model": model,
-                "custom_llm_provider": FAL_AI_PROVIDER,
-                "response_cost": response_cost,
-            },
-        }
-        return logging_result
+    )
+    cost: Final = (
+        fal_ai_passthrough_cost(model, reply.request_body)
+        if job is None
+        else fal_ai_passthrough_result_cost(app, reply.headers)
+        if settles_job and job.is_result
+        else None
+    )
+    return Bill(response=response, model=model, cost=cost)

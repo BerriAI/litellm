@@ -38,7 +38,7 @@ def _build(incoming: IncomingRequest) -> BuiltRequest:
 
 
 _ENTRY: Final = ProviderPassThrough(
-    provider=LlmProviders.MISTRAL, models=(InBody("model"), InBody("candidates.*.model")), build=_build
+    provider=LlmProviders.MISTRAL, models=(InBody("model"), InBody("candidates.*.model")), build=_build, bills=()
 )
 
 

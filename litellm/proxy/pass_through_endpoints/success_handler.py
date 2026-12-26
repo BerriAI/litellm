@@ -4,6 +4,7 @@ import json
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, ParamSpec
 from urllib.parse import quote, urlparse
@@ -17,6 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    EMPTY_MAPPING,
     JWT_SESSION_KEY_PREFIX,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
@@ -76,10 +78,6 @@ from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
 from .llm_provider_handlers.assembly_passthrough_logging_handler import (
     AssemblyAIPassthroughLoggingHandler,
 )
-from .llm_provider_handlers.cohere_passthrough_logging_handler import (
-    CoherePassthroughLoggingHandler,
-    is_cohere_embed_route,
-)
 from .llm_provider_handlers.cursor_passthrough_logging_handler import (
     CursorPassthroughLoggingHandler,
 )
@@ -121,6 +119,7 @@ from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
 from .managed_id_codec import decode as decode_managed_id
+from .provider_bills import Reply
 from .upstream_usage_headers import has_upstream_reported_usage
 
 if TYPE_CHECKING:
@@ -128,7 +127,6 @@ if TYPE_CHECKING:
 
 CreatorLoggingWiring = Callable[[BackgroundResponseCreateContext], Awaitable["TeamCallbackWiring | None"]]
 
-cohere_passthrough_logging_handler: Final = CoherePassthroughLoggingHandler()
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 
@@ -300,6 +298,22 @@ def _adopt_handler_usage(logging_obj: LiteLLMLoggingObj, handler_kwargs: Mapping
         logging_obj.model_call_details["standard_logging_object"] = payload  # rebind-ok: finalization reads it
 
 
+def _reply_of(
+    httpx_response: httpx.Response,
+    response_body: object,
+    request_body: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj,
+    url_route: str,
+) -> Reply:
+    return Reply(
+        url=url_route,
+        request_body=request_body,
+        body=response_body if isinstance(response_body, dict) else EMPTY_MAPPING,
+        headers=httpx_response.headers,
+        logging_obj=logging_obj,
+    )
+
+
 class PassThroughEndpointLogging:
     def __init__(
         self,
@@ -350,8 +364,6 @@ class PassThroughEndpointLogging:
         # Anthropic
         self.TRACKED_ANTHROPIC_ROUTES = ["/messages", "/v1/messages/batches"]
 
-        # Cohere
-        self.TRACKED_COHERE_ROUTES = ["/v2/chat"]
         self.assemblyai_passthrough_logging_handler = AssemblyAIPassthroughLoggingHandler()
 
         # Langfuse
@@ -807,9 +819,17 @@ class PassThroughEndpointLogging:
         background_response_settled_before: bool = False,
         **kwargs,
     ) -> NormalizedPassThroughLoggingPayload:
+        from .providers.registry import declared_bill  # noqa: PLC0415  # the entries import this module's callers
+
         standard_logging_response_object: PassThroughEndpointLoggingResultValues | None = None
 
-        if self.is_gemini_route(url_route, custom_llm_provider):
+        read_reply: Final = partial(_reply_of, httpx_response, response_body, request_body, logging_obj, url_route)
+
+        declared: Final = declared_bill(custom_llm_provider, url_route, read_reply, kwargs, start_time, end_time)
+        if declared is not None:
+            standard_logging_response_object = declared["result"]  # rebind-ok: elif-chain
+            kwargs = declared["kwargs"]  # rebind-ok: elif-chain contract
+        elif self.is_gemini_route(url_route, custom_llm_provider):
             gemini_passthrough_logging_handler_result = GeminiPassthroughLoggingHandler.gemini_passthrough_handler(
                 httpx_response=httpx_response,
                 response_body=response_body if isinstance(response_body, dict) else {},
@@ -856,21 +876,13 @@ class PassThroughEndpointLogging:
 
             standard_logging_response_object = anthropic_passthrough_logging_handler_result["result"]
             kwargs = anthropic_passthrough_logging_handler_result["kwargs"]
-        elif self.is_cohere_route(url_route):
-            cohere_passthrough_logging_handler_result = cohere_passthrough_logging_handler.cohere_passthrough_handler(
-                httpx_response=httpx_response,
-                response_body=response_body if isinstance(response_body, dict) else {},
-                logging_obj=logging_obj,
-                url_route=url_route,
-                result=result,
-                start_time=start_time,
-                end_time=end_time,
-                cache_hit=cache_hit,
-                request_body=request_body,
-                **kwargs,
+        elif (
+            cohere_by_url := declared_bill(
+                LlmProviders.COHERE.value, url_route, read_reply, kwargs, start_time, end_time
             )
-            standard_logging_response_object = cohere_passthrough_logging_handler_result["result"]
-            kwargs = cohere_passthrough_logging_handler_result["kwargs"]
+        ) is not None:
+            standard_logging_response_object = cohere_by_url["result"]  # rebind-ok: elif-chain
+            kwargs = cohere_by_url["kwargs"]  # rebind-ok: elif-chain contract
         elif self.is_openai_route(url_route) and self._is_supported_openai_endpoint(url_route):
             from .llm_provider_handlers.openai_passthrough_logging_handler import (
                 OpenAIPassthroughLoggingHandler,
@@ -1035,18 +1047,6 @@ class PassThroughEndpointLogging:
         ) is not None:
             standard_logging_response_object = websocket_relay_result["result"]  # rebind-ok: elif-chain
             kwargs = websocket_relay_result["kwargs"]  # rebind-ok: elif-chain contract
-        elif FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, custom_llm_provider):
-            fal_ai_handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
-                response_body=response_body if isinstance(response_body, dict) else MappingProxyType({}),
-                request_body=request_body,
-                logging_obj=logging_obj,
-                url_route=url_route,
-                kwargs=kwargs,
-                response_headers=httpx_response.headers,
-                settles_job=logging_obj.model_call_details.get(USAGE_ONLY_SETTLEMENT_KEY) is True,
-            )
-            standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
-            kwargs = fal_ai_handler_result["kwargs"]  # rebind-ok: elif-chain contract
         _adopt_handler_usage(logging_obj, _RESPONSE_BODY.validate_python(kwargs))
         return {
             "standard_logging_response_object": standard_logging_response_object,
@@ -1312,9 +1312,6 @@ class PassThroughEndpointLogging:
             if route in url_route:
                 return True
         return False
-
-    def is_cohere_route(self, url_route: str) -> bool:
-        return is_cohere_embed_route(url_route) or any(route in url_route for route in self.TRACKED_COHERE_ROUTES)
 
     def is_assemblyai_route(self, url_route: str):
         parsed_url: Final = urlparse(url_route)
