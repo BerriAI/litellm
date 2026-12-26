@@ -32317,7 +32317,8 @@
             "chat_template_kwargs.thinking",
             "reasoning.effort",
             "reasoning.enabled",
-            "reasoning_effort"
+            "reasoning_effort",
+            "reasoning_effort.minimal_is_off"
         ],
         "mode": "chat",
         "supports_function_calling": true,

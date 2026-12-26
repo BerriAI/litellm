@@ -33,7 +33,9 @@ _THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
 _THINKING_SWITCHES_KEY: Final = "token_count_thinking_switches"
 _RESPONSES_THINKING_SWITCHES_KEY: Final = "token_count_responses_thinking_switches"
 _THINKING_SWITCHES_KEYS: Final = (_THINKING_SWITCHES_KEY, _RESPONSES_THINKING_SWITCHES_KEY)
-ALL_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(get_args(TokenCountThinkingSwitch))
+ALL_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(get_args(TokenCountThinkingSwitch)) - {
+    "reasoning_effort.minimal_is_off"
+}
 DEFAULT_RESPONSES_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset({"reasoning.effort"})
 _LAX_BOOL: Final = TypeAdapter(bool)
 _THINKING_SWITCH_SET: Final = TypeAdapter(frozenset[TokenCountThinkingSwitch])
