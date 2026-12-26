@@ -9799,6 +9799,52 @@ def should_retry(status_code: int) -> bool:
 _should_retry = should_retry
 
 
+def _get_header_ci(response_headers: Mapping[str, str], name: str) -> str:
+    """Case-insensitive header lookup supporting both httpx.Headers and plain dicts."""
+    val = response_headers.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    for k, v in response_headers.items():
+        if isinstance(k, str) and k.lower() == target:
+            return v
+    return ""
+
+
+def _parse_non_negative_int(raw: str) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 0 else None
+
+
+def _get_codex_reset_after_seconds(response_headers: Mapping[str, str]) -> int | None:
+    """Extract reset delay from ChatGPT/Codex subscription 429 headers."""
+    primary_reset = _parse_non_negative_int(
+        _get_header_ci(response_headers, "x-codex-primary-reset-after-seconds")
+    )
+    secondary_reset = _parse_non_negative_int(
+        _get_header_ci(response_headers, "x-codex-secondary-reset-after-seconds")
+    )
+    primary_used = _parse_non_negative_int(
+        _get_header_ci(response_headers, "x-codex-primary-used-percent")
+    )
+    secondary_used = _parse_non_negative_int(
+        _get_header_ci(response_headers, "x-codex-secondary-used-percent")
+    )
+
+    exhausted_resets: list[int] = []
+    if primary_used is not None and primary_used >= 100 and primary_reset is not None:
+        exhausted_resets.append(primary_reset)
+    if secondary_used is not None and secondary_used >= 100 and secondary_reset is not None:
+        exhausted_resets.append(secondary_reset)
+
+    return max(exhausted_resets) if exhausted_resets else None
+
+
 def _get_retry_after_from_exception_header(
     response_headers: Mapping[str, str] | None = None,
 ):
@@ -9814,13 +9860,14 @@ def _get_retry_after_from_exception_header(
         # <http-date>". See https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After#syntax for
         # details.
         if response_headers is not None:
-            retry_header: Final = response_headers.get("retry-after", "")
+            retry_header: Final = _get_header_ci(response_headers, "retry-after")
             try:
                 retry_after = int(retry_header)
             except Exception:
                 retry_date_tuple: Final = email.utils.parsedate_tz(retry_header)
                 if retry_date_tuple is None:
-                    retry_after = -1
+                    codex_reset = _get_codex_reset_after_seconds(response_headers)
+                    retry_after = codex_reset if codex_reset is not None else -1
                 else:
                     retry_date: Final = email.utils.mktime_tz(retry_date_tuple)
                     retry_after = int(retry_date - time.time())

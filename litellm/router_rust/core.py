@@ -638,18 +638,52 @@ def _dynamic_queue(value: object, default_priority: object) -> DynamicQueueSetti
     return parse_dynamic_queue(value, priority if isinstance(priority, int) else None)
 
 
+def _retry_after_from_error_body(error: BaseException) -> int | None:
+    """Extract ``error.resets_in_seconds`` or ``error.resets_at`` from an exception body."""
+    import json
+    import time
+
+    body = getattr(error, "body", None)
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None
+    if not isinstance(body, Mapping):
+        return None
+
+    err = body.get("error")
+    payload = err if isinstance(err, Mapping) else body
+
+    resets_in = payload.get("resets_in_seconds")
+    if isinstance(resets_in, (int, float)) and not isinstance(resets_in, bool) and resets_in >= 0:
+        return int(resets_in)
+
+    resets_at = payload.get("resets_at")
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+        delta = int(resets_at - time.time())
+        if delta >= 0:
+            return delta
+    return None
+
+
 def retry_after_seconds(error: BaseException) -> float | None:
-    """The header cooldown of ``deployment_callback_on_failure``: ``retry-after`` alone, as a whole
-    number or a date, with a negative or unreadable one read as none."""
+    """The header/body cooldown of ``deployment_callback_on_failure``: ``retry-after``
+    (or Codex reset headers / ``error.resets_in_seconds`` / ``error.resets_at``),
+    with a negative or unreadable one read as none."""
     from litellm.litellm_core_utils.exception_mapping_utils import (
         _get_response_headers,  # pyright: ignore[reportPrivateUsage]  # the failure callback's own read
     )
     from litellm.utils import _get_retry_after_from_exception_header  # pyright: ignore[reportPrivateUsage]  # see above
 
     headers: Final = _get_response_headers(original_exception=error)  # pyright: ignore[reportArgumentType]  # every attempt error is an Exception
-    if headers is None:
-        return None
-    seconds: Final = _get_retry_after_from_exception_header(response_headers=headers)  # pyright: ignore[reportUnknownVariableType]  # an untyped helper's int or None
+    seconds: int | None = None
+    if headers is not None:
+        raw_seconds: Final = _get_retry_after_from_exception_header(response_headers=headers)  # pyright: ignore[reportUnknownVariableType]  # an untyped helper's int or None
+        if raw_seconds is not None and raw_seconds >= 0:
+            seconds = int(raw_seconds)
+    if seconds is None:
+        seconds = _retry_after_from_error_body(error)
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
 
 
