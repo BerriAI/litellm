@@ -34,12 +34,45 @@ def test_openai_streaming_tool_calls(self) -> None:
 ## The number
 
 `collector.py` diffs the registry against those markers and reports coverage per module.
-It is static: a collect-only pass reads the markers, so it runs no test and needs no live
-proxy. Whether a covered cell currently passes or fails is a separate, live concern.
+It is static: a cell is covered when a test declaring it exists in the tree and is not
+marked to be skipped, so deselecting a test or missing an optional package cannot move
+the number.
+The markers are read off the source with `ast`, which keeps deselected tests (the
+`weekly` load test, gated on `E2E_WEEKLY_ANOMALY`) and modules behind an optional
+dependency (`pytest.importorskip("mcp")`) counted on every machine. A collect-only
+pytest pass runs alongside it for the three things the source text cannot give: markers
+built at import time (`pytest.mark.covers(*fn(...))` inside a `pytest.param`, or an id
+held in a constant), the nodeids that failed to import, whose cells are genuinely
+unknowable, and which tests carry a `skip` or a true `skipif` (see below). That pass
+reads the tests before any conftest deselects them, so an import-time marker on a
+deselected test counts too. It runs no test
+and needs no live proxy. Whether a covered cell currently passes or fails is a
+separate, live concern.
 
-A skipped test asserts nothing, so its markers do not count. A cell is covered only when
-at least one test pytest would actually run declares it; a cell claimed by both a live
-test and a skipped one stays covered. Skip state comes from pytest's own evaluator, so
+The Playwright suite under `tests/e2e/ui/` is TypeScript and emits no pytest markers,
+so it declares the cells it covers in `tests/e2e/ui/coverage.yaml` and the collector
+unions those ids in. An id there that is not in the registry surfaces as an orphan
+marker exactly like a typo in a pytest marker.
+
+Each row names the `spec` it lives in and the Playwright `test` title that proves it,
+and the collector resolves both against the tree on every run. Rename or delete that
+test and the row stops counting and is listed as a stale declaration, so a claim
+cannot outlive the test behind it. Comments are stripped before titles are read, so
+a test commented out and forgotten fails the same way a deleted one does, and the
+strip is string-aware so a `//` inside a title is never mistaken for a comment
+opener. An interpolated title is matched against its
+literal segments, so it is still checked as far as it can be, and the check is per
+row rather than per file: a dynamic title elsewhere in the spec never exempts a row
+that names a literal one. A title with no literal text, or one assembled from
+variables, backs no row at all, so the contributor has to give that test a
+matchable title instead of the check being waved through.
+
+A skipped test asserts nothing, so its markers do not count, even though the source scan
+sees them. A cell claimed only through tests marked `skip` or `skipif` is taken back out
+of the numerator; a cell claimed by both a live test and a skipped one stays covered,
+and so does one a UI declaration backs. Deselection and `pytest.importorskip` are not
+skip marks: a deselected test that is not itself marked to skip keeps its cell, and so
+does a module that never imports, whose skip marks nobody can read. Skip state comes from pytest's own evaluator, so
 `skip` and `skipif` resolve exactly as they do in the e2e run, which also means a
 `skipif` on an absent credential makes that cell uncovered in the environments where the
 test cannot run. Cells left uncovered this way are listed under the headline (and counted
@@ -74,8 +107,9 @@ cd tests/e2e && PYTHONPATH=. python -m coverage_registry.collector --strict
 ```
 
 Strict mode exits non-zero on `@pytest.mark.covers(...)` ids that are not checked into
-the registry. Add `--fail-on-collection-errors` when the job should also fail on pytest
-collection errors.
+the registry, and on UI declarations whose spec or test title no longer exists. Both are
+the same failure: the registry claims something the tree does not support. Add
+`--fail-on-collection-errors` when the job should also fail on pytest collection errors.
 
 ## Provider x feature matrix: customer-run Bedrock combinations
 
@@ -102,8 +136,13 @@ things to settle before treating the set as final:
 
 - tiers are proposed, not signed off; 125 P0 is a lot to prove fail-before-fix, so P0 may
   want tightening
-- a few cells need a support check or a prune (for example `llm.embeddings.anthropic.*`
-  and `reliability.perf.throughput.under_slo`)
+- `llm.embeddings.anthropic.basic.nonstream.works` was removed: Anthropic ships no
+  embeddings API, litellm has no anthropic embedding handler (the one on the chat
+  handler is a `pass` stub and no anthropic row in
+  `model_prices_and_context_window.json` carries `mode: embedding`), so the row could
+  never pass. `reliability.perf.throughput.under_slo` still needs a support check
+- prune a row only when it is genuinely unreachable, with the evidence written down
+  here; the denominator is the metric, and shrinking it for any other reason games it
 - auth is covered in two places (`other.auth.*` and the mgmt authz assertions); the
   boundary needs a decision, and the auth cluster may deserve promotion to its own module
 - the P2 "niche" cells each stand in for a large tail of integrations/providers by design,
