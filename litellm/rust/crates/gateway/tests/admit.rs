@@ -328,6 +328,8 @@ impl Sent {
 #[case::forward_client_headers("forward_client_headers")]
 #[case::forward_client_headers_with_provider_auth("forward_client_headers_with_provider_auth")]
 #[case::python_enforced_settings("python_enforced_settings")]
+#[case::settings_read_elsewhere("settings_read_elsewhere")]
+#[case::health_check_routing_beside_health_checks("health_check_routing_beside_health_checks")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
