@@ -138,7 +138,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     classify_list_exception,
     per_user_oauth_recovery_error,
     raise_classified_list_failure,
-    retry_upstream_rate_limit,
+    retry_transient_list_failure,
     upstream_auth_challenge,
     upstream_insufficient_scope,
 )
@@ -5505,7 +5505,7 @@ class MCPServerManager:
         if params is None:
             return partial(self._fetch_tools_with_timeout, client, server.name)
         return partial(
-            retry_upstream_rate_limit,
+            retry_transient_list_failure,
             partial(self._fetch_tools_page_with_timeout, client, server, params),
             server.name,
             deadline_seconds=MCP_TOOL_LISTING_TIMEOUT,
@@ -6667,7 +6667,7 @@ class MCPServerManager:
         """
         try:
             with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
-                listing: Final = await retry_upstream_rate_limit(
+                listing: Final = await retry_transient_list_failure(
                     lambda: client.list_tools_result(raise_on_error=True),
                     server_name,
                     deadline_seconds=MCP_TOOL_LISTING_TIMEOUT,
