@@ -893,7 +893,7 @@ mod tests {
         "general_settings:\n  use_redis_transaction_buffer: null\n",
         "general_settings.use_redis_transaction_buffer"
     )]
-    #[case::a_flag_the_proxy_defaults_off(
+    #[case::a_cancel_flag_written_on(
         "general_settings:\n  cancel_on_disconnect: true\n",
         "general_settings.cancel_on_disconnect"
     )]
