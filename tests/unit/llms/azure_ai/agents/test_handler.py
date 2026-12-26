@@ -452,7 +452,7 @@ async def test_a_run_polled_while_in_progress_is_billed_for_the_completed_run(sy
 
 
 @pytest.mark.asyncio
-async def test_a_run_with_an_unreadable_usage_block_still_answers_with_estimated_usage() -> None:
+async def test_a_run_with_an_unreadable_usage_block_is_billed_for_its_model_at_estimated_usage() -> None:
     unreadable: Final = {**_completed_run("thread_odd", 0), "usage": {"prompt_tokens": "many"}}
     router: Final = _assistants_api("thread_odd", "4", run=unreadable)
 
@@ -462,6 +462,27 @@ async def test_a_run_with_an_unreadable_usage_block_still_answers_with_estimated
     assert response.choices[0].message.content == "4"
     assert response.model == f"agents/{AGENT_ID}"
     assert response.usage.prompt_tokens > 0
+    assert response._hidden_params["response_cost"] > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.completion_cost(
+            completion_response=ModelResponse(model="gpt-4.1", usage=response.usage), custom_llm_provider="azure_ai"
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_run_reporting_null_cached_tokens_is_billed_for_its_usage() -> None:
+    run: Final = {
+        **_completed_run("thread_nullcache", 0),
+        "usage": {**_run_usage(0), "prompt_token_details": {"cached_tokens": None}},
+    }
+    router: Final = _assistants_api("thread_nullcache", "4", run=run)
+
+    with router:
+        response: Final = await _complete(False, _billing_request())
+
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (56, 10)
+    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_41_deployment_cost(0))
 
 
 class _LoggedOutcomes(CustomLogger):

@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from typing_extensions import ReadOnly
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, subscript
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.azure_ai.agents.transformation import (
@@ -114,7 +114,7 @@ def _json_body(response: _JsonResponse) -> object:
 class _AzureRunPromptTokenDetails(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    cached_tokens: int = 0
+    cached_tokens: int | None = None
 
 
 class _AzureRunUsage(BaseModel):
@@ -126,13 +126,12 @@ class _AzureRunUsage(BaseModel):
     prompt_token_details: _AzureRunPromptTokenDetails | None = None
 
     def as_usage(self) -> Usage:
+        cached_tokens: Final = self.prompt_token_details.cached_tokens if self.prompt_token_details else None
         return Usage(
             prompt_tokens=self.prompt_tokens,
             completion_tokens=self.completion_tokens,
             total_tokens=self.total_tokens,
-            prompt_tokens_details=(
-                {"cached_tokens": self.prompt_token_details.cached_tokens} if self.prompt_token_details else None
-            ),
+            prompt_tokens_details={"cached_tokens": cached_tokens} if cached_tokens is not None else None,
         )
 
 
@@ -143,11 +142,21 @@ class _AzureRun(BaseModel):
     usage: _AzureRunUsage | None = None
 
 
-def _parsed_run(run: object) -> _AzureRun:
+def _parsed_usage(usage: object) -> _AzureRunUsage | None:
     try:
-        return _AzureRun.model_validate(run)
+        return _AzureRunUsage.model_validate(usage)
     except ValidationError:
+        return None
+
+
+def _parsed_run(run: object) -> _AzureRun:
+    fields: Final = as_str_mapping(run)
+    if fields is None:
         return _AzureRun()
+    model: Final = fields.get("model")
+    return _AzureRun(
+        model=model if isinstance(model, str) and model else None, usage=_parsed_usage(fields.get("usage"))
+    )
 
 
 _FAILED_RUN_STATUSES: Final = frozenset({"failed", "cancelled", "expired"})
