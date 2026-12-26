@@ -3,7 +3,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "@/components/networking";
-import { parseRefreshHours, SkillRefreshSchedule } from "./SkillRefreshSchedule";
+import { SkillRefreshSchedule } from "./SkillRefreshSchedule";
+import { parseRefreshHours } from "./skill-refresh-schedule/schema";
 
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },

@@ -3,6 +3,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { Settings2 } from "lucide-react";
 import { useState } from "react";
+import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -17,40 +18,11 @@ import {
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { type ArtifactDomains, type ArtifactListResponse, saveArtifactDomains } from "../api";
-import { dataOrigin, isDomain } from "../domains";
-
-const fields = [
-  { kind: "links", name: "allowed_link_domains" },
-  { kind: "images", name: "allowed_image_domains" },
-  { kind: "data", name: "allowed_data_origins" },
-] as const;
-type Kind = (typeof fields)[number]["kind"];
-
-type Mode = "off" | "specific" | "any";
-type Draft = { mode: Mode; text: string };
-
-function draft(domains: string[]): Draft {
-  if (domains[0] === "*") return { mode: "any", text: "" };
-  return { mode: domains.length ? "specific" : "off", text: domains.join("\n") };
-}
-
-function parse(kind: Kind, { mode, text }: Draft): string[] | null {
-  if (mode === "off") return [];
-  if (mode === "any") return kind === "links" ? ["*"] : null;
-  const entries = text
-    .trim()
-    .toLowerCase()
-    .split(/[\s,]+/);
-  const values = entries.map((entry) => {
-    if (kind === "data") return dataOrigin(entry);
-    return isDomain(entry) ? entry : undefined;
-  });
-  if (!values.every((value) => value !== undefined)) return null;
-  const unique = [...new Set(values)];
-  return unique.length <= 100 ? unique : null;
-}
+import { domainFields, parseDomains, toArtifactSettingsForm, toChangedDomains } from "./artifact-settings/mapper";
+import { artifactSettingsSchema, type DomainDraft, type DomainKind } from "./artifact-settings/schema";
 
 function DomainField({
   kind,
@@ -58,9 +30,9 @@ function DomainField({
   onChange,
   managed,
 }: {
-  kind: Kind;
-  value: Draft;
-  onChange: (value: Draft) => void;
+  kind: DomainKind;
+  value: DomainDraft;
+  onChange: (value: DomainDraft) => void;
   managed: boolean;
 }) {
   const { t } = useTranslation();
@@ -72,7 +44,7 @@ function DomainField({
     },
     ...(kind === "links" ? [{ value: "any", label: t("artifacts.settings.any") }] : []),
   ];
-  const invalid = value.text.trim() !== "" && !parse(kind, value);
+  const invalid = value.text.trim() !== "" && !parseDomains(kind, value);
   const hint = kind === "data" ? t("artifacts.settings.dataHint") : t("artifacts.settings.hint");
   const error = kind === "data" ? t("artifacts.settings.dataInvalid") : t("artifacts.settings.invalid");
   const id = `artifact-${kind}`;
@@ -130,24 +102,10 @@ interface Props {
   onSaved: () => void;
 }
 
-function changedFields(drafts: Record<Kind, Draft>, policy: ArtifactDomains, managed: string[]) {
-  const changes: Partial<ArtifactDomains> = {};
-  for (const { kind, name } of fields) {
-    if (managed.includes(name)) continue;
-    const entries = parse(kind, drafts[kind]);
-    if (!entries) return null;
-    if (entries.join() !== (policy[name] ?? []).join()) changes[name] = entries;
-  }
-  return Object.keys(changes).length ? changes : null;
-}
-
 function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: () => void }) {
   const { t } = useTranslation();
-  const [drafts, setDrafts] = useState(() => ({
-    links: draft(policy.allowed_link_domains),
-    images: draft(policy.allowed_image_domains),
-    data: draft(policy.allowed_data_origins ?? []),
-  }));
+  const form = useZodForm(artifactSettingsSchema, { defaultValues: toArtifactSettingsForm(policy) });
+  const [links, images, data] = useWatch({ control: form.control, name: ["links", "images", "data"] });
   const save = useMutation({
     mutationFn: saveArtifactDomains,
     onSuccess: () => {
@@ -156,7 +114,11 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
       toast.success(t("artifacts.settings.saved"));
     },
   });
-  const changes = changedFields(drafts, policy, managed);
+  const canSave = toChangedDomains({ links, images, data }, policy, managed) !== null;
+  const submit = form.handleSubmit((values) => {
+    const changes = toChangedDomains(values, policy, managed);
+    if (changes) save.mutate(changes);
+  });
   return (
     <Dialog
       open
@@ -169,13 +131,14 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <DialogTitle>{t("artifacts.settings.title")}</DialogTitle>
           <DialogDescription>{t("artifacts.settings.description")}</DialogDescription>
         </DialogHeader>
-        {fields.map(({ kind, name }) => (
-          <DomainField
+        {domainFields.map(({ kind, name }) => (
+          <Controller
             key={kind}
-            kind={kind}
-            value={drafts[kind]}
-            onChange={(value) => setDrafts((current) => ({ ...current, [kind]: value }))}
-            managed={managed.includes(name)}
+            control={form.control}
+            name={kind}
+            render={({ field }) => (
+              <DomainField kind={kind} value={field.value} onChange={field.onChange} managed={managed.includes(name)} />
+            )}
           />
         ))}
         {save.error && (
@@ -187,7 +150,7 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <Button variant="outline" disabled={save.isPending} onClick={close}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button disabled={!changes || save.isPending} onClick={() => changes && save.mutate(changes)}>
+          <Button disabled={!canSave || save.isPending} onClick={() => void submit()}>
             {t("artifacts.settings.save")}
           </Button>
         </DialogFooter>
