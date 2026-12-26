@@ -53,7 +53,7 @@ from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
-from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
+from litellm.types.utils import CallTypes, EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
 from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
@@ -191,6 +191,70 @@ _RECURSIVE_REPR_PLACEHOLDERS: Final[Mapping[type, str]] = MappingProxyType(
 )
 _WALKED_TYPES: Final = frozenset(_RECURSIVE_REPR_PLACEHOLDERS)
 _NO_IDS: Final[frozenset[int]] = frozenset()
+_STRUCTURED_CACHE_PARAMS: Final = frozenset(
+    {
+        "audio",
+        "cache_control",
+        "chunking_strategy",
+        "compaction",
+        "container",
+        "context_management",
+        "function_call",
+        "functions",
+        "image_config",
+        "input",
+        "logit_bias",
+        "mcp_servers",
+        "messages",
+        "output_config",
+        "output_format",
+        "prediction",
+        "prompt",
+        "reasoning",
+        "response_format",
+        "stream_options",
+        "system",
+        "text",
+        "thinking",
+        "tool_choice",
+        "tools",
+        "web_search_options",
+    }
+)
+_ORDERED_WRAPPER_FIELDS: Final = frozenset(
+    {
+        "function",
+        "json_schema",
+        "format",
+        "image_url",
+        "input_audio",
+        "file",
+        "source",
+        "cache_control",
+        "user_location",
+        "approximate",
+        "edits",
+        "trigger",
+        "keep",
+        "clear_at_least",
+        "tool_configuration",
+        "variables",
+    }
+)
+_ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
+_TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
+_CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
+
+
+def _cache_key_entry_order(entry: tuple[str, object]) -> tuple[int, str]:
+    return _CACHE_KEY_FIELD_ORDER.get(entry[0], 2), entry[0]
+
+
+_CACHE_KEY_PARAM_ORDER: Final[Mapping[str, int]] = MappingProxyType({"model": 0, "messages": 1})
+
+
+def _cache_key_param_order(param: str) -> tuple[int, str]:
+    return _CACHE_KEY_PARAM_ORDER.get(param, 2), param
 
 
 def _container_children(value: object) -> Iterable[object]:
@@ -277,6 +341,63 @@ def _repr_fragments(value: object, walk: frozenset[int], seen: frozenset[int], d
             yield repr(value)
 
 
+@dataclass(frozen=True, slots=True)
+class _RecursionPlaceholder:
+    text: str
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _canonical_entries(value: Mapping[object, object], seen: frozenset[int], depth: int) -> Mapping[object, object]:
+    role: Final = value.get("role")
+    ordered_fields: Final = (
+        _ORDERED_MESSAGE_FIELDS if isinstance(role, str) and role not in _TOOL_RESULT_ROLES else _ORDERED_WRAPPER_FIELDS
+    )
+    entries: Final[Iterable[tuple[object, object]]] = (
+        sorted(
+            cast(Mapping[str, object], value).items(),  # cast-ok: the guard requires exact string keys
+            key=_cache_key_entry_order,
+        )
+        if all(type(key) is str for key in value)
+        else value.items()
+    )
+    return {
+        key: item if type(item) not in _WALKED_TYPES else _canonical_value(item, seen, depth, key in ordered_fields)
+        for key, item in entries
+    }
+
+
+def _canonical_value(value: object, seen: frozenset[int], depth: int, order_objects: bool) -> object:
+    placeholder: Final = _RECURSIVE_REPR_PLACEHOLDERS.get(type(value))
+    if placeholder is None:
+        return value
+    if id(value) in seen:
+        return _RecursionPlaceholder(placeholder)
+    if not order_objects or depth >= _REPR_WALK_MAX_DEPTH:
+        return value
+    inner_seen: Final = seen | frozenset((id(value),))
+    match value:
+        case dict():
+            return _canonical_entries(
+                cast(dict[object, object], value),  # cast-ok: an exact dict of unknown key/value types
+                inner_seen,
+                depth + 1,
+            )
+        case list():
+            return [
+                item if type(item) not in _WALKED_TYPES else _canonical_value(item, inner_seen, depth + 1, True)
+                for item in cast(list[object], value)  # cast-ok: an exact list of unknown items
+            ]
+        case tuple():
+            return tuple(
+                _canonical_value(item, inner_seen, depth + 1, True)
+                for item in cast(tuple[object, ...], value)  # cast-ok: an exact tuple of unknown items
+            )
+        case _:
+            return value
+
+
 def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], depth: int) -> bool:
     if not level or depth > _REPR_WALK_MAX_DEPTH:
         return False
@@ -294,14 +415,15 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
     return _level_holds_large_str(children, visited.union(fresh), depth + 1)
 
 
-def _format_fragments(value: object) -> Iterator[str]:
+def _format_fragments(value: object, *, order_objects: bool) -> Iterator[str]:
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
         return
-    if not _level_holds_large_str((value,), _NO_IDS, 0):
-        yield repr(value)
+    canonical: Final = _canonical_value(value, _NO_IDS, 0, order_objects)
+    if not _level_holds_large_str((canonical,), _NO_IDS, 0):
+        yield repr(canonical)
         return
-    yield from _repr_fragments(value, _ids_to_walk(value, _NO_IDS, 0), _NO_IDS, 0)
+    yield from _repr_fragments(canonical, _ids_to_walk(canonical, _NO_IDS, 0), _NO_IDS, 0)
 
 
 def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
@@ -914,7 +1036,7 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
-        for param in kwargs:
+        for param in sorted(kwargs, key=_cache_key_param_order):
             if param in scope_excluded_params:
                 continue
             if (
@@ -939,7 +1061,9 @@ class Cache:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
-            yield from _format_fragments(param_value)
+            yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
+        if isinstance(endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG), CallTypes):
+            yield f"endpoint: {endpoint.value}"
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
