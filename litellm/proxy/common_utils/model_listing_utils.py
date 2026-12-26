@@ -165,14 +165,21 @@ class _AnthropicNamed:
     public_id: str
 
 
-def _configured_deployments(llm_router: Router) -> tuple[tuple[Mapping[str, object], str], ...]:
-    """The deployments `model_list` configures, never the copies the router lists under an alias or routing group,
-    nor a wildcard route, whose name is a pattern a request never reaches by name"""
+def _public_id(deployment: Mapping[str, object], public_ids: Mapping[str, str]) -> str | None:
+    name: Final = deployment.get("model_name")
+    return public_ids.get(name, name) if isinstance(name, str) else None
+
+
+def _configured_deployments(
+    llm_router: Router, public_ids: Mapping[str, str]
+) -> tuple[tuple[Mapping[str, object], str], ...]:
+    """Each deployment `model_list` configures with its public id, never the copies the router lists under an alias
+    or routing group, nor a wildcard route, team-scoped or not, whose name is a pattern a request never reaches"""
     deployments: Final = _DEPLOYMENTS.validate_python(llm_router.registry().all() or ())
     return tuple(
-        (deployment, name)
+        (deployment, public_id)
         for deployment in deployments
-        if isinstance(name := deployment.get("model_name"), str) and "*" not in name
+        if (public_id := _public_id(deployment, public_ids)) is not None and "*" not in public_id
     )
 
 
@@ -190,8 +197,8 @@ def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, 
     public_ids: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, _NO_SETTINGS)
     named: Final = sorted(
         (
-            (name, _AnthropicNamed(deployment, public_ids.get(model_name, model_name)))
-            for deployment, model_name in _configured_deployments(llm_router)
+            (name, _AnthropicNamed(deployment, public_id))
+            for deployment, public_id in _configured_deployments(llm_router, public_ids)
             if (name := _anthropic_name(deployment)) is not None
         ),
         key=lambda pair: pair[0],
@@ -200,13 +207,25 @@ def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, 
         {name: tuple(entry for _, entry in group) for name, group in groupby(named, key=lambda pair: pair[0])}
     )
     for name in (name for name in index if _wildcard_serves_a_known_model(llm_router, name, None)):
-        verbose_proxy_logger.warning(
-            "anthropic_model_name %r is ignored: a wildcard route already serves it as a known model", name
-        )
+        _warn_wildcard_holds(name)
     return index
 
 
+@lru_cache(maxsize=1024)
+def _warn_wildcard_holds(name: str) -> None:
+    verbose_proxy_logger.warning(
+        "anthropic_model_name %r is ignored: a wildcard route already serves it as a known model", name
+    )
+
+
 def _wildcard_serves_a_known_model(llm_router: Router, name: str, team_id: str | None) -> bool:
+    return _wildcard_serves_a_known_model_at(llm_router, llm_router.registry().version, name, team_id)
+
+
+@lru_cache(maxsize=4096)
+def _wildcard_serves_a_known_model_at(
+    llm_router: Router, registry_version: int, name: str, team_id: str | None
+) -> bool:
     served: Final = llm_router.registry().names(name, kind="wildcard", team_id=team_id)
     return any(not isinstance(lookup_catalog_model_info(model, None), ModelInfoLookupMiss) for model in served)
 

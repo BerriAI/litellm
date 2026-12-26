@@ -357,11 +357,30 @@ def test_an_anthropic_name_a_wildcard_route_serves_as_a_known_model_stays_with_t
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         listed = ClaudeCodeRoutingNames(router).listed_anthropic_names(((SONNET_EU, SONNET_EU),))
+        router.apply(ChangeSet(upsert=[Deployment(**_deployment("other", "claude-other-eu"))]))
+        relisted = ClaudeCodeRoutingNames(router).listed_anthropic_names(((SONNET_EU, SONNET_EU),))
 
-    assert listed == {}
+    assert listed == relisted == {}
     assert claude_code_requested_group(known, router, None) != SONNET_EU
     assert claude_code_requested_group(known + "[1m]", router, None) != SONNET_EU
-    assert any(known in record.getMessage() for record in caplog.records)
+    assert sum(known in record.getMessage() for record in caplog.records) == 1
+
+
+def test_an_anthropic_name_on_a_team_wildcard_route_is_ignored():
+    router = Router(
+        model_list=[
+            _deployment(
+                "model_name_team-a_wild",
+                "any-claude",
+                model="anthropic/claude-*",
+                team_id="team-a",
+                team_public_model_name="claude-*",
+            )
+        ]
+    )
+
+    assert claude_code_requested_group("any-claude", router, "team-a") is None
+    assert ClaudeCodeRoutingNames(router, "team-a").listed_anthropic_names((("claude-*", "model_name_team-a_wild"),)) == {}
 
 
 def test_a_wildcard_route_does_not_take_the_claude_code_spelling_of_a_non_claude_anthropic_name():
