@@ -1628,7 +1628,7 @@ async def test_shutdown_ends_a_running_batch_with_the_lines_it_finished() -> Non
         raise AssertionError("a line still running at shutdown must be cut off")
 
     harness.router.acompletion.side_effect = dispatch
-    created = await harness.create()
+    created = await harness.create(provider="fireworks_ai")
     await second_line_started.wait()
 
     await litellm_executed_batches.drain_litellm_executed_batches(timeout_seconds=1.0, line_grace_seconds=0.01)
@@ -1659,7 +1659,7 @@ async def test_shutdown_keeps_a_line_that_finishes_within_the_grace_period() -> 
         return chat_response(messages[0]["content"])
 
     harness.router.acompletion.side_effect = dispatch
-    created = await harness.create()
+    created = await harness.create(provider="fireworks_ai")
     await second_line_started.wait()
 
     drain = asyncio.create_task(litellm_executed_batches.drain_litellm_executed_batches())
@@ -1677,6 +1677,62 @@ async def test_shutdown_keeps_a_line_that_finishes_within_the_grace_period() -> 
     error = error_lines["row-3"]["error"]
     assert isinstance(error, dict)
     assert error["code"] == "proxy_shutdown"
+
+
+async def test_shutdown_does_not_wait_for_a_running_vllm_batch() -> None:
+    harness = make_runner()
+    line_started = asyncio.Event()
+    release_lines = asyncio.Event()
+
+    async def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        line_started.set()
+        await release_lines.wait()
+        return chat_response(messages[0]["content"])
+
+    harness.router.acompletion.side_effect = dispatch
+    created = await harness.create(provider="hosted_vllm")
+    await line_started.wait()
+
+    await asyncio.wait_for(litellm_executed_batches.drain_litellm_executed_batches(), timeout=2.0)
+
+    assert harness.store.batch(created.id).status == "in_progress"
+    release_lines.set()
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+
+async def test_shutdown_drains_a_fireworks_batch_and_leaves_a_vllm_batch_beside_it_running() -> None:
+    rows = jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2"), chat_row("row-3", "hi 3"))
+    fireworks = make_runner(content=rows, concurrency=1)
+    vllm = make_runner(content=rows, concurrency=1)
+    fireworks_started, vllm_started, release_vllm = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hang_on_fireworks(**_: object) -> ModelResponse:
+        fireworks_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("a Fireworks line still running at shutdown must be cut off")
+
+    async def wait_on_vllm(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        vllm_started.set()
+        await release_vllm.wait()
+        return chat_response(messages[0]["content"])
+
+    fireworks.router.acompletion.side_effect = hang_on_fireworks
+    vllm.router.acompletion.side_effect = wait_on_vllm
+    fireworks_batch = await fireworks.create(provider="fireworks_ai")
+    vllm_batch = await vllm.create(provider="hosted_vllm")
+    await asyncio.gather(fireworks_started.wait(), vllm_started.wait())
+
+    await litellm_executed_batches.drain_litellm_executed_batches(timeout_seconds=1.0, line_grace_seconds=0.01)
+
+    assert fireworks.store.batch(fireworks_batch.id).status == "expired"
+    assert vllm.store.batch(vllm_batch.id).status == "in_progress"
+    assert vllm.uploads.calls == []
+
+    release_vllm.set()
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+    finished = vllm.store.batch(vllm_batch.id)
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=3, failed=0, total=3)
 
 
 async def test_a_provider_timeout_fails_its_row_without_expiring_the_batch() -> None:

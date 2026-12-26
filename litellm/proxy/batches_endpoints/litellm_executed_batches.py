@@ -176,6 +176,7 @@ class _BatchRun:
     deadline: float
     line_params: Mapping[str, object]
     withheld_config: Mapping[str, object]
+    drains_on_shutdown: bool
     draining: asyncio.Event
     interrupt: asyncio.Event
     cache_partition: str | None = None
@@ -486,7 +487,7 @@ def _forget_batch(task: asyncio.Task[None]) -> None:
 async def drain_litellm_executed_batches(
     timeout_seconds: float = _SHUTDOWN_DRAIN_SECONDS, line_grace_seconds: float = _SHUTDOWN_LINE_GRACE_SECONDS
 ) -> None:
-    running: Final = tuple(_RUNNING_BATCHES.items())
+    running: Final = tuple((task, run) for task, run in _RUNNING_BATCHES.items() if run.drains_on_shutdown)
     if not running:
         return
     for _, run in running:
@@ -673,6 +674,7 @@ class LiteLLMExecutedBatchRunner:
             deadline=now + self.completion_window_seconds,
             line_params=line_params,
             withheld_config=_FIREWORKS_WITHHELD_CONFIG if runs_on_fireworks else _NO_FIELDS,
+            drains_on_shutdown=runs_on_fireworks,
             draining=asyncio.Event(),
             interrupt=asyncio.Event(),
             cache_partition=cache_partition,
