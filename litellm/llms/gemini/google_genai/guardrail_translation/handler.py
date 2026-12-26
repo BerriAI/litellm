@@ -348,6 +348,14 @@ def _response_part_slots(response: object) -> tuple[_TextSlot, ...]:
     return (*filterfalse(_is_text_part_slot, slots), *filter(_is_text_part_slot, slots))
 
 
+def generate_content_response_texts(response: object) -> tuple[str, ...]:
+    call_groups: Final = _function_call_groups(_function_calls_in_response(response))
+    return (
+        *(slot.text for slot in _response_part_slots(response)),
+        *(_group_arguments_text(group) for group in call_groups),
+    )
+
+
 def _reply_write_back_slots(
     text_slots: Sequence[_TextSlot], guardrailed_texts: Sequence[str] | None
 ) -> Sequence[_TextSlot]:

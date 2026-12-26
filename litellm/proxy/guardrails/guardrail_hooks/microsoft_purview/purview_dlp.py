@@ -23,6 +23,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments
+from litellm.llms.base_llm.ocr.transformation import OCRResponse
+from litellm.llms.gemini.google_genai.guardrail_translation.handler import generate_content_response_texts
 from litellm.responses.litellm_completion_transformation.compaction_items import output_compaction_summary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -251,7 +253,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
         return tuple(summary for item in output if (summary := output_compaction_summary(item)) is not None)
 
     def _completion_response_text_parts(self, result: object) -> list[str]:
-        """Collect non-empty text segments from chat, text completions, or responses API.
+        """Collect non-empty text segments from chat, text completions, responses API, generateContent, or OCR pages.
 
         Includes assistant message content *and* model-generated tool-call
         arguments so that sensitive data returned inside function calls is not
@@ -285,6 +287,10 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                     parts.append(raw)
                 # Include tool-call arguments returned by the model
                 parts.extend(self._extract_tool_call_args_from_message(msg))
+        elif isinstance(result, OCRResponse):
+            parts.extend(page.markdown for page in result.pages if page.markdown.strip())
+        else:
+            parts.extend(text for text in generate_content_response_texts(result) if text.strip())
         return parts
 
     def _assemble_responses_api_from_chunks(self, chunks: Sequence[object]) -> tuple[bool, ResponsesAPIResponse | None]:
