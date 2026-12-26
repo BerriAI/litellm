@@ -3622,6 +3622,54 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body_credential", [None, ""], ids=["null_body", "empty_body"])
+async def test_a_query_string_credential_name_hidden_behind_a_blank_body_one_is_refused(
+    monkeypatch: pytest.MonkeyPatch, body_credential: str | None
+) -> None:
+    """The vector store files list copies its query string over its data, so a blank body value must not
+    stand in for the credential the query string names."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    router: Final = litellm.Router(model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}])
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/vector_stores/vs-1/files"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"litellm_credential_name=team-b-key&custom_llm_provider=openai",
+            "route": SimpleNamespace(path="/v1/vector_stores/{vector_store_id}/files"),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"litellm_credential_name": body_credential}).encode(),
+            }
+        ),
+    )
+
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],

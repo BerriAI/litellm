@@ -31,6 +31,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
@@ -481,6 +482,7 @@ reject_server_owned_wif_params = _reject_server_owned_wif_params
 
 _CREDENTIAL_VALUES: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _LIST_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -574,16 +576,20 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
+STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
-    _AZURE_ENTRA_CREDENTIAL_PARAMS
+    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, STORED_CREDENTIAL_PARAM)
 )
+_VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
 
 
-def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
+def _params_owned_by_route(route: str | None) -> frozenset[str]:
     if route in _TRANSCRIPTION_SESSION_ROUTES:
         return _TRANSCRIPTION_SESSION_FIELDS
     if route_manages_mcp_servers(route) or route == _TOKEN_INTROSPECTION_ROUTE:
         return _MCP_OAUTH_CLIENT_FORM_FIELDS
+    if route_manages_deployments(route) or route in _VECTOR_STORE_REGISTRATION_ROUTES:
+        return frozenset((STORED_CREDENTIAL_PARAM,))
     return frozenset()
 
 
@@ -743,6 +749,8 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "vertex_ai_credentials",
     # The deployment or saved credential determines subscription billing.
     "anthropic_auth_type",
+    # Stored credentials are proxy-wide, so a caller naming one would run the call on any team's provider key.
+    STORED_CREDENTIAL_PARAM,
     # Per-user GitHub Copilot connection slots: the mode is decided by the
     # stored credential's values and the caller's connection by the proxy's own
     # secret_fields, so a body-supplied value could only spoof either.
@@ -762,7 +770,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
 _SECRET_REFERENCE_PREFIXES: Final[tuple[str, ...]] = ("os.environ/", OIDC_SECRET_REFERENCE_PREFIX)
 _SECRET_RESOLVING_PARAMS: Final[frozenset[str]] = frozenset(
     (*_BANNED_REQUEST_BODY_PARAMS, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE, *clientside_credential_keys)
-)
+) - {STORED_CREDENTIAL_PARAM}
 
 
 def _reject_secret_references(body: Mapping[str, object]) -> None:
@@ -923,6 +931,12 @@ def client_side_s3_bucket_check(general_settings: Mapping[str, object]) -> Calla
 
 
 def _banned_param_error(param: str) -> ValueError:
+    if param == STORED_CREDENTIAL_PARAM:
+        return ValueError(
+            f"Rejected Request: {param} is not allowed in request body. Clientside passthrough of a stored "
+            "credential requires `general_settings.allow_client_side_credentials = true` in your proxy config.yaml. "
+            "This proxy-wide setting also permits other credential and endpoint overrides."
+        )
     setting: Final = _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
     team_hint: Final = (
         f" or in the team's `metadata.{TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY}`"
@@ -1011,6 +1025,8 @@ def _check_banned_params(
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
             return
+        if param == STORED_CREDENTIAL_PARAM:
+            raise _banned_param_error(param)
         if (
             setting := _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
         ) is not None and _ClientSideStorageAllowlist.model_validate(general_settings).admits(setting, body[param]):
@@ -1046,6 +1062,7 @@ _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "context_window_fallbacks",
     "content_policy_fallbacks",
 )
+_USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*_FALLBACK_FIELDS, "default_fallbacks")
 
 
 def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
@@ -1082,10 +1099,18 @@ def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, ma
         reject_federated_credential_reference(litellm_params)
 
 
+def _iter_user_config_fallback_targets(user_config: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for field in _USER_CONFIG_FALLBACK_FIELDS:
+        for target in _iter_fallback_targets(user_config.get(field), 0):
+            if isinstance(target, Mapping):
+                yield target
+
+
 def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[str, object]]:
     config: Final = _coerce_metadata_to_dict(user_config)
     if config is None:
         return
+    yield from _iter_user_config_fallback_targets(config)
     if (defaults := _coerce_metadata_to_dict(config.get("default_litellm_params"))) is not None:
         yield defaults
     model_list: Final = config.get("model_list")
@@ -1233,7 +1258,7 @@ def is_request_body_safe(
         llm_router,
         manages_deployments=manages_deployments,
         mcp_server_fields_allowed=route_manages_mcp_servers(route),
-        route_owned_params=_entra_params_owned_by_route(route),
+        route_owned_params=_params_owned_by_route(route),
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=defer_s3_buckets,
@@ -1305,6 +1330,14 @@ def is_request_body_safe(
             _reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
+    _reject_user_config_credential_names(
+        request_body,
+        general_settings,
+        llm_router,
+        manages_deployments=manages_deployments,
+        opt_in_groups=opt_in_groups,
+        defer_model_checks=defer_model_checks,
+    )
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1327,8 +1360,72 @@ def is_request_body_safe(
     return True
 
 
+def _reject_user_config_credential_names(
+    request_body: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    *,
+    manages_deployments: bool,
+    opt_in_groups: Callable[[], _OptInGroups],
+    defer_model_checks: bool,
+) -> None:
+    for user_config_params in _mappings_within(_coerce_metadata_to_dict(request_body.get("user_config")), 0):
+        _check_banned_params(
+            _stored_credential_name_only(user_config_params),
+            general_settings,
+            llm_router,
+            manages_deployments=manages_deployments,
+            banned_params=(STORED_CREDENTIAL_PARAM,),
+            opt_in_groups=opt_in_groups,
+            defer_model_checks=defer_model_checks,
+        )
+
+
+def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        raise ValueError("Rejected Request: user_config nesting exceeds the allowed validation depth.")
+    if isinstance(value, dict):
+        mapping: Final = _REQUEST_BODY.validate_python(value)
+        yield mapping
+        for nested in mapping.values():
+            yield from _mappings_within(nested, depth + 1)
+    elif isinstance(value, list):
+        for item in _LIST_ENTRIES.validate_python(value):
+            yield from _mappings_within(item, depth + 1)
+
+
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in params.items() if key == STORED_CREDENTIAL_PARAM})
+
+
+def _without_stored_credential_name(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key != STORED_CREDENTIAL_PARAM}
+
+
+def without_stored_credential_names(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key: _without_stored_credential_name(nested)
+            if key in _NESTED_CONFIG_KEYS and (nested := _coerce_metadata_to_dict(value)) is not None
+            else value
+            for key, value in params.items()
+            if key != STORED_CREDENTIAL_PARAM
+        }
+    )
+
+
+def names_a_stored_credential(params: Mapping[str, object]) -> bool:
+    return any(
+        not _names_no_credential(place.get(STORED_CREDENTIAL_PARAM)) for place in (params, *_nested_configs(params))
+    )
+
+
+def _names_no_credential(credential_name: object) -> bool:
+    return credential_name is None or (isinstance(credential_name, str) and not credential_name.strip())
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:
@@ -1367,7 +1464,8 @@ def _user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Map
         if (litellm_params := _coerce_metadata_to_dict(entry.get("litellm_params"))) is not None
     )
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
-    return nested if defaults is None else (*nested, defaults)
+    fallback_targets: Final = tuple(_iter_user_config_fallback_targets(user_config))
+    return (*nested, *fallback_targets) if defaults is None else (*nested, *fallback_targets, defaults)
 
 
 def _nested_configs(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
@@ -1385,7 +1483,12 @@ def carries_client_side_overrides(request_body: object) -> bool:
     if not isinstance(request_body, dict):
         return False
     try:
-        return not is_request_body_safe(request_body=request_body, general_settings={}, llm_router=None, model="")
+        return not is_request_body_safe(
+            request_body=without_stored_credential_names(_REQUEST_BODY.validate_python(request_body)),
+            general_settings={},
+            llm_router=None,
+            model="",
+        )
     except ValueError:
         return True
 

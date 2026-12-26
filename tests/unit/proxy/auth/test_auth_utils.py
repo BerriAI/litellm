@@ -573,11 +573,29 @@ def test_every_server_owned_identity_param_is_refused_from_a_request_body(param:
 def _client_router_config(placement: str, litellm_params: dict[str, str]) -> dict[str, object]:
     if placement == "model_list":
         return {"model_list": [{"model_name": "gpt-5.4-nano", "litellm_params": litellm_params}]}
+    if placement == "search_tools":
+        return {"search_tools": [{"search_tool_name": "web", "litellm_params": litellm_params}]}
+    if placement in ("fallbacks", "context_window_fallbacks", "default_fallbacks"):
+        return {placement: [{"gpt-5.4-nano": [litellm_params]}]}
+    if placement == "model_list_fallbacks":
+        return {
+            "model_list": [
+                {
+                    "model_name": "gpt-5.4-nano",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.4-nano",
+                        "fallbacks": [{"gpt-5.4-nano": [litellm_params]}],
+                    },
+                }
+            ]
+        }
+    if placement == "default_litellm_params_fallbacks":
+        return {"default_litellm_params": {"fallbacks": [{"gpt-5.4-nano": [litellm_params]}]}}
     return {"default_litellm_params": litellm_params}
 
 
 @pytest.mark.parametrize("param", server_owned_wif_litellm_params)
-@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params"])
+@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params", "fallbacks"])
 def test_every_server_owned_auth_param_is_refused_from_a_client_router_config(param: str, placement: str):
     user_config: Final = _client_router_config(placement, {"model": "openai/gpt-5.4-nano", param: "attacker-chosen"})
     with pytest.raises(ValueError, match=f"{param} is a server-owned .* parameter and cannot be set in a request body"):
@@ -663,6 +681,186 @@ def test_a_request_body_may_still_name_a_credential_that_does_not_federate(monke
             general_settings={"allow_client_side_credentials": True},
             llm_router=None,
             model="claude-sonnet-5",
+        )
+        is True
+    )
+
+
+def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
+    return Router(
+        model_list=[
+            {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", **params}}
+            for model_name, params in groups
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "unpinned", "litellm_credential_name": "team-b-key"},
+        {"model": "unpinned", "extra_body": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "litellm_embedding_config": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "fallbacks": [{"model": "unpinned", "litellm_credential_name": "team-b-key"}]},
+        {"model": "pinned", "litellm_credential_name": "team-c-key"},
+        {"model": "pinned", "litellm_credential_name": "team-b-key"},
+        {"model": "pinned", "litellm_credential_name": None},
+        {"model": "pinned", "litellm_credential_name": ""},
+        {"model": "pinned", "litellm_credential_name": "   "},
+        {"model": "never-configured", "litellm_credential_name": "team-b-key"},
+    ],
+    ids=[
+        "top_level",
+        "extra_body",
+        "embedding_config",
+        "fallback_target",
+        "another_credential_than_the_deployments",
+        "the_deployments_own_credential",
+        "null_would_drop_the_pinned_credential",
+        "empty_would_drop_the_pinned_credential",
+        "blank_would_drop_the_pinned_credential",
+        "an_alias_or_unknown_model",
+    ],
+)
+@pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/v1/files", "/model/info", "/vector_store/list"])
+def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
+    body: Mapping[str, object], route: str | None
+) -> None:
+    """Stored credentials are proxy-wide, so naming one in a body would run a plain key's call on another
+    team's provider key. Which deployment serves a call is settled only after auth, through aliases,
+    fallbacks and URL models, so even the credential the requested model already uses needs the proxy-wide
+    opt-in."""
+    router: Final = _credential_router(("unpinned", {}), ("pinned", {"litellm_credential_name": "team-b-key"}))
+
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body=body,
+            general_settings={},
+            llm_router=router,
+            model=str(body["model"]),
+            route=route,
+        )
+
+
+@pytest.mark.parametrize("credential_name", ["team-b-key", "os.environ/team-b-key"])
+def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential(credential_name: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "unpinned", "litellm_credential_name": credential_name},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credential() -> None:
+    """A key's aliases and fallbacks can move the request off the opted-in deployment after this check, so
+    only the proxy-wide switch lets a request name a stored credential."""
+    with pytest.raises(ValueError, match=r"requires `general_settings\.allow_client_side_credentials = true`"):
+        is_request_body_safe(
+            request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
+            general_settings={},
+            llm_router=_credential_router(
+                ("opted-in", {"configurable_clientside_auth_params": ["litellm_credential_name"]})
+            ),
+            model="opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
+def test_a_credential_name_in_request_metadata_is_only_a_tag(metadata_key: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "unpinned", metadata_key: {"litellm_credential_name": "team-b-key"}},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_checking_a_client_router_configs_credential_name_leaves_its_other_fields_to_their_own_checks() -> None:
+    user_config: Final = _client_router_config(
+        "model_list", {"model": "openai/gpt-5.4-nano", "api_key": json.dumps({"type": "service_account"})}
+    )
+    assert (
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "model_list",
+        "default_litellm_params",
+        "search_tools",
+        "fallbacks",
+        "context_window_fallbacks",
+        "default_fallbacks",
+        "model_list_fallbacks",
+        "default_litellm_params_fallbacks",
+    ],
+)
+def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_credential(placement: str) -> None:
+    user_config: Final = _client_router_config(
+        placement, {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key"}
+    )
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_client_router_config_nested_past_the_validation_depth_is_refused() -> None:
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+
+    nested: object = {"litellm_credential_name": "team-b-key"}
+    for _ in range(DEFAULT_MAX_RECURSE_DEPTH + 1):
+        nested = [nested]  # rebind-ok: builds a fixture nested one level per pass
+    with pytest.raises(ValueError, match="user_config nesting exceeds the allowed validation depth"):
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": {"model_list": nested}},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("route", ["/vector_store/new", "/vector_store/update"])
+def test_registering_a_vector_store_may_name_its_stored_credential(route: str) -> None:
+    """The registration routes store the name on the vector store, and new_vector_store checks who may
+    attach one, so the body check must not refuse it first."""
+    assert (
+        is_request_body_safe(
+            request_body={"vector_store_id": "vs-1", "custom_llm_provider": "openai", "litellm_credential_name": "k"},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="",
+            route=route,
         )
         is True
     )
