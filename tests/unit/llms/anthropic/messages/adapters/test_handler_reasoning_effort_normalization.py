@@ -1164,8 +1164,23 @@ class TestThinkingOffOnXai:
             thinking={"type": "disabled"},
         )
 
-        # api.x.ai answered 400 to reasoning_effort none and 200 to minimal on grok-4.5 and grok-4.7, checked 2026-12-25
-        assert sent["reasoning_effort"] == "minimal"
+        # api.x.ai answered 400 to reasoning_effort none and 200 to low on grok-4.5 and grok-4.7, checked 2026-12-25
+        assert sent["reasoning_effort"] == "low"
+
+    @pytest.mark.asyncio
+    async def test_disabled_sends_none_to_grok_4_3_which_takes_it(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": "xai/grok-4.3", "api_key": "fake-key"},
+            {},
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            thinking={"type": "disabled"},
+        )
+
+        assert sent["reasoning_effort"] == "none"
 
     @pytest.mark.asyncio
     async def test_disabled_sends_none_to_a_deployment_that_confirms_it(

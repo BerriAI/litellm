@@ -626,58 +626,31 @@ def test_xai_tools_are_rewritten_without_touching_the_callers_tool() -> None:
 
 
 @pytest.mark.parametrize(
-    "reasoning_effort, drop_params, forwarded",
+    "model, reasoning_effort, drop_params, forwarded",
     [
-        ("none", True, False),
-        ({"effort": "none", "summary": "auto"}, True, False),
-        ("none", False, True),
-        ("minimal", True, True),
-        ("xhigh", True, True),
-        ({"summary": "auto"}, True, True),
+        ("grok-4.7", "none", True, False),
+        ("grok-4.7", {"effort": "none", "summary": "auto"}, True, False),
+        ("grok-4.7", "none", False, True),
+        ("grok-4.7", "minimal", True, True),
+        ("grok-4.7", "xhigh", True, True),
+        ("grok-4.7", {"summary": "auto"}, True, True),
+        ("grok-4.3", "none", True, True),
     ],
 )
-def test_drop_params_drops_only_a_reasoning_effort_the_model_row_refuses(
-    local_model_cost_map: None, reasoning_effort: object, drop_params: bool, forwarded: bool
+def test_drop_params_drops_only_a_reasoning_effort_xai_refuses(
+    model: str, reasoning_effort: object, drop_params: bool, forwarded: bool
 ) -> None:
     params: Final = XAIChatConfig().map_openai_params(
         non_default_params={"reasoning_effort": reasoning_effort},
         optional_params={},
-        model="grok-4.7",
+        model=model,
         drop_params=drop_params,
     )
 
     assert ("reasoning_effort" in params) == forwarded
 
 
-@pytest.mark.parametrize("reasoning_effort, forwarded", [("medium", False), ("high", True)])
-def test_drop_params_drops_a_reasoning_effort_outside_the_levels_a_model_row_lists(
-    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, reasoning_effort: str, forwarded: bool
-) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "xai/grok-listed-levels",
-        {
-            "litellm_provider": "xai",
-            "mode": "chat",
-            "supports_reasoning": True,
-            "reasoning_effort_levels": ["low", "high"],
-        },
-    )
-    litellm.get_model_info.cache_clear()
-
-    params: Final = XAIChatConfig().map_openai_params(
-        non_default_params={"reasoning_effort": reasoning_effort},
-        optional_params={},
-        model="grok-listed-levels",
-        drop_params=True,
-    )
-
-    assert ("reasoning_effort" in params) == forwarded
-
-
-def test_the_proxy_wide_drop_params_drops_a_reasoning_effort_the_model_row_refuses(
-    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_proxy_wide_drop_params_drops_a_reasoning_effort_xai_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", True)
 
     params: Final = XAIChatConfig().map_openai_params(

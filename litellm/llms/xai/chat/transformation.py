@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_name_from_messages,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
-from litellm.llms.xai.common_utils import XAIModelInfo, xai_reported_cost_in_usd
+from litellm.llms.xai.common_utils import XAIModelInfo, xai_reported_cost_in_usd, xai_takes_reasoning_effort_none
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -224,17 +224,11 @@ class XAIChatConfig(OpenAIGPTConfig):
             return False
         return True
 
-    def _row_refuses_reasoning_effort(self, model: str, value: object) -> bool:
-        from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
-
+    @staticmethod
+    def _refuses_reasoning_effort(model: str, value: object) -> bool:
         effort_options: Final = as_str_mapping(value)
         effort: Final = effort_options.get("effort") if effort_options is not None else value
-        declared: Final = declared_reasoning_efforts_for_model(model, "xai")
-        if declared is not None:
-            return effort not in declared
-        return litellm.utils.is_explicitly_disabled_factory(
-            model=model, custom_llm_provider="xai", key=f"supports_{effort}_reasoning_effort"
-        )
+        return effort == "none" and not xai_takes_reasoning_effort_none(model)
 
     def map_openai_params(
         self,
@@ -250,10 +244,10 @@ class XAIChatConfig(OpenAIGPTConfig):
             elif (
                 param == "reasoning_effort"
                 and drops_unsupported_params(drop_params)
-                and self._row_refuses_reasoning_effort(model, effort := _REQUESTED_VALUE.validate_python(value))
+                and self._refuses_reasoning_effort(model, effort := _REQUESTED_VALUE.validate_python(value))
             ):
                 warn_dropped_reasoning(
-                    "reasoning_effort", effort, model, "its model cost map entry refuses it", drop_params_gated=True
+                    "reasoning_effort", effort, model, "xAI refuses it on this model", drop_params_gated=True
                 )
             elif param == "tools" and value is not None:
                 tools = [

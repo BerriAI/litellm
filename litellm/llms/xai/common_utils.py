@@ -15,6 +15,12 @@ USD_TICKS_PER_DOLLAR: Final = 10_000_000_000
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+# api.x.ai answered 200 to reasoning_effort none on these and 400 on grok-4.5, 4.6 and 4.7, checked 2026-12-25
+_MODELS_TAKING_REASONING_EFFORT_NONE: Final = frozenset(("grok-4.3", "grok-4.3-latest"))
+
+
+def xai_takes_reasoning_effort_none(model: str) -> bool:
+    return model.removeprefix("xai/") in _MODELS_TAKING_REASONING_EFFORT_NONE
 
 
 def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:
