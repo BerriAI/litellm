@@ -1,14 +1,12 @@
 import hashlib
 import json
-import os
-import subprocess
 from pathlib import Path
 from typing import Final
-from unittest.mock import Mock
 
 import pytest
 
 import type_check_gate as gate
+from lint_base_counts import Checker
 
 ROOT = gate.REPO_ROOT
 
@@ -94,52 +92,6 @@ def _stub_env(tmp_path, script_body):
     return tmp_path
 
 
-@pytest.mark.parametrize(
-    ("cpus", "memory_gib", "expected"),
-    [
-        pytest.param(4, 15.6, 2, id="github-ubuntu-latest-where-four-workers-exhaust-ram-and-swap"),
-        (8, 31.0, 4),
-        (4, 7.5, 1),
-        (16, 2.0, 1),
-        (2, 64.0, 2),
-        (None, 64.0, 1),
-    ],
-)
-def test_basedpyright_threads_fit_cpus_and_physical_memory(cpus: int | None, memory_gib: float, expected: int) -> None:
-    assert gate.basedpyright_threads(cpus, int(memory_gib * 1024**3)) == expected
-
-
-def test_basedpyright_threads_fall_back_to_cpus_when_memory_is_unknown() -> None:
-    assert gate.basedpyright_threads(8, None) == 4
-
-
-def test_physical_memory_is_page_count_times_page_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    sizes: Final = {"SC_PHYS_PAGES": 4_000_000, "SC_PAGE_SIZE": 4096}
-    monkeypatch.setattr(os, "sysconf", sizes.__getitem__)
-    assert gate.physical_memory_bytes() == 4_000_000 * 4096
-
-
-def test_physical_memory_is_unknown_when_the_platform_cannot_report_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unsupported(name: str) -> int:
-        raise ValueError(name)
-
-    monkeypatch.setattr(os, "sysconf", unsupported)
-    assert gate.physical_memory_bytes() is None
-
-
-def test_worker_count_is_sized_from_this_machines_cpus_and_memory() -> None:
-    assert gate.BASEDPYRIGHT_THREADS == gate.basedpyright_threads(os.cpu_count(), gate.physical_memory_bytes())
-
-
-def test_run_basedpyright_passes_the_sized_worker_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run: Final = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(gate, "BASEDPYRIGHT_THREADS", 3)
-    gate.run_basedpyright(cwd=tmp_path, env_dir=tmp_path)
-    argv: Final[list[str]] = run.call_args.args[0]
-    assert argv[argv.index("--threads") + 1] == "3"
-
-
 def test_run_basedpyright_exports_the_raised_heap_to_the_child(tmp_path, monkeypatch):
     captured = tmp_path / "node_options.txt"
     env_dir = _stub_env(
@@ -203,6 +155,12 @@ def test_fingerprints_carry_the_dependency_group_set():
     assert gate.environment_fingerprints()[-1] == "groups:" + ",".join(
         gate.TYPECHECK_DEP_GROUPS
     )
+
+
+def test_counts_from_a_different_thread_count_are_never_reused() -> None:
+    multi_threaded: Final = Checker("basedpyright", gate.environment_fingerprints(threads=4))
+    assert multi_threaded.artifact_name("abc123") != gate.checker_identity().artifact_name("abc123")
+    assert multi_threaded.cache_file_name("abc123") != gate.checker_identity().cache_file_name("abc123")
 
 
 def test_fingerprints_cover_the_prisma_schema():

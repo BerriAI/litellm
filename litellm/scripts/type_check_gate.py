@@ -23,8 +23,9 @@ diff hunk explains. The gate therefore provisions its own environment at
 set, plus a generated Prisma client) and runs every basedpyright pass from it,
 so pre-commit, the CI lint job, and the artifact publisher measure one package
 set by construction; re-syncs of an up-to-date env are a near-instant no-op.
-The group set is folded into the cache and artifact fingerprint, so counts
-recorded under a different set are never matched, only recomputed.
+The group set and the thread count are folded into the cache and artifact
+fingerprint, so counts recorded under a different set or thread count are
+never matched, only recomputed.
 
 The gate runs basedpyright itself, for both the head and the base pass, with
 ``NODE_OPTIONS`` raised to the heap this repo needs: basedpyright's node
@@ -95,28 +96,11 @@ PRISMA_SCHEMA = REPO_ROOT / "litellm" / "proxy" / "schema.prisma"
 # caller-set value while preserving the caller's other NODE_OPTIONS flags.
 NODE_HEAP_OPTION = "--max-old-space-size=8192"
 
-# A basedpyright worker holds about 4-5 GB on this repo and the main process as much again, so four
-# workers use all the RAM and swap of a 16 GB runner and the kernel OOM killer stops the runner.
-BASEDPYRIGHT_MAX_THREADS: Final = 4
-BYTES_PER_BASEDPYRIGHT_THREAD: Final = 6 * 1024**3
-
-
-def physical_memory_bytes() -> int | None:
-    try:
-        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (AttributeError, ValueError, OSError):
-        return None
-
-
-def basedpyright_threads(cpus: int | None, memory_bytes: int | None) -> int:
-    """Worker count that fits both the CPUs and the machine's physical memory."""
-    by_cpu: Final = min(cpus or 1, BASEDPYRIGHT_MAX_THREADS)
-    if memory_bytes is None:
-        return by_cpu
-    return max(1, min(by_cpu, memory_bytes // BYTES_PER_BASEDPYRIGHT_THREAD))
-
-
-BASEDPYRIGHT_THREADS: Final = basedpyright_threads(os.cpu_count(), physical_memory_bytes())
+# basedpyright's multi-threaded mode lets each worker process take files from the other workers'
+# queues once its own is empty, and each worker keeps its own type cache, so order-dependent
+# inference gave one tree a different count from run to run and failed PRs on errors they never
+# added. One thread checks the files in sorted order, so a tree always gets the same counts.
+BASEDPYRIGHT_THREADS: Final = 1
 
 # Bucket for a basedpyright diagnostic with no `rule`. Counted so it's gated.
 UNCODED = "<uncoded>"
@@ -195,9 +179,7 @@ def typecheck_env_commands(env_dir: Path = TYPECHECK_ENV_DIR) -> tuple[tuple[str
 
 
 def _run_provision_step(cmd: tuple[str, ...], env: Mapping[str, str]) -> int:
-    proc = subprocess.run(
-        list(cmd), cwd=REPO_ROOT, env=dict(env), capture_output=True, text=True
-    )
+    proc = subprocess.run(list(cmd), cwd=REPO_ROOT, env=dict(env), capture_output=True, text=True)
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)
@@ -220,10 +202,7 @@ def ensure_typecheck_env(
     env: Final = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(env_dir)}
     for cmd in typecheck_env_commands(env_dir):
         if run(cmd, env) != 0:
-            raise SystemExit(
-                f"could not provision the type-check environment at {env_dir}: "
-                f"`{' '.join(cmd)}` failed"
-            )
+            raise SystemExit(f"could not provision the type-check environment at {env_dir}: `{' '.join(cmd)}` failed")
     return env_dir
 
 
@@ -289,6 +268,7 @@ def base_counts(ref: str) -> dict[str, int]:
 
 def environment_fingerprints(
     dep_groups: tuple[str, ...] = TYPECHECK_DEP_GROUPS,
+    threads: int = BASEDPYRIGHT_THREADS,
 ) -> tuple[str, ...]:
     return (
         *(
@@ -296,6 +276,7 @@ def environment_fingerprints(
             for path in (PYRIGHT_CONFIG, UV_LOCK, PRISMA_SCHEMA)
             if path.exists()
         ),
+        f"threads:{threads}",
         "groups:" + ",".join(dep_groups),
     )
 
