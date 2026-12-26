@@ -1284,15 +1284,20 @@ def is_bedrock_arn(model: str) -> bool:
 _ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/", ":default-prompt-router/")
 
 
+def _names_claude(model: str) -> bool:
+    named_model: Final = get_bedrock_base_model(model)
+    return named_model.startswith("anthropic") or named_model in litellm.anthropic_models
+
+
 def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
-    if get_bedrock_base_model(model).startswith("anthropic"):
+    if _names_claude(model):
         return True
     arn: Final = without_bedrock_route_prefix(model.removeprefix("bedrock/"))
     if not arn.startswith("arn:") or any(resource in arn for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL):
         return False
     if not isinstance(base_model, str) or not base_model:
         return True
-    return get_bedrock_base_model(base_model).startswith("anthropic")
+    return _names_claude(base_model)
 
 
 def bedrock_capability_model(model: str, base_model: object) -> str:
