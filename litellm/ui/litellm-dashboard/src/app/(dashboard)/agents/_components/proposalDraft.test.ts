@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildProposal, type EditableAgent, proposalDraft, typed } from "./proposalDraft";
+import { buildProposal, type EditableAgent, proposalDraft, typed, withEdits } from "./proposalDraft";
 
 const agent: EditableAgent = {
   agent_name: "catalog",
@@ -12,11 +12,11 @@ const agent: EditableAgent = {
 describe("proposal drafts", () => {
   it("keeps what the member typed when the agent moves on, and follows the agent everywhere else", () => {
     const shown = proposalDraft(agent);
-    const edits = typed(typed({}, shown, "description", "mine"), shown, "model", "other");
+    const edits = { description: typed(shown, "description", "mine"), model: typed(shown, "model", "original") };
     const movedCard = { ...agent.agent_card_params, description: "theirs" };
     const moved = { ...agent, version: 4, agent_card_params: movedCard, litellm_params: { model: "newer" } };
 
-    const draft = { ...proposalDraft(moved), ...typed(edits, shown, "model", "original") };
+    const draft = withEdits(proposalDraft(moved), edits);
 
     expect(draft.description).toBe("mine");
     expect(draft.model).toBe("newer");

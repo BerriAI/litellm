@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useController, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { PasswordInput } from "@/components/shared/PasswordInput";
@@ -13,7 +14,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { toVendorClientUpdate } from "./mapper";
+import { vendorClientSchema, type VendorClientValues } from "./schema";
 import { VendorSetupStep } from "./VendorSetupStep";
 
 interface VendorClientDialogProps {
@@ -36,19 +40,6 @@ interface VendorClient {
 }
 
 const TENANT_ID_PATTERN = "\\s*[\\w.\\-]+\\s*";
-
-/** The app belongs to one tenant, and Entra refuses it on the shared endpoint that discovery finds. */
-const microsoftEndpoints = (tenantId: string) => {
-  const base = `https://login.microsoftonline.com/${encodeURIComponent(tenantId.trim())}/oauth2/v2.0`;
-  return { authorization_url: `${base}/authorize`, token_url: `${base}/token` };
-};
-
-/** Once a server has endpoints, LiteLLM stops reading the vendor's scopes, so the same save stores the ones it needs. */
-const microsoftScopes = (server: MCPServer, preset: DiscoverableMCPServer | undefined) => {
-  const saved = server.credentials?.scopes;
-  const scopes: string[] | undefined = Array.isArray(saved) ? saved : preset?.oauth_client?.scopes;
-  return scopes && { scopes: [...new Set([...scopes, "offline_access"])] };
-};
 
 const serversNamed = async (accessToken: string, ids: Set<string>): Promise<MCPServer[]> => {
   const current: MCPServer[] = await fetchMCPServers(accessToken);
@@ -170,36 +161,43 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
   onClose,
 }) => {
   const { t } = useTranslation();
-  const [clientId, setClientId] = useState(createdClient?.client_id ?? "");
-  const [clientSecret, setClientSecret] = useState(createdClient?.client_secret ?? "");
-  const [tenantId, setTenantId] = useState("");
+  const needsTenant = vendor === "microsoft";
+  const schema = vendorClientSchema(needsTenant);
+  const { control, getValues, handleSubmit } = useZodForm(schema, {
+    defaultValues: {
+      tenantId: "",
+      clientId: createdClient?.client_id ?? "",
+      clientSecret: createdClient?.client_secret ?? "",
+    },
+  });
+  const { field: tenantId } = useController({ control, name: "tenantId" });
+  const { field: clientId } = useController({ control, name: "clientId" });
+  const { field: clientSecret } = useController({ control, name: "clientSecret" });
+  const isComplete = schema.safeParse(useWatch({ control })).success;
   const [isSaving, setIsSaving] = useState(false);
   const [failed, setFailed] = useState<MCPServer[]>([]);
   const [reason, setReason] = useState<string>();
   const [isLocked, setIsLocked] = useState(false);
   const [isConfirmingClose, setIsConfirmingClose] = useState(false);
 
-  const needsTenant = vendor === "microsoft";
-  const required = needsTenant ? [tenantId, clientId, clientSecret] : [clientId, clientSecret];
-  const isComplete = required.every((value) => value.trim() !== "");
   const presets = servers.flatMap((server) => presetOf(server) ?? []);
   const attempted = failed.length > 0 ? failed : servers;
 
-  const save = async () => {
+  const isInFlight = useRef(false);
+  const save = async (values: VendorClientValues) => {
+    if (isInFlight.current) return;
+    isInFlight.current = true;
     setIsSaving(true);
-    const client = { client_id: clientId.trim(), client_secret: clientSecret.trim() };
-    const endpoints = needsTenant ? microsoftEndpoints(tenantId) : null;
-    const { unsaved, kept, mayBeSaved, sent, reason } = await saveVendorClient(accessToken, attempted, (server) => ({
-      server_id: server.server_id,
-      credentials: { ...client, ...(endpoints && microsoftScopes(server, presetOf(server))) },
-      ...endpoints,
-    }));
+    const { unsaved, kept, mayBeSaved, sent, reason } = await saveVendorClient(accessToken, attempted, (server) =>
+      toVendorClientUpdate(values, needsTenant, server, presetOf(server)),
+    );
     setFailed(unsaved);
     setReason(reason);
     // A client the gateway may already hold has to be the one a retry sends
     if (unsaved.length > 0 && mayBeSaved) setIsLocked(true);
     await onSaved();
     setIsSaving(false);
+    isInFlight.current = false;
     if (unsaved.length > 0) return;
     // While the fields are locked, a client found on a server is the one whose reply was lost
     if (!isLocked && kept.length > 0) {
@@ -211,20 +209,16 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
       return;
     }
     toast.success(t("mcpServers.vendorClient.saved", { vendor: vendorName }));
-    onFinished(clientId.trim());
+    onFinished(values.clientId.trim());
   };
 
   const hasStarted = useRef(false);
   useEffect(() => {
     if (!createdClient || hasStarted.current) return;
     hasStarted.current = true;
-    void save();
+    void save(getValues());
   });
 
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    void save();
-  };
   const named = servers.length > 0 ? servers : failed;
   // GitHub gives a new app's secret once. A saved app closes the dialog, so one still shown here is saved nowhere
   const holdsOnlyCopy = createdClient !== null;
@@ -236,7 +230,7 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
         <DialogHeader>
           <DialogTitle>{t("mcpServers.vendorClient.title", { vendor: vendorName })}</DialogTitle>
         </DialogHeader>
-        <form className="min-w-0 space-y-4" onSubmit={handleSubmit}>
+        <form className="min-w-0 space-y-4" onSubmit={(event) => void handleSubmit(save)(event)}>
           <UsedBy servers={named} isSaving={isSaving} vendorName={vendorName} isNewApp={createdClient !== null} />
           {callbackUrl && !createdClient && (
             <VendorSetupStep vendor={vendor} vendorName={vendorName} callbackUrl={callbackUrl} presets={presets} />
@@ -251,8 +245,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
                   autoComplete="off"
                   pattern={TENANT_ID_PATTERN}
                   title={t("mcpServers.vendorClient.microsoft.tenantFormat")}
-                  value={tenantId}
-                  onChange={(event) => setTenantId(event.target.value)}
+                  value={tenantId.value}
+                  onChange={tenantId.onChange}
                 />
               </div>
             )}
@@ -262,8 +256,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
                 id="vendor-client-id"
                 autoFocus={!needsTenant}
                 autoComplete="off"
-                value={clientId}
-                onChange={(event) => setClientId(event.target.value)}
+                value={clientId.value}
+                onChange={clientId.onChange}
               />
             </div>
             <div className="space-y-2">
@@ -271,8 +265,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
               <PasswordInput
                 id="vendor-client-secret"
                 autoComplete="off"
-                value={clientSecret}
-                onChange={(event) => setClientSecret(event.target.value)}
+                value={clientSecret.value}
+                onChange={clientSecret.onChange}
               />
             </div>
           </fieldset>
