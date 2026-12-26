@@ -589,7 +589,9 @@ def _clear_pass_through_request_state(state: object) -> None:
 
 
 def _is_provider_payload(request: Request) -> bool:
-    return is_opaque_pass_through_request(get_request_route(request), request.headers.get("content-type", ""))
+    return is_opaque_pass_through_request(
+        get_request_route(request), request.headers.get("content-type", ""), method=request.method
+    )
 
 
 class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
@@ -2012,8 +2014,10 @@ async def pass_through_request(
         state_raw_body: Final = _raw_pass_through_body(request)
 
         # Skip body parsing for multipart requests - make_multipart_http_request will handle it
-        # But if custom_body is provided (e.g., JSON parsed despite multipart content-type), use it
-        is_multipart: Final = HttpPassThroughEndpointHelpers.is_multipart(request) and not custom_body
+        # But if custom_body or state_raw_body is provided, preserve that payload directly.
+        is_multipart: Final = (
+            HttpPassThroughEndpointHelpers.is_multipart(request) and not custom_body and state_raw_body is None
+        )
 
         if custom_body:
             _parsed_body = dict(custom_body)
@@ -2105,7 +2109,7 @@ async def pass_through_request(
         )
         _parsed_body = guardrail_body
 
-        _check_opaque_content(raw_response)
+        _check_opaque_content(raw_response or (state_raw_body is not None and _is_provider_payload(request)))
         client_params_before_hooks: Final = _client_params_before_hooks(
             guardrail_body, client_body.forwarded_litellm_params
         )

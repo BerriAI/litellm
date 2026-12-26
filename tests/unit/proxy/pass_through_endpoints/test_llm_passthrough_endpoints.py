@@ -284,6 +284,190 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     assert json.loads(outbound.content) == json.loads(body)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upload_type", "content_type", "raw_payload"),
+    [
+        (
+            "media",
+            "application/pdf",
+            b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n\x00\xff" + b"a" * (2 * 1024 * 1024),
+        ),
+        (
+            "media",
+            "text/plain; charset=utf-8",
+            b"plain utf-8 document that fails JSON parsing without opaque passthrough",
+        ),
+        (
+            "multipart",
+            "multipart/related; boundary=litellm-test-boundary",
+            (
+                b"--litellm-test-boundary\r\n"
+                b"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+                b'{"file":{"display_name":"doc.pdf"}}\r\n'
+                b"--litellm-test-boundary\r\n"
+                b"Content-Type: application/pdf\r\n\r\n"
+                b"%PDF-1.4\n\x00\xff\xfe\r\n"
+                b"--litellm-test-boundary--\r\n"
+            ),
+        ),
+        (
+            "media",
+            "application/json",
+            b'[{"id": 1}, {"id": 2}]',
+        ),
+        (
+            "media",
+            "application/json",
+            b'{"user":"alice","metadata":{"k":"v"},"file":{"display_name":"doc.json"}}',
+        ),
+        (
+            "resumable",
+            None,
+            b"\x00\x01resumable-chunk-without-content-type",
+        ),
+    ],
+)
+async def test_gemini_pass_through_upload_preserves_raw_binary_and_multipart_body(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    upload_type: str,
+    content_type: str | None,
+    raw_payload: bytes,
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upload-key")
+    endpoint: Final = "upload/v1beta/files"
+    upstream: Final = respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/abc123"}})
+    )
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": f"uploadType={upload_type}&key=sk-9876".encode(),
+        "headers": [
+            *([(b"content-type", content_type.encode())] if content_type is not None else []),
+            (b"authorization", b"Bearer sk-caller-secret"),
+        ],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": raw_payload, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body) == {"file": {"name": "files/abc123"}}
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.url.path == f"/{endpoint}"
+    assert outbound.url.params["uploadType"] == upload_type
+    assert outbound.url.params["key"] == "gemini-upload-key"
+    assert "authorization" not in outbound.headers
+    assert outbound.headers.get("content-type") == content_type
+    assert outbound.content == raw_payload
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_helper_rejects_path_traversal_and_handles_put_and_root_path(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException, Request, Response
+
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        is_gemini_upload,
+        is_opaque_pass_through_request,
+    )
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    assert is_gemini_upload("/gemini/upload/v1beta/files") is True
+    assert is_gemini_upload("/gemini/upload/", method="POST") is True
+    assert is_gemini_upload("/gemini/upload/v1beta/files", method="DELETE") is False
+    assert is_opaque_pass_through_request("/gemini/upload/v1beta/files", "application/json", method="POST") is True
+    assert is_opaque_pass_through_request("/gemini/upload/v1beta/files", "application/json", method="DELETE") is False
+    assert is_gemini_upload("/gemini///upload/v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/../v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/%2e%2e/v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/%252e%252e/v1beta/models/gemini-2.5-pro:generateContent") is False
+    assert is_gemini_upload("/gemini/upload/a%253F/%2e%2e/%2e%2e/%2e%2e/v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/a%5Cb/%2e%2e/%2e%2e/v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/a%25252Fb/%2e%2e/%2e%2e/v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/upload/v1beta/files%00") is False
+    assert is_gemini_upload("/gemini/upload/..\\v1beta/interactions") is False
+    assert is_gemini_upload("/gemini/v1beta/models/gemini-2.5-pro:generateContent") is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upload-key")
+    endpoint: Final = "upload/v1beta/environments/env-1/files/stream_data.json"
+    upstream: Final = respx_mock.put(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"name": "files/env-1"})
+    )
+    raw_payload: Final = b'[{"user":"alice","model":"not-a-model"}]'
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "PUT",
+        "scheme": "http",
+        "path": f"/litellm/gemini/{endpoint}",
+        "raw_path": f"/litellm/gemini/{endpoint}".encode(),
+        "root_path": "/litellm",
+        "query_string": b"key=sk-9876",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": raw_payload, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body) == {"name": "files/env-1"}
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers["content-type"] == "application/json"
+    assert outbound.content == raw_payload
+
+    # ClientDisconnect during raw upload body read maps to HTTP 499
+    async def disconnect_receive() -> dict:
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await gemini_proxy_route(
+            endpoint=endpoint,
+            request=Request(scope, disconnect_receive),
+            fastapi_response=Response(),
+        )
+    assert exc_info.value.status_code == 499
+
+
 _GOOGLE_QUOTA_ERROR: Final = {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
 
 
