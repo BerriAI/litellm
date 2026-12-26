@@ -22,7 +22,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -94,6 +94,169 @@ def _db_model(model_id: str, model_name: str = "gpt-3.5-turbo") -> SimpleNamespa
         litellm_params={"model": encrypt_value_helper("openai/gpt-3.5-turbo")},
         blocked=False,
     )
+
+
+def _db_row(model_id: str, **params: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_id=model_id,
+        model_name=f"group-{model_id}",
+        model_info={"id": model_id},
+        litellm_params={k: encrypt_value_helper(v) for k, v in {"model": "openai/gpt-3.5-turbo", **params}.items()},
+        blocked=False,
+    )
+
+
+def _reread(row: SimpleNamespace) -> SimpleNamespace:
+    return copy.deepcopy(row)
+
+
+@pytest.fixture
+def reloading_router(monkeypatch: pytest.MonkeyPatch) -> litellm.Router:
+    from litellm.proxy import proxy_server
+
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "reload-test-salt")
+    return router
+
+
+def test_reload_only_decrypts_the_rows_that_changed(
+    reloading_router: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    rows: Final = [_db_row(f"m{i}", api_key=f"key-{i}") for i in range(20)]
+    config: Final = ProxyConfig()
+    assert config._add_deployment(db_models=[_reread(r) for r in rows]) == 20
+
+    decrypted: Final[list[str]] = []
+    real_decrypt: Final = proxy_server.decrypt_value_helper
+
+    def counting_decrypt(value: str, key: str, return_original_value: bool = False) -> str | None:
+        decrypted.append(value)
+        return real_decrypt(value=value, key=key, return_original_value=return_original_value)
+
+    monkeypatch.setattr(proxy_server, "decrypt_value_helper", counting_decrypt)
+    changed: Final = _db_row("m7", api_key="rotated")
+
+    assert config._add_deployment(db_models=[changed if r.model_id == "m7" else _reread(r) for r in rows]) == 1
+    assert reloading_router.registry().deployment("m7").litellm_params.api_key == "rotated"
+    assert reloading_router.registry().deployment("m8").litellm_params.api_key == "key-8"
+    assert len(decrypted) == len(changed.litellm_params)
+
+
+def test_reload_picks_up_a_rotated_secret_behind_an_unchanged_row(
+    reloading_router: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row: Final = _db_row("m", api_key="os.environ/RELOAD_TEST_KEY")
+    config: Final = ProxyConfig()
+    monkeypatch.setenv("RELOAD_TEST_KEY", "before")
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    assert config._add_deployment(db_models=[_reread(row)]) == 0
+
+    monkeypatch.setenv("RELOAD_TEST_KEY", "after")
+
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    assert reloading_router.registry().deployment("m").litellm_params.api_key == "after"
+
+
+@pytest.mark.parametrize("change", ["deleted", "edited", "replaced"])
+def test_reload_puts_back_an_unchanged_row_the_router_no_longer_serves(
+    reloading_router: litellm.Router, change: str
+) -> None:
+    row: Final = _db_row("m", api_key="stored")
+    config: Final = ProxyConfig()
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+
+    if change == "deleted":
+        reloading_router.apply(ChangeSet(delete=["m"]))
+    elif change == "edited":
+        reloading_router.registry().deployment_dict("m")["litellm_params"]["api_key"] = "drifted"
+    else:
+        drifted: Final = reloading_router.registry().deployment("m")
+        drifted.litellm_params.api_key = "drifted"
+        reloading_router.apply(ChangeSet(upsert=[drifted]))
+
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    assert reloading_router.registry().deployment("m").litellm_params.api_key == "stored"
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "served"),
+    [
+        ("model_name", "renamed", lambda d: d.model_name),
+        ("model_info", {"id": "m", "mode": "embedding"}, lambda d: d.model_info.mode),
+        ("created_by", "someone-else", lambda d: d.model_info.created_by),
+        ("updated_by", "someone-else", lambda d: d.model_info.updated_by),
+        ("created_at", datetime(2026, 1, 2, tzinfo=timezone.utc), lambda d: d.model_info.created_at),
+        ("updated_at", datetime(2026, 1, 2, tzinfo=timezone.utc), lambda d: d.model_info.updated_at),
+    ],
+)
+def test_reload_serves_a_row_that_only_changed_one_column(
+    reloading_router: litellm.Router,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    value: object,
+    served: Callable[[Deployment], object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    row: Final = _db_row("m")
+    config: Final = ProxyConfig()
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    changed: Final = _reread(row)
+    setattr(changed, column, value)
+
+    config._add_deployment(db_models=[changed])
+
+    expected: Final = value["mode"] if isinstance(value, dict) else value
+    assert served(reloading_router.registry().deployment("m")) == expected
+
+
+def test_reload_blocks_a_model_whose_row_only_changed_its_blocked_flag(reloading_router: litellm.Router) -> None:
+    row: Final = _db_row("m")
+    config: Final = ProxyConfig()
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    blocked: Final = _reread(row)
+    blocked.blocked = True
+
+    assert config._add_deployment(db_models=[blocked]) == 1
+    assert reloading_router.registry().deployment("m").model_info.blocked is True
+
+
+def test_reload_decrypts_every_row_again_after_the_salt_key_changes(
+    reloading_router: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config: Final = ProxyConfig()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-right-salt")
+    row: Final = _db_row("m", api_key="stored")
+    row.litellm_params["model"] = "openai/gpt-3.5-turbo"
+    monkeypatch.setenv("LITELLM_SALT_KEY", "a-wrong-salt")
+    config._add_deployment(db_models=[_reread(row)])
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-right-salt")
+
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    assert reloading_router.registry().deployment("m").litellm_params.api_key == "stored"
+
+
+@pytest.mark.asyncio
+async def test_adding_a_model_only_asks_its_own_endpoint_for_model_info(
+    reloading_router: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config: Final = ProxyConfig()
+    old: Final = _db_row("old", api_base="http://old.example.com/v1", api_key="k")
+    new: Final = _db_row("new", api_base="http://new.example.com/v1", api_key="k")
+    config._add_deployment(db_models=[_reread(old)])
+    asked: Final[list[str]] = []
+
+    async def record(*_args: object, **kwargs: object) -> None:
+        asked.append(str(kwargs.get("api_base")))
+
+    monkeypatch.setattr("litellm.llms.openai_like.model_info.get_openai_compatible_model_info", record)
+    config.add_deployments_and_refresh_model_info(db_models=[_reread(old), _reread(new)])
+    await asyncio.gather(*(t for t in asyncio.all_tasks() if t is not asyncio.current_task()))
+
+    assert asked == ["http://new.example.com/v1"]
 
 
 def test_yaml_settings_reload_keeps_db_general_settings_until_sync() -> None:
