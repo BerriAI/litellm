@@ -4013,6 +4013,49 @@ async def test_detections_keep_the_first_readings_order_with_the_added_ones_afte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("escape", ["\\f", "\\v", "\\x0a", "\\u000A", "\\x09"])
+async def test_a_phone_right_after_another_whitespace_escape_is_masked(escape: str):
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text=f"Phone:{escape}{_PHONE}", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == f"Phone:{escape}<PHONE_NUMBER>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("output_parse_pii", "token"), [(False, "<EMAIL_ADDRESS>"), (True, "<EMAIL_ADDRESS_1>")])
+async def test_a_value_right_after_an_escape_leaves_the_escape_whole(output_parse_pii: bool, token: str):
+    async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="printf 'Email:\\nAna@example.com\\n'",
+            output_parse_pii=output_parse_pii,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert masked == f"printf 'Email:\\n{token}\\n'"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pattern", "text", "spans"),
+    [
+        (_EMAIL_PATTERN, "mail\\nAna@example.com", [(6, 21)]),
+        (re.compile(r"Jane\\nSmith|\bSmith"), "Signed by Jane\\nSmith", [(10, 21)]),
+    ],
+    ids=["first-reading-starts-on-the-escape-letter", "first-reading-covers-the-second"],
+)
+async def test_a_value_both_readings_find_is_listed_once(pattern: re.Pattern[str], text: str, spans: list[tuple[int, int]]):
+    async with _guardrail_over_regex_presidio(PiiEntityType.PERSON, pattern, PiiAction.MASK) as guardrail:
+        found: Final = await guardrail.analyze_text(text=text, presidio_config=None, request_data={})
+
+    assert [(item.get("start"), item.get("end")) for item in found] == spans
+
+
+@pytest.mark.asyncio
 async def test_an_escape_before_a_lowercase_letter_is_read_as_part_of_the_word():
     async with _guardrail_over_regex_presidio(
         PiiEntityType.PERSON, re.compile(r"\b(?:heta|abla|ho)\b"), PiiAction.BLOCK

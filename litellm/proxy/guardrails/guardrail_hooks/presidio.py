@@ -345,7 +345,8 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
-_ESCAPE_RUN: Final = re.compile(r"(?:\\[ntr])+")
+_WHITESPACE_ESCAPE: Final = re.compile(r"\\(?:[ntrfv]|x0[9a-dA-D]|u000[9a-dA-D])")
+_ESCAPE_RUN: Final = re.compile(f"(?:{_WHITESPACE_ESCAPE.pattern})+")
 _VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
@@ -674,8 +675,32 @@ def _is_before_a_value(escapes: re.Match[str]) -> bool:
     return _VALUE_START.match(escapes.string, escapes.end()) is not None
 
 
+def _as_line_break(escape: re.Match[str]) -> str:
+    return " \n" + " " * (len(escape[0]) - 2)
+
+
 def _as_line_breaks_before_a_value(escapes: re.Match[str]) -> str:
-    return " \n" * (len(escapes[0]) // 2) if _is_before_a_value(escapes) else escapes[0]
+    return _WHITESPACE_ESCAPE.sub(_as_line_break, escapes[0]) if _is_before_a_value(escapes) else escapes[0]
+
+
+def _moved_past_its_escape(
+    item: PresidioAnalyzeResponseItem, escape_ends: frozenset[int]
+) -> PresidioAnalyzeResponseItem:
+    start: Final = item.get("start")
+    if start is None or start + 1 not in escape_ends or (item.get("end") or 0) <= start + 1:
+        return item
+    return item | {"start": start + 1}
+
+
+def _inside_one_of(item: PresidioAnalyzeResponseItem, others: Sequence[PresidioAnalyzeResponseItem]) -> bool:
+    start: Final = item.get("start") or 0
+    end: Final = item.get("end") or 0
+    return any(
+        other.get("entity_type") == item.get("entity_type")
+        and (other.get("start") or 0) <= start
+        and end <= (other.get("end") or 0)
+        for other in others
+    )
 
 
 def _detection_span(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
@@ -940,15 +965,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         latency grows with payload size.
 
         Presidio skips a phone number that follows a letter, so it misses one
-        right after a literal ``\\n``, ``\\t`` or ``\\r`` escape. When such an
-        escape comes right before a character a value can start with (a digit,
-        an uppercase or non-ASCII letter, ``(`` or ``+``), the text is analyzed
-        again with each escape in such a run as a space and a line break, so a
-        detected name stops at it as it would at a real line break. The
-        detections of that reading that start right after such a run are added
-        after the first reading's, a duplicate keeping its higher score. A
-        lowercase letter after the escape reads as the rest of a word, as in
-        ``\\rho`` or ``C:\\Users\\nancy``, so it is left to the first reading.
+        right after a literal whitespace escape such as ``\\n``, ``\\t`` or
+        ``\\x0a``. When such an escape comes right before a character a value
+        can start with (a digit, an uppercase or non-ASCII letter, ``(`` or
+        ``+``), the text is analyzed again with each escape in such a run as a
+        space and a line break, so a detected name stops at it as it would at a
+        real line break. The detections of that reading that start right after
+        such a run are added after the first reading's, unless one of the first
+        reading's covers it, and a first-reading detection that starts on the
+        escape's last character starts after it instead. A lowercase letter
+        after the escape reads as the rest of a word, as in ``\\rho`` or
+        ``C:\\Users\\nancy``, so it is left to the first reading.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -983,13 +1010,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         found_with_line_breaks: Final = await self._analyze_text_once(
             _ESCAPE_RUN.sub(_as_line_breaks_before_a_value, text), presidio_config, request_data
         )
+        first: Final = tuple(_moved_past_its_escape(item, escape_ends) for item in found)
         added: Final = MappingProxyType(
             {_detection_span(item): item for item in found_with_line_breaks if item.get("start") in escape_ends}
         )
-        found_spans: Final = frozenset(map(_detection_span, found))
         return [
-            *(max(item, added.get(_detection_span(item), item), key=_detection_score) for item in found),
-            *(item for span, item in added.items() if span not in found_spans),
+            *(max(item, added.get(_detection_span(item), item), key=_detection_score) for item in first),
+            *(item for item in added.values() if not _inside_one_of(item, first)),
         ]
 
     async def _analyze_text_once(
