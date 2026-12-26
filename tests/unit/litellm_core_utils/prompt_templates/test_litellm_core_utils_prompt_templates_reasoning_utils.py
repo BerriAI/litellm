@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_content_from_signature,
     encrypted_content_of_block,
     encrypted_reasoning_signature,
+    extract_reasoning_content,
     is_encrypted_reasoning_block,
     native_redacted_thinking_data,
     responses_reasoning_items_from_thinking_blocks,
@@ -303,3 +304,24 @@ def test_malformed_turn_settings_envelope_never_yields_the_marker(signature: str
         from_signature,
         from_blocks,
     )
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ({"content": "42", "reasoning": "6 * 7 = 42"}, ("6 * 7 = 42", "42")),
+        ({"content": "42", "reasoning_content": "legacy", "reasoning": "modern"}, ("legacy", "42")),
+        ({"content": "42", "reasoning_content": None, "reasoning": "6 * 7 = 42"}, ("6 * 7 = 42", "42")),
+        ({"content": "42", "reasoning_content": "", "reasoning": "6 * 7 = 42"}, ("6 * 7 = 42", "42")),
+        ({"content": "42", "reasoning_content": "legacy", "reasoning": None}, ("legacy", "42")),
+        ({"content": "42", "reasoning_content": None, "reasoning": None}, (None, "42")),
+        ({"content": "42", "reasoning_content": ""}, ("", "42")),
+        ({"content": "<think>inline</think>42", "reasoning_content": None}, (None, "<think>inline</think>42")),
+        ({"content": "<think>inline</think>42"}, ("inline", "42")),
+    ],
+)
+def test_extract_reasoning_content_falls_back_to_reasoning_when_reasoning_content_is_empty(
+    message: dict[str, object], expected: tuple[str | None, str | None]
+) -> None:
+    """When reasoning_content is None or empty, extract_reasoning_content reads the vLLM `reasoning` field."""
+    assert extract_reasoning_content(message) == expected
