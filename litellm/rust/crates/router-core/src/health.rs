@@ -658,6 +658,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     use rstest::rstest;
 
@@ -817,8 +818,30 @@ mod tests {
         .unwrap()
     }
 
+    struct TestClock(Mutex<SystemTime>);
+
+    impl TestClock {
+        fn at(time: SystemTime) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(time)))
+        }
+
+        fn set(&self, time: SystemTime) {
+            *self.0.lock().unwrap() = time;
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> SystemTime {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn mid_minute() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 10 * 3_600 + 30)
+    }
+
     fn health(cache: &InMemoryRouterCache) -> Health<'_, InMemoryRouterCache> {
-        Health::new(cache, Arc::new(SystemClock))
+        Health::new(cache, TestClock::at(mid_minute()))
     }
 
     fn settings(dynamic: RouterDynamicConfig) -> Settings {
@@ -1416,7 +1439,7 @@ mod tests {
     #[tokio::test]
     async fn usage_is_keyed_by_the_model_served(#[case] model: Option<&str>, #[case] keyed: &str) {
         let cache = InMemoryRouterCache::default();
-        let clock = Arc::new(SystemClock);
+        let clock = TestClock::at(mid_minute());
         let health = Health::new(&cache, clock.clone());
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
 
@@ -1437,5 +1460,27 @@ mod tests {
                 requests: Some(1.0),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn usage_moves_to_a_new_bucket_at_the_minute_boundary() {
+        let cache = InMemoryRouterCache::default();
+        let before_boundary =
+            UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 10 * 3_600 + 59 * 60 + 59);
+        let clock = TestClock::at(before_boundary);
+        let health = Health::new(&cache, clock.clone());
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+
+        health
+            .add_usage(&deployment, None, 15.0, 1.0)
+            .await
+            .unwrap();
+        assert_eq!(
+            health.read_minute_usage(&deployment).await.unwrap(),
+            (15, 1)
+        );
+
+        clock.set(before_boundary + Duration::from_secs(1));
+        assert_eq!(health.read_minute_usage(&deployment).await.unwrap(), (0, 0));
     }
 }
