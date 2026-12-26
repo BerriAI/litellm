@@ -14,7 +14,12 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
+from litellm.constants import (
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_MARKER,
+    SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY,
+    USAGE_ONLY_SETTLEMENT_KEY,
+)
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -107,6 +112,12 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
     ):
         return 0
     return 1
+
+
+def _is_semantic_cache_embedding(kwargs: Mapping[str, object]) -> bool:
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+    return metadata.get(SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY) is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
@@ -623,6 +634,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             get_model_group_from_litellm_kwargs,
         )
 
+        if _is_semantic_cache_embedding(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            return
         litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
         try:
             self.print_verbose("INSIDE parallel request limiter ASYNC SUCCESS LOGGING")
@@ -827,6 +840,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
+        if _is_semantic_cache_embedding(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            return
         try:
             self.print_verbose("Inside Max Parallel Request Failure Hook")
             litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)

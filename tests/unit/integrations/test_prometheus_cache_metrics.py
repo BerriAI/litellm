@@ -535,3 +535,83 @@ def test_response_cache_hit_does_not_replay_provider_prompt_cache_tokens(prometh
         "litellm_cache_hits_metric": 1.0,
         "litellm_cached_tokens_metric": 100.0,
     }
+
+
+def _semantic_cache_embedding_payload() -> dict[str, object]:
+    return {
+        "id": "cache-embedding-call",
+        "call_type": "aembedding",
+        "response_cost": 2e-07,
+        "status": "success",
+        "total_tokens": 8,
+        "prompt_tokens": 8,
+        "completion_tokens": 0,
+        "startTime": 1.0,
+        "endTime": 2.0,
+        "completionStartTime": 2.0,
+        "model": "text-embedding-3-small",
+        "model_id": "embedding-deployment",
+        "model_group": "text-embedding-3-small",
+        "api_base": "https://api.openai.com",
+        "custom_llm_provider": "openai",
+        "request_tags": [],
+        "end_user": None,
+        "cache_hit": False,
+        "stream": False,
+        "response": {"object": "list"},
+        "model_parameters": {},
+        "metadata": {
+            "user_api_key_hash": "embedding-key-hash",
+            "user_api_key_alias": "embedding-key",
+            "user_api_key_team_id": "team-a",
+            "user_api_key_team_alias": "team-a-alias",
+            "user_api_key_user_id": "user-a",
+            "user_api_key_user_email": None,
+            "user_api_key_org_id": None,
+            "user_api_key_org_alias": None,
+            "requester_metadata": None,
+            "user_api_key_end_user_id": None,
+            "usage_object": None,
+        },
+        "hidden_params": {"litellm_overhead_time_ms": None, "additional_headers": None},
+    }
+
+
+def _sample_total(metric_name: str, api_key_hash: str) -> float:
+    return sum(
+        sample.value
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == metric_name and sample.labels.get("hashed_api_key") == api_key_hash
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_semantic_cache_embedding_adds_spend_but_no_proxy_request(prometheus_logger):
+    import datetime
+    from typing import Final
+
+    from litellm.caching._embedding_router import build_router_embedding_metadata
+
+    now: Final = datetime.datetime.now()
+    await prometheus_logger.async_log_success_event(
+        {
+            "model": "text-embedding-3-small",
+            "litellm_params": {
+                "metadata": dict(build_router_embedding_metadata({"metadata": {"user_api_key": "embedding-key-hash"}}))
+            },
+            "standard_logging_object": _semantic_cache_embedding_payload(),
+            "stream": False,
+            "start_time": now,
+            "api_call_start_time": now,
+            "completion_start_time": now,
+            "end_time": now,
+        },
+        None,
+        now,
+        now,
+    )
+
+    assert _sample_total("litellm_spend_metric_total", "embedding-key-hash") == pytest.approx(2e-07)
+    assert _sample_total("litellm_requests_metric_total", "embedding-key-hash") == 0
+    assert _sample_total("litellm_proxy_total_requests_metric_total", "embedding-key-hash") == 0

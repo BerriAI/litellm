@@ -1885,6 +1885,15 @@ GOOGLE_DECISIONS_REQUEST_KWARG: Final = "litellm_google_decisions_request"
 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted_tokens"
 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_usage_based_routing_counted_tokens"
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
+SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: Final = "semantic-cache-embedding"
+SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY: Final = "semantic-cache-embedding-marker"
+
+
+class SemanticCacheEmbedding(str, Enum):
+    MARKER = "litellm-semantic-cache-embedding"
+
+
+SEMANTIC_CACHE_EMBEDDING_MARKER: Final = SemanticCacheEmbedding.MARKER
 ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
