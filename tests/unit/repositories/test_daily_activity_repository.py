@@ -1,8 +1,7 @@
 import asyncio
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -594,8 +593,8 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
     transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
     client: Final = MagicMock()
-    transaction._engine = AsyncMock()
-    client.read_db._copy.return_value = transaction
+    client.read_db.tx.return_value.__aenter__ = AsyncMock(return_value=transaction)
+    client.read_db.tx.return_value.__aexit__ = AsyncMock(return_value=None)
     hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
     repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
@@ -623,34 +622,38 @@ class _PooledDatabase:
 
     def __init__(self) -> None:
         self._isolation = "ReadCommitted"
-        self._tx_id: str | None = None
+        self._statement_ran = False
+        self._open = False
         self.isolation_of_reads: frozenset[str] = frozenset()
         self.finished: tuple[str, ...] = ()
 
-    @property
-    def _engine(self) -> "_PooledDatabase":
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> "_PooledDatabase":
         return self
 
-    def _copy(self) -> "_PooledDatabase":
+    async def __aenter__(self) -> "_PooledDatabase":
+        self._open = True
+        self._statement_ran = True
         return self
 
-    async def start_transaction(self, *, content: str) -> str:
-        self._isolation = json.loads(content).get("isolation_level", "ReadCommitted")
-        return "report"
-
-    async def commit_transaction(self, tx_id: str) -> None:
-        self.finished = (*self.finished, f"commit {tx_id}")
-
-    async def rollback_transaction(self, tx_id: str) -> None:
-        self.finished = (*self.finished, f"rollback {tx_id}")
+    async def __aexit__(self, error_type: type[BaseException] | None, *_: object) -> None:
+        self._open = False
+        self.finished = (*self.finished, "commit" if error_type is None else "rollback")
 
     async def execute_raw(self, query: str, /, *args: object) -> int:
+        if query == "ROLLBACK AND CHAIN":
+            self._isolation = "ReadCommitted"
+            self._statement_ran = False
+            return 0
         if "ISOLATION LEVEL" in query:
-            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+            if self._statement_ran:
+                raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+            self._isolation = "RepeatableRead"
+        self._statement_ran = True
         return 0
 
     async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
-        assert self._tx_id == "report", "the report read outside its transaction"
+        assert self._open, "the report read outside its transaction"
+        self._statement_ran = True
         self.isolation_of_reads = self.isolation_of_reads | {self._isolation}
         return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
 
@@ -667,36 +670,7 @@ async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_alr
     assert tuple(snapshot.groups.pages) == ("2026-02-03",)
     assert snapshot.groups.api_keys == frozenset(("pooled-key",))
     assert database.isolation_of_reads == frozenset(("RepeatableRead",))
-    assert database.finished == ("commit report",)
-
-
-class _RotatingDatabase:
-    """A wrapper whose engine is replaced between two reads of it, as a database token refresh does."""
-
-    def __init__(self) -> None:
-        self.copies: tuple[_PooledDatabase, ...] = ()
-
-    @property
-    def _engine(self) -> _PooledDatabase:
-        return _PooledDatabase()
-
-    def _copy(self) -> _PooledDatabase:
-        self.copies = (*self.copies, _PooledDatabase())
-        return self.copies[-1]
-
-
-@pytest.mark.asyncio
-async def test_report_snapshot_starts_its_transaction_on_the_engine_it_reads_from() -> None:
-    database: Final = _RotatingDatabase()
-    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
-
-    snapshot: Final = await repository.report_snapshot(
-        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
-    )
-
-    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
-    assert tuple(copy.isolation_of_reads for copy in database.copies) == (frozenset(("RepeatableRead",)),)
-    assert tuple(copy.finished for copy in database.copies) == (("commit report",),)
+    assert database.finished == ("commit",)
 
 
 @pytest.mark.asyncio

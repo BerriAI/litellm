@@ -1179,7 +1179,7 @@ async def list_visible(
     page, changed = await read(prisma_client)
     if not changed:
         return page
-    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
+    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "tx")
     async with repeatable_read_transaction(writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)) as tx:
         snapshot: Final = await limits.ListingSnapshot.start(tx)
         refreshed, _ = await read(snapshot)
