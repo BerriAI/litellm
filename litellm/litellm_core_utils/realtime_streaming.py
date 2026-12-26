@@ -1276,6 +1276,8 @@ class RealTimeStreaming:
         client_event: Final = _decode_json_object(message)
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
+        if await self._refused_unbuildable_session_update(provider_config, client_event, update):
+            return True
         if self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
@@ -1287,6 +1289,30 @@ class RealTimeStreaming:
             return False
         await self.websocket.send_text(json.dumps(rejection.error_event(client_event.get("event_id"))))
         return True
+
+    async def _refused_unbuildable_session_update(
+        self, provider_config: BaseRealtimeConfig, client_event: Mapping[str, object], update: Mapping[str, object]
+    ) -> bool:
+        unbuildable: Final = await asyncio.to_thread(provider_config.unbuildable_session_update_rejection, update)
+        if unbuildable is None:
+            return False
+        await self.websocket.send_text(json.dumps(unbuildable.error_event(client_event.get("event_id"))))
+        return True
+
+    async def _refused_buffered_session_update(self, message: str) -> bool:
+        provider_config: Final = self.provider_config
+        if provider_config is None:
+            return False
+        try:
+            client_event: Final = _decode_json_object(message)
+        except (json.JSONDecodeError, TypeError):
+            return False
+        session: Final = client_event.get("session")
+        if client_event.get("type") != "session.update" or not isinstance(session, Mapping):
+            return False
+        return await self._refused_unbuildable_session_update(
+            provider_config, client_event, _SESSION_FIELDS.validate_python(session)
+        )
 
     def _held_session_update_message(self) -> str:
         return _session_update_frame(self._held_session_update or _NO_SESSION_FIELDS)
@@ -1627,6 +1653,8 @@ class RealTimeStreaming:
         self._pending_messages_byte_total = 0
         for idx, message in enumerate(pending):
             try:
+                if await self._refused_buffered_session_update(message):
+                    continue
                 await self._send_client_message_to_backend(message)
             except Exception as e:
                 unsent = pending[idx:]

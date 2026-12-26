@@ -4,10 +4,12 @@ Common utility functions used for translating messages across providers
 
 import importlib
 import json
+import math
 import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
@@ -1025,16 +1027,27 @@ def get_completion_messages(
 # ---------------------------------------------------------------------------
 
 
-def _estimate_json_bytes(obj: object) -> int:
-    """Estimate the JSON-serialised byte size of ``obj`` without materialising
-    JSON. Walks iteratively (no recursion stack risk).
+def _json_number_bytes(number: float) -> int:
+    if isinstance(number, float):
+        return len(repr(number))
+    if number == 0:
+        return 1
+    return int(math.log10(abs(number))) + 1 + (number < 0)
 
-    String length is read via ``len()`` (O(1) on Python ``str``) so a target
-    containing a 100MB description costs ~one walk step, not a 100MB
-    serialisation. Escape sequences are not counted exactly, so this is an
-    approximation -- but always within a small constant factor of the real
-    serialised size, which is what a schema-bomb budget needs.
-    """
+
+def _number_bytes_upper_bound(_number: float) -> int:
+    return 24
+
+
+def _quoted_string_bytes(text: str) -> int:
+    return len(text) + 2
+
+
+def _quotes_only(_text: str) -> int:
+    return 2
+
+
+def _json_bytes(obj: object, number_bytes: Callable[[float], int], string_bytes: Callable[[str], int]) -> int:
     total = 0
     stack: Final[list[object]] = [obj]
     while stack:
@@ -1049,20 +1062,46 @@ def _estimate_json_bytes(obj: object) -> int:
             total += max(0, len(x) - 1)  # commas between items
             stack.extend(x)
         elif isinstance(x, str):
-            total += len(x) + 2
+            total += string_bytes(x)
         elif isinstance(x, bool):  # bool subclasses int -- check first
             total += 4 if x else 5
         elif x is None:
             total += 4
         elif isinstance(x, (int, float)):
-            total += 24  # generous upper bound for stringified numbers
+            total += number_bytes(x)
         else:
             total += 24
     return total
 
 
+def _estimate_json_bytes(obj: object) -> int:
+    """Estimate the JSON-serialised byte size of ``obj`` without materialising
+    JSON. Walks iteratively (no recursion stack risk).
+
+    String length is read via ``len()`` (O(1) on Python ``str``) so a target
+    containing a 100MB description costs ~one walk step, not a 100MB
+    serialisation. Escape sequences are not counted exactly, so this is an
+    approximation -- but always within a small constant factor of the real
+    serialised size, which is what a schema-bomb budget needs.
+    """
+    return _json_bytes(obj, _number_bytes_upper_bound, _quoted_string_bytes)
+
+
+def estimate_sent_json_bytes(obj: object) -> int:
+    return _json_bytes(obj, _json_number_bytes, _quoted_string_bytes)
+
+
+def _one_byte(_number: float) -> int:
+    return 1
+
+
+def estimate_json_structure_bytes(obj: object) -> int:
+    return _json_bytes(obj, _one_byte, _quotes_only)
+
+
 _DefsScope: TypeAlias = tuple[Mapping[str, object], ...]
 _DEFS_KEYS: Final = ("$defs", "definitions")
+_NO_LOCAL_DEFS: Final[Mapping[str, object]] = MappingProxyType({})
 _NON_BODY_KEYS: Final = frozenset({"$defs", "definitions", "components"})
 
 _JSON_SCHEMA_ANNOTATION_KEYWORDS: Final = frozenset(
@@ -1078,6 +1117,8 @@ def _mapping_or_empty(value: object) -> Mapping[str, object]:
 
 
 def _local_defs(node: Mapping[str, object]) -> Mapping[str, object]:
+    if "$defs" not in node and "definitions" not in node:
+        return _NO_LOCAL_DEFS
     return dict(chain.from_iterable(_mapping_or_empty(node.get(key)).items() for key in _DEFS_KEYS))
 
 
@@ -1133,13 +1174,235 @@ def _keeps_no_ref(_ref: str, _scope: _DefsScope) -> bool:
     return False
 
 
+def _defs_budget_exceeded(max_inlined_bytes: int) -> DefsInliningBudgetExceededError:
+    return DefsInliningBudgetExceededError(
+        f"unpack_defs: inlined schema exceeded the {max_inlined_bytes:,}-byte budget. Refusing to "
+        f"deep-copy further to prevent schema-bomb resource exhaustion."
+    )
+
+
+def _refs_inlined_under(
+    nodes: Iterable[object],
+    scope: _DefsScope,
+    keeps_ref: Callable[[str, _DefsScope], bool],
+    estimate_bytes: Callable[[object], int],
+) -> tuple[tuple[str, Mapping[str, object], int], ...] | None:
+    pending: Final[list[object]] = list(nodes)  # mutable-ok: an explicit stack keeps deep nesting off the call stack
+    found: Final[list[tuple[str, Mapping[str, object], int]]] = []  # mutable-ok: filled by the same stack walk
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+            continue
+        if not isinstance(node, dict):
+            continue
+        mapping = cast("Mapping[str, object]", node)  # cast-ok: a JSON object
+        ref = mapping.get("$ref")
+        if isinstance(ref, str) and not keeps_ref(ref, scope):
+            resolved = _resolve_in_scope(scope, ref)
+            if resolved is None:
+                continue
+            ref_key, definition = resolved
+            if not isinstance(definition, (dict, bool)):
+                return None
+            target = cast("Mapping[str, object] | bool", definition)  # cast-ok: an object or boolean JSON schema
+            found.append((ref_key, _definition_schema(target), estimate_bytes(mapping)))
+            continue
+        if _local_defs(mapping):
+            return None
+        pending.extend(mapping.values())
+    return tuple(found)
+
+
+def _bytes_copied_along_acyclic_refs(
+    dependency_order: Iterable[str],
+    roots: Iterable[str],
+    own_bytes: Mapping[str, int],
+    refs_by_target: Mapping[str, tuple[str, ...]],
+    cap: int,
+) -> int:
+    bytes_per_copy: Final[dict[str, int]] = {}  # mutable-ok: filled in dependency order from finished entries
+    for ref_key in dependency_order:
+        bytes_per_copy[ref_key] = min(
+            cap, own_bytes[ref_key] + sum(bytes_per_copy[key] for key in refs_by_target[ref_key])
+        )
+    return min(cap, sum(bytes_per_copy[key] for key in roots))
+
+
+def _bytes_copied_along_every_simple_path(
+    roots: Iterable[str], own_bytes: Mapping[str, int], refs_by_target: Mapping[str, tuple[str, ...]], cap: int
+) -> int:
+    inside: Final[set[str]] = set()  # mutable-ok: a ref back into one of these stays a $ref in unpack_defs, so adds 0
+    pending: Final[list[tuple[str, bool]]] = [(key, False) for key in roots]  # mutable-ok: an explicit stack
+    copied = 0  # rebind-ok: a running total the walk stops on once it passes the cap
+    while pending and copied <= cap:
+        ref_key, refs_done = pending.pop()
+        if refs_done:
+            inside.discard(ref_key)
+            continue
+        if ref_key in inside:
+            continue
+        copied += own_bytes[ref_key]
+        inside.add(ref_key)
+        pending.append((ref_key, True))
+        pending.extend((key, False) for key in refs_by_target[ref_key])
+    return min(cap, copied)
+
+
+def _inlined_bytes_without_copying(
+    schema: Mapping[str, object],
+    root_scope: _DefsScope,
+    keeps_ref: Callable[[str, _DefsScope], bool],
+    cap: int,
+    *,
+    estimate_bytes: Callable[[object], int],
+    defs_outside_schema: bool = False,
+) -> int | None:
+    root_ref: Final = schema.get("$ref")
+    inlines_root: Final = isinstance(root_ref, str) and not keeps_ref(root_ref, root_scope)
+    scope: Final = root_scope if inlines_root else _scope_with_local_defs(root_scope, _local_defs(schema))
+    root_refs: Final = _refs_inlined_under(
+        (schema,) if inlines_root else schema.values(), scope, keeps_ref, estimate_bytes
+    )
+    if root_refs is None:
+        return None
+    own_bytes: Final[dict[str, int]] = {}  # mutable-ok: filled by the walk over reachable definitions
+    refs_by_target: Final[dict[str, tuple[str, ...]]] = {}  # mutable-ok: filled by the same walk
+    pending: Final = list(root_refs)
+    while pending:
+        ref_key, target, _ = pending.pop()
+        if ref_key in own_bytes:
+            continue
+        target_refs = _refs_inlined_under((target,), scope, keeps_ref, estimate_bytes)
+        if target_refs is None:
+            return None
+        own_bytes[ref_key] = estimate_bytes(target) - (
+            0 if defs_outside_schema else sum(ref_bytes for _, _, ref_bytes in target_refs)
+        )
+        refs_by_target[ref_key] = tuple(key for key, _, _ in target_refs)
+        pending.extend(target_refs)
+    roots: Final = tuple(key for key, _, _ in root_refs)
+    dependency_order: Final = _dependency_order(refs_by_target)
+    if dependency_order is not None:
+        return _bytes_copied_along_acyclic_refs(dependency_order, roots, own_bytes, refs_by_target, cap)
+    if not defs_outside_schema:
+        return None
+    return _bytes_copied_along_every_simple_path(roots, own_bytes, refs_by_target, cap)
+
+
+def _dependency_order(refs_by_target: Mapping[str, tuple[str, ...]]) -> tuple[str, ...] | None:
+    try:
+        return tuple(TopologicalSorter(refs_by_target).static_order())
+    except CycleError:
+        return None
+
+
+def _alias_ref(definition: object) -> str | None:
+    match definition:
+        case {"$ref": str() as ref, **siblings} if not siblings:
+            return ref
+        case _:
+            return None
+
+
+def _holds_defs(nodes: Iterable[object]) -> bool:
+    pending: Final[list[object]] = list(nodes)  # mutable-ok: an explicit stack keeps deep nesting off the call stack
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+            continue
+        if not isinstance(node, dict):
+            continue
+        mapping = cast("Mapping[str, object]", node)  # cast-ok: a JSON object
+        if _local_defs(mapping):
+            return True
+        pending.extend(mapping.values())
+    return False
+
+
+def _reaches_any(nodes: Iterable[object], targets: Iterable[object]) -> bool:
+    target_ids: Final = frozenset(map(id, filter(lambda value: isinstance(value, (dict, list)), targets)))
+    pending: Final[list[object]] = list(nodes) if target_ids else []  # mutable-ok: an explicit stack
+    while pending:
+        node = pending.pop()
+        if id(node) in target_ids:
+            return True
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+        elif isinstance(node, dict):
+            pending.extend(cast("Mapping[str, object]", node).values())  # cast-ok: a JSON object
+    return False
+
+
+def _alias_resolving(defs: Mapping[str, object], ref: str) -> str | None:
+    resolved: Final = _resolve_in_scope((defs,), ref)
+    return None if resolved is None or _alias_ref(resolved[1]) is None else resolved[0]
+
+
+def _defs_with_alias_chains_shortened(defs: Mapping[str, object]) -> Mapping[str, object]:
+    alias_refs: Final = {key: ref for key, definition in defs.items() if (ref := _alias_ref(definition)) is not None}
+    next_alias: Final = {key: _alias_resolving(defs, ref) for key, ref in alias_refs.items()}
+    order: Final = _dependency_order({key: () if alias is None else (alias,) for key, alias in next_alias.items()})
+    if order is None:
+        return defs
+    last_hops: Final[dict[str, str]] = {}  # mutable-ok: filled in dependency order from finished entries
+    for key in order:
+        last_hops[key] = alias_refs[key] if (alias := next_alias[key]) is None else last_hops[alias]
+    return {key: {"$ref": last_hops[key]} if key in last_hops else definition for key, definition in defs.items()}
+
+
+def defs_with_alias_chains_shortened(body: Mapping[str, object], defs: object) -> Mapping[str, object]:
+    root_defs: Final = _mapping_or_empty(defs)
+    if _holds_defs((body, *root_defs.values())):
+        return root_defs
+    return _defs_with_alias_chains_shortened(root_defs)
+
+
+def defs_expand_past(
+    schema: Mapping[str, object],
+    max_inlined_bytes: int,
+    *,
+    estimate_bytes: Callable[[object], int] = _estimate_json_bytes,
+) -> bool:
+    root_defs: Final = _local_defs(schema)
+    if not root_defs:
+        return False
+    body: Final = {key: value for key, value in schema.items() if key not in _DEFS_KEYS}
+    inlined: Final = _inlined_bytes_without_copying(
+        body, (root_defs,), _keeps_no_ref, max_inlined_bytes + 1, estimate_bytes=estimate_bytes
+    )
+    return inlined is not None and inlined > max_inlined_bytes
+
+
+def inlined_defs_bytes_at_least(
+    schema: Mapping[str, object],
+    defs: Mapping[str, object],
+    cap: int,
+    *,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+    estimate_bytes: Callable[[object], int] = _estimate_json_bytes,
+) -> int:
+    local_defs: Final = _local_defs(schema)
+    inlined: Final = _inlined_bytes_without_copying(
+        schema,
+        ({**defs, **local_defs},),
+        keeps_ref,
+        cap,
+        estimate_bytes=estimate_bytes,
+        defs_outside_schema=not local_defs and not _reaches_any((schema,), defs.values()),
+    )
+    return 0 if inlined is None else inlined
+
+
 def unpack_defs(
     schema: dict,
-    defs: dict,
+    defs: Mapping[str, object],
     max_inlined_bytes: int | None = None,
     keep_ref_siblings: bool = False,
     *,
     keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+    estimate_bytes: Callable[[object], int] = _estimate_json_bytes,
 ) -> int:
     """Expand *all* ``$ref`` entries pointing into ``$defs`` / ``definitions``.
 
@@ -1175,7 +1438,17 @@ def unpack_defs(
     # Combine the defs handed down by the caller with defs/definitions found on
     # the current node.  Local keys shadow parent keys to match JSON-schema
     # scoping rules.
-    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(schema)},)
+    json_schema: Final = cast("Mapping[str, object]", schema)  # cast-ok: unpack_defs takes untyped JSON
+    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(json_schema)},)
+    if (
+        max_inlined_bytes is not None
+        and not keep_ref_siblings
+        and inlined_defs_bytes_at_least(
+            json_schema, defs, max_inlined_bytes + 1, keeps_ref=keeps_ref, estimate_bytes=estimate_bytes
+        )
+        > max_inlined_bytes
+    ):
+        raise _defs_budget_exceeded(max_inlined_bytes)
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain)
@@ -1211,14 +1484,9 @@ def unpack_defs(
                 )
 
                 if max_inlined_bytes is not None:
-                    inlined_bytes += _estimate_json_bytes(replacement)
+                    inlined_bytes += estimate_bytes(replacement)
                     if inlined_bytes > max_inlined_bytes:
-                        raise DefsInliningBudgetExceededError(
-                            f"unpack_defs: inlined schema exceeded the "
-                            f"{max_inlined_bytes:,}-byte budget. Refusing to "
-                            f"deep-copy further to prevent schema-bomb "
-                            f"resource exhaustion."
-                        )
+                        raise _defs_budget_exceeded(max_inlined_bytes)
 
                 # Merge defs from the target to capture nested definitions
                 child_defs = _scope_with_local_defs(active_defs, _local_defs(target_schema))
@@ -1312,6 +1580,14 @@ def _definitions_shadowed_by_defs(json_schema: Mapping[str, object]) -> Mapping[
     )
 
 
+def root_defs_of(json_schema: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **_mapping_or_empty(json_schema.get("definitions")),
+        **_mapping_or_empty(json_schema.get("$defs")),
+        **_definitions_shadowed_by_defs(json_schema),
+    }
+
+
 def defs_unpacked(
     json_schema: Mapping[str, object],
     keep_ref_siblings: bool = False,
@@ -1320,13 +1596,9 @@ def defs_unpacked(
     import copy
 
     unpacked: Final = copy.deepcopy(dict(json_schema))
-    dollar_defs: Final = unpacked.pop("$defs", None)
-    definitions: Final = unpacked.pop("definitions", None)
-    defs: Final = {
-        **(definitions if isinstance(definitions, dict) else {}),
-        **(dollar_defs if isinstance(dollar_defs, dict) else {}),
-        **_definitions_shadowed_by_defs(json_schema),
-    }
+    defs: Final = root_defs_of(unpacked)
+    unpacked.pop("$defs", None)
+    unpacked.pop("definitions", None)
     if defs:
         unpack_defs(
             unpacked,

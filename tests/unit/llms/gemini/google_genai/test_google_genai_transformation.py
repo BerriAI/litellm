@@ -331,3 +331,31 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
         if integer_enum_sent
         else {"type": "integer"}
     )
+
+
+@pytest.mark.parametrize("model", ["gemini-1.5-flash", "gemini-2.5-flash"])
+def test_normalize_response_schema_answers_a_context_window_error_when_defs_inline_past_the_budget(model: str) -> None:
+    config_dict: Final = {
+        "responseSchema": {
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/Level0"}},
+            "$defs": {
+                **{
+                    f"Level{index}": {
+                        "type": "object",
+                        "properties": {
+                            "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                            "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                        },
+                    }
+                    for index in range(30)
+                },
+                "Level30": {"type": "string"},
+            },
+        }
+    }
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="the response schema") as raised:
+        GoogleGenAIConfig._normalize_response_schema(config_dict, model)
+
+    assert raised.value.llm_provider == "gemini"

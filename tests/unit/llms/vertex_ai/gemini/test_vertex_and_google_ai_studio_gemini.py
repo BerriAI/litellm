@@ -9,6 +9,7 @@ import re
 import struct
 import tempfile
 import threading
+import tracemalloc
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -39,6 +40,7 @@ from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
@@ -552,6 +554,682 @@ def test_vertex_ai_response_schema_defs():
         "required": ["steps", "final_answer"],
         "propertyOrdering": ["steps", "final_answer"],
     }
+
+
+_NOTE_BYTES: Final = 1_000_000
+
+
+def _schema_inlining_past(inlined_bytes: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(inlined_bytes // _NOTE_BYTES + 1)},
+        "$defs": {"Note": {"type": "string", "description": "x" * _NOTE_BYTES}},
+    }
+
+
+def _schema_with_nested_defs_inlining_past(inlined_bytes: int) -> dict[str, object]:
+    return {"type": "object", "properties": {"notes": _schema_inlining_past(inlined_bytes)}}
+
+
+def _function_tool(name: str, parameters: dict[str, object]) -> dict[str, object]:
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_tools_whose_defs_inline_past_the_shared_budget_get_a_context_window_error_naming_the_tool(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    alone: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("second", _schema_inlining_past(DEFS_MAX_INLINED_BYTES // 2))]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+    assert "$defs" not in json.dumps(alone["tools"])
+
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool(name, _schema_inlining_past(DEFS_MAX_INLINED_BYTES // 2))
+                    for name in ("first", "second")
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
+    assert "tool 'second'" in raised.value.message
+    assert "definitions copied for this request" in raised.value.message
+
+
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_tools_with_nested_defs_that_together_inline_past_the_limit_name_the_tool_and_the_ones_before_it(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool(name, _schema_with_nested_defs_inlining_past(DEFS_MAX_INLINED_BYTES // 2))
+                    for name in ("first", "second")
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert "tool 'second' and the tools before it" in raised.value.message
+
+
+def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
+    with pytest.raises(litellm.ContextWindowExceededError, match="the response schema"):
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "notes", "schema": _schema_inlining_past(DEFS_MAX_INLINED_BYTES)},
+                }
+            },
+            optional_params={},
+            model="gemini-1.5-flash",
+            drop_params=False,
+        )
+
+
+def _defs_doubling_at_every_level(depth: int, defs_key: str = "$defs") -> dict[str, object]:
+    levels: Final = {
+        f"Level{index}": {
+            "type": "object",
+            "properties": {
+                "left": {"$ref": f"#/{defs_key}/Level{index + 1}"},
+                "right": {"$ref": f"#/{defs_key}/Level{index + 1}"},
+            },
+        }
+        for index in range(depth)
+    }
+    return {
+        "type": "object",
+        "properties": {"root": {"$ref": f"#/{defs_key}/Level0"}},
+        defs_key: {**levels, f"Level{depth}": {"type": "string"}},
+    }
+
+
+def _types_pointing_at_their_neighbours(count: int, defs_key: str) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {"root": {"$ref": f"#/{defs_key}/Type0"}},
+        defs_key: {
+            f"Type{index}": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "next": {"$ref": f"#/{defs_key}/Type{(index + 1) % count}"},
+                    "previous": {"$ref": f"#/{defs_key}/Type{(index - 1) % count}"},
+                },
+            }
+            for index in range(count)
+        },
+    }
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("unsent", ["examples", "$comment"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_def_carries_annotations_gemini_drops_maps_under_the_limit(
+    config: VertexGeminiConfig, unsent: str
+) -> None:
+    annotation: Final = (
+        [f"product-code-{index:030d}" for index in range(200)] if unsent == "examples" else "x" * 9_000
+    )
+    codes: Final = {
+        "type": "object",
+        "properties": {
+            "examples": {"type": "array", "items": {"$ref": "#/$defs/Code"}},
+            **{f"code{index}": {"$ref": "#/$defs/Code"} for index in range(1200)},
+        },
+        "$defs": {"Code": {"type": "string", "description": "A product code.", unsent: annotation}},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    properties: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+    assert properties["code1199"] == {"type": "string", "description": "A product code."}
+    assert properties["examples"] == {
+        "type": "array",
+        "items": {"type": "string", "description": "A product code."},
+    }
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_sharing_one_integer_enum_def_across_many_fields_maps_under_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    codes: Final = {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(600)},
+        "$defs": {"Code": {"type": "integer", "enum": list(range(1000))}},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]["code599"] == {
+        "type": "integer"
+    }
+
+
+def _codes_tool(name: str, field_count: int, field: dict[str, object], code: dict[str, object]) -> dict[str, object]:
+    return _function_tool(
+        name,
+        {
+            "type": "object",
+            "properties": {f"code{index}": field for index in range(field_count)},
+            "$defs": {"Code": code},
+        },
+    )
+
+
+_PRODUCT_CODE: Final = {"type": "integer", "description": "A product code."}
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "unsent",
+    [
+        {"enum": list(range(20_000))},
+        {"x-codes": list(range(20_000))},
+        {"not": {"enum": list(range(20_000))}},
+        {"prefixItems": [{"type": "integer"} for _ in range(20_000)]},
+        {"patternProperties": {f"^code{index}$": {"type": "integer"} for index in range(20_000)}},
+        {"dependentRequired": {f"code{index}": ["code0"] for index in range(20_000)}},
+    ],
+    ids=["integer-enum", "extension", "not", "prefix-items", "pattern-properties", "dependent-required"],
+)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_def_copies_past_the_limit_only_in_parts_gemini_drops_maps_like_the_tool_without_them(
+    config: VertexGeminiConfig, model: str, unsent: dict[str, object]
+) -> None:
+    def mapped_tools(code: dict[str, object]) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, {"$ref": "#/$defs/Code"}, code)]},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools({**_PRODUCT_CODE, **unsent}) == mapped_tools(_PRODUCT_CODE)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "unsent", [{"x-codes": list(range(20_000))}, {"not": {"enum": list(range(20_000))}}], ids=["extension", "not"]
+)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_def_copies_past_the_limit_only_in_parts_gemini_drops_keeps_its_small_integer_enum(
+    config: VertexGeminiConfig, unsent: dict[str, object]
+) -> None:
+    small_enum_code: Final = {**_PRODUCT_CODE, "enum": [1, 2, 3]}
+
+    def mapped_codes(code: dict[str, object]) -> Mapping[str, object]:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, {"$ref": "#/$defs/Code"}, code)]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+
+    mapped: Final = mapped_codes({**small_enum_code, **unsent})
+
+    assert mapped == mapped_codes(small_enum_code)
+    assert "enum" in mapped["code149"]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "field",
+    [{"$ref": "#/$defs/Code"}, {"anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]}],
+    ids=["ref", "nullable-union"],
+)
+@pytest.mark.parametrize(
+    "dropped",
+    [lambda size: {"x-codes": list(range(size))}, lambda size: {"not": {"enum": list(range(size))}}],
+    ids=["extension", "not"],
+)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_shared_def_holding_only_keywords_gemini_drops_maps_like_one_holding_a_small_copy_of_them(
+    config: VertexGeminiConfig, dropped: Callable[[int], dict[str, object]], field: dict[str, object]
+) -> None:
+    def mapped_tools(code: dict[str, object]) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code)]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(dropped(20_000)) == mapped_tools(dropped(1))
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ({"$ref": "#/$defs/Code"}, lambda size: {"type": ["integer", "null"], "enum": list(range(size))}),
+        ({"$ref": "#/$defs/Code"}, lambda size: {"type": ["number"], "enum": list(range(size))}),
+        ({"$ref": "#/$defs/Code"}, lambda size: {"description": "A product code.", "enum": list(range(size))}),
+        (
+            {"$ref": "#/$defs/Code"},
+            lambda size: {"oneOf": [{**_PRODUCT_CODE, "x-codes": list(range(size))}, {"type": "string"}]},
+        ),
+        ({"allOf": [{"$ref": "#/$defs/Code"}]}, lambda size: {"type": ["integer", "null"], "enum": list(range(size))}),
+    ],
+    ids=["nullable-integer-enum", "number-list-enum", "untyped-enum", "extension-in-one-of", "enum-in-all-of"],
+)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_enum_the_build_drops_maps_the_same_when_its_copy_passes_the_limit(
+    config: VertexGeminiConfig, model: str, field: dict[str, object], code: Callable[[int], dict[str, object]]
+) -> None:
+    def mapped_tools(size: int) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code(size))]},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(20_000) == mapped_tools(600)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ({"$ref": "#/$defs/Code"}, {"type": "string", "anyOf": [{"enum": ["red", "green", "blue", 0]}]}),
+        ({"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"enum": ["red", "green", "blue", 0]}),
+        ({"type": "string", "anyOf": [{"anyOf": [{"$ref": "#/$defs/Code"}]}]}, {"enum": ["red", "green", "blue", 0]}),
+        ({"type": "object", "anyOf": [{"properties": {"code": {"$ref": "#/$defs/Code"}}}]}, {"type": "integer"}),
+    ],
+    ids=["typed-union-def", "typed-union-branch", "nested-union-branch", "property-inside-a-branch"],
+)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_shared_def_a_typed_union_reaches_counts_as_written_so_extension_keys_past_the_limit_get_the_400(
+    config: VertexGeminiConfig, field: dict[str, object], code: dict[str, object]
+) -> None:
+    def mapped_codes(extension_size: int) -> Mapping[str, object]:
+        return config.map_openai_params(
+            non_default_params={
+                "tools": [_codes_tool("codes", 150, field, {**code, "x-codes": list(range(extension_size))})]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+
+    assert "code149" in mapped_codes(1)
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'codes'"):
+        mapped_codes(20_000)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_an_untyped_enum_beside_prefix_items_maps_the_same_when_an_extension_takes_its_copy_past_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    untyped_enum_code: Final = {"enum": ["red", "blue"], "prefixItems": [{"type": "integer"}]}
+
+    def mapped_codes(code: dict[str, object]) -> Mapping[str, object]:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, {"$ref": "#/$defs/Code"}, code)]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+
+    assert mapped_codes({**untyped_enum_code, "x-codes": list(range(20_000))}) == mapped_codes(untyped_enum_code)
+
+
+@pytest.mark.parametrize("defs", [{}, {"Code": _PRODUCT_CODE}], ids=["no-defs", "with-defs"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_schema_with_a_non_string_key_maps_like_the_schema_without_it(
+    config: VertexGeminiConfig, defs: dict[str, object]
+) -> None:
+    properties: Final = {"code": {"$ref": "#/$defs/Code"}} if defs else {"code": _PRODUCT_CODE}
+    parameters: Final[dict[object, object]] = {"type": "object", "properties": properties, "$defs": defs}
+
+    def mapped_tools(schema: dict[object, object]) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [{"type": "function", "function": {"name": "codes", "parameters": schema}}]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools({**parameters, 7: "seven"}) == mapped_tools(parameters)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_tools_that_together_copy_past_the_limit_only_in_parts_gemini_drops_all_map(
+    config: VertexGeminiConfig,
+) -> None:
+    tools: Final = [
+        _codes_tool(
+            "labels", 45, {"$ref": "#/$defs/Code"}, {"type": "string", "enum": [f"{i}" for i in range(10_000)]}
+        ),
+        _codes_tool("codes", 75, {"$ref": "#/$defs/Code"}, {**_PRODUCT_CODE, "enum": list(range(20_000))}),
+    ]
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model="gemini-2.5-flash", drop_params=False
+    )
+
+    declarations: Final = mapped["tools"][0]["function_declarations"]
+    assert [declaration["name"] for declaration in declarations] == ["labels", "codes"]
+    assert declarations[1]["parameters"]["properties"]["code74"] == _PRODUCT_CODE
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ({"$ref": "#/$defs/Code"}, {"type": "string", "enum": [f"{i}" for i in range(20_000)]}),
+        ({"type": "array", "items": [{"$ref": "#/$defs/Code"}]}, {**_PRODUCT_CODE, "enum": list(range(20_000))}),
+    ],
+    ids=["string-enum", "integer-enum-in-a-tuple"],
+)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_tool_whose_shared_def_copies_past_the_limit_in_parts_gemini_receives_gets_a_context_window_error(
+    config: VertexGeminiConfig, provider: str, field: dict[str, object], code: dict[str, object]
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code)]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert "tool 'codes'" in str(raised.value)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_fields_reach_one_def_through_a_long_alias_chain_maps_under_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    hops: Final = 300
+    codes: Final = {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Alias0"} for index in range(1600)},
+        "$defs": {
+            **{f"Alias{index}": {"$ref": f"#/$defs/Alias{index + 1}"} for index in range(hops)},
+            f"Alias{hops}": {"type": "string", "description": "A product code."},
+        },
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]["code1599"] == {
+        "type": "string",
+        "description": "A product code.",
+    }
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_recursive_tool_written_with_definitions_maps_like_the_same_tool_written_with_defs(
+    config: VertexGeminiConfig,
+) -> None:
+    mapped_tools: Final = tuple(
+        config.map_openai_params(
+            non_default_params={"tools": [_function_tool("walk", _types_pointing_at_their_neighbours(4, defs_key))]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )["tools"]
+        for defs_key in ("definitions", "$defs")
+    )
+
+    assert mapped_tools[0] == mapped_tools[1]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+@pytest.mark.parametrize("defs_key", ["$defs", "definitions"])
+def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_error_without_copying_them(
+    config: VertexGeminiConfig, provider: str, defs_key: str
+) -> None:
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            config.map_openai_params(
+                non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30, defs_key))]},
+                optional_params={},
+                model="gemini-2.5-flash",
+                drop_params=False,
+            )
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 50_000_000
+    assert raised.value.llm_provider == provider
+    assert "tool 'walk_tree' takes" in raised.value.message
+
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+@pytest.mark.parametrize("defs_key", ["$defs", "definitions"])
+def test_tools_that_each_fit_but_together_inline_past_the_limit_are_refused_before_any_is_copied(
+    config: VertexGeminiConfig, provider: str, defs_key: str
+) -> None:
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            config.map_openai_params(
+                non_default_params={
+                    "tools": [
+                        _function_tool(name, _defs_doubling_at_every_level(15, defs_key))
+                        for name in ("first", "second", "third")
+                    ]
+                },
+                optional_params={},
+                model="gemini-2.5-flash",
+                drop_params=False,
+            )
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 50_000_000
+    assert raised.value.llm_provider == provider
+    assert "tool 'third' and the tools before it" in raised.value.message
+    assert "definitions copied for this request" in raised.value.message
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_union_root_tool_whose_defs_double_at_every_level_gets_a_context_window_error_before_it_is_sent(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    tree: Final = _defs_doubling_at_every_level(30)
+    union_root: Final = {"anyOf": [{"$ref": "#/$defs/Level0"}, {"type": "null"}], "$defs": tree["$defs"]}
+
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={"tools": [_function_tool("walk_tree", union_root)]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
+    assert "tool 'walk_tree'" in raised.value.message
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_union_root_tool_whose_shared_def_is_long_text_is_sent_with_defs_kept_past_the_byte_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    padded: Final = {
+        "anyOf": [{"$ref": "#/$defs/Holder"}, {"type": "null"}],
+        "$defs": {
+            "Holder": {
+                "type": "object",
+                "properties": {f"field{index}": {"$ref": "#/$defs/Padded"} for index in range(1100)},
+            },
+            "Padded": {"type": "string", "description": " " * 9_500},
+        },
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("padded", deepcopy(padded))]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parametersJsonSchema"] == padded
+
+
+def _holder_of_codes(code: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(150)},
+        "$defs": {"Code": code},
+    }
+
+
+_LONG_NUMBER_LISTS: Final = pytest.mark.parametrize(
+    "code",
+    [{"type": "integer", "x-codes": list(range(20_000))}, {"type": "integer", "examples": list(range(20_000))}],
+    ids=["extension", "examples"],
+)
+
+
+@pytest.mark.timeout(30)
+@_LONG_NUMBER_LISTS
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_union_root_tool_whose_shared_def_holds_a_long_number_list_is_sent_with_defs_kept(
+    config: VertexGeminiConfig, code: dict[str, object]
+) -> None:
+    holder: Final = _holder_of_codes(code)
+    union_root: Final = {
+        "anyOf": [{"$ref": "#/$defs/Holder"}, {"type": "null"}],
+        "$defs": {"Holder": {key: value for key, value in holder.items() if key != "$defs"}, "Code": code},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", deepcopy(union_root))]},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parametersJsonSchema"] == union_root
+
+
+@pytest.mark.timeout(30)
+@_LONG_NUMBER_LISTS
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_response_schema_whose_shared_def_holds_a_long_number_list_is_sent_with_defs_kept(
+    config: VertexGeminiConfig, code: dict[str, object]
+) -> None:
+    schema: Final = _holder_of_codes(code)
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {"type": "json_schema", "json_schema": {"name": "codes", "schema": deepcopy(schema)}}
+        },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    assert mapped["response_json_schema"] == schema
+
+
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_inlining_past_the_limit_on_its_own_is_named_alone_after_a_small_tool(
+    config: VertexGeminiConfig,
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool("small", _schema_inlining_past(_NOTE_BYTES)),
+                    _function_tool("big", _schema_inlining_past(DEFS_MAX_INLINED_BYTES)),
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert "tool 'big' takes" in raised.value.message
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_response_json_schema_whose_defs_double_at_every_level_gets_a_context_window_error_before_it_is_sent(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "tree", "schema": _defs_doubling_at_every_level(30)},
+                }
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
+    assert "the response schema" in raised.value.message
 
 
 def test_vertex_ai_response_json_schema_preserves_refs_for_gemini_2():

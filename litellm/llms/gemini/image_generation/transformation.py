@@ -19,6 +19,7 @@ from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
 )
+from litellm.llms.vertex_ai.common_utils import defs_inlining_errors_as_context_window_errors
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -65,7 +66,8 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
             drop_params=drop_params,
             optional_params=optional_params,
         )
-        return map_gemini_image_tools_params(non_default_params, mapped_params)
+        with defs_inlining_errors_as_context_window_errors(model, "gemini"):
+            return map_gemini_image_tools_params(non_default_params, mapped_params)
 
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("sampleCount"), model=model, llm_provider="gemini")

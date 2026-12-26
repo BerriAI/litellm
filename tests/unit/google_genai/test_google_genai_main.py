@@ -314,6 +314,60 @@ def test_vertex_generate_content_routes_by_deployment_base_model(base_model, use
     assert (setup.generate_content_provider_config is not None) is uses_native_api
 
 
+class _FailureAttributionRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attributions: tuple[tuple[object, object], ...] = ()
+        self.logged_config_keys: tuple[frozenset[object], ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        logged_config: Final = kwargs["optional_params"]
+        assert isinstance(logged_config, dict)
+        self.attributions = (*self.attributions, (payload["custom_llm_provider"], payload["model"]))
+        self.logged_config_keys = (*self.logged_config_keys, frozenset(logged_config))
+
+
+@pytest.mark.asyncio
+async def test_native_request_refused_for_its_response_schema_size_logs_its_provider_and_model_but_no_unmapped_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _FailureAttributionRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    response_schema: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Level0"}},
+        "$defs": {
+            **{
+                f"Level{index}": {
+                    "type": "object",
+                    "properties": {
+                        "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                        "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                    },
+                }
+                for index in range(30)
+            },
+            "Level30": {"type": "string"},
+        },
+    }
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="the response schema"):
+        _ = await litellm.agenerate_content(
+            model="gemini/gemini-3.8-flash",
+            contents=[{"role": "user", "parts": [{"text": "Describe the tree"}]}],
+            config={"responseMimeType": "application/json", "responseSchema": response_schema, "notAGoogleField": 1},
+            api_key="test-key",
+        )
+    await drain_logging_tasks()
+
+    assert recorder.attributions == (("gemini", "gemini-3.8-flash"),)
+    assert [keys for keys in recorder.logged_config_keys if "notAGoogleField" in keys] == []
+
+
 _UPLIFT_PROBE: Final = "gemini-regional-uplift-probe"
 _UPLIFT_INPUT_RATE: Final = 1e-06
 _UPLIFT_OUTPUT_RATE: Final = 2e-06

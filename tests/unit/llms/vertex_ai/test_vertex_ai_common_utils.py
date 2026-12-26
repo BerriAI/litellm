@@ -1,12 +1,14 @@
+import asyncio
 import copy
 import json
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from functools import reduce
+from itertools import pairwise
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +20,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
@@ -38,6 +41,7 @@ from litellm.llms.vertex_ai.common_utils import (
     needs_parameters_json_schema,
     parameters_json_schema_for,
     pop_vertex_request_labels,
+    raise_if_tools_inline_defs_past_the_limit,
     set_schema_property_ordering,
     supports_response_json_schema,
     validate_vertex_location,
@@ -47,6 +51,7 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_handler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
+from tests.unit.conftest import event_loop_beats_until_done_with_gc_paused
 
 
 @pytest.mark.asyncio
@@ -99,6 +104,45 @@ async def test_vertex_partner_model_without_an_inference_matching_count_answers_
     assert result.error is True
     assert result.status_code == 400
     assert result.error_message == f"LiteLLM does not support counting tokens for Vertex AI model {model}."
+
+
+def _tool_inlining_past_the_defs_budget() -> JsonValue:
+    note_bytes: Final = 500
+    return {
+        "name": "annotate",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)
+            },
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_vertex_gemini_count_tokens_refuses_a_tool_past_the_defs_budget_without_blocking_the_event_loop() -> None:
+    def count_tool() -> Coroutine[object, object, TokenCountResponse | None]:
+        return VertexAITokenCounter().count_tokens(
+            model_to_use="gemini-4-argon",
+            messages=[{"role": "user", "content": "Count this"}],
+            contents=None,
+            request_model="vertex_ai/gemini-4-argon",
+            tools=[_tool_inlining_past_the_defs_budget()],
+            messages_format="anthropic",
+        )
+
+    await count_tool()
+    started: Final = time.perf_counter()
+    count: Final = asyncio.create_task(count_tool())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(count)])
+    result: Final = await count
+    finished: Final = time.perf_counter()
+
+    assert max(later - earlier for earlier, later in pairwise((started, *beats, finished))) < (finished - started) / 2
+    assert result is not None
+    assert result.status_code == 400
+    assert "tool 'annotate'" in (result.error_message or "")
 
 
 class _VertexCountTokensPeer:
@@ -2203,6 +2247,45 @@ def test_needs_parameters_json_schema_stays_linear_on_long_refs_and_many_defs(
     assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
 
 
+
+def _tool_with_a_typed_union_over_a_chain_of_one_branch_unions(size: int) -> JsonValue:
+    links: Final = {f"Link{index}": {"anyOf": [{"$ref": f"#/$defs/Link{index + 1}"}]} for index in range(size)}
+    return {
+        "type": "function",
+        "function": {
+            "name": "codes",
+            "parameters": {
+                "type": "object",
+                "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(150)},
+                "$defs": {
+                    **links,
+                    f"Link{size}": {"type": "string"},
+                    "Pick": {"type": "string", "anyOf": [{"$ref": "#/$defs/Link0"}]},
+                    "Code": {"type": "integer", "x-codes": list(range(20_000))},
+                },
+            },
+        },
+    }
+
+
+def _tools_limit_check_cost(tool: JsonValue) -> float:
+    def once() -> float:
+        started: Final = time.perf_counter()
+        raise_if_tools_inline_defs_past_the_limit([tool])
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+def test_the_tools_limit_check_stays_linear_on_a_typed_union_over_a_long_chain_of_one_branch_unions() -> None:
+    """Past the limit, the check walks every definition a typed union reaches, so 4x the chain must not cost 16x.
+    The quadratic walk this replaced grew 15x."""
+    growth: Final = _tools_limit_check_cost(
+        _tool_with_a_typed_union_over_a_chain_of_one_branch_unions(16_000)
+    ) / _tools_limit_check_cost(_tool_with_a_typed_union_over_a_chain_of_one_branch_unions(4_000))
+
+    assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
+
 class _Priority(int, Enum):
     LOW = 1
     HIGH = 3
@@ -3122,6 +3205,34 @@ def test_vertex_ai_google_gemini_not_detected_as_gemma_maas():
 
     assert not VertexAIPartnerModels.is_vertex_partner_model("google/gemini-1.5-pro")
     assert not VertexAIPartnerModels.should_use_openai_handler("google/gemini-1.5-pro")
+
+
+def test_build_vertex_schema_sends_a_recursive_def_reached_through_aliases_like_the_def_itself() -> None:
+    node: Final = {"type": "object", "properties": {"label": {"type": "string"}, "child": {"$ref": "#/$defs/Node"}}}
+    aliased: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Tree"}},
+        "$defs": {"Tree": {"$ref": "#/$defs/Subtree"}, "Subtree": {"$ref": "#/$defs/Node"}, "Node": node},
+    }
+    direct: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/Node"}}, "$defs": {"Node": node}}
+
+    assert build_vertex_schema(aliased) == build_vertex_schema(direct)
+
+
+def test_build_vertex_schema_resolves_each_alias_hop_in_the_scope_that_uses_it() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "count": {
+                "type": "object",
+                "$defs": {"Middle": {"type": "integer"}},
+                "properties": {"value": {"$ref": "#/$defs/Alias"}},
+            }
+        },
+        "$defs": {"Alias": {"$ref": "#/$defs/Middle"}, "Middle": {"$ref": "#/$defs/Value"}, "Value": {"type": "string"}},
+    }
+
+    assert build_vertex_schema(schema)["properties"]["count"]["properties"]["value"] == {"type": "integer"}
 
 
 def test_build_vertex_schema_empty_properties():

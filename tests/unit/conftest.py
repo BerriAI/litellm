@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import concurrent.futures
+import gc
 import importlib
 import logging
 import os
@@ -758,3 +759,15 @@ def in_operator_error(value: Container[object]) -> str:
     with pytest.raises(TypeError) as native:
         _ = "key" in value
     return str(native.value)
+
+
+async def event_loop_beats_until_done_with_gc_paused(task: "asyncio.Task[object]") -> AsyncIterator[float]:
+    collecting: Final = gc.isenabled()
+    gc.disable()
+    try:
+        while not task.done():
+            yield time.perf_counter()
+            await asyncio.sleep(0.005)
+    finally:
+        if collecting:
+            gc.enable()
