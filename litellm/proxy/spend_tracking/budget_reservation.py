@@ -19,6 +19,8 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.decisions_pricing import DECISIONS_CALL_TYPES, decisions_pricing_fields
+from litellm.cost.shared.model_resolution import deployment_rates_by_origin, raw_cost_map_entry
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -63,6 +65,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.input_tokens import (
     count_input_tokens,
     count_input_tokens_for_model,
+    decisions_body_holds_media,
     gemini_body_has_inline_audio,
     inline_pdf_file_count,
     models_counted_for,
@@ -1426,12 +1429,13 @@ def _bound(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
+    decisions: Final = _is_text_decisions_request(route, request_body)
+    per_model: Final = tuple(_model_shapes(model, llm_router, decisions) for model in models)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
     document: Final = _BoundDocument(
         models=tuple(
             _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
+                counted_input=_model_input_tokens(request_body, model, input_token_counts, route),
                 **_output_caps(body, route, shapes.serving, llm_router),
                 shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
             )
@@ -1523,7 +1527,7 @@ def _request_caps(request_body: Mapping[str, object], route: str) -> _RequestCap
         input_only=_is_input_only_route(route=route),
         inline_audio=gemini_body_has_inline_audio(request_body),
         cached_content=gemini_body and any(cached_contents),
-        sized_prompt=gemini_body,
+        sized_prompt=gemini_body or _is_text_decisions_request(route, request_body),
     )
 
 
@@ -1548,7 +1552,7 @@ def _output_caps(
     )
 
 
-def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
+def _model_shapes(model: str, llm_router: Router | None, decisions: bool) -> _ModelShapes:
     """Cost shapes to estimate a request against for one model group.
 
     Reservation runs before routing, so the deployment that will serve the request
@@ -1572,6 +1576,21 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
         )
         return _NO_SHAPES
     base_info: Final[Mapping[str, object]] = base.model_dump() if isinstance(base, ModelGroupInfo) else base
+    decisions_rows: Final = (
+        _decisions_priced_rows(tuple(deployment.model_info for deployment in deployments) or (base_info,))
+        if decisions
+        else ()
+    )
+    if decisions_rows:
+        tier_refs: Final = range(len(decisions_rows), len(decisions_rows) + len(tiered_tables))
+        return _ModelShapes(
+            shapes=tuple(
+                _CostShape(flat=_InfoRow({"from": "row", "row": row}), tiers=tiers, deployments=())
+                for row, tiers in product(range(len(decisions_rows)), (None, *tier_refs))
+            ),
+            rows=(*decisions_rows, *({"tiered_pricing": table} for table in tiered_tables)),
+            serving=tuple(deployments) or (_ServingDeployment(model_info=base_info),),
+        )
     flat: Final = (
         _GroupRates(
             {
@@ -1604,6 +1623,21 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
             for info in (base_info, *({**base_info, "tiered_pricing": table} for table in tiered_tables))
         ),
     )
+
+
+def _decisions_priced_rows(model_infos: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """Each deployment's model info with the ``_decisions`` rates of the row a Decisions call is billed from in place
+    of the plain ones: the deployment's own row when it sets prices, else its cost map row. Empty when no deployment
+    has such a rate."""
+    overrides: Final = tuple(decisions_pricing_fields(_billed_row(info)) for info in model_infos)
+    return tuple({**info, **priced} for info, priced in zip(model_infos, overrides)) if any(overrides) else ()
+
+
+def _billed_row(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    deployment_id: Final = model_info.get("id")
+    own_rates, _ = deployment_rates_by_origin(deployment_id if isinstance(deployment_id, str) else None, True)
+    key: Final = deployment_id if own_rates else model_info.get("key")
+    return (raw_cost_map_entry(key) if isinstance(key, str) else None) or {}
 
 
 _DEPLOYMENT_PRICES: Final = TypeAdapter(tuple[DeploymentPricing, ...])
@@ -1713,6 +1747,7 @@ async def count_request_input_tokens(
         raw_body=raw_body,
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=served_models,
+        decisions=_is_text_decisions_request(route, request_body),
     )
     chat_pdf_files: Final = (
         inline_pdf_file_count(request_body.get("messages"))
@@ -1732,11 +1767,13 @@ def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_fil
 
 
 def _model_input_tokens(
-    request_body: dict[str, object], model: str, input_token_counts: Mapping[str, int | None] | None
+    request_body: dict[str, object], model: str, input_token_counts: Mapping[str, int | None] | None, route: str
 ) -> int | None:
     if input_token_counts is not None and model in input_token_counts:
         return input_token_counts[model]
-    return count_input_tokens_for_model(request_body=request_body, model=model)
+    return count_input_tokens_for_model(
+        request_body=request_body, model=model, decisions=_is_text_decisions_request(route, request_body)
+    )
 
 
 DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK: Final = BOUND_DEFAULT_MAX_OUTPUT_TOKENS
@@ -2037,6 +2074,17 @@ def _deployment_output_count(key: str, deployment: _ServingDeployment) -> int | 
     if deployment.deployment is None:
         return None
     return _to_int(_get_value(deployment.deployment["litellm_params"], key))
+
+
+def _is_text_decisions_request(route: str, request_body: Mapping[str, object]) -> bool:
+    """A Decisions or SystemOne request judged on text alone, which is held for the text it sends at the Decisions
+    rates. One carrying media is held like any other request, since its media has no size here."""
+    return (
+        RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+        or bool(
+            DECISIONS_CALL_TYPES.intersection(call_type.value for call_type in get_call_types_for_route(route) or ())
+        )
+    ) and not decisions_body_holds_media(request_body)
 
 
 def _is_input_only_route(route: str) -> bool:
