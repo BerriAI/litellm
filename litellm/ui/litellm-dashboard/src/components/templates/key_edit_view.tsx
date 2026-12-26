@@ -54,6 +54,8 @@ import {
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { BudgetFallbacksEditor } from "../key_team_helpers/BudgetFallbacksEditor";
 import { END_USER_BUDGET_HINT, EndUserBudgetSelect } from "../key_team_helpers/EndUserBudgetSelect";
+import { KeyBudgetPresetSelect } from "../key_team_helpers/KeyBudgetPresetSelect";
+import { budgetPresetUpdate } from "../shared/keyBudgetPreset";
 import {
   endUserBudgetIdUpdate,
   keyOffersEndUserBudget,
@@ -129,6 +131,7 @@ function KeyEditSession({
   const canViewPolicies = !controlPlane && hasCapability(userRole, "viewPolicies");
   const canViewPrompts = !controlPlane && hasCapability(userRole, "viewPrompts");
   const canEditEstimates = userRole != null && isProxyAdminRole(userRole);
+  const canEditBudgetPreset = userRole != null && isProxyAdminRole(userRole);
   const estimateTooltip = estimateTooltips(canEditEstimates);
   const form = useZodForm<KeyEditFormValues, KeyEditFormValues>(keyEditFormSchema, {
     // Refresh untouched fields without erasing the user's in-progress edits.
@@ -167,8 +170,10 @@ function KeyEditSession({
   const modelBudget = useModelMaxBudgetField(keyData.token, keyData.model_max_budget);
   const storedEndUserBudgetIdValue = storedEndUserBudgetId(keyData.metadata);
   const [endUserBudgetId, setEndUserBudgetId] = useState<string | null>(storedEndUserBudgetIdValue || null);
+  const [budgetPresetId, setBudgetPresetId] = useState<string | null>(keyData.budget_id || null);
   const routerSettingsRef = useRef<RouterSettingsAccordionRef>(null);
   const keyTypeFieldId = React.useId();
+  const budgetPresetFieldId = React.useId();
   const endUserBudgetFieldId = React.useId();
   const { data: organizations, isLoading: isOrganizationsLoading } = useOrganizations();
   const hasProject = Boolean(keyData.project_id);
@@ -340,6 +345,11 @@ function KeyEditSession({
       const endUserBudgetUpdate = endUserBudgetIdUpdate(endUserBudgetId, storedEndUserBudgetIdValue);
       if (endUserBudgetUpdate !== undefined) {
         values.end_user_budget_id = endUserBudgetUpdate;
+      }
+
+      const budgetPresetChange = budgetPresetUpdate(budgetPresetId, keyData.budget_id);
+      if (budgetPresetChange !== undefined) {
+        values.budget_id = budgetPresetChange;
       }
 
       const routerSettings = routerSettingsUpdate(
@@ -615,6 +625,23 @@ function KeyEditSession({
               availableModels={availableModels}
             />
           </Field>
+
+          {canEditBudgetPreset && (
+            <Field>
+              <FieldLabel htmlFor={budgetPresetFieldId}>
+                {labelWithHint(
+                  t("keyDetail.keyEditView.fields.budgetPreset"),
+                  t("keyDetail.keyEditView.fields.budgetPresetHint"),
+                )}
+              </FieldLabel>
+              <KeyBudgetPresetSelect
+                id={budgetPresetFieldId}
+                accessToken={accessToken}
+                value={budgetPresetId}
+                onChange={setBudgetPresetId}
+              />
+            </Field>
+          )}
 
           {keyOffersEndUserBudget(keyData.metadata) && (
             <Field>
