@@ -142,8 +142,9 @@ def test_transcription_makes_no_outbound_request(no_request_allowed, tmp_path):
     audio = tmp_path / "a.mp3"
     audio.write_bytes(b"\x00\x00")
 
-    with audio.open("rb") as handle, pytest.raises(
-        litellm.UnsupportedEndpointError, match="does not support audio transcription"
+    with (
+        audio.open("rb") as handle,
+        pytest.raises(litellm.UnsupportedEndpointError, match="does not support audio transcription"),
     ):
         litellm.transcription(model="clinepass/deepseek-v4-flash", file=handle)
 
