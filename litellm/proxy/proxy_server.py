@@ -3221,9 +3221,6 @@ heuristic_v1_tuning_baselines: Mapping[str, str] | None = None
 # than per-ProxyConfig because llm_router is a module global and a second ProxyConfig
 # instance must not get its own independent lock over it.
 DB_RECONCILE_LOCK: Final = asyncio.Lock()
-# Held by the periodic pass-through reload from its row read through its serve, and by an admin save's serve, so a
-# reload that read the row before the save landed cannot serve the old list after the save's.
-PASS_THROUGH_SERVE_LOCK: Final = asyncio.Lock()
 general_settings: dict = {}
 _GENERAL_SETTINGS_VIEW: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
@@ -6369,6 +6366,10 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
+def _pass_through_list_fingerprint(db_endpoints: Sequence[SettingsJsonValue]) -> str:
+    return json.dumps(list(db_endpoints), sort_keys=True, default=str)
+
+
 def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
@@ -6664,6 +6665,10 @@ class ProxyConfig:
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
         self._warned_unreadable_db_general_settings: bool = False
+        self._served_db_pass_through_endpoints: str | None = None
+        # Held by the periodic pass-through reload from its row read through its serve, and by every other serve, so
+        # a reload that read the row before an admin save landed cannot serve the old list after the save's.
+        self.pass_through_serve_lock: Final = asyncio.Lock()
         self._db_config_callback_entries: Mapping[tuple[str, str], _DbCallbackRegistration] = MappingProxyType({})
         self._settings_stores: Final[Mapping[Section, SettingsStore]] = MappingProxyType(
             {
@@ -9307,7 +9312,8 @@ class ProxyConfig:
     async def _apply_pass_through_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         db_endpoints: Final = db_values.get("pass_through_endpoints")
         if isinstance(db_endpoints, list):
-            await self.serve_pass_through_endpoints(db_endpoints)
+            async with self.pass_through_serve_lock:
+                await self.serve_pass_through_endpoints(db_endpoints)
             return
         if "pass_through_endpoints" not in self.settings:
             self._publish_pass_through_endpoints(())
@@ -9327,6 +9333,16 @@ class ProxyConfig:
         self._publish_pass_through_endpoints(
             _with_auth_kept_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
+        self._served_db_pass_through_endpoints = None if failures else _pass_through_list_fingerprint(db_endpoints)
+
+    def _serves_db_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> bool:
+        endpoints: Final = (as_str_mapping(endpoint) or {} for endpoint in db_endpoints)
+        endpoint_ids: Final = frozenset(
+            endpoint_id for endpoint in endpoints if isinstance(endpoint_id := endpoint.get("id"), str)
+        )
+        return self._served_db_pass_through_endpoints == _pass_through_list_fingerprint(
+            db_endpoints
+        ) and InitPassThroughEndpointHelpers.serves_endpoints(endpoint_ids)
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
 
@@ -11344,7 +11360,7 @@ class ProxyConfig:
     async def reload_pass_through_endpoints_from_db(self) -> None:
         if prisma_client is None or not self._should_load_db_object(object_type="pass_through_endpoints"):
             return
-        async with PASS_THROUGH_SERVE_LOCK:
+        async with self.pass_through_serve_lock:
             with _applying_db_setting("pass_through_endpoints"):
                 row: Final = await _config_param_table(prisma_client, use_writer=True).find_first(
                     where={"param_name": "general_settings"}
@@ -11355,7 +11371,10 @@ class ProxyConfig:
                 stored: Final = (
                     None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
                 )
-                await self.serve_pass_through_endpoints(stored if isinstance(stored, list) else ())
+                db_endpoints: Final = stored if isinstance(stored, list) else []
+                if self._serves_db_pass_through_endpoints(db_endpoints):
+                    return
+                await self.serve_pass_through_endpoints(db_endpoints)
 
     @staticmethod
     def _merge_config_and_db_search_tools(
@@ -11377,7 +11396,8 @@ class ProxyConfig:
             initialize_pass_through_endpoints_in_db,
         )
 
-        _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
+        async with self.pass_through_serve_lock:
+            _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
 
     def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
         if isinstance(credential, dict):
@@ -23527,7 +23547,7 @@ async def update_config_general_settings(
     _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = general_settings.get("pass_through_endpoints")
-        async with PASS_THROUGH_SERVE_LOCK:
+        async with proxy_config.pass_through_serve_lock:
             await proxy_config.serve_pass_through_endpoints(
                 stored_endpoints if isinstance(stored_endpoints, list) else ()
             )
@@ -24196,7 +24216,7 @@ async def delete_config_general_settings(
     _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = remaining.get("pass_through_endpoints")
-        async with PASS_THROUGH_SERVE_LOCK:
+        async with proxy_config.pass_through_serve_lock:
             await proxy_config.serve_pass_through_endpoints(
                 stored_endpoints if isinstance(stored_endpoints, list) else ()
             )

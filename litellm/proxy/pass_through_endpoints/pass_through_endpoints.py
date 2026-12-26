@@ -4919,6 +4919,10 @@ class InitPassThroughEndpointHelpers:
         }
 
     @staticmethod
+    def serves_endpoints(endpoint_ids: frozenset[str]) -> bool:
+        return endpoint_ids <= frozenset(entry["endpoint_id"] for entry in _registered_pass_through_routes.values())
+
+    @staticmethod
     def remove_endpoint_routes(endpoint_id: str):
         """Remove all routes for a specific endpoint ID from the registry
         and clean up corresponding entries from LiteLLMRoutes.openai_routes."""
