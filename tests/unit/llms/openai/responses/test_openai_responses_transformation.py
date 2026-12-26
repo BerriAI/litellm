@@ -1,7 +1,8 @@
 import copy
 import json
 import logging
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -14,13 +15,20 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponsesConfig
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
+from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+from litellm.llms.databricks.responses.transformation import DatabricksResponsesAPIConfig
+from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
+from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -31,13 +39,13 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponseCompletedEvent,
     ResponseInputParam,
+    ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.proxy.conftest import httpx_transport
-import time
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
 
@@ -1410,6 +1418,54 @@ class TestOpenAIResponsesAPIConfig:
         assert all(item.get("type") != "reasoning" for item in request["input"])
 
     @pytest.mark.parametrize(
+        ("config", "model", "keeps_bridge_reasoning", "as_json"),
+        [
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="openai"),
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, False, id="openai-pydantic-items"),
+            pytest.param(AzureOpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="azure"),
+            pytest.param(AzureAIResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="azure_ai"),
+            pytest.param(OpenRouterResponsesAPIConfig(), "openai/gpt-6.2-sol", True, True, id="openrouter"),
+            pytest.param(XAIResponsesAPIConfig(), "grok-5", True, True, id="xai"),
+            pytest.param(ChatGPTResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="chatgpt"),
+            pytest.param(DatabricksResponsesAPIConfig(), "databricks-gpt-6", True, True, id="databricks"),
+            pytest.param(HostedVLLMResponsesAPIConfig(), "qwen3-coder", True, True, id="hosted_vllm"),
+            pytest.param(FireworksAIResponsesAPIConfig(), "kimi-k3", True, True, id="fireworks_ai"),
+            pytest.param(LiteLLMProxyResponsesAPIConfig(), "team-fast", True, True, id="litellm_proxy"),
+        ],
+    )
+    def test_every_native_route_drops_gemini_web_searches_and_only_openai_hosts_drop_bridge_reasoning(
+        self, config: OpenAIResponsesAPIConfig, model: str, keeps_bridge_reasoning: bool, as_json: bool
+    ) -> None:
+        gemini_searches: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])
+        bridge_reasoning: Final = [
+            item.model_dump() for item in self._claude_turn_bridged_to_responses_output() if item.type == "reasoning"
+        ]
+        native_search: Final = {
+            "id": "ws_08d3a89dbb92277a006abf04f4266087d0b4eedacd7848f306",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "fig tree"},
+        }
+        history: Final = [
+            {"role": "user", "content": "Find a fruit tree"},
+            *(search.model_dump() if as_json else search for search in gemini_searches),
+            *bridge_reasoning,
+            native_search,
+            {"role": "user", "content": "Thanks"},
+        ]
+
+        request: Final = config.transform_responses_api_request(
+            model=model,
+            input=history,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        kept_reasoning_ids: Final = [item["id"] for item in bridge_reasoning] if keeps_bridge_reasoning else []
+        assert [item.get("id") for item in request["input"]] == [None, *kept_reasoning_ids, native_search["id"], None]
+
+    @pytest.mark.parametrize(
         ("reasoning_item", "expected"),
         [
             (
@@ -1682,16 +1738,14 @@ class TestTransformListInputItemsRequest:
         expected_params = {
             "after": "cursor_after_123",
             "before": "cursor_before_456",
-            "include": "metadata,content",  # Should be comma-separated string
+            "include[]": ["metadata", "content"],
             "limit": 50,
             "order": "asc",
         }
         assert url == expected_url
         assert params == expected_params
 
-    def test_openai_transform_list_input_items_request_include_list_formatting(self):
-        """Test that include list is properly formatted as comma-separated string"""
-        # Execute
+    def test_openai_transform_list_input_items_request_sends_include_as_a_repeated_array_param(self):
         url, params = self.openai_config.transform_list_input_items_request(
             response_id=self.response_id,
             api_base=self.api_base,
@@ -1700,8 +1754,8 @@ class TestTransformListInputItemsRequest:
             include=["metadata", "content", "annotations"],
         )
 
-        # Assert
-        assert params["include"] == "metadata,content,annotations"
+        assert params["include[]"] == ["metadata", "content", "annotations"]
+        assert "include" not in params
 
     def test_openai_transform_list_input_items_request_none_values(self):
         """Test OpenAI implementation with None values for optional parameters"""
@@ -1736,8 +1790,8 @@ class TestTransformListInputItemsRequest:
             include=[],
         )
 
-        # Assert
-        assert "include" not in params  # Empty list should not be included
+        assert "include" not in params
+        assert "include[]" not in params
 
     def test_openai_transform_compact_response_api_request_query_params_preserved(self):
         """Test compact URL construction preserves query params and appends path."""
@@ -1838,7 +1892,7 @@ class TestTransformListInputItemsRequest:
         expected_params = {
             "after": "cursor_after_123",
             "before": "cursor_before_456",
-            "include": "metadata,content",
+            "include[]": ["metadata", "content"],
             "limit": 100,
             "order": "asc",
         }
@@ -1892,45 +1946,6 @@ class TestTransformListInputItemsRequest:
         assert url == "https://api.openai.com/v1/responses/resp_123/input_items"
         assert params == {"limit": 20, "order": "desc"}
 
-    @patch("litellm.list_input_items")
-    def test_mock_litellm_list_input_items_integration(self, mock_list_input_items):
-        """Test integration with litellm.list_input_items function"""
-        # Setup mock response
-        mock_response = {
-            "object": "list",
-            "data": [
-                {
-                    "id": "input_item_123",
-                    "object": "input_item",
-                    "type": "message",
-                    "role": "user",
-                    "content": "Test message",
-                }
-            ],
-            "has_more": False,
-            "first_id": "input_item_123",
-            "last_id": "input_item_123",
-        }
-        mock_list_input_items.return_value = mock_response
-
-        # Execute
-        result = mock_list_input_items(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-
-        # Assert
-        mock_list_input_items.assert_called_once_with(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-        assert result["object"] == "list"
-        assert len(result["data"]) == 1
-
     def test_parameter_validation_edge_cases(self):
         """Test edge cases for parameter validation"""
         # Test with limit=0
@@ -1961,7 +1976,7 @@ class TestTransformListInputItemsRequest:
             headers=self.headers,
             include=["metadata"],
         )
-        assert params["include"] == "metadata"
+        assert params["include[]"] == ["metadata"]
 
     def test_url_construction_with_different_api_bases(self):
         """Test URL construction with different API base formats"""
@@ -2536,6 +2551,43 @@ class TestResponsesSurfaceSharesTheEffortRule:
         )
         assert mapped["reasoning"] == {"summary": "auto"}
 
+    @pytest.mark.parametrize("level", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    def test_a_row_that_lists_its_effort_levels_forwards_only_those(self, local_model_cost_map: None, level: str):
+        model: Final = "chat-latest"
+        forwarded: Final = level in litellm.model_cost["chat-latest"]["reasoning_effort_levels"]
+        dropped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": level, "summary": "auto"}},
+            model=model,
+            drop_params=True,
+        )
+        assert dropped["reasoning"] == ({"effort": level, "summary": "auto"} if forwarded else {"summary": "auto"})
+        if forwarded:
+            return
+        with pytest.raises(litellm.UnsupportedParamsError):
+            OpenAIResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": level}},
+                model=model,
+                drop_params=False,
+            )
+
+    @pytest.mark.parametrize(
+        ("config", "model"),
+        [
+            (LiteLLMProxyResponsesAPIConfig, "chat-latest"),
+            (OpenAIResponsesAPIConfig, "gpt-chat-latest"),
+            (OpenAIResponsesAPIConfig, "my-gpt-chat-latest"),
+        ],
+    )
+    def test_a_chat_latest_name_openai_does_not_serve_forwards_the_effort_it_was_sent(
+        self, local_model_cost_map: None, config: type[OpenAIResponsesAPIConfig], model: str
+    ):
+        mapped: Final = config().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "high"}},
+            model=model,
+            drop_params=False,
+        )
+        assert mapped["reasoning"] == {"effort": "high"}
+
     @pytest.mark.parametrize(
         ("declared_reasoning_efforts", "suggests_declared_levels"),
         [((), True), (None, False)],
@@ -2674,6 +2726,85 @@ class TestResponsesSurfaceSharesTheEffortRule:
             drop_params=False,
         )
         assert mapped["top_p"] == 0.9
+
+
+class TestOSeriesTemperatureMatchesChat:
+    @pytest.mark.parametrize("model", ["o1", "o3", "o3-mini", "o4-mini", "openai/o3-mini"])
+    def test_drop_params_argument_drops_only_a_non_default_temperature(
+        self, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, model: str
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", False)
+        mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.5, "top_p": 0.9, "max_output_tokens": 100},
+            model=model,
+            drop_params=True,
+        )
+        assert mapped == {"top_p": 0.9, "max_output_tokens": 100}
+
+    def test_global_drop_params_drops_a_non_default_temperature(
+        self, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", True)
+        mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.5, "max_output_tokens": 100},
+            model="o3-mini",
+            drop_params=False,
+        )
+        assert mapped == {"max_output_tokens": 100}
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"temperature": 1, "max_output_tokens": 100},
+            {"temperature": None, "max_output_tokens": 100},
+            {"max_output_tokens": 100},
+        ],
+    )
+    def test_default_or_omitted_temperature_is_forwarded_as_sent(
+        self, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, params: ResponsesAPIOptionalRequestParams
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", True)
+        mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=params,
+            model="o3-mini",
+            drop_params=True,
+        )
+        assert mapped == params
+
+    def test_without_drop_params_a_non_default_temperature_is_still_forwarded(
+        self, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", False)
+        mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.5},
+            model="o3-mini",
+            drop_params=False,
+        )
+        assert mapped == {"temperature": 0.5}
+
+    @pytest.mark.parametrize(
+        "config, model",
+        [
+            (OpenAIResponsesAPIConfig(), "gpt-4o"),
+            (OpenAIResponsesAPIConfig(), "gpt-4.1"),
+            (AzureOpenAIResponsesAPIConfig(), "o3-mini"),
+            (HostedVLLMResponsesAPIConfig(), "o3-mini"),
+        ],
+    )
+    def test_temperature_is_kept_for_non_o_series_models_and_other_providers(
+        self,
+        local_model_cost_map: None,
+        monkeypatch: pytest.MonkeyPatch,
+        config: OpenAIResponsesAPIConfig,
+        model: str,
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", False)
+        mapped: Final = config.map_openai_params(
+            response_api_optional_params={"temperature": 0.5},
+            model=model,
+            drop_params=True,
+        )
+        assert mapped == {"temperature": 0.5}
 
 
 class TestFlattenToolSchemaCombinatorsWiring:
@@ -3024,6 +3155,14 @@ class TestCacheControlBecomesPromptCacheBreakpoint:
         )
 
     @pytest.mark.parametrize(
+        ("cache_control", "breakpoint"),
+        [
+            pytest.param({**_EPHEMERAL, "ttl": "1h"}, {**_EXPLICIT_BREAKPOINT, "ttl": "12h"}, id="1h-asks-for-12h"),
+            pytest.param({**_EPHEMERAL, "ttl": "5m"}, _EXPLICIT_BREAKPOINT, id="5m-keeps-the-request-ttl"),
+            pytest.param(_EPHEMERAL, _EXPLICIT_BREAKPOINT, id="no-ttl-keeps-the-request-ttl"),
+        ],
+    )
+    @pytest.mark.parametrize(
         ("litellm_params", "extra_params"),
         [
             pytest.param(_OPENAI_API, {}, id="api.openai.com"),
@@ -3035,29 +3174,33 @@ class TestCacheControlBecomesPromptCacheBreakpoint:
         ],
     )
     def test_marks_reach_gpt_5_6_as_explicit_breakpoints_on_the_same_blocks(
-        self, litellm_params: GenericLiteLLMParams, extra_params: dict[str, object]
+        self,
+        litellm_params: GenericLiteLLMParams,
+        extra_params: dict[str, object],
+        cache_control: dict[str, str],
+        breakpoint: dict[str, str],
     ) -> None:
-        result = self._transform("gpt-5.6", litellm_params, {**_EPHEMERAL, "ttl": "1h"}, extra_params)
+        result = self._transform("gpt-5.6", litellm_params, cache_control, extra_params)
 
         assert result["input"] == [
             {
                 "role": "developer",
                 "content": [
                     {"type": "input_text", "text": "Be concise."},
-                    {"type": "input_text", "text": "Be helpful.", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT},
+                    {"type": "input_text", "text": "Be helpful.", "prompt_cache_breakpoint": breakpoint},
                 ],
             },
             {
                 "type": "message",
                 "role": "user",
-                "content": [{"type": "input_text", "text": "look", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}],
+                "content": [{"type": "input_text", "text": "look", "prompt_cache_breakpoint": breakpoint}],
             },
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "looking"}]},
             {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
             {
                 "type": "function_call_output",
                 "call_id": "call_1",
-                "output": [{"type": "input_text", "text": "found", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}],
+                "output": [{"type": "input_text", "text": "found", "prompt_cache_breakpoint": breakpoint}],
             },
             {"type": "function_call", "call_id": "call_2", "name": "lookup", "arguments": "{}"},
             {
@@ -3065,7 +3208,7 @@ class TestCacheControlBecomesPromptCacheBreakpoint:
                 "call_id": "call_2",
                 "output": [
                     {"type": "input_text", "text": "first"},
-                    {"type": "input_text", "text": "last", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT},
+                    {"type": "input_text", "text": "last", "prompt_cache_breakpoint": breakpoint},
                 ],
             },
         ]
@@ -3348,6 +3491,50 @@ class TestReasoningFollowsModelSupport:
             drop_params=True,
         )
         assert "reasoning" not in mapped
+
+    @pytest.mark.parametrize(
+        "deployments",
+        [
+            (("my-custom-reasoning-model", {}),),
+            (("my-custom-reasoning-model", {"model_info": {"max_input_tokens": 200000}}),),
+            (("first-alias", {}), ("second-alias", {})),
+        ],
+    )
+    def test_a_router_deployment_of_an_unlisted_model_keeps_reasoning(
+        self, local_model_cost_map, monkeypatch, deployments
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        model: Final = "my-custom-reasoning-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": f"openai/{model}", "api_key": "x", "api_base": "http://127.0.0.1:9"},
+                    **fields,
+                }
+                for model_name, fields in deployments
+            ]
+        )
+        mapped = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "medium"}},
+            model=model,
+            drop_params=False,
+        )
+        assert mapped["reasoning"] == {"effort": "medium"}
+
+    def test_a_router_deployment_of_a_listed_non_reasoning_model_still_refuses_reasoning(
+        self, local_model_cost_map, monkeypatch
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        litellm.Router(
+            model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "x"}}]
+        )
+        with pytest.raises(litellm.UnsupportedParamsError):
+            OpenAIResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": "medium"}},
+                model="gpt-4o",
+                drop_params=False,
+            )
 
     def test_azure_deployments_keep_reasoning_even_on_a_non_reasoning_model_name(self, local_model_cost_map):
         mapped = AzureOpenAIResponsesAPIConfig().map_openai_params(
@@ -4529,6 +4716,30 @@ def test_drop_params_keeps_only_a_ttl_the_target_responses_api_accepts(
 
 
 @pytest.mark.parametrize(
+    "config, breakpoint",
+    [
+        (OpenAIResponsesAPIConfig(), {"mode": "explicit", "ttl": "12h"}),
+        (AzureAIResponsesAPIConfig(), {"mode": "explicit"}),
+    ],
+    ids=("openai-asks-for-12h", "azure-ai-takes-no-12h"),
+)
+def test_a_1h_cache_control_asks_for_12h_only_where_the_responses_api_takes_it(
+    monkeypatch: pytest.MonkeyPatch, config: BaseResponsesAPIConfig, breakpoint: Mapping[str, str]
+) -> None:
+    """Azure AI Foundry Responses answered 400 for a 12h breakpoint ttl on 2026-10-30."""
+    monkeypatch.setattr(litellm, "drop_params", False)
+    one_hour_mark: Final = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{**_PARTS["input_text"], "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        }
+    ]
+    transformed: Final = _transformed_input(config, one_hour_mark, GenericLiteLLMParams())
+    assert _single_part(transformed) == {**_PARTS["input_text"], "prompt_cache_breakpoint": breakpoint}
+
+
+@pytest.mark.parametrize(
     "config, litellm_params",
     [
         (XAIResponsesAPIConfig(), GenericLiteLLMParams(drop_params=True)),
@@ -4995,6 +5206,8 @@ def test_compact_request_drops_params_compact_rejects_under_drop_params(
             "store": False,
             "truncation": "auto",
             "max_output_tokens": 100,
+            "background_options": {"completion_window": "2h"},
+            "storage_routing": {"routing_key": "tenant-a"},
             "tool_choice": "auto",
             "reasoning": {"effort": "low"},
             "include": ["reasoning.encrypted_content"],
@@ -5052,3 +5265,273 @@ def test_compact_request_keeps_stream_under_drop_params(config: OpenAIResponsesA
     )
 
     assert {key: data[key] for key in data if key != "input"} == {"model": "gpt-5.4-mini", "stream": True}
+
+
+_FIREWORKS_API_BASE: Final = "https://api.fireworks.ai/inference/v1"
+_SYSTEM_FIRST_DEPLOYMENT: Final = {"id": "system-first-deployment", "supports_mid_conversation_system": False}
+_LATER_SYSTEM_INPUT: Final = (
+    {"role": "user", "content": "Hi there"},
+    {"type": "message", "role": "assistant", "content": "Hello!"},
+    {"role": "system", "content": "Reply in French."},
+    {"role": "user", "content": "What is the capital of France?"},
+)
+
+
+_CONTINUED_TURN_INPUT: Final = (
+    {"role": "system", "content": "Reply in French."},
+    {"role": "user", "content": "What is the capital of France?"},
+)
+
+
+def _responses_request_sent(
+    api_base: str,
+    model_info: Mapping[str, object] | None,
+    input: Sequence[Mapping[str, str]],
+    previous_response_id: str | None = None,
+    instructions: str | None = None,
+    tools: Sequence[Mapping[str, JsonValue]] = (),
+) -> Mapping[str, JsonValue]:
+    with respx.mock() as router:
+        route: Final = router.post(f"{api_base}/responses").mock(
+            return_value=httpx.Response(
+                status_code=200,
+                json={
+                    "id": "resp_system_first",
+                    "object": "response",
+                    "created_at": 1734366691,
+                    "status": "completed",
+                    "model": "qwen3p8-2p4t-a95b",
+                    "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        litellm.responses(
+            model="openai/accounts/fireworks/models/qwen3p8-2p4t-a95b",
+            api_key="sk-test",
+            api_base=api_base,
+            input=[dict(item) for item in input],
+            model_info=model_info,
+            previous_response_id=previous_response_id,
+            instructions=instructions,
+            tools=[dict(tool) for tool in tools] or None,
+        )
+    return TypeAdapter(dict[str, JsonValue]).validate_json(route.calls.last.request.content)
+
+
+def _input_sent_for_a_later_system_item(api_base: str, model_info: Mapping[str, object] | None) -> JsonValue:
+    return _responses_request_sent(api_base, model_info, _LATER_SYSTEM_INPUT)["input"]
+
+
+def test_a_system_first_openai_compatible_deployment_gets_a_later_system_item_as_a_user_turn() -> None:
+    assert _input_sent_for_a_later_system_item(_FIREWORKS_API_BASE, _SYSTEM_FIRST_DEPLOYMENT) == [
+        *_LATER_SYSTEM_INPUT[:2],
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": CONVERTED_SYSTEM_NOTE},
+                {"type": "input_text", "text": "Reply in French."},
+            ],
+        },
+        _LATER_SYSTEM_INPUT[3],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("api_base", "model_info"),
+    [
+        pytest.param(_FIREWORKS_API_BASE, None, id="undeclared"),
+        pytest.param(
+            _FIREWORKS_API_BASE,
+            {"id": "system-anywhere-deployment", "supports_mid_conversation_system": True},
+            id="declared-true",
+        ),
+        pytest.param("https://api.openai.com/v1", _SYSTEM_FIRST_DEPLOYMENT, id="openai-hosted"),
+    ],
+)
+def test_an_openai_deployment_keeps_a_later_system_item_in_place_unless_a_compatible_host_declares_system_first(
+    api_base: str, model_info: Mapping[str, object] | None
+) -> None:
+    assert _input_sent_for_a_later_system_item(api_base, model_info) == list(_LATER_SYSTEM_INPUT)
+
+
+def test_an_openai_compatible_deployment_forwards_an_input_that_is_one_object_unchanged() -> None:
+    config: Final = OpenAIResponsesAPIConfig()
+    object_input: Final = {"role": "system", "content": "Reply in French."}
+
+    request: Final = config.transform_responses_api_request(
+        model="accounts/fireworks/models/qwen3p8-2p4t-a95b",
+        input=object_input,  # pyright: ignore[reportArgumentType]  # a caller's malformed input, which the provider rejects
+        response_api_optional_request_params={},
+        litellm_params=GenericLiteLLMParams(api_base=_FIREWORKS_API_BASE, model_info=_SYSTEM_FIRST_DEPLOYMENT),
+        headers={},
+    )
+
+    assert request["input"] == object_input
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_a_system_first_openai_compatible_deployment_sends_a_continued_turns_instruction_item_as_a_user_turn(
+    role: str,
+) -> None:
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        ({"role": role, "content": "Reply in French."}, _CONTINUED_TURN_INPUT[1]),
+        previous_response_id="resp_turn_1",
+    )
+
+    assert ("instructions" in request, request["input"]) == (
+        False,
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": CONVERTED_SYSTEM_NOTE},
+                    {"type": "input_text", "text": "Reply in French."},
+                ],
+            },
+            _CONTINUED_TURN_INPUT[1],
+        ],
+    )
+
+
+def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_leading_system_item_in_input() -> None:
+    request: Final = _responses_request_sent(_FIREWORKS_API_BASE, _SYSTEM_FIRST_DEPLOYMENT, _CONTINUED_TURN_INPUT)
+
+    assert ("instructions" in request, request["input"]) == (False, list(_CONTINUED_TURN_INPUT))
+
+
+_LATER_SYSTEM_ITEM_AS_USER: Final = {
+    "type": "message",
+    "role": "user",
+    "content": [
+        {"type": "input_text", "text": CONVERTED_SYSTEM_NOTE},
+        {"type": "input_text", "text": "Reply in French."},
+    ],
+}
+
+
+def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leading_system_prompt_beside_a_later_one() -> (
+    None
+):
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        ({"role": "system", "content": "You are a geography tutor."}, *_LATER_SYSTEM_INPUT),
+    )
+
+    assert ("instructions" in request, request["input"]) == (
+        False,
+        [
+            {"type": "message", "role": "system", "content": "You are a geography tutor."},
+            *_LATER_SYSTEM_INPUT[:2],
+            _LATER_SYSTEM_ITEM_AS_USER,
+            _LATER_SYSTEM_INPUT[3],
+        ],
+    )
+
+
+def test_a_system_first_openai_compatible_deployment_folds_a_first_turns_leading_system_prompt_into_caller_instructions() -> (
+    None
+):
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        ({"role": "system", "content": "You are a geography tutor."}, *_LATER_SYSTEM_INPUT),
+        instructions="Answer in one word.",
+    )
+
+    assert (request["instructions"], request["input"]) == (
+        "Answer in one word.\n\nYou are a geography tutor.",
+        [*_LATER_SYSTEM_INPUT[:2], _LATER_SYSTEM_ITEM_AS_USER, _LATER_SYSTEM_INPUT[3]],
+    )
+
+
+def test_a_system_first_openai_compatible_deployment_sends_a_first_turns_leading_block_as_one_system_item() -> None:
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        (
+            {"role": "system", "content": "You are a geography tutor."},
+            {"role": "developer", "content": "Keep answers short."},
+            *_LATER_SYSTEM_INPUT,
+        ),
+    )
+
+    assert ("instructions" in request, request["input"]) == (
+        False,
+        [
+            {
+                "type": "message",
+                "role": "system",
+                "content": "You are a geography tutor.\n\nKeep answers short.",
+            },
+            *_LATER_SYSTEM_INPUT[:2],
+            _LATER_SYSTEM_ITEM_AS_USER,
+            _LATER_SYSTEM_INPUT[3],
+        ],
+    )
+
+
+_GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"type": "message", "role": "system", "content": "You are a geography tutor."}
+
+
+@pytest.mark.parametrize(
+    ("instructions", "instructions_sent", "leading_items_sent"),
+    [
+        pytest.param(None, None, [_GEOGRAPHY_TUTOR_SYSTEM_ITEM], id="stored-system-item"),
+        pytest.param("Answer in one word.", "Answer in one word.\n\nYou are a geography tutor.", [], id="instructions"),
+    ],
+)
+def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_later_developer_item_in_place(
+    instructions: str | None, instructions_sent: str | None, leading_items_sent: list[Mapping[str, str]]
+) -> None:
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        (
+            {"role": "system", "content": "You are a geography tutor."},
+            *_LATER_SYSTEM_INPUT[:2],
+            {"role": "developer", "content": "Reply in French."},
+            _LATER_SYSTEM_INPUT[3],
+        ),
+        instructions=instructions,
+    )
+
+    assert (request.get("instructions"), request["input"]) == (
+        instructions_sent,
+        [*leading_items_sent, *_LATER_SYSTEM_INPUT[:2], _LATER_SYSTEM_ITEM_AS_USER, _LATER_SYSTEM_INPUT[3]],
+    )
+
+
+def test_a_system_first_openai_compatible_deployment_folds_a_lone_leading_system_item_into_caller_instructions() -> (
+    None
+):
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE, _SYSTEM_FIRST_DEPLOYMENT, _CONTINUED_TURN_INPUT, instructions="Answer in one word."
+    )
+
+    assert (request["instructions"], request["input"]) == (
+        "Answer in one word.\n\nReply in French.",
+        [_CONTINUED_TURN_INPUT[1]],
+    )
+
+
+def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_beside_folded_instructions() -> None:
+    lookup_capital: Final = {
+        "type": "function",
+        "name": "lookup_capital",
+        "parameters": {"type": "object", "properties": {}},
+    }
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        _CONTINUED_TURN_INPUT,
+        instructions="Answer in one word.",
+        tools=({**lookup_capital, "cache_control": {"type": "ephemeral"}},),
+    )
+
+    assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])

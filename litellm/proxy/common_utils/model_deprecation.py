@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.types.proxy.model_deprecation import (
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 _NO_MODEL_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 _SHARED_SCHEDULE_PROVIDER: Final[Mapping[str, str]] = MappingProxyType({"azure_ai": "azure"})
+_REGIONAL_ROW_PROVIDERS: Final = frozenset({"bedrock", "bedrock_converse"})
 
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
 
@@ -37,6 +39,7 @@ class _ResolvedDeprecation:
     copied_from_another_row: bool = False
     successor_model: str | None = None
     deprecation_source: str | None = None
+    listed_under_deployment_model: bool = False
 
 
 def _parse_deprecation_date(raw_value: object) -> date | None:
@@ -57,13 +60,17 @@ def _non_empty_string(raw_value: object) -> str | None:
     return raw_value.strip() or None if isinstance(raw_value, str) else None
 
 
+def _cost_map_entry(model_key: str) -> object:
+    return litellm.model_cost.get(model_key)
+
+
 def _cost_map_lookup(model_key: str | None, catalog: Mapping[str, object]) -> _ResolvedDeprecation | None:
     if model_key is None:
         return None
-    entry: Final = litellm.model_cost.get(model_key)
-    if not isinstance(entry, Mapping):
+    entry: Final = _cost_map_entry(model_key)
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
         return None
-    fields: Final[Mapping[str, object]] = entry
     parsed: Final = _parse_deprecation_date(fields.get("deprecation_date"))
     if parsed is None:
         return None
@@ -122,9 +129,40 @@ def _schedule_keys(provider: str | None, model_name: str | None) -> tuple[str | 
     )
 
 
+def _regional_row_key(provider: str | None, litellm_params: Mapping[str, object], model_name: str | None) -> str | None:
+    """The cost map key of the row for the deployment's own AWS region, when the map has one
+
+    A region can retire a model on its own schedule, as GovCloud does, so its row answers for the
+    deployment and a missing date there is not filled from the row of another region.
+    """
+    region: Final = litellm_params.get("aws_region_name")
+    if provider not in _REGIONAL_ROW_PROVIDERS or model_name is None:
+        return None
+    if not isinstance(region, str) or not region:
+        return None
+    key: Final = f"bedrock/{region}/{model_name.rsplit('/', 1)[-1]}"
+    return key if _cost_map_entry(key) is not None else None
+
+
 def _mapping_field(deployment: Mapping[str, object], key: str) -> Mapping[str, object]:
-    value: Final = deployment.get(key)
-    return value if isinstance(value, Mapping) else _NO_MODEL_METADATA
+    value: Final = as_str_mapping(deployment.get(key))
+    return value if value is not None else _NO_MODEL_METADATA
+
+
+def _billed_under_the_deployment_model(
+    regional: _ResolvedDeprecation | None, model_name: str | None
+) -> _ResolvedDeprecation | None:
+    """Spend rows record a Bedrock call under the model the deployment is configured with, so usage is looked up by it
+
+    That model carries the region only when the deployment wrote it there, and a route such as converse when it has one.
+    """
+    if regional is None or regional.litellm_model is None:
+        return regional
+    return replace(
+        regional,
+        litellm_model=model_name or regional.litellm_model.rsplit("/", 1)[-1],
+        listed_under_deployment_model=True,
+    )
 
 
 def _resolve_deployment_deprecation(
@@ -138,16 +176,22 @@ def _resolve_deployment_deprecation(
     provider: Final = _deployment_provider(litellm_params)
     base_model: Final = _as_model_key(model_info.get("base_model"))
     model_name: Final = model_key.split("/", 1)[1] if model_key is not None and "/" in model_key else model_key
-    picks: Final = tuple(
-        pick
-        for pick in (
+    regional_keys: Final = tuple(
+        key
+        for key in (_regional_row_key(provider, litellm_params, name) for name in (base_model, model_name))
+        if key is not None
+    )
+    candidates: Final = (
+        tuple(_billed_under_the_deployment_model(_cost_map_lookup(key, catalog), model_name) for key in regional_keys)
+        if regional_keys
+        else (
             _first_own_row(_schedule_keys(provider, base_model), catalog),
             _first_own_row(
                 (_provider_qualified(provider, model_key), model_key, *_schedule_keys(provider, model_name)), catalog
             ),
         )
-        if pick is not None
     )
+    picks: Final = tuple(pick for pick in candidates if pick is not None)
     own_rows: Final = tuple(pick for pick in picks if not pick.copied_from_another_row)
     from_catalog: Final = min(own_rows or picks, key=lambda pick: pick.deprecation_date, default=None)
 
@@ -238,6 +282,7 @@ def _build_info(
             deprecation_source=resolved.deprecation_source,
         ),
         configured_successor=configured is not None,
+        own_usage_model=resolved.litellm_model if resolved.listed_under_deployment_model else None,
     )
 
 
@@ -245,6 +290,7 @@ def _build_info(
 class _DeploymentInfo:
     info: ModelDeprecationInfo
     configured_successor: bool
+    own_usage_model: str | None = None
 
 
 def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> ModelDeprecationInfo:
@@ -285,11 +331,17 @@ def _dedupe(
     models: Sequence[_DeploymentInfo],
     successor_log_level: int,
 ) -> tuple[ModelDeprecationInfo, ...]:
-    """Report a model group carrying the same date on several deployments once"""
-    ordered: Final = sorted(models, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+    """Report a model group carrying the same date on several deployments once
+
+    Regional Bedrock deployments whose spend is recorded under different models stay apart, so each one's usage is found.
+    """
+
+    def reported_once(model: _DeploymentInfo) -> tuple[str, date, str]:
+        return (model.info.model_name, model.info.deprecation_date, model.own_usage_model or "")
+
     return tuple(
         _merge_group(tuple(group), successor_log_level)
-        for _, group in groupby(ordered, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+        for _, group in groupby(sorted(models, key=reported_once), key=reported_once)
     )
 
 

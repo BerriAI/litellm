@@ -11,7 +11,7 @@ from typing import Final
 import pytest
 
 ROOT: Final = Path(__file__).resolve().parents[2]
-CI_CD: Final = ROOT / "ci_cd"
+CI_CD: Final = ROOT / "litellm/scripts" / "ci_cd"
 
 
 def _load(name: str) -> ModuleType:
@@ -68,7 +68,7 @@ def _failures(
     head: object,
     changed_files: tuple[str, ...] = MAP_FILES,
     bot: bool = True,
-    evaluation_output_price_sources: Mapping[str, str] = guard.EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = guard.DECISIONS_OUTPUT_PRICE_SOURCES,
     base: object = BASE,
     merged: object = UP_TO_DATE,
 ) -> tuple[str, ...]:
@@ -78,7 +78,7 @@ def _failures(
         head if merged is UP_TO_DATE else merged,
         changed_files,
         bot,
-        evaluation_output_price_sources=evaluation_output_price_sources,
+        decisions_output_price_sources=decisions_output_price_sources,
     )
 
 
@@ -87,30 +87,26 @@ def test_in_sync_files_pass_for_humans_and_bots() -> None:
     assert _failures(BASE, bot=True) == ()
 
 
-EVALUATION_MODEL: Final = "azure_ai/Microsoft-Decision-1"
 DECISIONS_MODEL: Final = "azure_ai/decisions/Microsoft-Decision-1"
 INPUT_ONLY_OUTPUT_PRICE_FAILURE: Final = (
-    "mode evaluation and decisions rows bill input only; output_cost_per_token must be 0 unless the vendor prices "
-    "output tokens for this model (add the source to EVALUATION_OUTPUT_PRICE_SOURCES)"
+    "after merging into the base branch this row has mode decisions, which bills input only; "
+    "output_cost_per_token must be 0 unless the vendor prices output tokens for this model "
+    "(add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
 )
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
 @pytest.mark.parametrize("bot", (True, False))
-def test_evaluation_and_decisions_rows_with_output_price_fail_for_humans_and_bots(
-    model: str, mode: str, bot: bool
-) -> None:
-    head: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=4.2e-08)})
-    assert _failures(head, bot=bot) == (f"{model}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",)
+def test_decisions_rows_with_output_price_fail_for_humans_and_bots(bot: bool) -> None:
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
+    assert _failures(head, bot=bot) == (f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",)
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
-def test_evaluation_and_decisions_rows_with_zero_or_missing_output_price_pass(model: str, mode: str) -> None:
-    zero_output: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=0.0)})
+def test_decisions_rows_with_zero_or_missing_output_price_pass() -> None:
+    zero_output: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=0.0)})
     missing_output_entry: Final = {
-        key: value for key, value in _entry(mode=mode).items() if key != "output_cost_per_token"
+        key: value for key, value in _entry(mode="decisions").items() if key != "output_cost_per_token"
     }
-    missing_output: Final = _snapshot({**BASE_MAP, model: missing_output_entry})
+    missing_output: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: missing_output_entry})
 
     assert _failures(zero_output) == ()
     assert _failures(missing_output) == ()
@@ -123,12 +119,38 @@ def test_chat_rows_with_output_price_pass() -> None:
     assert _failures(head) == ()
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
-def test_evaluation_and_decisions_output_price_source_allowlist_passes(model: str, mode: str) -> None:
-    head: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=4.2e-08)})
+def test_decisions_output_price_source_allowlist_passes() -> None:
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
     source: Final = 'https://vendor.example/pricing "Output tokens are charged per token."'
 
-    assert _failures(head, evaluation_output_price_sources={model: source}) == ()
+    assert _failures(head, decisions_output_price_sources={DECISIONS_MODEL: source}) == ()
+
+
+def test_a_branch_cut_before_a_mode_rename_cannot_ship_an_output_price_on_the_renamed_decisions_row() -> None:
+    base: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="evaluation", output_cost_per_token=0.0)})
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="evaluation", output_cost_per_token=4.2e-08)})
+    merged: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
+
+    assert _failures(head, bot=False, base=base, merged=merged) == (
+        f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",
+    )
+
+
+def test_a_decisions_output_price_already_on_the_base_branch_fails_the_next_cost_map_pr() -> None:
+    repriced: Final = {**BASE_MAP, "openrouter/b": _entry(3e-06)}
+    priced_on_main: Final = _entry(mode="decisions", output_cost_per_token=4.2e-08)
+    merged: Final = _snapshot({**repriced, DECISIONS_MODEL: priced_on_main})
+
+    assert _failures(_snapshot(repriced), bot=False, merged=merged) == (
+        f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",
+    )
+
+
+def test_an_output_price_main_zeroed_on_a_row_the_pr_left_alone_passes() -> None:
+    priced: Final = {**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)}
+    zeroed: Final = {**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=0.0)}
+
+    assert _failures(_snapshot(priced), bot=False, base=_snapshot(priced), merged=_snapshot(zeroed)) == ()
 
 
 def test_bot_may_add_and_reprice_models() -> None:
@@ -355,12 +377,60 @@ def test_checked_in_pins_hold_in_the_checked_in_cost_map() -> None:
     assert guard.pin_failures(pins, cost_map) == ()
 
 
+@pytest.mark.parametrize("pins_path", guard.PINS_PATHS)
+@pytest.mark.parametrize("pins", (PINS, "", "not JSON"))
+def test_relocated_pins_keep_the_same_validation(pins_path: str, pins: str) -> None:
+    cost_map: Final = _serialize(BASE_MAP)
+    blobs: Final = {
+        f"base:{guard.COST_MAP_PATH}": cost_map,
+        f"base:{guard.BACKUP_PATH}": cost_map,
+        f"head:{guard.COST_MAP_PATH}": cost_map,
+        f"head:{guard.BACKUP_PATH}": cost_map,
+        f"base:{guard.PINS_PATH}": PINS,
+        f"head:{pins_path}": pins,
+    }
+
+    def read_git(_operation: str, blob: str) -> str | None:
+        return blobs.get(blob)
+
+    base: Final = guard.snapshot("base", read_git=read_git)
+    head: Final = guard.snapshot("head", read_git=read_git)
+    assert base == _snapshot(BASE_MAP, pins=PINS)
+    assert head == _snapshot(BASE_MAP, pins=pins)
+    failures: Final = _failures(head, changed_files=(guard.PINS_PATH, pins_path), bot=False, base=base)
+    assert bool(failures) is (pins != PINS), failures
+
+
+@pytest.mark.parametrize("pins_path", guard.PINS_PATHS)
+def test_relocated_pins_cannot_be_changed_by_bots(pins_path: str) -> None:
+    assert guard.pin_author_failures("litellm_fix_pricing", "Bot", (pins_path,)) == (BOT_AUTHOR_PIN_FAILURE,)
+
+
+@pytest.mark.parametrize("cost_map_path", guard.COST_MAP_PATHS)
+@pytest.mark.parametrize("content", (_serialize(BASE_MAP) + "\n", "", "not json"))
+def test_main_reads_cost_maps_in_both_repository_layouts(
+    tmp_path: Path, cost_map_path: str, content: str
+) -> None:
+    subprocess.run(("git", "init", "-q", str(tmp_path)), check=True)
+    base: Final = _commit(tmp_path, BASE_MAP, "base")
+    destination: Final = tmp_path / cost_map_path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination != tmp_path / guard.COST_MAP_PATH:
+        (tmp_path / guard.COST_MAP_PATH).rename(destination)
+    destination.write_text(content)
+    (tmp_path / guard.BACKUP_PATH).write_text(content)
+    head: Final = _git_commit(tmp_path, "update cost map layout")
+    result: Final = _run_guard(tmp_path, base, head, "litellm_fix_pricing")
+    assert result.returncode == (0 if content.strip().startswith("{") else 1), result.stdout + result.stderr
+
+
 def _commit(repo: Path, cost_map: dict[str, object], message: str, pins: str | None = None) -> str:
     text = _serialize(cost_map)
     pins_file = repo / guard.PINS_PATH
     if pins is not None or not pins_file.exists():
-        pins_file.parent.mkdir(exist_ok=True)
+        pins_file.parent.mkdir(parents=True, exist_ok=True)
         pins_file.write_text(NO_PINS if pins is None else pins)
+    (repo / guard.COST_MAP_PATH).parent.mkdir(parents=True, exist_ok=True)
     (repo / guard.COST_MAP_PATH).write_text(text)
     (repo / guard.BACKUP_PATH).parent.mkdir(exist_ok=True)
     (repo / guard.BACKUP_PATH).write_text(text)

@@ -1,5 +1,3 @@
-import csv
-import io
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import asdict, fields, replace
@@ -7,19 +5,22 @@ from datetime import date, datetime
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from litellm import constants
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.csv_export import csv_row
 from litellm.proxy.management_endpoints.common_daily_activity import (
+    DailyActivityJSONResponse,
     InvalidDateRange,
     ScopeDenied,
     daily_activity_repository,
     get_daily_activity_aggregated,
+    get_user_daily_report,
     parse_canonical_date_range,
     raise_public,
     spend_logs_window,
@@ -225,38 +226,47 @@ def _search_rows(keys: Sequence[str], response: SpendAnalyticsPaginatedResponse)
     return [row for key in keys if (row := _fold_key_metrics(api_key_bucket(key), response)) is not None]
 
 
-def _csv_cell(value: object) -> object:
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
-        return f"'{value}"
-    return value
+_EXPORT_METADATA_COLUMNS: Final = frozenset({"key_metadata", "user_metadata"})
 
 
-def _csv_row(values: Sequence[object]) -> bytes:
-    output: Final[io.StringIO] = io.StringIO(newline="")
-    csv.writer(output, lineterminator="\r\n").writerow(tuple(_csv_cell(value) for value in values))
-    return output.getvalue().encode()
+def _export_columns(include_metadata: bool) -> tuple[str, ...]:
+    return tuple(
+        field.name for field in fields(ExportRow) if include_metadata or field.name not in _EXPORT_METADATA_COLUMNS
+    )
+
+
+def _export_values(row: ExportRow, columns: Sequence[str]) -> Mapping[str, object]:
+    values: Final = asdict(row)
+    return {column: values[column] for column in columns}
+
+
+def _json_export_row(row: ExportRow, columns: Sequence[str]) -> bytes:
+    return json.dumps(jsonable_encoder(_export_values(row, columns)), separators=(",", ":")).encode()
 
 
 def _stream_export_rows(
     first_row: ExportRow | None,
     rows: AsyncIterator[ExportRow],
     file_format: Literal["csv", "json"],
+    include_metadata: bool,
 ) -> AsyncIterator[bytes]:
+    columns: Final = _export_columns(include_metadata)
+
     async def stream() -> AsyncIterator[bytes]:
         if file_format == "csv":
-            yield _csv_row(tuple(field.name for field in fields(ExportRow)))
+            yield csv_row(columns)
             if first_row is not None:
-                yield _csv_row(tuple(asdict(first_row).values()))
+                yield csv_row(tuple(_export_values(first_row, columns).values()))
             async for row in rows:
-                yield _csv_row(tuple(asdict(row).values()))
+                yield csv_row(tuple(_export_values(row, columns).values()))
             return
 
         if first_row is None:
             yield b"[]"
             return
-        yield b"[" + json.dumps(jsonable_encoder(first_row), separators=(",", ":")).encode()
+        yield b"[" + _json_export_row(first_row, columns)
         async for row in rows:
-            yield b"," + json.dumps(jsonable_encoder(row), separators=(",", ":")).encode()
+            yield b"," + _json_export_row(row, columns)
         yield b"]"
 
     return stream()
@@ -273,7 +283,15 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
         api_key_limit: Annotated[
             int, Query(ge=1, le=constants.USAGE_TOP_API_KEYS_MAX)
         ] = constants.USAGE_TOP_API_KEYS_DEFAULT,
-    ) -> SpendAnalyticsPaginatedResponse:
+        include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
+        page: Annotated[
+            int | None, Query(ge=1, description="Newest-first date page. Omit to return the entire range.")
+        ] = None,
+        page_size: Annotated[
+            int,
+            Query(ge=1, le=constants.USAGE_AGGREGATE_PAGE_MAX_DAYS, description="Number of calendar days per page."),
+        ] = constants.USAGE_AGGREGATE_PAGE_DAYS,
+    ) -> SpendAnalyticsPaginatedResponse | Response:
         try:
             resolved: ResolvedScope = await _resolved_scope(
                 resolver,
@@ -282,14 +300,34 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 prisma_client,
                 user_aggregated=resolver.entity == "user",
             )
+            if (
+                page is None
+                and resolver.entity == "user"
+                and (date.fromisoformat(resolved.scope.end_date) - date.fromisoformat(resolved.scope.start_date)).days
+                >= 30
+            ):
+                return await get_user_daily_report(
+                    repository,
+                    resolved.scope,
+                    entity_metadata_field=resolved.entity_metadata,
+                    include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
+                    include_guardrail_breakdown=resolver.include_guardrail_breakdown,
+                    api_key_limit=api_key_limit,
+                )
             activity: Final = await get_daily_activity_aggregated(
                 repository,
                 resolved.scope,
                 entity_metadata_field=resolved.entity_metadata,
-                include_entity_breakdown=resolver.include_entity_breakdown,
+                include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
                 include_guardrail_breakdown=resolver.include_guardrail_breakdown,
                 api_key_limit=api_key_limit,
+                page=page,
+                page_size=page_size,
             )
+            if resolver.entity == "user" and page is not None:
+                return DailyActivityJSONResponse(
+                    activity.model_dump_json().encode(), len(activity.results), activity.metadata
+                )
             if resolver.entity != "team":
                 return activity
             return with_ptu_consumption(activity, llm_router, single_team_id(resolved.scope.entity_ids))
@@ -312,8 +350,8 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
 
     if resolver.entity == "user":
         aggregated.__doc__ = (
-            "Aggregated analytics for a user's daily activity without pagination.\n"
-            "Returns the same response shape as the paginated endpoint with page metadata set to single-page.\n\n"
+            "Aggregated analytics for a user's daily activity. Pass page to paginate by calendar day.\n"
+            "Totals and top API key ranking cover the whole date range.\n\n"
             "Reads daily spend records that only ever accumulate and are never affected by budget\n"
             "resets. Their total can legitimately exceed the `spend` field returned by\n"
             "`/v2/user/info`, which is a running budget counter that every budget reset sets back\n"
@@ -321,10 +359,8 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
         )
     elif resolver.entity == "team":
         aggregated.__doc__ = (
-            "Aggregated daily activity for teams without pagination, including per-team breakdown.\n\n"
-            "One SQL GROUPING SETS pass returns every day in the range regardless of row\n"
-            "volume, so callers never reassemble pages. Same response shape as the\n"
-            "paginated endpoint with page metadata pinned to a single page.\n\n"
+            "Aggregated daily activity for teams, including per-team breakdown.\n\n"
+            "Pass page to paginate by calendar day. Totals and top API key ranking cover the whole date range.\n\n"
             "Args:\n"
             "    team_ids (Optional[str]): Comma-separated list of team IDs to filter by. If not provided, "
             "returns data for all teams.\n"
@@ -336,7 +372,7 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
             "    timezone (Optional[int]): Timezone offset in minutes from UTC, matching JavaScript's "
             "Date.getTimezoneOffset() convention.\n"
             "Returns:\n"
-            "    SpendAnalyticsPaginatedResponse: Response containing all daily activity data for the range."
+            "    SpendAnalyticsPaginatedResponse: Daily activity for the requested page or date range."
         )
 
 
@@ -491,6 +527,10 @@ def _register_export_route(router: APIRouter, resolver: EntityScopeResolver, pre
         prisma_client: Annotated[PrismaClient, Depends(get_daily_activity_prisma_client)],
         export_type: Annotated[ExportType, Query()] = ExportType.DAILY,
         file_format: Annotated[Literal["csv", "json"], Query(alias="format")] = "csv",
+        include_metadata: Annotated[
+            bool,
+            Query(description="Add key_metadata and user_metadata for admin callers. Ignored for everyone else."),
+        ] = False,
     ) -> StreamingResponse:
         try:
             resolved: ResolvedScope = await _resolved_scope(
@@ -500,10 +540,13 @@ def _register_export_route(router: APIRouter, resolver: EntityScopeResolver, pre
                 prisma_client,
                 user_aggregated=False,
             )
-            rows: Final = repository.export_rows(resolved.scope, export_type=export_type)
+            with_metadata: Final = include_metadata and user_api_key_has_admin_view(user_api_key_dict)
+            rows: Final = repository.export_rows(
+                resolved.scope, export_type=export_type, include_metadata=with_metadata
+            )
             first_row: Final = await anext(rows, None)
             return StreamingResponse(
-                _stream_export_rows(first_row, rows, file_format),
+                _stream_export_rows(first_row, rows, file_format, with_metadata),
                 media_type="text/csv" if file_format == "csv" else "application/json",
                 headers={
                     "Cache-Control": "no-store",

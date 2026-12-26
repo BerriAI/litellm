@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_router_logger
 from litellm.constants import RUNTIME_UPDATABLE_ROUTER_SETTINGS
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.types.router import RetryPolicy, RoutingStrategy
 
@@ -190,6 +191,7 @@ def default_litellm_params(config: "RouterConfig") -> dict[str, object]:  # muta
     retries and the caching groups."""
     given: Final = _as_dict(config.get("default_litellm_params")) or {}
     params: Final[dict[str, object]] = dict(given)  # mutable-ok: see above
+    apply_best_effort_alias(params)
     params.setdefault("timeout", config.get("timeout"))
     params.setdefault("max_retries", 0)
     metadata: Final = _as_dict(params.setdefault("metadata", {}))

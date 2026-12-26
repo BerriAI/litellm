@@ -3,12 +3,16 @@ CompactifAI chat completion transformation
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 import httpx
 from typing_extensions import ReadOnly, Required, TypedDict
 
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+import litellm
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -117,8 +121,8 @@ class CompactifAIChatConfig(OpenAIGPTConfig):
 
         returned_response: Final = ModelResponse(**response_json)
 
-        # Set model name with provider prefix
         returned_response.model = f"compactifai/{model}"
+        set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "compactifai/")
 
         return returned_response
 
@@ -133,4 +137,11 @@ class CompactifAIChatConfig(OpenAIGPTConfig):
             status_code=status_code,
             message=error_message,
             headers=headers,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key or get_secret_str("COMPACTIFAI_API_KEY") or litellm.api_key,
+            api_base=target.api_base or "https://api.compactif.ai/v1",
         )

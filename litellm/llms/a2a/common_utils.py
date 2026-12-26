@@ -3,11 +3,12 @@ Common utilities for A2A (Agent-to-Agent) Protocol
 """
 
 import json
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Final
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Final
 
 from pydantic import BaseModel
 
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -32,6 +33,32 @@ class A2AError(BaseLLMException):
         )
 
 
+A2A_V1_STREAM_ENVELOPE_KEYS: Final = frozenset({"message", "task", "statusUpdate", "artifactUpdate"})
+
+
+def serialize_a2a_data_part(data: object) -> str:
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(data)
+
+
+def is_a2a_text_part(part: Mapping[str, object]) -> bool:
+    if "kind" in part:
+        return part["kind"] == "text"
+    return isinstance(part.get("text"), str)
+
+
+def unwrap_a2a_v1_envelope(result: Mapping[str, object]) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    envelope_key: Final = (
+        None if "kind" in result else next((key for key in result if key in A2A_V1_STREAM_ENVELOPE_KEYS), None)
+    )
+    body: Final = None if envelope_key is None else as_str_mapping(result[envelope_key])
+    if envelope_key is None or body is None:
+        return (), result
+    return (envelope_key,), body
+
+
 def _message_role(message: Mapping[str, object]) -> object:
     return message.get("role", "user")
 
@@ -49,7 +76,7 @@ def convert_messages_to_prompt(messages: list[AllMessageValues]) -> str:
     Returns:
         Formatted prompt string with full conversation context
     """
-    conversation_parts: Final = []
+    conversation_parts: Final[list[str]] = []
     for msg in messages:
         # Use LiteLLM's helper to extract text from content (handles both str and list)
         content_text = convert_content_list_to_str(message=msg)
@@ -68,26 +95,24 @@ def convert_messages_to_prompt(messages: list[AllMessageValues]) -> str:
     return "\n".join(conversation_parts)
 
 
-def serialize_a2a_data_part(data: Any) -> str:
-    """
-    Serialize an A2A ``data``-kind part's payload to text.
-
-    Used both to build the flattened completion text shown to callers and to
-    extract guardrail-scannable text, so the two stay in sync.
-    """
-    try:
-        return json.dumps(data, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(data)
+def _join_with_spaces(texts: Sequence[object]) -> str:
+    strings: Final = [text for text in texts if isinstance(text, str)]
+    if len(strings) == len(texts):
+        return " ".join(strings)
+    first_bad: Final = next(position for position, text in enumerate(texts) if not isinstance(text, str))
+    raise TypeError(f"sequence item {first_bad}: expected str instance, {type(texts[first_bad]).__name__} found")
 
 
-def extract_text_from_a2a_message(message: dict[str, Any], depth: int = 0, max_depth: int = 10) -> str:
+def extract_text_from_a2a_message(
+    message: object, depth: int = 0, max_depth: int = 10, *, include_data: bool = True
+) -> str:
     """
     Extract text content from A2A message parts.
 
     Args:
         message: A2A message dict with 'parts' containing text parts
         depth: Current recursion depth (internal use)
+        include_data: Serialize legacy data parts unless the message uses a v1 envelope.
         max_depth: Maximum recursion depth to prevent infinite loops
 
     Returns:
@@ -96,24 +121,22 @@ def extract_text_from_a2a_message(message: dict[str, Any], depth: int = 0, max_d
     if message is None or depth >= max_depth:
         return ""
 
-    parts: Final = message.get("parts", [])
-    text_parts: Final[list[str]] = []
+    parts: Final = iter_items(decoded_json_object(message).get("parts", []))
+    text_parts: Final[list[object]] = []
 
     for part in parts:
-        kind = part.get("kind")
-        if kind == "text":
-            text_parts.append(part.get("text", ""))
-        elif kind == "data":
-            data = part.get("data")
-            if data is not None:
-                text_parts.append(serialize_a2a_data_part(data))
+        part_fields = decoded_json_object(part)
+        if is_a2a_text_part(part_fields):
+            text_parts.append(part_fields.get("text", ""))
+        elif include_data and part_fields.get("kind") == "data" and part_fields.get("data") is not None:
+            text_parts.append(serialize_a2a_data_part(part_fields["data"]))
         # Handle nested parts if they exist
-        elif "parts" in part:
-            nested_text = extract_text_from_a2a_message(part, depth + 1, max_depth)
+        elif "parts" in part_fields:
+            nested_text = extract_text_from_a2a_message(part_fields, depth + 1, max_depth, include_data=include_data)
             if nested_text:
                 text_parts.append(nested_text)
 
-    return " ".join(text_parts)
+    return _join_with_spaces(text_parts)
 
 
 def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_depth: int = 10) -> str:
@@ -127,9 +150,11 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
     Returns:
         Text from response message parts
     """
-    result: Final = response_dict.get("result", {})
-    if not isinstance(result, dict):
+    raw_result: Final = as_str_mapping(response_dict.get("result"))
+    if raw_result is None:
         return ""
+    prefix, result = unwrap_a2a_v1_envelope(raw_result)
+    include_data: Final = not prefix or "kind" in result
 
     # A2A response can have different formats:
     # 1. Direct message: {"result": {"kind": "message", "parts": [...]}}
@@ -140,30 +165,31 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
 
     # Check if result itself has parts (direct message)
     if "parts" in result:
-        return extract_text_from_a2a_message(result, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(result, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for nested message
     message: Final = result.get("message")
     if message:
-        return extract_text_from_a2a_message(message, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(message, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for streaming artifact-update (singular artifact)
     artifact: Final = result.get("artifact")
     if artifact and isinstance(artifact, dict):
-        return extract_text_from_a2a_message(artifact, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(artifact, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for task status message (common in Gemini A2A agents)
     status: Final = result.get("status", {})
     if isinstance(status, dict):
         status_message: Final = status.get("message")
         if status_message:
-            return extract_text_from_a2a_message(status_message, depth=0, max_depth=max_depth)
+            return extract_text_from_a2a_message(
+                status_message, depth=0, max_depth=max_depth, include_data=include_data
+            )
 
     # Handle task result with artifacts (plural, array)
-    artifacts: Final = result.get("artifacts", [])
-    if artifacts and len(artifacts) > 0:
-        first_artifact: Final = artifacts[0]
-        return extract_text_from_a2a_message(first_artifact, depth=0, max_depth=max_depth)
+    artifacts: Final = as_object_list(result.get("artifacts"))
+    if artifacts:
+        return extract_text_from_a2a_message(artifacts[0], depth=0, max_depth=max_depth, include_data=include_data)
 
     return ""
 

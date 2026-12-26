@@ -2,6 +2,7 @@ from typing import Final, NoReturn
 
 import pytest
 
+import litellm
 from litellm import Router
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.auth.fallback_model_access import (
@@ -85,6 +86,19 @@ async def test_enforced_check_does_not_restrict_requests_without_a_key():
 @pytest.mark.asyncio
 async def test_check_allows_every_fallback_while_not_enforced():
     assert await NOT_ENFORCED(model="secret-model", request_kwargs=_request_with_key(), ctx=_router()._core_ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [ENFORCED, NOT_ENFORCED], ids=["enforced", "not-enforced"])
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_customer_scope_still_restricts_configured_fallbacks(
+    check: RouterFallbackAccessCheck, metadata_field: str
+) -> None:
+    router: Final = _router()
+    token: Final = UserAPIKeyAuth(models=["open-model", "secret-model"]).with_customer_model_scopes((("open-group",),))
+    request: Final = {metadata_field: {"user_api_key_auth": token}}
+    assert await check(model="open-model", request_kwargs=request, ctx=router._core_ctx)
+    assert not await check(model="secret-model", request_kwargs=request, ctx=router._core_ctx)
 
 
 @pytest.mark.asyncio
@@ -191,4 +205,30 @@ async def test_default_check_enforces_team_models_for_a_key_without_model_restri
     request_kwargs: Final = {metadata_field: {"user_api_key_auth": token}}
 
     assert await router_fallback_access_check(model="open-model", request_kwargs=request_kwargs, ctx=router._core_ctx)
-    assert not await router_fallback_access_check(model="secret-model", request_kwargs=request_kwargs, ctx=router._core_ctx)
+    assert not await router_fallback_access_check(
+        model="secret-model", request_kwargs=request_kwargs, ctx=router._core_ctx
+    )
+
+
+@pytest.mark.asyncio
+async def test_proxy_check_never_falls_back_to_a_model_name_holding_a_newline():
+    router: Final = Router(
+        model_list=[
+            {"model_name": "primary", "litellm_params": {"model": "openai/primary", "api_key": "k"}},
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k", "mock_response": "fallback served"},
+            },
+        ],
+        fallback_access_check=router_fallback_access_check,
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    served: Final = await router.acompletion(
+        model="primary", messages=messages, fallbacks=["openai/gpt-5.4-mini"], mock_testing_fallbacks=True
+    )
+    assert served.choices[0].message.content == "fallback served"
+    with pytest.raises(litellm.InternalServerError):
+        await router.acompletion(
+            model="primary", messages=messages, fallbacks=["openai/gpt-5.4-mini\nfoo"], mock_testing_fallbacks=True
+        )

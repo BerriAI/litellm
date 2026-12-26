@@ -9,7 +9,7 @@ inspected `kind: "text"` parts, so guarded output checks were skipped for
 that content path.
 """
 
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import pytest
 
@@ -23,14 +23,14 @@ class MockGuardrail(CustomGuardrail):
 
     def __init__(self, guardrail_name: str = "test"):
         super().__init__(guardrail_name=guardrail_name)
-        self.last_inputs: Optional[GenericGuardrailAPIInputs] = None
+        self.last_inputs: GenericGuardrailAPIInputs | None = None
 
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
         request_data: dict,
         input_type: Literal["request", "response"],
-        logging_obj: Optional[Any] = None,
+        logging_obj: Any | None = None,
     ) -> GenericGuardrailAPIInputs:
         self.last_inputs = inputs
         texts = inputs.get("texts", [])
@@ -130,8 +130,7 @@ async def test_process_output_response_scans_nested_parts():
 
     assert guardrail.last_inputs is not None
     scanned_texts = guardrail.last_inputs["texts"]
-    assert "hello" in scanned_texts
-    assert any("leak-me" in t for t in scanned_texts)
+    assert scanned_texts == ['hello\n{"secret": "leak-me"}']
 
     nested_parts = result["result"]["parts"][0]["parts"]
     assert nested_parts[0]["text"] == "HELLO"
@@ -165,3 +164,30 @@ async def test_process_input_messages_scans_data_parts():
     data_part = result["params"]["message"]["parts"][0]
     assert data_part["kind"] == "data"
     assert "LEAK-ME" in data_part["data"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_rewrite_preserves_unchanged_structured_data():
+    payload = {"KEY": "VALUE"}
+    parts = [{"kind": "text", "text": "hello"}, {"kind": "data", "data": payload}]
+    result = await A2AGuardrailHandler().process_output_response(
+        response={"result": {"kind": "message", "parts": parts}},
+        guardrail_to_apply=MockGuardrail(),
+    )
+    assert result["result"]["parts"] == [
+        {"kind": "text", "text": "HELLO"},
+        {"kind": "data", "data": {"KEY": "VALUE"}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v1_artifact_does_not_rewrite_non_text_parts():
+    parts = [{"kind": "data", "data": {"key": "original"}}, {"text": "hello"}]
+    guardrail = MockGuardrail()
+    await A2AGuardrailHandler().process_output_response(
+        response={"result": {"artifactUpdate": {"artifact": {"parts": parts}}}},
+        guardrail_to_apply=guardrail,
+    )
+    assert guardrail.last_inputs is not None
+    assert guardrail.last_inputs["texts"] == ["hello"]
+    assert parts == [{"kind": "data", "data": {"key": "original"}}, {"text": "HELLO"}]

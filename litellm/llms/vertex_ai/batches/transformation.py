@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 from urllib.parse import unquote
 
+from openai.types.batch import BatchRequestCounts, Errors
+from openai.types.batch_error import BatchError
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
@@ -16,13 +18,18 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.types.llms.openai import BatchJobStatus, CreateBatchRequest
 from litellm.types.llms.vertex_ai import *
-from litellm.types.llms.vertex_ai import GenerateContentResponseBody, VertexPartnerProvider
+from litellm.types.llms.vertex_ai import GenerateContentResponseBody, VertexPartnerProvider, VertexRpcStatus
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 
 _NATIVE_VERTEX_RESPONSE: Final = TypeAdapter(GenerateContentResponseBody)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
 _ANTHROPIC_PUBLISHER_MODEL_PATH: Final = "publishers/anthropic/models/"
+
+
+def _batch_error_from_vertex_status(status: VertexRpcStatus) -> BatchError:
+    code: Final = status.get("code")
+    return BatchError(code=None if code is None else str(code), message=status.get("message"))
 
 
 def is_vertex_anthropic_batch_model(model: str) -> bool:
@@ -48,9 +55,22 @@ def is_vertex_anthropic_batch_output_response(response_body: Mapping[str, object
 
 def _int_field(mapping: Mapping[str, object], key: str) -> int:
     value: Final = mapping.get(key)
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
     return int(value) if isinstance(value, str) and value.isdigit() else 0
+
+
+def _vertex_count(stats: Mapping[str, object], key: str) -> int | None:
+    value: Final = stats.get(key, 0)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    return int(value) if isinstance(value, str) and value.isdigit() else None
+
+
+def _parse_optional_vertex_datetime(value: str | None) -> int | None:
+    if not value:
+        return None
+    return convert_vertex_datetime_to_openai_datetime(vertex_datetime=value)
 
 
 def vertex_embedding_prompt_token_count(vertex_response: Mapping[str, object]) -> int:
@@ -212,6 +232,7 @@ class VertexAIBatchTransformation:
         request: CreateBatchRequest,
         vertex_project: str | None = None,
         vertex_location: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> VertexAIBatchPredictionJob:
         """
         Transforms OpenAI Batch requests to Vertex AI Batch requests
@@ -230,17 +251,22 @@ class VertexAIBatchTransformation:
             predictionsFormat="jsonl",
             gcsDestination=GcsDestination(outputUriPrefix=cls._get_gcs_uri_prefix_from_file(input_file_id)),
         )
-        return VertexAIBatchPredictionJob(
+        job: Final = VertexAIBatchPredictionJob(
             inputConfig=input_config,
             outputConfig=output_config,
             model=model,
             displayName=request_display_name,
         )
+        if not labels:
+            return job
+        return {**job, "labels": dict(labels)}
 
     @classmethod
     def transform_vertex_ai_batch_response_to_openai_batch_response(
         cls, response: VertexBatchPredictionResponse
     ) -> LiteLLMBatch:
+        status: Final = cls._get_batch_job_status_from_vertex_ai_batch_response(response)
+        terminal_at: Final = _parse_optional_vertex_datetime(response.get("endTime") or response.get("updateTime"))
         return LiteLLMBatch(
             id=cls.get_batch_id_from_vertex_ai_batch_response(response),
             completion_window="24h",
@@ -248,10 +274,43 @@ class VertexAIBatchTransformation:
             endpoint="",
             input_file_id=cls._get_input_file_id_from_vertex_ai_batch_response(response),
             object="batch",
-            status=cls._get_batch_job_status_from_vertex_ai_batch_response(response),
+            status=status,
+            in_progress_at=_parse_optional_vertex_datetime(response.get("startTime")),
+            completed_at=terminal_at if status == "completed" else None,
+            failed_at=terminal_at if status == "failed" else None,
+            cancelled_at=terminal_at if status == "cancelled" else None,
+            expired_at=terminal_at if status == "expired" else None,
+            request_counts=cls._get_request_counts_from_vertex_ai_batch_response(response),
             error_file_id=None,  # Vertex AI doesn't seem to have a direct equivalent
             output_file_id=cls._get_output_file_id_from_vertex_ai_batch_response(response),
+            errors=cls._get_errors_from_vertex_ai_batch_response(response),
         )
+
+    @classmethod
+    def _get_request_counts_from_vertex_ai_batch_response(
+        cls, response: VertexBatchPredictionResponse
+    ) -> BatchRequestCounts | None:
+        stats: Final = response.get("completionStats")
+        # Vertex sends {} before it has counted anything, which is unknown, not zero requests.
+        if not isinstance(stats, Mapping) or not stats:
+            return None
+        completed: Final = _vertex_count(stats, "successfulCount")
+        failed: Final = _vertex_count(stats, "failedCount")
+        incomplete: Final = _vertex_count(stats, "incompleteCount")
+        if completed is None or failed is None or incomplete is None:
+            return None
+        return BatchRequestCounts(
+            completed=completed,
+            failed=failed,
+            total=completed + failed + incomplete,
+        )
+
+    @classmethod
+    def _get_errors_from_vertex_ai_batch_response(cls, response: VertexBatchPredictionResponse) -> Errors | None:
+        error: Final = response.get("error")
+        if not error or cls._get_batch_job_status_from_vertex_ai_batch_response(response) != "failed":
+            return None
+        return Errors(object="list", data=[_batch_error_from_vertex_status(error)])
 
     @classmethod
     def transform_vertex_ai_batch_list_response_to_openai_list_response(

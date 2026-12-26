@@ -12,13 +12,16 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
-from pydantic import ConfigDict
+from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.host.facts import EndUserParams
     from litellm.proxy.utils import ProxyLogging
     from litellm.router import Router
 
@@ -81,33 +84,105 @@ def cosine_similarity(left: Vector, right: Vector) -> float:
 def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:  # mutable-ok: router mutates it
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
+    tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
     return {
+        **({"tags": list(tags)} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
     }
 
 
+_TAGS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _is_constraint(tag: object, tag_routing_prefix: str) -> bool:
+    return isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+
+
+_NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    params: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_PARAMS for deployment in deployments)
+    tags: Final = chain.from_iterable(_TAGS.validate_python(param.get("tags") or ()) for param in params)
+    return frozenset(tag for tag in tags if isinstance(tag, str))
+
+
+def _routing_tags_after_hooks(
+    metadata: Mapping[str, object],
+    inherited: tuple[object, ...] | None,
+    tag_routing_prefix: str,
+    deployment_tags: frozenset[str],
+) -> dict[str, object]:  # mutable-ok: router mutates it
+    """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
+    hook added when it is a constraint or a deployment of the model carries it."""
+    tags: Final = metadata.get("tags")
+    if inherited is None and not isinstance(tags, list):
+        return dict(metadata)
+    caller_tags: Final = inherited or ()
+    constraints: Final = tuple(tag for tag in caller_tags if _is_constraint(tag, tag_routing_prefix))
+    kept: Final = frozenset(tag for tag in caller_tags if isinstance(tag, str))
+    added: Final = (
+        tuple(
+            tag
+            for tag in _TAGS.validate_python(tags)
+            if isinstance(tag, str)
+            and tag not in kept
+            and (
+                _is_constraint(tag, tag_routing_prefix)
+                or (bool(tag_routing_prefix) and tag.startswith(tag_routing_prefix))
+                or tag in deployment_tags
+            )
+        )
+        if isinstance(tags, list)
+        else ()
+    )
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: (*constraints, *added), "inherited_tags": constraints}
+
+
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    check_model: Callable[[str], Awaitable[None]] | None = None,
 ) -> Embedder:
-    """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
+    """Run embedding pre-call hooks and route within the caller's allowed region."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
+        if check_model is not None:
+            await check_model(embedding_model)
+        spend_metadata: Final = embedding_spend_metadata(user_api_key_dict)
+        spend_tags: Final = spend_metadata.get("tags")
+        key_tags: Final = _TAGS.validate_python(spend_tags) if isinstance(spend_tags, list) else None
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": {**spend_metadata, **({} if key_tags is None else {"tags": list(key_tags)})},
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
             )
         )
+        if check_model is not None and processed.model != embedding_model:
+            await check_model(processed.model)
+        region: Final = user_api_key_dict.allowed_model_region
+        routing: Final[EndUserParams] = {} if region is None else {"allowed_model_region": region}
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
-            metadata=processed.metadata,
+            metadata=_routing_tags_after_hooks(
+                processed.metadata,
+                key_tags,
+                router.settings().tag_routing_prefix or "",
+                _deployment_tags(
+                    router.registry().deployments(processed.model, team_id=user_api_key_dict.team_id) or ()
+                ),
+            ),
+            **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 

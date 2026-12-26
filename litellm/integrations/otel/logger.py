@@ -1,15 +1,16 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
 import sys
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
-from opentelemetry.context import Context, attach, get_current
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import (
@@ -26,12 +27,22 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
-from litellm.integrations.otel.model.config import OpenTelemetryV2Config, excluded_db_systems_from
+from litellm.integrations.otel.model.config import (
+    DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
+    ExcludedServicesScope,
+    ExporterOwner,
+    OpenTelemetryV2Config,
+    excluded_db_systems_from,
+    is_otel_v2_enabled,
+    otel_v2_yaml_settings,
+    parse_excluded_services_scope,
+)
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
@@ -51,21 +62,26 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
-from litellm.integrations.otel.model.utils import to_ns
+from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    destination_backends,
+    inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
     request_destinations,
     request_root_http_route,
     request_root_span,
+    request_traces_excluded,
     resolve_internal_call_span_context,
     resolve_mcp_span_context,
+    resolve_parent_context,
     resolve_request_span_context,
     resolve_service_span_context,
     set_request_baggage,
+    set_request_metadata,
     set_request_root_span,
 )
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
@@ -73,6 +89,7 @@ from litellm.integrations.otel.plumbing.metrics import (
     GenAIMetricRecorder,
     create_genai_metrics,
 )
+from litellm.integrations.otel.plumbing.named_trace import named_trace_of, named_trace_scope, sdk_named_trace_id
 from litellm.integrations.otel.plumbing.providers import (
     LITELLM_TRACER_NAME,
     attach_tenant_fan_out,
@@ -106,6 +123,7 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
+    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -113,10 +131,22 @@ def _span_error_from_exception(
     failed LLM call does. ``status_code`` pins ``error.code`` to the real response
     status, matching v1's SERVER-span behavior."""
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.provider_error_fields import (
+        redact_prompt_fields_from_provider_error,
+    )
 
     info: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=exception,
         traceback_str=traceback_str,
+    )
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -124,6 +154,7 @@ def _span_error_from_exception(
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=serialized_provider_fields,
     )
 
 
@@ -147,6 +178,11 @@ def _request_trace_links(context: Context | None) -> tuple[Link, ...] | None:
     """A link back to the request trace, for a span detached into its own trace."""
     anchor: Final = get_current_span(context).get_span_context()
     return (Link(anchor),) if anchor.is_valid else None
+
+
+def _detached_trace_name(detached: bool, context: Context | None) -> int | None:
+    """The trace a span detached from the request trace in ``context`` starts in, the one its caller named."""
+    return named_trace_of(context) if detached else None
 
 
 class _CustomLoggerOptions(TypedDict, total=False, extra_items=object):
@@ -188,8 +224,16 @@ def _llm_call_parent_context(call: LLMCallEvent) -> Context:
     return resolve_internal_call_span_context() if call.purpose is not None else resolve_request_span_context()
 
 
+def _llm_attempt_key(call: LLMCallEvent) -> str | None:
+    if call.call_id is None or call.upstream_start_seconds is None:
+        return call.call_id
+    return f"{call.call_id}:{call.upstream_start_seconds}"
+
+
 class OpenTelemetryV2(CustomLogger):
     """The ``CustomLogger`` for OpenTelemetry."""
+
+    logs_every_failed_attempt: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -203,11 +247,14 @@ class OpenTelemetryV2(CustomLogger):
     ) -> None:
         super().__init__(**kwargs)
         self.config: OpenTelemetryV2Config = config or OpenTelemetryV2Config(**kwargs)
+        self.background_service_spans_db_override: bool | None = None
         self.callback_name = callback_name
         self._tracer_provider: TracerProvider = (
             tracer_provider
             if tracer_provider is not None
-            else build_tracer_provider(self.config, tenant_overrides=True, console_default=console_default)
+            else build_tracer_provider(
+                _config_with_exclusion_policy(self.config), tenant_overrides=True, console_default=console_default
+            )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
         self._metrics_recorder = self._init_metrics(meter_provider)
@@ -215,7 +262,7 @@ class OpenTelemetryV2(CustomLogger):
         self._emitter = SpanEmitter(
             self.tracer,
             self.config,
-            mappers=resolve_mappers(self.config.mapper_names),
+            mappers=resolve_mappers(self.config.mapper_names, self.config.semconv_message_parts),
             event_recorder=self._init_events(logger_provider),
         )
         self._tenant_tracers = TenantTracerCache(
@@ -229,6 +276,9 @@ class OpenTelemetryV2(CustomLogger):
         """The provider this logger emits through, read-only to its callers."""
         return self._tracer_provider
 
+    def restore_background_service_spans_setting(self, value: bool | None) -> None:
+        self.config.emit_background_service_spans = DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS if value is None else value
+
     def _init_metrics(self, meter_provider: "MeterProvider | None") -> "GenAIMetricRecorder | None":
         """Create the six GenAI histograms when metrics are enabled, else ``None``.
 
@@ -241,7 +291,7 @@ class OpenTelemetryV2(CustomLogger):
             return None
         provider: Final = resolve_meter_provider(self.config, meter_provider)
         meter: Final = get_meter(provider, LITELLM_TRACER_NAME)
-        return GenAIMetricRecorder(create_genai_metrics(meter), self.callback_name)
+        return GenAIMetricRecorder(create_genai_metrics(meter), self.callback_name, self.config.metric_metadata_keys)
 
     def _init_events(self, logger_provider: LoggerProvider | None) -> "GenAIEventRecorder | None":
         """Create the GenAI event recorder when events are enabled, else ``None``.
@@ -268,7 +318,7 @@ class OpenTelemetryV2(CustomLogger):
     #  Proxy global registration
     # ====================================================================== #
 
-    def _register_in_callback_list(self, callbacks: list) -> None:
+    def _register_in_callback_list(self, callbacks: list[str | Callable[..., object] | CustomLogger]) -> None:
         already_otel: Final = any(
             cb.__class__.__module__.startswith(_OTEL_MODULES) for cb in callbacks if hasattr(cb, "__class__")
         )
@@ -294,6 +344,10 @@ class OpenTelemetryV2(CustomLogger):
     #  LLM-call callbacks — the span is opened at the ``pre_call`` boundary and
     #  closed here. See ``log_pre_api_call``.
     # ====================================================================== #
+
+    def _defer_llm_call(self, call_id: str, start_time_ns: int | None) -> None:
+        """Record only when the call started, leaving its span to be created by the close callback."""
+        self._store_open_call(call_id, _LLMCallSpan(span=None, start_time_ns=start_time_ns))
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         """Open the LLM-call span at the call boundary.
@@ -324,7 +378,7 @@ class OpenTelemetryV2(CustomLogger):
         # call id; keep the first span so its start time is the true one.
         if call_id in self._open_llm_calls:
             return
-        start_time_ns: Final = to_ns(datetime.now())
+        start_time_ns: Final = to_ns(call.upstream_start_seconds) or to_ns(datetime.now())
         # Parent to the request's anchored root span (stable across the request),
         # falling back to ambient on the SDK path. Open the span live only when
         # that resolves to a recordable parent; otherwise defer to the close
@@ -333,22 +387,23 @@ class OpenTelemetryV2(CustomLogger):
         # provider here would evict idle ones even though close re-routes.
         parent_context: Final = _llm_call_parent_context(call)
         if not is_recordable_span(get_current_span(parent_context)):
-            self._store_open_call(call_id, _LLMCallSpan(span=None, start_time_ns=start_time_ns))
+            self._defer_llm_call(call_id, start_time_ns)
             return
         # A detached route roots its own trace instead (linked to the request
         # trace) — see ``TenantRoute.detached``.
         route: Final = self._tenant_tracers.route_for(self.tracer, call.dynamic_params, call.auth_metadata)
         try:
-            span: Final = self._emitter.start_span(
-                SpanRole.LLM_CALL,
-                call.provisional_span_name,
-                parent_context=(
-                    set_span_in_context(INVALID_SPAN, parent_context) if route.detached else parent_context
-                ),
-                start_time_ns=start_time_ns,
-                tracer=route.tracer,
-                links=_request_trace_links(parent_context) if route.detached else None,
-            )
+            with named_trace_scope(_detached_trace_name(route.detached, parent_context)):
+                span: Final = self._emitter.start_span(
+                    SpanRole.LLM_CALL,
+                    call.provisional_span_name,
+                    parent_context=(
+                        set_span_in_context(INVALID_SPAN, parent_context) if route.detached else parent_context
+                    ),
+                    start_time_ns=start_time_ns,
+                    tracer=route.tracer,
+                    links=_request_trace_links(parent_context) if route.detached else None,
+                )
         except BaseException:
             self._tenant_tracers.release(route.provider)
             raise
@@ -419,6 +474,14 @@ class OpenTelemetryV2(CustomLogger):
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_failure_metrics(kwargs, start_time, end_time)
 
+    async def async_log_failed_attempt(
+        self,
+        kwargs: Mapping[str, object],
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ) -> None:
+        self._close_llm_call(kwargs, start_time, end_time)
+
     def _seed_identity_baggage(self, identity: RequestIdentity, model: str | None, context: Context) -> Context:
         """Seed authenticated request-identity Baggage onto ``context`` so the Baggage
         processor stamps team/key/metadata onto the span. Identity is read from the
@@ -466,15 +529,16 @@ class OpenTelemetryV2(CustomLogger):
         try:
             parent_context, links = resolve_mcp_span_context()
             seeded: Final = self._seed_identity_baggage(data.identity, None, parent_context)
-            self._emitter.emit(
-                SpanRole.MCP_TOOL_CALL,
-                data,
-                parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
-                start_time_ns=to_ns(start_time),
-                end_time_ns=to_ns(end_time),
-                links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
-                tracer=route.tracer,
-            )
+            with named_trace_scope(_detached_trace_name(route.detached, seeded)):
+                self._emitter.emit(
+                    SpanRole.MCP_TOOL_CALL,
+                    data,
+                    parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
+                    start_time_ns=to_ns(start_time),
+                    end_time_ns=to_ns(end_time),
+                    links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
+                    tracer=route.tracer,
+                )
         finally:
             self._tenant_tracers.release(route.provider)
         return True
@@ -507,15 +571,16 @@ class OpenTelemetryV2(CustomLogger):
         try:
             parent_context, links = resolve_mcp_span_context()
             seeded: Final = self._seed_identity_baggage(data.identity, None, parent_context)
-            self._emitter.emit(
-                SpanRole.MCP_LIST_TOOLS,
-                data,
-                parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
-                start_time_ns=to_ns(start_time),
-                end_time_ns=to_ns(end_time),
-                links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
-                tracer=route.tracer,
-            )
+            with named_trace_scope(_detached_trace_name(route.detached, seeded)):
+                self._emitter.emit(
+                    SpanRole.MCP_LIST_TOOLS,
+                    data,
+                    parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
+                    start_time_ns=to_ns(start_time),
+                    end_time_ns=to_ns(end_time),
+                    links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
+                    tracer=route.tracer,
+                )
         finally:
             self._tenant_tracers.release(route.provider)
         return True
@@ -532,7 +597,11 @@ class OpenTelemetryV2(CustomLogger):
         rejected at the gate or blocked by a pre-call guardrail before any upstream
         call — so there is nothing to record and no phantom span.
         """
-        call: Final = LLMCallEvent.from_dict(kwargs)
+        call: Final = LLMCallEvent.from_dict(
+            kwargs,
+            langfuse_defaults="langfuse" in self.config.mapper_names
+            or ExporterOwner.LANGFUSE_OTEL in destination_backends(),
+        )
         call_id: Final = call.call_id
         # ``pop`` is the dedup: this method runs from both the success and failure
         # paths, and whichever fires first removes the carrier and closes the span.
@@ -547,7 +616,13 @@ class OpenTelemetryV2(CustomLogger):
         if carrier is None and not call.reached_a_provider:
             return None
         try:
-            return self._finish_carrier(carrier, call, start_time, end_time)
+            return self._finish_carrier(
+                carrier,
+                call,
+                start_time,
+                end_time,
+                sdk_named_trace_id(as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})),
+            )
         finally:
             # After the span has ended, so a release-triggered provider shutdown
             # force-flushes it out rather than racing its enqueue.
@@ -573,15 +648,20 @@ class OpenTelemetryV2(CustomLogger):
         if carrier is not None:
             self._tenant_tracers.release(carrier.provider)
 
+    def _span_session(self, call: LLMCallEvent) -> str | None:
+        """The session a model call's span names."""
+        return call.session_id
+
     def _finish_carrier(
         self,
         carrier: "_LLMCallSpan | None",
         call: LLMCallEvent,
         start_time: datetime | float | None,
         end_time: datetime | float | None,
+        named_trace_id: int | None,
     ) -> Span | None:
         payload: Final = call.payload
-        call_id: Final = call.call_id
+        call_id: Final = _llm_attempt_key(call)
         if payload is None:
             if carrier is not None and carrier.span is not None:
                 # Opened at the boundary but the payload never materialized — end
@@ -599,8 +679,9 @@ class OpenTelemetryV2(CustomLogger):
             request_route=request_root_http_route(),
             request_purpose=call.purpose,
             trace=call.trace,
-            session_id=call.session_id,
+            session_id=self._span_session(call),
             metadata_keys=tuple(self.config.baggage_metadata_keys),
+            named_user_id=call.caller_user_id or inbound_user_id(),
             operation=call.operation,
         )
         end_time_ns: Final = to_ns(end_time)
@@ -625,19 +706,21 @@ class OpenTelemetryV2(CustomLogger):
             parent_ctx: Final = self._seed_identity_baggage(
                 data.identity, data.request_model, _llm_call_parent_context(call)
             )
-            return self._emitter.emit(
-                SpanRole.LLM_CALL,
-                data,
-                parent_context=(set_span_in_context(INVALID_SPAN, parent_ctx) if route.detached else parent_ctx),
-                start_time_ns=(
-                    carrier.start_time_ns
-                    if carrier is not None
-                    else to_ns(call.upstream_start_seconds) or to_ns(start_time)
-                ),
-                end_time_ns=end_time_ns,
-                tracer=route.tracer,
-                links=_request_trace_links(parent_ctx) if route.detached else None,
-            )
+            with named_trace_scope(named_trace_id or _detached_trace_name(route.detached, parent_ctx)):
+                return self._emitter.emit(
+                    SpanRole.LLM_CALL,
+                    data,
+                    parent_context=(set_span_in_context(INVALID_SPAN, parent_ctx) if route.detached else parent_ctx),
+                    start_time_ns=(
+                        carrier.start_time_ns
+                        if carrier is not None
+                        else to_ns(call.upstream_start_seconds) or to_ns(start_time)
+                    ),
+                    end_time_ns=end_time_ns,
+                    tracer=route.tracer,
+                    links=_request_trace_links(parent_ctx) if route.detached else None,
+                    attempt_key=call_id,
+                )
         finally:
             self._tenant_tracers.release(route.provider)
 
@@ -651,7 +734,7 @@ class OpenTelemetryV2(CustomLogger):
         parent_otel_span: Span | None = None,
         start_time: datetime | float | None = None,
         end_time: datetime | float | None = None,
-        event_metadata: dict | None = None,
+        event_metadata: Mapping[str, object] | None = None,
     ) -> None:
         self._emit_service(
             payload,
@@ -669,7 +752,7 @@ class OpenTelemetryV2(CustomLogger):
         parent_otel_span: Span | None = None,
         start_time: datetime | float | None = None,
         end_time: datetime | float | None = None,
-        event_metadata: dict | None = None,
+        event_metadata: Mapping[str, object] | None = None,
     ) -> None:
         self._emit_service(
             payload,
@@ -687,7 +770,7 @@ class OpenTelemetryV2(CustomLogger):
         parent_otel_span: Span | None,
         start_time: datetime | float | None,
         end_time: datetime | float | None,
-        event_metadata: dict | None,
+        event_metadata: Mapping[str, object] | None,
         error_override: str | None,
     ) -> Span | None:
         data = ServiceSpanData.from_payload(payload, event_metadata=event_metadata)
@@ -706,8 +789,6 @@ class OpenTelemetryV2(CustomLogger):
         # as a root; anything with a parent emits regardless.
         if error_override is None and start_time is None and end_time is None and parent_otel_span is None:
             return None
-        if error_override is not None and data.error is None:
-            data = replace(data, error=SpanError(message=error_override))
         # Parent like every other span: ambient context first (so identity Baggage
         # rides along and the call nests under whatever request phase is active —
         # e.g. a DB lookup under the live ``auth`` span), falling back to the
@@ -716,6 +797,10 @@ class OpenTelemetryV2(CustomLogger):
         # that finished after the request span ended (linked back to it).
         end_time_ns: Final = to_ns(end_time)
         parent_context, links = resolve_service_span_context(threaded=parent_otel_span, end_time_ns=end_time_ns)
+        if self._drops_service_span(parent_context):
+            return None
+        if error_override is not None and data.error is None:
+            data = replace(data, error=SpanError(message=error_override))
         return self._emitter.emit(
             role,
             data,
@@ -748,6 +833,7 @@ class OpenTelemetryV2(CustomLogger):
         """
         try:
             identity: Final = RequestIdentity.from_user_api_key_auth(user_api_key_dict, request_metadata)
+            set_request_metadata(identity.metadata)
             bag: Final = promoted_baggage(
                 identity,
                 model,
@@ -778,15 +864,44 @@ class OpenTelemetryV2(CustomLogger):
         except Exception:
             pass
 
+    @property
+    def emits_background_service_spans(self) -> bool:
+        override: Final = self.background_service_spans_db_override
+        return self.config.emit_background_service_spans if override is None else override
+
+    def _drops_service_span(self, parent_context: Context) -> bool:
+        return (
+            not self.emits_background_service_spans
+            and not request_traces_excluded()
+            and not is_recordable_span(get_current_span(parent_context))
+        )
+
+    @contextmanager
+    def start_background_job_span(self, job: str, start_time: float | None = None) -> "Generator[None]":
+        span: Final = self._emitter.start_span(
+            SpanRole.BACKGROUND_JOB,
+            f"litellm.background.{job}",
+            parent_context=set_span_in_context(INVALID_SPAN),
+            start_time_ns=to_ns(start_time),
+        )
+        with use_span(span, end_on_exit=True), post_response_root(span):
+            yield
+
     @contextmanager
     def start_phase_span(self, name: str) -> "Iterator[Span]":
         """A live INTERNAL span the service calls inside the block nest under.
 
         Parents like a service span: ambient first, and from the post-response phase
         it becomes a linked root that then adopts the calls made inside it, so the
-        response-cache write is one small trace rather than a scatter of roots.
+        response-cache write is one small trace rather than a scatter of roots. With
+        background service spans off, a phase that would start its own trace is dropped
+        like a parentless service span, so its service calls drop with it and its model
+        calls fall back to the request trace.
         """
         parent_context, links = resolve_service_span_context()
+        if self._drops_service_span(parent_context):
+            yield INVALID_SPAN
+            return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
             use_span(span, end_on_exit=True),
@@ -797,7 +912,12 @@ class OpenTelemetryV2(CustomLogger):
                 yield span
             except Exception as exc:
                 if is_recordable_span(span):
-                    stamp_error(span, _span_error_from_exception(exc), record_event=False, set_status=False)
+                    stamp_error(
+                        span,
+                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        record_event=False,
+                        set_status=False,
+                    )
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -815,9 +935,9 @@ class OpenTelemetryV2(CustomLogger):
         self,
         user_api_key_dict: "UserAPIKeyAuth",
         cache: "DualCache",
-        data: dict,
+        data: dict[str, object],
         call_type: "CallTypesLiteral",
-    ) -> dict:
+    ) -> dict[str, object]:
         self.seed_request_identity(
             user_api_key_dict,
             model=model_from_request_data(data),
@@ -849,13 +969,15 @@ class OpenTelemetryV2(CustomLogger):
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
             span,
-            _span_error_from_exception(exception, status_code=status_code),
+            _span_error_from_exception(
+                exception, status_code=status_code, capture_content=self._capture_span_content()
+            ),
             record_event=not already_stamped,
         )
 
     async def async_post_call_failure_hook(
         self,
-        request_data: dict,
+        request_data: Mapping[str, object],
         original_exception: Exception,
         user_api_key_dict: "UserAPIKeyAuth",
         traceback_str: "str | None" = None,
@@ -873,9 +995,14 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
-        stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
+        stamp_error(
+            span,
+            _span_error_from_exception(
+                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
+            ),
+        )
         return
 
     def emit_guardrail_span(self, entry: "StandardLoggingGuardrailInformation") -> None:
@@ -967,8 +1094,13 @@ def publish_global_otel_v2_provider(
     logger: Final = select_global_otel_v2_logger(in_memory_loggers, registered=registered)
     attach_tenant_fan_out(
         logger.tracer_provider,
-        *_v2_configs(in_memory_loggers, logger),
+        logger.config,
         excluded_db_systems=_excluded_db_systems(logger),
+        other_operators=tuple(
+            (callback.tracer_provider, callback.config)
+            for callback in in_memory_loggers
+            if isinstance(callback, OpenTelemetryV2) and callback is not logger
+        ),
     )
     set_global_provider(logger.tracer_provider)
     _published_v2_provider = logger.tracer_provider  # rebind-ok: startup records the one provider carrying the fan-out
@@ -976,31 +1108,31 @@ def publish_global_otel_v2_provider(
 
 
 def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
-    """The datastore services withheld from tenant destinations.
-
-    ``callback_settings.otel.excluded_services`` wins over the env var whichever
-    logger got published: with ``callbacks: [langfuse_otel, otel]`` the ``otel``
-    callback folds into the preset, whose config is env-only.
-    """
-    otel_settings: Final = (litellm.callback_settings or {}).get("otel")
-    configured: Final = _excluded_services_setting(otel_settings) if isinstance(otel_settings, dict) else None
-    if configured is None:
-        return logger.config.excluded_services
-    return excluded_db_systems_from(configured)
+    services, scope = _exclusion_policy(logger.config)
+    return frozenset() if scope == "operator" else services
 
 
-def _excluded_services_setting(otel_settings: Mapping[str, object]) -> object:
-    return otel_settings.get("excluded_services")
+def _exclusion_policy(config: OpenTelemetryV2Config) -> tuple[frozenset[str], ExcludedServicesScope]:
+    settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
+    scope: Final = (
+        parse_excluded_services_scope(settings["excluded_services_scope"])
+        if "excluded_services_scope" in settings
+        else config.excluded_services_scope
+    )
+    configured_services: Final = settings.get("excluded_services")
+    return (
+        excluded_db_systems_from(configured_services)
+        if configured_services is not None or (scope != "tenant" and "excluded_services" in settings)
+        else config.excluded_services,
+        scope,
+    )
 
 
-def _v2_configs(in_memory_loggers: Sequence[object], logger: "OpenTelemetryV2") -> tuple[OpenTelemetryV2Config, ...]:
-    """Every v2 logger's config, the published logger's first.
-
-    Each preset keeps its own provider and exporters, so the accounts the operator
-    writes to are spread over all of them, not held by the published logger alone.
-    """
-    others: Final = tuple(cb.config for cb in in_memory_loggers if isinstance(cb, OpenTelemetryV2) and cb is not logger)
-    return (logger.config, *others)
+def _config_with_exclusion_policy(config: OpenTelemetryV2Config) -> OpenTelemetryV2Config:
+    services, scope = _exclusion_policy(config)
+    if (services, scope) == (config.excluded_services, config.excluded_services_scope):
+        return config
+    return config.model_copy(update={"excluded_services": services, "excluded_services_scope": scope})
 
 
 def _registered_v2_logger() -> "OpenTelemetryV2 | None":
@@ -1063,6 +1195,42 @@ def fan_out_provider() -> ApiTracerProvider:
         )
         return logger.tracer_provider
     return get_tracer_provider()
+
+
+@contextmanager
+def background_job_span(
+    job: str, start_time: float | None = None, parent: Span | None = None, detached: bool = False
+) -> "Generator[None]":
+    logger: Final = _registered_v2_logger()
+    if logger is None or not is_otel_v2_enabled():
+        yield
+        return
+    if detached:
+        token: Final = attach(set_span_in_context(INVALID_SPAN))
+        try:
+            with without_request_parent_otel_span():
+                scope: Final = (
+                    logger.start_background_job_span(job, start_time)
+                    if (logger.emits_background_service_spans and not request_traces_excluded())
+                    else nullcontext()
+                )
+                with scope:
+                    yield
+        finally:
+            detach(token)
+        return
+    if not logger.emits_background_service_spans:
+        yield
+        return
+    if (
+        is_recordable_span(get_current_span(resolve_parent_context(parent)))
+        or request_root_span() is not None
+        or request_traces_excluded()
+    ):
+        yield
+        return
+    with logger.start_background_job_span(job, start_time):
+        yield
 
 
 @contextmanager

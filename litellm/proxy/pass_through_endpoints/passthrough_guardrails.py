@@ -7,6 +7,7 @@ Handles guardrail execution for passthrough endpoints with:
 - Automatic inheritance from org/team/key levels when enabled
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
@@ -115,7 +116,7 @@ class PassthroughGuardrailHandler:
 
     @staticmethod
     def prepare_input(
-        request_data: dict,
+        request_data: Mapping[str, object],
         guardrail_settings: PassThroughGuardrailSettings | None,
     ) -> str:
         """
@@ -136,7 +137,7 @@ class PassthroughGuardrailHandler:
 
     @staticmethod
     def prepare_output(
-        response_data: dict,
+        response_data: Mapping[str, object],
         guardrail_settings: PassThroughGuardrailSettings | None,
     ) -> str:
         """
@@ -257,44 +258,3 @@ class PassthroughGuardrailHandler:
         verbose_proxy_logger.debug("Collected guardrails for passthrough endpoint: %s", guardrails_to_run)
 
         return guardrails_to_run or None
-
-    @staticmethod
-    def get_field_targeted_text(
-        data: dict,
-        guardrail_name: str,
-        is_request: bool = True,
-    ) -> str | None:
-        """
-        Get the text to check for a guardrail, respecting field targeting settings.
-
-        Called by guardrail hooks to get the appropriate text based on
-        passthrough field targeting configuration.
-
-        Args:
-            data: The request/response data dict
-            guardrail_name: Name of the guardrail being executed
-            is_request: True for request (pre_call), False for response (post_call)
-
-        Returns:
-            The text to check, or None to use default behavior
-        """
-        from litellm.proxy.pass_through_endpoints.passthrough_context import (
-            get_passthrough_guardrails_config,
-        )
-
-        passthrough_config: Final = get_passthrough_guardrails_config()
-        if passthrough_config is None:
-            return None
-
-        settings: Final = PassthroughGuardrailHandler.get_settings(passthrough_config, guardrail_name)
-        if settings is None:
-            return None
-
-        if is_request:
-            if settings.request_fields:
-                return JsonPathExtractor.extract_fields(data, settings.request_fields)
-        else:
-            if settings.response_fields:
-                return JsonPathExtractor.extract_fields(data, settings.response_fields)
-
-        return None

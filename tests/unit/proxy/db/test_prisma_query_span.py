@@ -39,6 +39,7 @@ _MODEL_METHODS: Final = frozenset(
     }
 )
 _MODEL_BY_ACCESSOR: Final[Mapping[str, str]] = {relation.lower(): relation for relation in PRISMA_RELATIONS}
+_CALL_SITE_ATTRIBUTES: Final = _RAW_METHODS | frozenset(_MODEL_BY_ACCESSOR)
 _GENERIC_CRUD_HELPERS: Final = frozenset({"get_data", "get_generic_data", "insert_data", "update_data", "delete_data"})
 _TRANSACTION_BODIES: Final[Mapping[str, str]] = {"litellm/proxy/db/baseline_accounting.py": "baseline_accounting"}
 _RENDERED_NAME: Final = re.compile(
@@ -164,7 +165,10 @@ def _modules() -> Iterator[_Module]:
         for path in sorted((_REPO / root).rglob("*.py")):
             if "tests" in path.parts or "node_modules" in path.parts:
                 continue
-            tree: Final = ast.parse(path.read_text(encoding="utf-8"))
+            source: Final = path.read_text(encoding="utf-8")
+            if not any(name in source for name in _CALL_SITE_ATTRIBUTES):
+                continue
+            tree: Final = ast.parse(source)
             yield _Module(path, tree, _assignments(tree.body))
 
 
@@ -254,19 +258,32 @@ def _sql_text(expr: ast.expr | None, module: _Module, depth: int = 0) -> str | N
         return _multi(values) if values and None not in values else None
     if isinstance(expr, ast.DictComp):
         return _sql_text(expr.value, module, depth)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "trusted_sql" and expr.args:
+        return _sql_text(expr.args[0], module, depth)
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
         returned: Final = _returned_text(expr.func.id, module)
-        return _sql_text(returned, module, depth + 1) if returned is not None else None
+        if returned is not None:
+            return _sql_text(returned, module, depth + 1)
+        builder_module: Final = _source_module(module, expr.func.id)
+        if builder_module is None:
+            return None
+        return _sql_text(_returned_text(expr.func.id, builder_module), builder_module, depth + 1)
     if isinstance(expr, ast.Name):
         if expr.id in module.constants:
             return _sql_text(module.constants[expr.id], module, depth + 1)
-        source: Final = _imported_module(module, expr.id)
-        if source is None or not source.exists():
+        imported_module: Final = _source_module(module, expr.id)
+        if imported_module is None:
             return None
-        imported: Final = ast.parse(source.read_text(encoding="utf-8"))
-        imported_module: Final = _Module(source, imported, _assignments(imported.body))
         return _sql_text(imported_module.constants.get(expr.id), imported_module, depth + 1)
     return None
+
+
+def _source_module(module: _Module, name: str) -> _Module | None:
+    source: Final = _imported_module(module, name)
+    if source is None or not source.exists():
+        return None
+    imported: Final = ast.parse(source.read_text(encoding="utf-8"))
+    return _Module(source, imported, _assignments(imported.body))
 
 
 _ALTERNATIVE: Final = "\x1f"
@@ -467,8 +484,24 @@ def test_every_prisma_call_site_in_the_proxy_renders_a_bounded_postgres_span_nam
     assert half_named == [], f"Prisma call sites that would ship a half-named or legacy span: {half_named}"
 
 
+def _string_constants() -> Iterator[tuple[str, str]]:
+    for module in _modules():
+        for node in ast.walk(module.tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                yield f"{module.path.relative_to(_REPO)}:{node.lineno}", node.value
+
+
+def test_no_production_sql_calls_set_config_which_pins_connections_behind_rds_proxy() -> None:
+    """RDS Proxy pins a PostgreSQL connection on ``set_config`` even when it is transaction-local, but not on
+    ``SET LOCAL`` inside a transaction (docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html,
+    read 2026-12-22)."""
+    calls: Final = re.compile(r"\bset_config\s*\(\s*['$%:]", re.IGNORECASE)
+    pinning: Final = [location for location, text in _string_constants() if calls.search(text)]
+    assert pinning == [], f"SQL that pins the connection, use SET LOCAL in a transaction instead: {pinning}"
+
+
 def test_every_model_in_the_prisma_schema_is_a_renderable_span_table() -> None:
-    schema: Final = (_REPO / "schema.prisma").read_text()
+    schema: Final = (_REPO / "litellm/schema.prisma").read_text()
     declared: Final = frozenset(re.findall(r"^model (\w+) \{", schema, re.MULTILINE))
 
     assert declared == spans_mod._PRISMA_MODELS
