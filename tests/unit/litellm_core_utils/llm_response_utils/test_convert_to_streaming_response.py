@@ -21,6 +21,9 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response,
     convert_to_streaming_response_async,
 )
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import CachingDetails, Delta, ModelResponseStream, StreamingChoices
 
@@ -746,30 +749,37 @@ async def test_a_replayed_multi_choice_stream_carries_the_cached_top_level_provi
     assert frame.provider_specific_fields == _CACHED_PROVIDER_FIELDS
 
 
+_BRIDGE_EVENTS: Final = (
+    {"type": "response.created", "response": {"id": "resp_1", "output": []}},
+    {"type": "response.output_text.delta", "delta": "Mars"},
+    {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1",
+            "output": [{"type": "message"}],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            **_CACHED_PROVIDER_FIELDS,
+            "tool_usage": {"web_search": {"num_requests": 0}},
+        },
+    },
+)
+
+
+def _bridge_miss_chunks() -> list[ModelResponseStream]:
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter([iterator.chunk_parser(event) for event in _BRIDGE_EVENTS]),
+        model="gpt-6.2-sol",
+        custom_llm_provider="openai",
+        logging_obj=_streaming_logging_obj("gpt-6.2-sol"),
+    )
+    return list(wrapper)
+
+
 @pytest.mark.parametrize("replay", ["async", "sync"])
 @pytest.mark.asyncio
 async def test_a_streamed_cache_hit_sends_the_provider_fields_its_miss_stored_on_the_final_chunk(replay):
-    miss_chunks: Final = [
-        ModelResponseStream(
-            id="resp_1",
-            model="gpt-6.2-sol",
-            choices=[StreamingChoices(index=0, delta=Delta(content="Mars", role="assistant"))],
-            provider_specific_fields={"phase": "final_answer"},
-        ),
-        ModelResponseStream(
-            id="resp_1",
-            model="gpt-6.2-sol",
-            choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"phase": "final_answer"}))],
-            provider_specific_fields={**_CACHED_PROVIDER_FIELDS, "tool_usage": {"web_search": {"num_requests": 0}}},
-        ),
-        ModelResponseStream(
-            id="resp_1",
-            model="gpt-6.2-sol",
-            choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")],
-            service_tier="default",
-        ),
-    ]
-    cache_entry: Final = litellm.stream_chunk_builder(chunks=miss_chunks).model_dump()
+    cache_entry: Final = litellm.stream_chunk_builder(chunks=_bridge_miss_chunks()).model_dump()
 
     hit_chunks: Final = await _client_chunks(cache_entry, replay)
     logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
@@ -779,4 +789,4 @@ async def test_a_streamed_cache_hit_sends_the_provider_fields_its_miss_stored_on
     assert final_chunk["service_tier"] == "default"
     assert final_chunk["tool_usage"] == {"web_search": {"num_requests": 0}}
     assert logged_hit["access_programs"] == {"cyber": "standard"}
-    assert "phase" not in logged_hit
+    assert logged_hit["tool_usage"] == {"web_search": {"num_requests": 0}}

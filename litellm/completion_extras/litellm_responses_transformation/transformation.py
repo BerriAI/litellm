@@ -37,6 +37,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     replay_items,
     requested_phase,
 )
+from litellm.constants import RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
@@ -55,7 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -2979,7 +2980,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response_data.get("usage"))
             provider_metadata: Final = responses_provider_metadata(response_data)
             served_service_tier: Final = response_data.get("service_tier")
-            return ModelResponseStream(
+            terminal_chunk: Final = ModelResponseStream(
                 choices=[
                     StreamingChoices(
                         index=0,
@@ -3008,6 +3009,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                     else MappingProxyType({})
                 ),
             )
+            if provider_metadata:
+                set_hidden_param(terminal_chunk, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM, tuple(provider_metadata))
+            return terminal_chunk
         else:
             pass
         # For any unhandled event types, create a minimal valid chunk or skip

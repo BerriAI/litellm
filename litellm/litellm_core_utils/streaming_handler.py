@@ -38,6 +38,7 @@ from litellm._uuid import uuid
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     PROVIDER_FINISH_REASONS_HIDDEN_PARAM,
+    RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     STREAM_USAGE_METRICS_FIELD,
@@ -651,6 +652,7 @@ class _ParsedChunkHiddenParams(LiteLLMBaseModel):
     provider_specific_fields: Mapping[str, object] | None = None
     upstream_provider: str | None = None
     anthropic_message_start: bool = False
+    response_level_fields: tuple[str, ...] = ()
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -699,6 +701,10 @@ def _provider_hidden_params(
                     parsed.upstream_provider if parsed is not None and parsed.upstream_provider else upstream_provider,
                 ),
                 ("anthropic_message_start", True if parsed is not None and parsed.anthropic_message_start else None),
+                (
+                    RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
+                    parsed.response_level_fields if parsed is not None and parsed.response_level_fields else None,
+                ),
             )
             if value is not None
         }

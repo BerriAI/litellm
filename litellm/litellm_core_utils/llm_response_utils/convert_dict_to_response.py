@@ -18,13 +18,19 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
+    RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
     VLLM_STREAM_PROMPT_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    set_extra_attribute,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -359,15 +365,26 @@ def _cached_response_fields(cached: Mapping[str, object]) -> Mapping[str, object
     return MappingProxyType({key: value for key, value in {**nested, **top_level}.items() if value is not None})
 
 
+def _naming_response_level_fields(frame: ModelResponseStream, fields: Mapping[str, object]) -> ModelResponseStream:
+    if fields:
+        set_hidden_params(
+            frame, {**(get_hidden_params(frame) or {}), RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM: tuple(fields)}
+        )
+    return frame
+
+
 def _replay_frames(
     response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: Mapping[str, object]
 ) -> Iterator[ModelResponseStream]:
     if len(response.choices) != 1:
-        yield response.model_copy(
-            update={
-                **prompt_fields,
-                **({"provider_specific_fields": dict(response_fields)} if response_fields else {}),
-            }
+        yield _naming_response_level_fields(
+            response.model_copy(
+                update={
+                    **prompt_fields,
+                    **({"provider_specific_fields": dict(response_fields)} if response_fields else {}),
+                }
+            ),
+            response_fields,
         )
         return
     usage: Final = getattr(response, "usage", None)
@@ -392,7 +409,7 @@ def _replay_frames(
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
-    yield finish_frame
+    yield _naming_response_level_fields(finish_frame, response_fields)
 
 
 def _first_replay_delta(message: Mapping[str, object]) -> Delta:

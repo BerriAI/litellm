@@ -812,6 +812,7 @@ STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_spec
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
 LITELLM_MODEL_PREFIX_HIDDEN_PARAM: Final = "litellm_model_prefix"
+RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM: Final = "response_level_fields"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
 VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
 STREAM_USAGE_METRICS_FIELD: Final = "metrics"
