@@ -13,7 +13,7 @@ from litellm.proxy.agent_sessions.errors import SessionRefusal
 from litellm.proxy.services.catalog import Service
 from litellm.proxy.services.placement import PlacedKeys, place_keys
 from litellm.proxy.services.sources import KeySource
-from litellm.types.proxy.services import Placement, ServiceDefinition
+from litellm.types.proxy.services import HttpService, PostgresService, ServiceDefinition
 
 FRESH_SECONDS: Final = 60
 KEPT_SECONDS: Final = 300
@@ -31,6 +31,15 @@ class _Kept:
         return "_Kept(secret=***)"
 
 
+@dataclass(frozen=True, slots=True)
+class Login:
+    username: str
+    password: str
+
+    def __repr__(self) -> str:
+        return "Login(***)"
+
+
 class SharedKeys:
     __slots__ = ("_clock", "_find_source", "_kept")
 
@@ -39,8 +48,8 @@ class SharedKeys:
         self._clock: Final = clock
         self._kept: Final = TTLCache[str, _Kept](maxsize=1_000, ttl=KEPT_SECONDS, timer=clock)
 
-    async def place(self, service: ServiceDefinition) -> PlacedKeys | SessionRefusal:
-        secrets: Final = await asyncio.gather(*(self._secret(service, placement) for placement in service.auth))
+    async def place(self, service: HttpService) -> PlacedKeys | SessionRefusal:
+        secrets: Final = await asyncio.gather(*(self._secret(service, placement.ref) for placement in service.auth))
         found: Final = tuple(
             (placement, secret) for placement, secret in zip(service.auth, secrets, strict=True) if secret is not None
         )
@@ -48,8 +57,13 @@ class SharedKeys:
             return _unreadable(service)
         return place_keys(found)
 
-    async def _secret(self, service: ServiceDefinition, placement: Placement) -> str | None:
-        ref: Final = placement.ref
+    async def login(self, service: PostgresService) -> Login | SessionRefusal:
+        username, password = await asyncio.gather(
+            self._secret(service, service.auth.username_ref), self._secret(service, service.auth.password_ref)
+        )
+        return _unreadable(service) if username is None or password is None else Login(username, password)
+
+    async def _secret(self, service: ServiceDefinition, ref: str | None) -> str | None:
         source: Final = self._find_source(service.source)
         if ref is None or source is None or not source.allows(ref):
             verbose_proxy_logger.error(
@@ -86,8 +100,9 @@ class ServiceKeys:
     shared: SharedKeys
     find_personal: FindPersonalKey
 
-    async def place(self, service: Service, user_id: str | None) -> PlacedKeys | SessionRefusal:
-        definition: Final = service.definition
+    async def place(
+        self, service: Service, definition: HttpService, user_id: str | None
+    ) -> PlacedKeys | SessionRefusal:
         if not service.personal:
             return await self.shared.place(definition)
         try:

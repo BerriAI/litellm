@@ -72,6 +72,7 @@ litellm-env = { path = "crates/env" }
 litellm-yaml = { path = "crates/yaml" }
 litellm-db = { path = "crates/db" }
 litellm-db-resolve = { path = "crates/db-resolve" }
+litellm-postgres-tunnel = { path = "crates/postgres-tunnel" }
 litellm-repositories = { path = "crates/repositories" }
 litellm-license = { path = "crates/license" }
 litellm-spend-log-writer = { path = "crates/spend-log-writer" }

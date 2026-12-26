@@ -2589,6 +2589,35 @@ class RustServiceConnectionRepository:
     def find(self, user_id: str, credential_names: Sequence[str]) -> Future[list[str]]: ...
 
 @final
+class RustTunnelDone:
+    @property
+    def action(self) -> str: ...
+    @property
+    def rows(self) -> int | None: ...
+    @property
+    def failure(self) -> str | None: ...
+
+@final
+class RustPostgresTunnel:
+    """One client connection to a Postgres database that only the tunnel logs in to."""
+
+    def __new__(
+        cls,
+        *,
+        host: str,
+        port: int,
+        database: str,
+        username: str,
+        password: str,
+        encrypted: bool,
+        authority_pem: str | None,
+    ) -> RustPostgresTunnel: ...
+    def send(self, sent: bytes) -> Future[bool]: ...
+    def finish(self) -> Future[None]: ...
+    def receive(self) -> Future[tuple[bytes, list[RustTunnelDone]]]: ...
+    def close(self) -> None: ...
+
+@final
 class RustAccessGroupRepository:
     def __new__(cls, database: RustDatabase) -> RustAccessGroupRepository: ...
     def find_by_access_group_id(self, access_group_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
@@ -2977,6 +3006,7 @@ __all__ = [
     "RustOrganizationRepository",
     "RustPending",
     "RustPlan",
+    "RustPostgresTunnel",
     "RustPriced",
     "RustPrices",
     "RustProjectRepository",
@@ -3001,6 +3031,7 @@ __all__ = [
     "RustTeamRepository",
     "RustTeamRoster",
     "RustTokenUsage",
+    "RustTunnelDone",
     "RustUpstreamError",
     "RustUsageRead",
     "RustUserRepository",

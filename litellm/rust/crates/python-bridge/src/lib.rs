@@ -20,6 +20,7 @@ mod marshal;
 mod model_cost;
 mod model_registry;
 mod parallel_request_limiter;
+mod postgres_tunnel;
 mod preflight;
 mod python_settings;
 mod redaction;
@@ -116,6 +117,8 @@ mod _rust {
     use crate::model_registry::bundled_model_cost_map;
     #[pymodule_export]
     use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
+    #[pymodule_export]
+    use crate::postgres_tunnel::{RustPostgresTunnel, RustTunnelDone};
     #[pymodule_export]
     use crate::redaction::{DiagnosticProcessor, PyTokenRedactor};
     #[pymodule_export]
@@ -311,6 +314,8 @@ mod tests {
                 "RustProjectRepository",
                 "RustServiceConnectionRepository",
                 "RustServiceRepository",
+                "RustPostgresTunnel",
+                "RustTunnelDone",
                 "RustTagRepository",
                 "RustSpendLogRepository",
                 "trace_encode_error",

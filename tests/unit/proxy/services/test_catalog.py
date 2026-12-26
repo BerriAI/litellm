@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from litellm.models.agent_session import SessionStanding
 from litellm.proxy.services.catalog import parse_config_services, usable_services
-from litellm.types.proxy.services import ServiceDefinition
+from litellm.types.proxy.services import SERVICE_DEFINITION, HttpService, PostgresService
 
 KEY_PLACE = {"in": "header", "name": "Authorization", "ref": "agent/key"}
 
@@ -109,11 +109,55 @@ def test_two_config_services_with_one_name_stop_the_proxy() -> None:
 )
 def test_unsafe_settings_are_rejected(changes: Mapping[str, object]) -> None:
     with pytest.raises(ValidationError):
-        ServiceDefinition.model_validate(definition(**changes))
+        SERVICE_DEFINITION.validate_python(definition(**changes))
 
 
 @pytest.mark.parametrize(
     "url", ["http://localhost:8080", "http://127.0.0.1:9", "http://[::1]:9", "https://a.example.com/v2/"]
 )
 def test_https_and_local_addresses_are_accepted(url: str) -> None:
-    assert ServiceDefinition.model_validate(definition(url=url)).url == url.rstrip("/")
+    assert HttpService.model_validate(definition(url=url)).url == url.rstrip("/")
+
+
+def postgres(**changes: object) -> dict[str, object]:
+    login = {"username_ref": "agent/user", "password_ref": "agent/password"}
+    return {
+        "name": "analytics",
+        "type": "postgres",
+        "host": "db.internal",
+        "database": "warehouse",
+        "auth": login,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    ("host", "address"),
+    [
+        ("db.internal", ("db.internal", 5432)),
+        ("db.internal:6432", ("db.internal", 6432)),
+        ("[::1]:6432", ("::1", 6432)),
+    ],
+)
+def test_a_database_is_reached_on_the_usual_port_unless_it_names_one(host: str, address: tuple[str, int]) -> None:
+    assert PostgresService.model_validate(postgres(host=host)).address == address
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"source": "user"},
+        {"host": "postgres://db.internal"},
+        {"host": "user:password@db.internal"},
+        {"database": "warehouse?sslmode=disable"},
+        {"tls": "preferred"},
+        {"auth": {"username_ref": "agent/user"}},
+        {"auth": {"username": "reader", "password_ref": "agent/password"}},
+        {"url": "https://api.example.com"},
+        {"type": "mysql"},
+    ],
+    ids=str,
+)
+def test_unsafe_database_settings_are_rejected(changes: Mapping[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SERVICE_DEFINITION.validate_python(postgres(**changes))

@@ -12,7 +12,9 @@ from litellm.proxy.services.catalog import parse_config_services
 from litellm.proxy.services.connections import PersonalKeys
 from litellm.proxy.services.keys import ServiceKeys, SharedKeys
 from litellm.proxy.services.relay import ServiceRelay
+from litellm.proxy.services.runtime import open_postgres_tunnel
 from litellm.proxy.services.sources import KeySource
+from litellm.proxy.services.tunnel import ServiceTunnels
 from litellm.repositories.agent_approval_repository import AgentApprovalRepository
 from litellm.repositories.service_connection_repository import ServiceConnectionRepository
 from tests._master_key import MASTER_KEY
@@ -66,6 +68,15 @@ class Api:
             configured=lambda: parse_config_services(self.services),
             client=lambda: self.http,
             log=self._log,
+        )
+
+    def tunnels(self) -> ServiceTunnels:
+        return ServiceTunnels(
+            keys=SharedKeys({"default": KeySource(self._read_secret, ("agent/",))}.get),
+            configured=lambda: parse_config_services(self.services),
+            open_tunnel=open_postgres_tunnel,
+            log=self._log,
+            recheck_seconds=0.05,
         )
 
     @property

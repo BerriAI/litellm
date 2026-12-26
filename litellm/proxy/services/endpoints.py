@@ -34,6 +34,7 @@ from litellm.types.proxy.services import (
     DeleteServiceResponse,
     ServiceDefinition,
     ServicesResponse,
+    secret_refs,
 )
 from litellm.types.secret_managers.named import DEFAULT_MANAGER
 
@@ -116,7 +117,7 @@ async def _visible(
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_service(service: ServiceDefinition, admin: AdminOnly, stored: Stored) -> ServiceDefinition:
-    """Add an API that agent sessions can be given. Grant it with `services` in the `object_permission` of an agent
+    """Add an API or a database that agent sessions can be given. Grant it with `services` in the `object_permission` of an agent
     and a team, or with `access_service_names` in an access group."""
     _check_refs(service)
     created: Final = service.name not in configured_services() and await stored.insert(
@@ -180,7 +181,7 @@ def _keys_go_elsewhere(before: ServiceDefinition, after: ServiceDefinition) -> b
 
 
 def _check_refs(service: ServiceDefinition) -> None:
-    refs: Final = tuple(placement.ref for placement in service.auth if placement.ref is not None)
+    refs: Final = secret_refs(service)
     if not refs:
         return
     source: Final = key_source(service.source)
