@@ -9731,7 +9731,9 @@ def test_jwts_in_headers_masked_by_name_leave_the_check_budget_for_the_rest(monk
     assert redacted == {"Cookie": "***REDACTED***", "x-id-token": outside_token}
 
 
-def test_a_logged_value_too_costly_to_check_is_masked_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
@@ -9741,26 +9743,55 @@ def test_a_logged_value_too_costly_to_check_is_masked_whole(monkeypatch: pytest.
         for index in range(20)
     }
 
-    oversized: Final = redact_credential_headers({"x-big": "a" * 100_000, "x-plain": "kept"})
+    key_inside_oversized: Final = "a" * 100_000 + " " + "-".join(("sk", uuid.uuid4().hex))
+    oversized: Final = redact_credential_headers(
+        {"x-big": "a" * 100_000, "x-big-with-key": key_inside_oversized, "x-plain": "kept"}
+    )
     many_jwts: Final = redact_credential_headers(outside_tokens)
 
-    assert oversized == {"x-big": "***REDACTED***", "x-plain": "kept"}
+    assert oversized == {"x-big": "a" * 100_000, "x-big-with-key": "***REDACTED***", "x-plain": "kept"}
     assert set(many_jwts.values()) == {"***REDACTED***"}
 
 
-def test_logged_values_past_the_request_scan_budget_are_masked_unscanned(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_hold_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
     monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
     large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
+    late_key: Final = "trace-" + "-".join(("sk", uuid.uuid4().hex))
 
-    redacted: Final = redact_credential_headers({"x-first": "kept", **large_plain_values, "x-last": "short"})
+    redacted: Final = redact_credential_headers(
+        {
+            "x-first": "kept",
+            **large_plain_values,
+            "x-litellm-disable-callbacks": "langfuse",
+            "x-late-key": late_key,
+        }
+    )
 
     assert redacted["x-first"] == "kept"
-    assert redacted["x-note-0"] == "a" * 8000
-    assert redacted["x-note-19"] == "***REDACTED***"
-    assert redacted["x-last"] == "***REDACTED***"
+    assert redacted["x-note-19"] == "a" * 8000
+    assert redacted["x-litellm-disable-callbacks"] == "langfuse"
+    assert redacted["x-late-key"] == "***REDACTED***"
+
+
+def test_logged_headers_full_of_jwt_starts_are_checked_in_bounded_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    crafted: Final = {f"x-trace-{index}": "eyJ-" * 2048 for index in range(8)}
+    redact_credential_headers({"x-warm-up": "kept"})
+
+    started: Final = time.perf_counter()
+    redacted: Final = redact_credential_headers(crafted)
+    elapsed: Final = time.perf_counter() - started
+
+    assert redacted == crafted
+    assert elapsed < 1.0
 
 
 @pytest.mark.parametrize(
