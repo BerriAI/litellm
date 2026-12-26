@@ -4,9 +4,8 @@ Tests for JSON-based provider configuration system.
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
-from unittest.mock import patch
 
 try:
     import pytest
@@ -17,6 +16,29 @@ except ImportError:
 # Add workspace to path
 workspace_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
 sys.path.insert(0, workspace_path)
+
+
+_SHIPPED_ROWS_THAT_DROP_TOOLS_WITHOUT_SAYING_SO: Final = frozenset(
+    """
+    empiriolabs/aplomb-1 empiriolabs/perplexity-advanced-deep-research empiriolabs/perplexity-deep-research
+    empiriolabs/perplexity-pro-search empiriolabs/perplexity-sonar empiriolabs/perplexity-sonar-pro
+    empiriolabs/perplexity-sonar-reasoning-pro empiriolabs/qwen-audio-3-1-understanding sarvam/sarvam-m
+    zerogpu/LFM2.5-1.2B-Instruct zerogpu/LFM2.5-1.2B-Thinking zerogpu/llama-3.2-3b-instruct-fast
+    """.split()
+)
+
+
+def _drops_tools_without_saying_so(key: str, row: "Mapping[str, object]") -> bool:
+    from litellm import get_supported_openai_params
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider: Final = JSONProviderRegistry.get(str(row.get("litellm_provider")))
+    if provider is None or row.get("mode") != "chat" or row.get("supports_function_calling") is not None:
+        return False
+    supported: Final = get_supported_openai_params(
+        model=key.removeprefix(f"{provider.slug}/"), custom_llm_provider=provider.slug
+    )
+    return supported is not None and "tools" not in supported
 
 
 class TestJSONProviderLoader:
@@ -93,20 +115,24 @@ class TestJSONProviderLoader:
         assert isinstance(supported, list)
         assert len(supported) > 0
 
-    def test_tool_params_excluded_when_function_calling_not_supported(self):
-        """Test that tool-related params are excluded for models that don't support
-        function calling. Regression test for https://github.com/BerriAI/litellm/issues/21125
+    def test_tool_params_excluded_when_function_calling_not_supported(self, monkeypatch: "pytest.MonkeyPatch") -> None:
+        """Test that tool-related params are excluded for models the model map marks as not
+        supporting function calling. Regression test for https://github.com/BerriAI/litellm/issues/21125
         """
+        import litellm
         from litellm.llms.openai_like.dynamic_config import create_config_class
         from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "publicai/some-model-without-fc",
+            {"litellm_provider": "publicai", "mode": "chat", "supports_function_calling": False},
+        )
         provider = JSONProviderRegistry.get("publicai")
         config_class = create_config_class(provider)
         config = config_class()
 
-        # Mock supports_function_calling to return False
-        with patch("litellm.utils.supports_function_calling", return_value=False):
-            supported = config.get_supported_openai_params("some-model-without-fc")
+        supported = config.get_supported_openai_params("some-model-without-fc")
 
         tool_params = [
             "tools",
@@ -125,21 +151,65 @@ class TestJSONProviderLoader:
         assert "max_tokens" in supported
         assert "stop" in supported
 
-    def test_tool_params_included_when_function_calling_supported(self):
+    def test_tool_params_included_when_function_calling_supported(self, monkeypatch: "pytest.MonkeyPatch") -> None:
         """Test that tool-related params are included for models that support function calling."""
+        import litellm
         from litellm.llms.openai_like.dynamic_config import create_config_class
         from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "publicai/some-model-with-fc",
+            {"litellm_provider": "publicai", "mode": "chat", "supports_function_calling": True},
+        )
         provider = JSONProviderRegistry.get("publicai")
         config_class = create_config_class(provider)
         config = config_class()
 
-        # Mock supports_function_calling to return True
-        with patch("litellm.utils.supports_function_calling", return_value=True):
-            supported = config.get_supported_openai_params("some-model-with-fc")
+        supported = config.get_supported_openai_params("some-model-with-fc")
 
         assert "tools" in supported
         assert "tool_choice" in supported
+
+    def test_tool_params_agree_with_supports_function_calling(self) -> None:
+        """Regression test for https://github.com/BerriAI/litellm/issues/21125, covering a model the map marks as
+        unsupported, one it marks as supported, and one it does not list"""
+        from litellm.llms.openai_like.dynamic_config import create_config_class
+        from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+        from litellm.utils import supports_function_calling
+
+        config: Final = create_config_class(JSONProviderRegistry.get("publicai"))()
+        models: Final = (
+            "swiss-ai/apertus-8b-instruct",
+            "allenai/Olmo-3-7B-Instruct",
+            "utter-project/EuroLLM-22B-Instruct-2512",
+        )
+
+        verdicts: Final = {
+            model: (
+                supports_function_calling(model=model, custom_llm_provider="publicai"),
+                "tools" in config.get_supported_openai_params(model),
+            )
+            for model in models
+        }
+
+        assert all(supported == forwarded for supported, forwarded in verdicts.values()), verdicts
+        assert {supported for supported, _ in verdicts.values()} == {True, False}, verdicts
+
+    def test_shipped_rows_that_drop_tools_set_supports_function_calling(self) -> None:
+        """A shipped row that leaves supports_function_calling unset drops tools while a model with no row keeps them,
+        so a new row has to say which it means"""
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+
+        shipped: Final = GetModelCostMap.loaded_model_cost_map()
+
+        silent: Final = sorted(
+            key
+            for key, row in shipped.items()
+            if _drops_tools_without_saying_so(key, row) and key not in _SHIPPED_ROWS_THAT_DROP_TOOLS_WITHOUT_SAYING_SO
+        )
+
+        assert silent == [], f"set supports_function_calling on these rows: {silent}"
 
     def test_provider_resolution(self):
         """Test that provider resolution finds JSON providers"""

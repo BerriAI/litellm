@@ -83,7 +83,16 @@ That's it! The provider will be automatically loaded and available.
     },
 
     // Optional: Capabilities every model of this provider has, used when a
-    // model has no cost map row or its row leaves the field unset
+    // model has no cost map row or its row leaves the field unset. Tool params
+    // reach a chat model with no built-in cost map row unless
+    // supports_function_calling is false here. To drop them for one model, set
+    // model_info: {supports_function_calling: false} on its deployment, which
+    // covers every deployment of that model. To drop them for one deployment
+    // only, set additional_drop_params: ["tools", "tool_choice",
+    // "parallel_tool_calls", "functions", "function_call"] in its
+    // litellm_params, though model info still reports tool support. A provider
+    // missing from the LlmProviders enum never filters params, so it sends
+    // tools either way
     "provider_info": {
       "supports_function_calling": true
     }

@@ -1,14 +1,18 @@
+import json
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 from pydantic import ValidationError
 
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+import litellm
+from litellm import Router
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, install_model_cost_map
 from litellm.llms.openai_like import dynamic_config
 from litellm.llms.openai_like.dynamic_config import create_config_class, create_responses_config_class
-from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry, SimpleProviderConfig
 from litellm.types.router import GenericLiteLLMParams
+from litellm.utils import supports_function_calling
 
 _BASE = {"base_url": "https://api.example.com/v1", "api_key_env": "EXAMPLE_API_KEY"}
 
@@ -140,6 +144,149 @@ class TestForceStoreFalse:
             headers={},
         )
         assert params["store"] is True
+
+
+class TestToolParamsFollowTheModelMap:
+    _TOOLS: Final = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+
+    @staticmethod
+    def _registered_config(slug: str, monkeypatch: pytest.MonkeyPatch, provider_supports_fc: bool | None = None):
+        provider: Final = _provider(
+            slug,
+            **({} if provider_supports_fc is None else {"provider_info": {"supports_function_calling": provider_supports_fc}}),
+        )
+        monkeypatch.setitem(JSONProviderRegistry._providers, slug, provider)
+        return create_config_class(provider)()
+
+    def _assert_tools_forwarded(self, config, model: str, slug: str, tools_forwarded: bool) -> None:
+        optional_params: Final = config.map_openai_params(
+            non_default_params={"tools": self._TOOLS, "tool_choice": "auto"},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+
+        assert ("tools" in optional_params) is tools_forwarded
+        assert ("tool_choice" in optional_params) is tools_forwarded
+        assert supports_function_calling(model=model, custom_llm_provider=slug) is tools_forwarded
+
+    @staticmethod
+    def _model_group_supports_function_calling(model: str, slug: str) -> bool | None:
+        router: Final = Router(
+            model_list=[{"model_name": "group", "litellm_params": {"model": f"{slug}/{model}", "api_key": "fake"}}]
+        )
+        info: Final = router.registry().group("group")
+        return info.supports_function_calling if info else None
+
+    @pytest.mark.parametrize(
+        ("model_supports_fc", "provider_supports_fc", "tools_forwarded"),
+        [
+            (None, None, True),
+            (None, False, False),
+            (None, True, True),
+            (True, None, True),
+            (False, None, False),
+            (True, False, True),
+            (False, True, False),
+        ],
+        ids=[
+            "unmapped",
+            "unmapped_provider_unsupported",
+            "unmapped_provider_supported",
+            "mapped_as_supported",
+            "mapped_as_unsupported",
+            "model_supported_overrides_provider",
+            "model_unsupported_overrides_provider",
+        ],
+    )
+    def test_tools_are_dropped_only_when_the_model_or_provider_says_unsupported(
+        self,
+        model_supports_fc: bool | None,
+        provider_supports_fc: bool | None,
+        tools_forwarded: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if model_supports_fc is not None:
+            monkeypatch.setitem(
+                litellm.model_cost,
+                "tools_map/some-model",
+                {"litellm_provider": "tools_map", "mode": "chat", "supports_function_calling": model_supports_fc},
+            )
+        config: Final = self._registered_config("tools_map", monkeypatch, provider_supports_fc)
+
+        self._assert_tools_forwarded(config, "some-model", "tools_map", tools_forwarded)
+        assert self._model_group_supports_function_calling("some-model", "tools_map") is tools_forwarded
+
+    @pytest.mark.parametrize(
+        ("shipped", "provider_supports_fc", "tools_forwarded"),
+        [(True, None, False), (False, None, True), (False, False, False)],
+        ids=["shipped", "registered", "registered_provider_unsupported"],
+    )
+    def test_a_row_that_leaves_function_calling_unset_drops_tools_when_shipped_or_the_provider_says_so(
+        self, shipped: bool, provider_supports_fc: bool | None, tools_forwarded: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        row: Final = {"litellm_provider": "tools_map", "mode": "chat"}
+        if shipped:
+            monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+            install_model_cost_map(
+                json.dumps({**GetModelCostMap.load_local_model_cost_map(), "tools_map/row-model": row}).encode()
+            )
+        else:
+            monkeypatch.setitem(litellm.model_cost, "tools_map/row-model", row)
+        config: Final = self._registered_config("tools_map", monkeypatch, provider_supports_fc)
+
+        self._assert_tools_forwarded(config, "row-model", "tools_map", tools_forwarded)
+        assert self._model_group_supports_function_calling("row-model", "tools_map") is tools_forwarded
+
+    @pytest.mark.parametrize("provider_supports_fc", [None, True], ids=["provider_silent", "provider_supported"])
+    @pytest.mark.parametrize("shipped", [True, False], ids=["shipped", "registered"])
+    def test_an_embedding_model_group_never_claims_tool_calling(
+        self, shipped: bool, provider_supports_fc: bool | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        row: Final = {"litellm_provider": "tools_map", "mode": "embedding"}
+        if shipped:
+            monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+            install_model_cost_map(
+                json.dumps({**GetModelCostMap.load_local_model_cost_map(), "tools_map/embed-model": row}).encode()
+            )
+        else:
+            monkeypatch.setitem(litellm.model_cost, "tools_map/embed-model", row)
+        self._registered_config("tools_map", monkeypatch, provider_supports_fc)
+
+        assert not self._model_group_supports_function_calling("embed-model", "tools_map")
+
+    def test_an_unlisted_model_deployment_takes_only_the_tool_flag_from_a_routed_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _provider("tools_map", provider_info={"supports_reasoning": True})
+        monkeypatch.setitem(JSONProviderRegistry._providers, "tools_map", provider)
+        router: Final = Router(
+            model_list=[{"model_name": "group", "litellm_params": {"model": "tools_map/new-model", "api_key": "fake"}}]
+        )
+
+        (model_info,) = router.registry().group("group", field="deployment_model_info")
+
+        assert model_info["supports_function_calling"] is True
+        assert model_info.get("supports_reasoning") is not True
+
+    def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
+        config: Final = self._registered_config("tools_map", monkeypatch)
+
+        self._assert_tools_forwarded(config, "unreadable-model", "tools_map", tools_forwarded=False)
+
+    def test_unprefixed_model_row_overrides_a_provider_that_says_unsupported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(litellm.model_cost, "publicai/twin-model", {"litellm_provider": "publicai", "mode": "chat"})
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "twin-model",
+            {"litellm_provider": "openai", "mode": "chat", "supports_function_calling": True},
+        )
+        config: Final = self._registered_config("publicai", monkeypatch, provider_supports_fc=False)
+
+        self._assert_tools_forwarded(config, "twin-model", "publicai", tools_forwarded=True)
 
 
 class TestWebSearchRequestsFromToolUsage:

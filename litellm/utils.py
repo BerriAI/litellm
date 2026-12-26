@@ -8225,10 +8225,13 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
     if provider_config:
         return provider_config.get_provider_info(model=model)
 
+    from litellm.llms.openai_like.dynamic_config import provider_info_for_model
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     json_provider: Final = JSONProviderRegistry.get(custom_llm_provider) if custom_llm_provider else None
-    return json_provider.provider_info if json_provider is not None and json_provider.provider_info else None
+    if json_provider is None:
+        return None
+    return provider_info_for_model(model, json_provider) or None
 
 
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
@@ -8838,7 +8841,13 @@ def _build_model_info(
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
-    provider_info: Final = get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
+    from litellm.llms.openai_like.dynamic_config import unlisted_chat_model_tool_info
+
+    provider_info: Final = (
+        get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
+        if custom_llm_provider
+        else unlisted_chat_model_tool_info(model, _model_info.get("litellm_provider"))
+    )
     if provider_info:
         for key, value in provider_info.items():
             if value is not None and _model_info.get(key) is None:
