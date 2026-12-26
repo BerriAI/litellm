@@ -9198,6 +9198,7 @@ async def acount_tokens(
         TokenCountResponse with total_tokens and metadata
     """
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.xai.common_utils import xai_served_model
     from litellm.types.utils import TokenCountResponse
 
     # Determine provider from model string
@@ -9227,11 +9228,15 @@ async def acount_tokens(
         }
     }
 
+    served_as: Final = (
+        xai_served_model(resolved_model) if custom_llm_provider == LlmProviders.XAI.value else resolved_model
+    )
+    count_model: Final = model if served_as == resolved_model else f"{LlmProviders.XAI.value}/{served_as}"
     token_counter_instance: Final = _provider_token_counter(model, custom_llm_provider)
     added_framing: Final = (
         0
         if token_counter_instance is None or token_counter_instance.includes_framing
-        else _cost_map_hidden_chat_prompt_tokens(model, tools)
+        else _cost_map_hidden_chat_prompt_tokens(count_model, tools)
     )
     try:
         if (
@@ -9259,7 +9264,7 @@ async def acount_tokens(
     if system and fallback_messages:
         fallback_messages = [{"role": "system", "content": system}] + fallback_messages
     local_count: Final = await asyncify(litellm.token_counter)(
-        model=model,
+        model=count_model,
         messages=fallback_messages,
         tools=tools,
     )

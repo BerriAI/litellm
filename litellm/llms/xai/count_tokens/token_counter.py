@@ -25,7 +25,7 @@ from litellm.llms.custom_httpx.http_handler import (
     MaskedHTTPStatusError,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
 )
-from litellm.llms.xai.common_utils import XAIModelInfo
+from litellm.llms.xai.common_utils import XAIModelInfo, xai_served_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
@@ -313,10 +313,13 @@ class XAITokenCounter(BaseTokenCounter):
         xai_deployment: Final = _is_xai_deployment(litellm_params)
         off_xai: Final = deployment is not None and not xai_deployment
         shaped: Final = _openai_shape(model, messages, tools, system, messages_format)
+        template_model: Final = xai_served_model(model) if xai_deployment else model
         prompt: Final = (
             None
             if shaped is None
-            else rendered_grok_prompt(*shaped, chat_template_tool_section(f"{LlmProviders.XAI.value}/{model}"), off_xai)
+            else rendered_grok_prompt(
+                *shaped, chat_template_tool_section(f"{LlmProviders.XAI.value}/{template_model}"), off_xai
+            )
         )
         if not prompt:
             return None
