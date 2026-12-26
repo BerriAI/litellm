@@ -40,7 +40,7 @@ Each subdirectory under `tests/e2e/` is one suite, scoped to an endpoint family 
 - `quota_management/` - quota enforcement and accounting, one subfolder per behavior: `ratelimit/` (rpm/tpm blocks, window reset, pacing headers on live traffic), `budgets/` (budget definition, enforcement, and reset windows: key, team, tag, soft, multi-window), and `spend_tracking/` (spend logging and cost attribution on `/spend/*`). The batch cost row attribution case in `spend_tracking/` is explicitly skipped, because the SpendLogs ledger writes no cost row for a $0 batch and a batch with a cost does not finish within one run
 - `management/` - key/team/user/organization management routes: create/update/delete persistence via the info routes, team membership, and llm-only-key route denials (API surface, not Playwright)
 - `a2a/` - the A2A (agent-to-agent) surface: admin registration via `/v1/agents`, proxy-fronted card discovery at `/.well-known/agent-card.json`, and JSON-RPC `message/send` invocation, driving agents backed by the litellm completion bridge (a real provider) and asserting protocol-version normalization (0.3 vs 1.0)
-- `mcp/` - the MCP server surface against Datadog by default, with separate manual Atlassian Rovo checks. The semantic tool filter test turns on a proxy-wide setting, so it is marked `proxy_wide_config` and runs on the redeployed managed-files stack after the main run, never next to it
+- `mcp/` - the MCP server surface against Datadog by default, with separate Atlassian Rovo checks. The semantic tool filter test turns on a proxy-wide setting, so it is marked `proxy_wide_config` and runs on the redeployed managed-files stack after the main run, never next to it
 - `logging/` - logging-integration delivery (datadog and friends)
 - `security/` - secret handling and log-leak protection
 - `router/` - routing and reliability behavior (fallbacks, cooldowns)
@@ -56,7 +56,7 @@ Each subdirectory under `tests/e2e/` is one suite, scoped to an endpoint family 
 
 ## MCP suite: real Datadog by default
 
-Except for the manual Atlassian checks below, every test under `tests/e2e/mcp/` must exercise the proxy against the real Datadog remote MCP server. Do not add a compose service, FastMCP fixture, mock upstream, or any other fake MCP host for this suite
+Except for the Atlassian checks below, every test under `tests/e2e/mcp/` must exercise the proxy against the real Datadog remote MCP server. Do not add a compose service, FastMCP fixture, mock upstream, or any other fake MCP host for this suite
 
 - Register via `register_datadog_mcp` in `tests/e2e/mcp/datadog_mcp.py` (or extend that helper if you need a different `toolsets=` / `allowed_tools` slice of the same Datadog endpoint). That posts `/v1/mcp/server` with `url=datadog_mcp_url(...)` and static headers `DD-API-KEY` / `DD-APPLICATION-KEY` from the process env
 - Auth is Datadog's documented CI/header path, not a browser OAuth authorize/token dance. Hard-fail when `DD_API_KEY` or `DD_APP_KEY` is missing (`assert_dd_mcp_creds`). Never skip for a missing fake upstream
@@ -65,9 +65,17 @@ Except for the manual Atlassian checks below, every test under `tests/e2e/mcp/` 
 - If a new MCP behavior cannot be covered with Datadog's tool surface, say so in the PR and get agreement before inventing another upstream. The default is always Datadog
 - Gateway-managed OAuth (an authorize/token dance and per-user stored tokens) is out of scope here, since Datadog only takes static headers. Those flows are integration tests against an owned authorization-server double, in `tests/integration/mcp/test_mcp_oauth_flows.py` and, for a chat completion calling the tool with the caller's stored token, the F2-chat cases of `tests/integration/security/test_mcp_slots.py`. Do not add a third-party OAuth upstream that needs a saved browser login
 
-### Manual Atlassian Rovo checks
+### Run the Atlassian Rovo checks
 
-Use a pre-provisioned, read-only Rovo connection. Set `LITELLM_PROXY_URL` and the harness's `LITELLM_MASTER_KEY`. The tests use a separate member key to verify the server ID and alias through the shared transport and to list and call tools with the MCP SDK. Keep both checks out of CI, including RC and stable releases. `CI`, `BUILDKITE`, or `GITHUB_ACTIONS` overrides the opt-in.
+Only the six-hour `litellm-e2e` schedule on `main` can opt into the Rovo v1 read in CI. Set `E2E_ATLASSIAN_V1=1` on that schedule only. The `e2e-atlassian` step runs the test marked `mcp_hosted("atlassian_read")` once in live mode. PR, release, and retry jobs exclude hosted reads. Pagination stays manual even if a catalog is present.
+
+The Buildkite runner sets two additional variables before it starts pytest. Do not add them to the schedule. Ordinary manual reads need neither.
+
+`E2E_MCP_ATLASSIAN_ISSUE_ID` comes from the numeric `id` in the direct Jira response, not the issue `key`. The test compares this ID with the one MCP returns.
+
+`E2E_MCP_ATLASSIAN_WRITTEN_AT` must come from `time.monotonic()` on the same runner host as pytest. Record it immediately after `/key/generate` returns the member key. The test uses elapsed time to wait for the key to reach all proxy replicas. Do not use a Unix timestamp.
+
+For a manual read outside CI, use a pre-provisioned, read-only Rovo connection. Set `LITELLM_PROXY_URL` and the harness's `LITELLM_MASTER_KEY`. The tests use a separate member key to verify the server ID and alias through the shared transport and to list and call tools with the MCP SDK.
 
 Set `E2E_MCP_ATLASSIAN_KEY` to the member key. Set the matching `E2E_MCP_ATLASSIAN_SERVER_ID` and `E2E_MCP_ATLASSIAN_ALIAS`. From an independent Jira read, set `E2E_MCP_ATLASSIAN_CLOUD_ID` to the lowercase cloud UUID, `E2E_MCP_ATLASSIAN_ISSUE_KEY` to the canonical key, and `E2E_MCP_ATLASSIAN_SUMMARY_MARKER` to the exact summary. The test checks the site in Jira's `https://api.atlassian.com/ex/jira/<cloud ID>/` issue URL. It never edits Jira.
 

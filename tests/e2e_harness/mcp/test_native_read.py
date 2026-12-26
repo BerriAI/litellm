@@ -1,19 +1,79 @@
 import asyncio
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 
 import pytest
 from mcp.types import ListToolsResult, PaginatedRequestParams, Tool
 from mcp_native_read import DiscoveryError, ToolRequest, discover, hosted_mcp_enabled, unique_name
 
+pytest_plugins = ("pytester",)
+SCHEDULED: Final = {
+    "CI": "true",
+    "BUILDKITE": "true",
+    "BUILDKITE_SOURCE": "schedule",
+    "BUILDKITE_PIPELINE_SLUG": "litellm-e2e",
+    "BUILDKITE_BRANCH": "main",
+    "BUILDKITE_PULL_REQUEST": "false",
+    "BUILDKITE_STEP_KEY": "e2e-atlassian",
+    "BUILDKITE_RETRY_COUNT": "0",
+    "E2E_ATLASSIAN_V1": "1",
+    "E2E_MCP_HOSTED": "1",
+    "E2E_FIXTURE_MODE": "live",
+}
+
 
 @pytest.mark.parametrize("flag", ["CI", "BUILDKITE", "GITHUB_ACTIONS"])
-def test_ci_cannot_opt_in_to_live_atlassian_reads(flag: str) -> None:
+def test_manual_opt_in_does_not_enable_hosted_reads_in_ci(flag: str) -> None:
     manual: Final = {"E2E_MCP_HOSTED": "1", "E2E_FIXTURE_MODE": "live", "E2E_MCP_ATLASSIAN_TOOL_PAGES": "stub"}
     assert not hosted_mcp_enabled({})
     assert not hosted_mcp_enabled({"E2E_MCP_HOSTED": "0"})
     assert hosted_mcp_enabled(manual)
     assert not hosted_mcp_enabled({**manual, flag: "true"})
+
+
+def test_schedule_collects_only_the_ordinary_read_even_with_a_catalog(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in SCHEDULED.items():
+        monkeypatch.setenv(name, value)
+    for name in ("GITHUB_ACTIONS", "BUILDKITE_TAG", "E2E_PERF_TESTS", "PYTEST_ADDOPTS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "")
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("E2E_MCP_ATLASSIAN_TOOL_PAGES", "stub")
+    suite: Final = Path(__file__).resolve().parents[2] / "e2e"
+    run: Final = pytester.runpytest_subprocess(
+        "--collect-only", "-q", "--color=no", "-m", "mcp_hosted", str(suite / "mcp")
+    )
+    assert run.ret == pytest.ExitCode.OK
+    assert [line.split("::")[-1] for line in run.stdout.lines if "::" in line] == ["test_atlassian_native_read"]
+    assert not hosted_mcp_enabled(SCHEDULED)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("BUILDKITE", ""),
+        ("BUILDKITE_PIPELINE_SLUG", "litellm-e2e-pr"),
+        ("BUILDKITE_SOURCE", "trigger_job"),
+        ("BUILDKITE_SOURCE", "ui"),
+        ("BUILDKITE_SOURCE", "api"),
+        ("BUILDKITE_PULL_REQUEST", "42"),
+        ("BUILDKITE_BRANCH", "rc/test"),
+        ("BUILDKITE_BRANCH", "stable/test"),
+        ("BUILDKITE_BRANCH", "lts/test"),
+        ("BUILDKITE_TAG", "release"),
+        ("BUILDKITE_STEP_KEY", "e2e-attempt-0"),
+        ("BUILDKITE_RETRY_COUNT", "1"),
+        ("E2E_MCP_HOSTED", "0"),
+        ("E2E_ATLASSIAN_V1", ""),
+        ("E2E_PERF_TESTS", "1"),
+        ("GITHUB_ACTIONS", "true"),
+    ],
+)
+def test_other_jobs_cannot_enable_the_atlassian_read(name: str, value: str) -> None:
+    assert not hosted_mcp_enabled({**SCHEDULED, name: value}, atlassian_read=True)
 
 
 @pytest.mark.parametrize("names", [("a-read",), ("b-read", "a-read-more", "a-read")])

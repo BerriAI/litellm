@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult
 
 _CLOUD_ID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_API_ISSUE_URL: Final = re.compile(r"https://api\.atlassian\.com/ex/jira/(?P<cloud_id>[^/]+)/rest/api/3/issue/[^/]+")
+_API_ISSUE_URL: Final = re.compile(
+    r"https://api\.atlassian\.com/ex/jira/(?P<cloud_id>[^/]+)/rest/api/3/issue/(?P<issue_id>[^/]+)"
+)
 _READ: Final = "getJiraIssue"
 
 
@@ -39,6 +41,7 @@ class Atlassian:
     cloud_id: str
     issue_key: str
     marker: str
+    issue_id: str | None = None
 
     def __post_init__(self) -> None:
         if not _CLOUD_ID.fullmatch(self.cloud_id):
@@ -62,6 +65,7 @@ class Issue:
     key: str
     summary: str
     cloud_id: str
+    issue_id: str | None = None
 
     def is_from(self, cloud_id: str) -> bool:
         return self.cloud_id == cloud_id
@@ -75,6 +79,7 @@ class _IssueFields(BaseModel):
 class _IssueBody(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, hide_input_in_errors=True)
     key: str = Field(min_length=1, repr=False)
+    issue_id: str | None = Field(default=None, alias="id", pattern=r"^[0-9]+$", repr=False)
     fields: _IssueFields = Field(repr=False)
     self_url: str = Field(alias="self", repr=False)
 
@@ -86,9 +91,9 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _self_cloud_id(url: str) -> str:
+def _self_cloud_id(url: str, issue_id: str | None) -> str:
     match: Final = _API_ISSUE_URL.fullmatch(url)
-    if match is None:
+    if match is None or (issue_id is not None and match["issue_id"] != issue_id):
         raise ValueError("invalid Jira issue URL")
     return match["cloud_id"]
 
@@ -106,4 +111,4 @@ def parse_atlassian_issue(result: CallToolResult) -> Issue:
     ):
         raise ValueError("expected one completed Jira text result")
     issue: Final = _IssueBody.model_validate(json.loads(result.content[0].text, object_pairs_hook=_unique_fields))
-    return Issue(issue.key, issue.fields.summary, _self_cloud_id(issue.self_url))
+    return Issue(issue.key, issue.fields.summary, _self_cloud_id(issue.self_url, issue.issue_id), issue.issue_id)
