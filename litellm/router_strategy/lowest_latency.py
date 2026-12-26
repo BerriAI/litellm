@@ -2,12 +2,14 @@
 #   picks based on response time (for streaming, this is time to first token)
 import json
 import random
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from itertools import chain
 from math import ceil, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -263,6 +265,10 @@ def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
     )
 
 
+_ROUTED_BY: Final = "_latency_routed_by"
+_handlers: Final["WeakValueDictionary[int, LowestLatencyLoggingHandler]"] = WeakValueDictionary()
+
+
 class LowestLatencyLoggingHandler(CustomLogger):
     test_flag: bool = False
     logged_success: int = 0
@@ -278,6 +284,17 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
         self._adopted_at: Final[dict[str, tuple[int, int]]] = {}  # mutable-ok: newest merge adopted per map
+        # random, because callers can write request metadata; an int, because string metadata is sent to OpenAI
+        self._handler_id: Final = secrets.randbits(63)
+        _handlers[self._handler_id] = self
+
+    def _handler_that_routed(self, kwargs: Mapping[str, object]) -> "LowestLatencyLoggingHandler":
+        """``litellm.callbacks`` keeps one latency handler per process, so it receives every router's calls."""
+        metadata_field: Final = self._select_metadata_field(kwargs)
+        litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        metadata: Final = as_str_mapping(litellm_params.get(metadata_field or "")) or {}
+        routed_by: Final = metadata.get(_ROUTED_BY)
+        return _handlers.get(routed_by, self) if isinstance(routed_by, int) else self
 
     def _increment_shared_usage(
         self, model_group: object, deployment_id: object, minute: str, total_tokens: int
@@ -430,6 +447,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
+        handler: Final = self._handler_that_routed(kwargs)
         try:
             """
             Update latency usage on success
@@ -464,7 +482,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                now: Final = self.clock()
+                now: Final = handler.clock()
                 precise_minute: Final = _precise_minute(now)
 
                 response_ms = end_time - start_time
@@ -509,7 +527,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 # ------------
                 parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
                 request_count_dict: Final = (
-                    self.router_cache.get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
+                    handler.router_cache.get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
                 )
 
                 if id not in request_count_dict:
@@ -522,7 +540,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 if not caller_hung_up:
                     if (
                         len(request_count_dict[id].get("latency_normalized", []))
-                        < self.routing_args.max_latency_list_size
+                        < handler.routing_args.max_latency_list_size
                     ):
                         request_count_dict[id].setdefault("latency_normalized", []).append(final_value)
                     else:
@@ -534,7 +552,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 if time_to_first_token is not None:
                     if (
                         len(request_count_dict[id].get("time_to_first_token_seconds", []))
-                        < self.routing_args.max_latency_list_size
+                        < handler.routing_args.max_latency_list_size
                     ):
                         request_count_dict[id].setdefault("time_to_first_token_seconds", []).append(time_to_first_token)
                     else:
@@ -553,18 +571,18 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 ## RPM
                 request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                self._record_samples(
+                handler._record_samples(
                     latency_key,
                     request_count_dict,
                     f"{id}",
                     "" if caller_hung_up else f"{final_value}",
                     time_to_first_token,
                 )
-                self._increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
+                handler._increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
-                if self.test_flag:
-                    self.logged_success += 1
+                if handler.test_flag:
+                    handler.logged_success += 1
         except Exception as e:
             verbose_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
@@ -579,6 +597,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         """
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
+        handler: Final = self._handler_that_routed(kwargs)
         try:
             metadata_field: Final = self._select_metadata_field(kwargs)
             if metadata_field is None:
@@ -611,7 +630,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     }
                     """
                     latency_key: Final = f"{model_group}_map"
-                    request_count_dict: Final = await self.router_cache.async_get_cache(key=latency_key) or {}
+                    request_count_dict: Final = await handler.router_cache.async_get_cache(key=latency_key) or {}
 
                     if id not in request_count_dict:
                         request_count_dict[id] = {}
@@ -619,7 +638,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     ## Latency - give 1000s penalty for failing
                     if (
                         len(request_count_dict[id].get("latency_normalized", []))
-                        < self.routing_args.max_latency_list_size
+                        < handler.routing_args.max_latency_list_size
                     ):
                         request_count_dict[id].setdefault("latency_normalized", []).append(1000.0)
                     else:
@@ -627,7 +646,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                             1:
                         ] + [1000.0]
 
-                    await self._async_record_samples(latency_key, request_count_dict, f"{id}", "1000.0", None)
+                    await handler._async_record_samples(latency_key, request_count_dict, f"{id}", "1000.0", None)
             else:
                 # do nothing if it's not a timeout error
                 return
@@ -640,6 +659,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     async def async_log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
+        handler: Final = self._handler_that_routed(kwargs)
         try:
             """
             Update latency usage on success
@@ -675,7 +695,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                now: Final = self.clock()
+                now: Final = handler.clock()
                 precise_minute: Final = _precise_minute(now)
 
                 response_ms = end_time - start_time
@@ -718,7 +738,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 # ------------
                 parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
                 request_count_dict: Final = (
-                    await self.router_cache.async_get_cache(
+                    await handler.router_cache.async_get_cache(
                         key=latency_key,
                         parent_otel_span=parent_otel_span,
                         local_only=True,
@@ -736,7 +756,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 if not caller_hung_up:
                     if (
                         len(request_count_dict[id].get("latency_normalized", []))
-                        < self.routing_args.max_latency_list_size
+                        < handler.routing_args.max_latency_list_size
                     ):
                         request_count_dict[id].setdefault("latency_normalized", []).append(final_value)
                     else:
@@ -748,7 +768,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 if time_to_first_token is not None:
                     if (
                         len(request_count_dict[id].get("time_to_first_token_seconds", []))
-                        < self.routing_args.max_latency_list_size
+                        < handler.routing_args.max_latency_list_size
                     ):
                         request_count_dict[id].setdefault("time_to_first_token_seconds", []).append(time_to_first_token)
                     else:
@@ -767,18 +787,18 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 ## RPM
                 request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                await self._async_record_samples(
+                await handler._async_record_samples(
                     latency_key,
                     request_count_dict,
                     f"{id}",
                     "" if caller_hung_up else f"{final_value}",
                     time_to_first_token,
                 )
-                await self._async_increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
+                await handler._async_increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
-                if self.test_flag:
-                    self.logged_success += 1
+                if handler.test_flag:
+                    handler.logged_success += 1
         except Exception as e:
             verbose_logger.exception(
                 "litellm.router_strategy.lowest_latency.py::async_log_success_event(): Exception occured - %s", e
@@ -901,7 +921,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
         deployment = random_valid_deployment[0]
         metadata_field: Final = self._select_metadata_field(request_kwargs)
         if request_kwargs is not None and metadata_field in request_kwargs:
-            request_kwargs[metadata_field]["_latency_per_deployment"] = _latency_per_deployment
+            request_kwargs[metadata_field] |= {
+                "_latency_per_deployment": _latency_per_deployment,
+                _ROUTED_BY: self._handler_id,
+            }
         return deployment
 
     @with_service_target(ROUTER_USAGE_TARGET)
