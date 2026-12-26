@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     inline_remote_media,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import split_leading_system_run
+from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -108,6 +109,25 @@ def _sync_cache_client(timeout: float | httpx.Timeout | None) -> HTTPHandler:
 
 class _CachedContentsNotServedError(VertexAIError):
     pass
+
+
+def _skip_cache_or_raise(error: VertexAIError, url: str, model: str, custom_llm_provider: str) -> None:
+    """Returns when the request should go out without a cache, because the endpoint serves no cachedContents
+    (404) or ``litellm.gemini_send_uncached_on_cache_error`` is set, which bills the cacheable prefix at the full
+    input rate. Raises ``error`` otherwise."""
+    if isinstance(error, _CachedContentsNotServedError):
+        verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
+        return
+    if not litellm.gemini_send_uncached_on_cache_error:
+        raise error
+    verbose_logger.warning(
+        "Gemini context caching failed (status=%s, provider=%s, model=%s). Sending the request uncached because "
+        "gemini_send_uncached_on_cache_error is set. %s",
+        error.status_code,
+        custom_llm_provider,
+        model,
+        redact_string(error.message)[:500],
+    )
 
 
 def _record_cache_creation_tokens(logging_obj: Logging, created: _CreatedCachedContent) -> None:
@@ -614,7 +634,8 @@ class ContextCachingEndpoints(VertexBase):
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
         generated_cache_key: Final = _cache_key(cached_messages, ttl, tools, tool_choice, target.model)
-        try:
+
+        def lookup_or_create() -> str | None:
             google_cache_name: Final = self.check_cache(
                 cache_key=generated_cache_key,
                 client=http_client,
@@ -628,70 +649,70 @@ class ContextCachingEndpoints(VertexBase):
                 vertex_auth_header=vertex_auth_header,
                 model=target.model,
             )
-        except _CachedContentsNotServedError:
-            verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
+            if google_cache_name:
+                return google_cache_name
+
+            ## TRANSFORM REQUEST
+            cached_content_request_body: Final = transform_openai_messages_to_gemini_context_caching(
+                model=target.model,
+                messages=list(_inline_cached_turns(cached_messages, target.model, custom_llm_provider)),
+                cache_key=generated_cache_key,
+                ttl=ttl,
+                custom_llm_provider=custom_llm_provider,
+                vertex_project=target.project,
+                vertex_location=target.location,
+                drop_params=drop_params,
+                litellm_params=litellm_params,
+            )
+
+            cached_content_request_body["tools"] = tools
+            if tool_choice is not None:
+                cached_content_request_body["toolConfig"] = tool_choice
+
+            ## LOGGING
+            logging_obj.pre_call(
+                input=messages,
+                api_key="",
+                additional_args={
+                    "complete_input_dict": cached_content_request_body,
+                    "api_base": url,
+                    "headers": headers,
+                },
+            )
+
+            try:
+                response: Final = http_client.post(
+                    url=url,
+                    headers=headers,
+                    json=cached_content_request_body,
+                )
+                response.raise_for_status()
+            except httpx.HTTPStatusError as err:
+                error_code: Final = err.response.status_code
+                raise VertexAIError(status_code=error_code, message=err.response.text)
+            except httpx.TimeoutException:
+                raise VertexAIError(status_code=408, message="Timeout error occurred.")
+
+            raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
+            _record_cache_creation_tokens(logging_obj, raw_response_cached)
+            self._known_caches.remember(
+                KnownCachedContents.scope(
+                    url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
+                ),
+                generated_cache_key,
+                raw_response_cached.get("name"),
+                raw_response_cached.get("expireTime"),
+            )
+            return raw_response_cached.get("name")
+
+        try:
+            cache_name: Final = lookup_or_create()
+        except VertexAIError as cache_error:
+            _skip_cache_or_raise(cache_error, url, target.model, custom_llm_provider)
             return messages, optional_params, None
         for tool_param in _TOOL_PARAMS:
             optional_params.pop(tool_param, None)
-        if google_cache_name:
-            return non_cached_messages, optional_params, google_cache_name
-
-        ## TRANSFORM REQUEST
-        cached_content_request_body: Final = transform_openai_messages_to_gemini_context_caching(
-            model=target.model,
-            messages=list(_inline_cached_turns(cached_messages, target.model, custom_llm_provider)),
-            cache_key=generated_cache_key,
-            ttl=ttl,
-            custom_llm_provider=custom_llm_provider,
-            vertex_project=target.project,
-            vertex_location=target.location,
-            drop_params=drop_params,
-            litellm_params=litellm_params,
-        )
-
-        cached_content_request_body["tools"] = tools
-        if tool_choice is not None:
-            cached_content_request_body["toolConfig"] = tool_choice
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input=messages,
-            api_key="",
-            additional_args={
-                "complete_input_dict": cached_content_request_body,
-                "api_base": url,
-                "headers": headers,
-            },
-        )
-
-        try:
-            response: Final = http_client.post(
-                url=url,
-                headers=headers,
-                json=cached_content_request_body,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error_code: Final = err.response.status_code
-            raise VertexAIError(status_code=error_code, message=err.response.text)
-        except httpx.TimeoutException:
-            raise VertexAIError(status_code=408, message="Timeout error occurred.")
-
-        raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
-        _record_cache_creation_tokens(logging_obj, raw_response_cached)
-        self._known_caches.remember(
-            KnownCachedContents.scope(
-                url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
-            ),
-            generated_cache_key,
-            raw_response_cached.get("name"),
-            raw_response_cached.get("expireTime"),
-        )
-        return (
-            non_cached_messages,
-            optional_params,
-            raw_response_cached.get("name"),
-        )
+        return non_cached_messages, optional_params, cache_name
 
     async def async_check_and_create_cache(
         self,
@@ -866,8 +887,8 @@ class ContextCachingEndpoints(VertexBase):
             cache_name: Final = await self._known_caches.single_flight(
                 scope, generated_cache_key, lookup_or_create, _wait_seconds(timeout)
             )
-        except _CachedContentsNotServedError:
-            verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
+        except VertexAIError as cache_error:
+            _skip_cache_or_raise(cache_error, url, target.model, custom_llm_provider)
             return messages, optional_params, None
         for tool_param in _TOOL_PARAMS:
             optional_params.pop(tool_param, None)
