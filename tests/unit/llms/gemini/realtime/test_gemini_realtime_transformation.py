@@ -3744,6 +3744,267 @@ def test_drop_params_forwards_only_the_well_formed_translation_keys(
     assert mapped.get("generationConfig", {}).get("translationConfig") == expected
 
 
+_NATIVE_AUDIO_MODEL: Final = "gemini-2.5-flash-native-audio"
+
+
+def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | None = None) -> dict[str, object]:
+    messages: Final = (config or GeminiRealtimeConfig()).transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"instructions": "Be brief.", **session}}),
+        _NATIVE_AUDIO_MODEL,
+        session_configuration_request=None,
+    )
+    return json.loads(messages[0])["setup"]
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        ({"context_window_compression": {}}, {}),
+        ({"context_window_compression": {"sliding_window": {}}}, {"slidingWindow": {}}),
+        ({"contextWindowCompression": {"slidingWindow": {}}}, {"slidingWindow": {}}),
+        (
+            {"context_window_compression": {"trigger_tokens": 25600, "sliding_window": {"target_tokens": 12800}}},
+            {"triggerTokens": 25600, "slidingWindow": {"targetTokens": 12800}},
+        ),
+        (
+            {"contextWindowCompression": {"triggerTokens": "25600", "slidingWindow": {"targetTokens": "12800"}}},
+            {"triggerTokens": "25600", "slidingWindow": {"targetTokens": "12800"}},
+        ),
+        (
+            {
+                "context_window_compression": {"trigger_tokens": 9000},
+                "contextWindowCompression": {"triggerTokens": 5000},
+            },
+            {"triggerTokens": 9000},
+        ),
+        (
+            {"context_window_compression": None, "contextWindowCompression": {"triggerTokens": 5000}},
+            {"triggerTokens": 5000},
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": 9000, "triggerTokens": 5000}},
+            {"triggerTokens": 9000},
+        ),
+        (
+            {"context_window_compression": {"sliding_window": {"target_tokens": 512, "targetTokens": 256}}},
+            {"slidingWindow": {"targetTokens": 512}},
+        ),
+        (
+            {
+                "context_window_compression": {
+                    "sliding_window": {"target_tokens": 512},
+                    "slidingWindow": {"targetTokens": 256},
+                }
+            },
+            {"slidingWindow": {"targetTokens": 512}},
+        ),
+    ],
+)
+def test_session_update_forwards_context_window_compression_into_the_setup(
+    session: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    assert _setup_for(session)["contextWindowCompression"] == expected
+
+
+@pytest.mark.parametrize("session", [{}, {"context_window_compression": None}])
+def test_session_update_without_context_window_compression_leaves_it_out_of_the_setup(
+    session: Mapping[str, object],
+) -> None:
+    assert "contextWindowCompression" not in _setup_for(session)
+
+
+@pytest.mark.parametrize(
+    ("session", "param"),
+    [
+        ({"context_window_compression": "on"}, "session.context_window_compression"),
+        ({"context_window_compression": {"window": {}}}, "session.context_window_compression"),
+        ({"context_window_compression": {"trigger_tokens": True}}, "session.context_window_compression.trigger_tokens"),
+        ({"context_window_compression": {"trigger_tokens": 0}}, "session.context_window_compression.trigger_tokens"),
+        ({"context_window_compression": {"trigger_tokens": "0"}}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"context_window_compression": {"trigger_tokens": "many"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": "\u00b2"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": "\uff15"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": "25600 tokens"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        ({"context_window_compression": {"sliding_window": []}}, "session.context_window_compression.sliding_window"),
+        (
+            {"context_window_compression": {"sliding_window": {"size": 5}}},
+            "session.context_window_compression.sliding_window",
+        ),
+        (
+            {"context_window_compression": {"sliding_window": {"target_tokens": -1}}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+        (
+            {"contextWindowCompression": {"slidingWindow": {"targetTokens": 1.5}}},
+            "session.contextWindowCompression.slidingWindow.targetTokens",
+        ),
+    ],
+)
+def test_session_update_with_a_malformed_context_window_compression_is_rejected(
+    session: Mapping[str, object], param: str
+) -> None:
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _NATIVE_AUDIO_MODEL, session, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [
+        {},
+        {"sliding_window": {}},
+        {"triggerTokens": "25600"},
+        {"trigger_tokens": 25600, "slidingWindow": {"targetTokens": 1}},
+    ],
+)
+def test_session_update_with_a_well_formed_context_window_compression_is_not_rejected(
+    compression: Mapping[str, object],
+) -> None:
+    session: Final = {"context_window_compression": compression}
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+
+
+def test_session_update_with_a_null_context_window_compression_is_not_rejected() -> None:
+    session: Final = {"context_window_compression": None}
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+
+
+def test_a_token_count_too_long_for_int_is_forwarded_without_crashing() -> None:
+    trigger_tokens: Final = "1" * 5000
+    session: Final = {"context_window_compression": {"trigger_tokens": trigger_tokens}}
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert _setup_for(session)["contextWindowCompression"] == {"triggerTokens": trigger_tokens}
+
+
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [
+        ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
+        ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600}),
+        ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
+        ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600}),
+    ],
+)
+def test_drop_params_forwards_only_the_well_formed_compression_keys(
+    compression: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    session: Final = {"context_window_compression": compression}
+
+    assert _setup_for(session, GeminiRealtimeConfig(drop_params=True))["contextWindowCompression"] == expected
+
+
+def test_drop_params_leaves_a_non_object_compression_out_of_the_setup() -> None:
+    session: Final = {"context_window_compression": "on"}
+
+    assert "contextWindowCompression" not in _setup_for(session, GeminiRealtimeConfig(drop_params=True))
+
+
+def _without_event_id(events: Sequence[OpenAIRealtimeEvents]) -> list[dict[str, object]]:
+    assert all(str(event["event_id"]).startswith("event_") for event in events)
+    return [{key: value for key, value in event.items() if key != "event_id"} for event in events]
+
+
+@pytest.mark.parametrize(
+    ("go_away", "time_left_ms"),
+    [
+        ({"timeLeft": "50s"}, 50000),
+        ({"timeLeft": "1.5s"}, 1500),
+        ({"timeLeft": "0.0015s"}, 2),
+        ({"timeLeft": "9" * 400 + "s"}, None),
+        ({"timeLeft": "soon"}, None),
+        ({"timeLeft": "in 50s"}, None),
+        ({}, None),
+    ],
+)
+def test_go_away_reaches_the_client_with_the_time_left_in_ms(
+    go_away: Mapping[str, object], time_left_ms: int | None
+) -> None:
+    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"goAway": go_away}])
+
+    assert _without_event_id(events) == [{"type": "litellm.session.go_away", "time_left_ms": time_left_ms}]
+
+
+def test_tool_call_cancellation_reaches_the_client_once_per_call_id_in_order() -> None:
+    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"toolCallCancellation": {"ids": ["call_a", 7, "call_b"]}}])
+
+    assert _without_event_id(events) == [
+        {"type": "litellm.function_call.cancelled", "call_id": "call_a"},
+        {"type": "litellm.function_call.cancelled", "call_id": "call_b"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("notice", "notice_type"),
+    [
+        ({"toolCallCancellation": {"ids": ["call_weather"]}}, "litellm.function_call.cancelled"),
+        ({"goAway": {"timeLeft": "50s"}}, "litellm.session.go_away"),
+    ],
+)
+def test_a_go_away_or_cancellation_after_a_tool_call_does_not_end_another_response(
+    notice: Mapping[str, object], notice_type: str
+) -> None:
+    _, notice_events, turn_complete_events = _events_per_frame(
+        GeminiRealtimeConfig(), [_WEATHER_TOOL_CALL, notice, {"serverContent": {"turnComplete": True}}]
+    )
+
+    assert [event["type"] for event in notice_events] == [notice_type]
+    assert turn_complete_events == []
+
+
+def test_a_go_away_that_releases_a_held_response_done_reaches_the_client_after_it() -> None:
+    *_, go_away_events = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _spoken_turn("Let me check the current weather"),
+            _GENERATION_COMPLETE,
+            _HOLDING_TURN_END,
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+                }
+            ),
+            {"goAway": {"timeLeft": "5s"}},
+        ],
+    )
+
+    assert [event["type"] for event in go_away_events] == ["response.done", "litellm.session.go_away"]
+
+
+def test_usage_sent_beside_a_go_away_is_billed_on_the_next_response_done() -> None:
+    go_away_events, *_, turn_end_events = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            {"goAway": {"timeLeft": "50s"}, "usageMetadata": _HOLDING_TURN_USAGE},
+            _spoken_turn("Goodbye."),
+            _GENERATION_COMPLETE,
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+
+    assert [event["type"] for event in go_away_events] == ["litellm.session.go_away"]
+    (response_done,) = _of_type(turn_end_events, "response.done")
+    assert _billed_tokens(response_done) == (143, 75, None, 53, 391)
+
+
 def test_live_translate_session_close_bills_every_usage_frame_once() -> None:
     config: Final = GeminiRealtimeConfig()
     one_second_of_audio: Final = {

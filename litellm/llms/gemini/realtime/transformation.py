@@ -3,6 +3,8 @@ This file contains the transformation logic for the Gemini realtime API.
 """
 
 import json
+import math
+import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from itertools import chain
@@ -16,7 +18,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
@@ -39,6 +41,8 @@ from litellm.types.llms.gemini import (
     BidiGenerateContentSetup,
 )
 from litellm.types.llms.openai import (
+    LiteLLMRealtimeFunctionCallCancelled,
+    LiteLLMRealtimeSessionGoAway,
     OpenAIRealtimeContentPartDone,
     OpenAIRealtimeDoneEvent,
     OpenAIRealtimeEvents,
@@ -223,6 +227,137 @@ def _translation_generation_config(value: object) -> _TranslationGenerationConfi
         return empty
     translation: Final[_TranslationGenerationConfig] = {"translationConfig": _translation_config(settings)}
     return translation
+
+
+_COMPRESSION_SESSION_KEYS: Final = ("context_window_compression", "contextWindowCompression")
+_TRIGGER_TOKENS_KEYS: Final = ("trigger_tokens", "triggerTokens")
+_SLIDING_WINDOW_KEYS: Final = ("sliding_window", "slidingWindow")
+_TARGET_TOKENS_KEYS: Final = ("target_tokens", "targetTokens")
+_COMPRESSION_KEYS: Final = frozenset((*_TRIGGER_TOKENS_KEYS, *_SLIDING_WINDOW_KEYS))
+_TOKEN_COUNT: Final = re.compile(r"[0-9]+")
+_DURATION_SECONDS: Final = re.compile(r"([0-9]+(?:\.[0-9]+)?)s")
+
+
+class _SlidingWindow(TypedDict, total=False):
+    targetTokens: ReadOnly[int | str]
+
+
+class _ContextWindowCompression(TypedDict, total=False):
+    triggerTokens: ReadOnly[int | str]
+    slidingWindow: ReadOnly[_SlidingWindow]
+
+
+class _ContextWindowCompressionSetup(TypedDict, total=False):
+    contextWindowCompression: ReadOnly[_ContextWindowCompression]
+
+
+def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
+    return next((key for key in keys if settings.get(key) is not None), None)
+
+
+def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> object:
+    key: Final = _present_key(settings, keys)
+    return None if key is None else settings[key]
+
+
+def _token_count(value: object) -> int | str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and _TOKEN_COUNT.fullmatch(value) and value.lstrip("0"):
+        return value
+    return None
+
+
+def _malformed_token_count(path: str, settings: Mapping[str, object], keys: tuple[str, str]) -> tuple[str, str] | None:
+    key: Final = _present_key(settings, keys)
+    if key is None or _token_count(settings[key]) is not None:
+        return None
+    return f"{path}.{key}", "a positive token count"
+
+
+def _malformed_sliding_window(path: str, value: object) -> tuple[str, str] | None:
+    window: Final = as_str_mapping(value)
+    if window is None:
+        return path, "an object"
+    unknown_key: Final = next((key for key in window if key not in _TARGET_TOKENS_KEYS), None)
+    if unknown_key is not None:
+        return path, f"only target_tokens, not '{unknown_key}'"
+    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS)
+
+
+def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | None:
+    settings: Final = as_str_mapping(value)
+    if settings is None:
+        return path, "an object"
+    unknown_key: Final = next((key for key in settings if key not in _COMPRESSION_KEYS), None)
+    if unknown_key is not None:
+        return path, f"only trigger_tokens and sliding_window, not '{unknown_key}'"
+    window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
+    return _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS) or (
+        None if window_key is None else _malformed_sliding_window(f"{path}.{window_key}", settings[window_key])
+    )
+
+
+def _sliding_window(value: object) -> _SlidingWindow | None:
+    window: Final = as_str_mapping(value)
+    if window is None:
+        return None
+    target: Final = _token_count(_present_value(window, _TARGET_TOKENS_KEYS))
+    sliding_window: Final[_SlidingWindow] = {"targetTokens": target} if target is not None else {}
+    return sliding_window
+
+
+def _context_window_compression_setup(session: Mapping[str, object]) -> _ContextWindowCompressionSetup:
+    settings: Final = as_str_mapping(_present_value(session, _COMPRESSION_SESSION_KEYS))
+    if settings is None:
+        empty: Final[_ContextWindowCompressionSetup] = {}
+        return empty
+    trigger: Final = _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS))
+    window: Final = _sliding_window(_present_value(settings, _SLIDING_WINDOW_KEYS))
+    trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
+    window_part: Final[_ContextWindowCompression] = {"slidingWindow": window} if window is not None else {}
+    setup: Final[_ContextWindowCompressionSetup] = {"contextWindowCompression": {**trigger_part, **window_part}}
+    return setup
+
+
+def _duration_ms(value: object) -> int | None:
+    match: Final = _DURATION_SECONDS.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    milliseconds: Final = float(match.group(1)) * 1000
+    return round(milliseconds) if math.isfinite(milliseconds) else None
+
+
+def _session_notices(
+    frame: Mapping[str, object],
+) -> tuple[LiteLLMRealtimeSessionGoAway | LiteLLMRealtimeFunctionCallCancelled, ...]:
+    go_away: Final = as_str_mapping(frame.get("goAway"))
+    cancellation: Final = as_str_mapping(frame.get("toolCallCancellation")) or {}
+    go_away_events: Final = (
+        ()
+        if go_away is None
+        else (
+            LiteLLMRealtimeSessionGoAway(
+                type="litellm.session.go_away",
+                event_id=new_event_id(),
+                time_left_ms=_duration_ms(go_away.get("timeLeft")),
+            ),
+        )
+    )
+    cancelled_ids: Final = (
+        call_id for call_id in (as_object_list(cancellation.get("ids")) or ()) if isinstance(call_id, str)
+    )
+    return (
+        *go_away_events,
+        *(
+            LiteLLMRealtimeFunctionCallCancelled(
+                type="litellm.function_call.cancelled", event_id=new_event_id(), call_id=call_id
+            )
+            for call_id in cancelled_ids
+        ),
+    )
 
 
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
@@ -578,6 +713,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "avatar",
             "avatar_video_bitrate_bps",
             "translation_config",
+            "context_window_compression",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -634,6 +770,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             },
             **({"generationConfig": generation_config} if generation_config else {}),
             **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
+            **_context_window_compression_setup(session_params),
         }
 
     @staticmethod
@@ -835,6 +972,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return (
             self._avatar_rejection(session)
             or self._translation_rejection(session)
+            or self._compression_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
@@ -844,6 +982,19 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
         value: Final = session.get("translation_config")
         malformed: Final = None if value is None else _malformed_translation_param(value)
+        if malformed is None:
+            return None
+        param, expected = malformed
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
+            param=param,
+        )
+
+    @staticmethod
+    def _compression_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        key: Final = _present_key(session, _COMPRESSION_SESSION_KEYS)
+        malformed: Final = None if key is None else _malformed_compression_param(f"session.{key}", session[key])
         if malformed is None:
             return None
         param, expected = malformed
@@ -2084,6 +2235,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
+        session_notices: Final = _session_notices(server_frame)
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
                 server_frame, current_conversation_id, session_configuration_request
@@ -2516,7 +2668,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 self._pending_usage_metadata = self._next_pending_usage_metadata(model, standalone_usage_metadata)
             if not unhandled_known_keys:
                 return {
-                    "response": returned_message,
+                    "response": [*returned_message, *session_notices],
                     "current_output_item_id": current_output_item_id,
                     "current_response_id": current_response_id,
                     "current_delta_chunks": current_delta_chunks,
@@ -2545,7 +2697,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             verbose_logger.debug("Realtime Response Transform: OpenAI event=%s", event_type)
 
         return {
-            "response": returned_message,
+            "response": [*returned_message, *session_notices],
             "current_output_item_id": current_output_item_id,
             "current_response_id": current_response_id,
             "current_delta_chunks": current_delta_chunks,

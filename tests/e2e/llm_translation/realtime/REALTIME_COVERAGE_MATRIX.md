@@ -43,6 +43,15 @@ is served from the Vertex `eu` endpoint. It is covered by the unit tests in
 `tests/unit/llms/gemini/realtime/test_gemini_realtime_transformation.py`
 (`test_gemini_video_*`, `test_gemini_avatar_*`).
 
+Gemini Live context window compression (`context_window_compression` on the
+session), `litellm.session.go_away`, and `litellm.function_call.cancelled` have
+no e2e here yet. Google sends `goAway` only near the end of a connection and
+`toolCallCancellation` only when a user interrupts a tool call, so neither event
+can be triggered on demand. Compression could be, and still needs a live test.
+All three are covered by the unit tests in
+`tests/unit/llms/gemini/realtime/test_gemini_realtime_transformation.py`
+(`*compression*`, `*go_away*`, `*cancellation*`).
+
 ## Provisioning
 
 The suite registers every provider's realtime deployment through `/model/new` at
