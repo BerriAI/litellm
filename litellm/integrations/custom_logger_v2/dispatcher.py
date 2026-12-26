@@ -453,14 +453,16 @@ class RequestScope:
         call: CallFacts | None,
         binding: LegacyBinding | None,
     ) -> _Chain:
-        if not stages:
-            return chain
-        stage: Final = stages[0]
-        results: Final = await self._run_stage(hook, stage, chain.fields, call, binding)
-        folded: Final = self._fold(hook, stage, results, chain)
-        if folded.terminal is not None:
-            return folded
-        return await self._run_stages(hook, stages[1:], folded, call, binding)
+        current: _Chain = chain  # rebind-ok: carry edits across awaited stages without recursive calls
+        for stage in stages:
+            match await self._run_stage(hook, stage, current.fields, call, binding):
+                case (None,):
+                    continue
+                case results:
+                    current = self._fold(hook, stage, results, current)
+            if current.terminal is not None:
+                break
+        return current
 
     def _fold(self, hook: Hook, stage: tuple[Entry, ...], results: tuple[object, ...], chain: _Chain) -> _Chain:
         pairs: Final = tuple(zip(stage, results, strict=True))
