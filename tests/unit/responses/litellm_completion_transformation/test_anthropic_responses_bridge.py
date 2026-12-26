@@ -24,6 +24,7 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
@@ -4881,6 +4882,8 @@ def test_a_resent_reply_whose_thinking_was_signed_without_its_code_steps_is_sent
         *(item.model_dump(exclude_none=True) for item in first.output),
         {"role": "user", "content": "Is that right?"},
     ]
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
     second: Final = (
         asyncio.run(litellm.aresponses(input=resent_input, **request))
         if is_async
@@ -4890,6 +4893,35 @@ def test_a_resent_reply_whose_thinking_was_signed_without_its_code_steps_is_sent
     resent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[1:]]
     assert [_server_tool_use_count(messages) for messages in resent] == [1, 0]
     assert second.output[-1].content[0].text == "Yes."
+    assert failure_log.failures == (), "the rejected first attempt is not the request's outcome"
+
+
+class _FailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[str, ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, str(kwargs.get("exception")))
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, str(kwargs.get("exception")))
+
+
+def test_a_client_field_named_like_the_bridges_own_argument_reaches_claude_without_a_500(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message({"type": "text", "text": "Hi."}))
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Say hi.", replays_claude_code_steps=False, api_key="mock_api_key"
+    )
+
+    assert response.output[-1].content[0].text == "Hi."
 
 
 def _server_tool_use_count(messages: Sequence[Mapping[str, object]]) -> int:
@@ -4920,6 +4952,8 @@ async def test_a_previous_response_id_turn_with_no_code_steps_answers_a_thinking
         )
     )
     calls_before: Final = route.call_count
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
 
     with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
         with pytest.raises(litellm.BadRequestError):
@@ -4933,6 +4967,7 @@ async def test_a_previous_response_id_turn_with_no_code_steps_answers_a_thinking
             )
 
     assert route.call_count - calls_before == 1, "a resend with no code step to leave out sends Claude the same request"
+    assert len(failure_log.failures) == 1, "a 400 no resend follows is the request's own failure"
 
 
 @pytest.mark.asyncio

@@ -6889,10 +6889,14 @@ def _anthropic_computer_toolset_click() -> dict[str, object]:
 @pytest.mark.parametrize(
     "rule",
     [
-        {"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"},
-        {"id": "deny_computer_toolset", "tool_type": r"computer_toolset_.*", "decision": "deny"},
+        [{"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"}],
+        [{"id": "deny_computer_toolset", "tool_type": r"computer_toolset_.*", "decision": "deny"}],
+        [
+            {"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"},
+            {"id": "allow_everything", "tool_name": r".*", "decision": "allow"},
+        ],
     ],
-    ids=["by_name", "by_type"],
+    ids=["by_name", "by_type", "before_a_catch_all_allow"],
 )
 @pytest.mark.parametrize(
     "response",
@@ -6900,10 +6904,10 @@ def _anthropic_computer_toolset_click() -> dict[str, object]:
     ids=["chat_completions", "anthropic_messages"],
 )
 async def test_a_deny_rule_naming_a_claude_toolset_by_type_stops_its_calls_after_the_call(
-    rule: dict[str, str], response: Callable[[], object]
+    rule: list[dict[str, str]], response: Callable[[], object]
 ) -> None:
     guardrail: Final = ToolPermissionGuardrail(
-        guardrail_name="toolset-deny", rules=[rule], default_action="allow", on_disallowed_action="block"
+        guardrail_name="toolset-deny", rules=rule, default_action="allow", on_disallowed_action="block"
     )
 
     with patch.object(guardrail, "should_run_guardrail", return_value=True):
@@ -6916,12 +6920,25 @@ async def test_a_deny_rule_naming_a_claude_toolset_by_type_stops_its_calls_after
 
 
 @pytest.mark.asyncio
-async def test_a_toolset_call_allowed_by_its_own_name_stays_allowed_under_default_deny_after_the_call() -> None:
+@pytest.mark.parametrize(
+    "rules,default_action",
+    [
+        ([{"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"}], "deny"),
+        (
+            [
+                {"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"},
+                {"id": "deny_everything_else", "tool_name": r".*", "decision": "deny"},
+            ],
+            "allow",
+        ),
+    ],
+    ids=["default_deny", "catch_all_deny_after_it"],
+)
+async def test_a_toolset_call_allowed_by_its_own_name_stays_allowed_after_the_call(
+    rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
+) -> None:
     guardrail: Final = ToolPermissionGuardrail(
-        guardrail_name="toolset-member",
-        rules=[{"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"}],
-        default_action="deny",
-        on_disallowed_action="block",
+        guardrail_name="toolset-member", rules=rules, default_action=default_action, on_disallowed_action="block"
     )
     response: Final = _returns_a_computer_toolset_click()
 

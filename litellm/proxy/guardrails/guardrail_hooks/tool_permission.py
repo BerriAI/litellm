@@ -1286,9 +1286,12 @@ class ToolPermissionGuardrail(CustomGuardrail):
         type_denials: Final = (
             result
             for result in (self._check_tool_permission(None, toolset_type) for toolset_type in toolset_types)
-            if not result[0] and result[1] is not None
+            if not result[0] and self._rule_position(result[1]) < self._rule_position(own_result[1])
         )
         return next(type_denials, own_result) if own_result[0] else own_result
+
+    def _rule_position(self, rule_id: str | None) -> int:
+        return next((index for index, rule in enumerate(self.rules) if rule.id == rule_id), len(self.rules))
 
     def _judge_tool_call_by_name(
         self, tool_call: ChatCompletionMessageToolCall, returned_calls: _ReturnedCalls

@@ -4,8 +4,10 @@ Handler for transforming responses api requests to litellm.completion requests
 
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -13,6 +15,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import resent_on
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
 from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
@@ -21,10 +24,20 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.llms.anthropic.common_utils import is_anthropic_invalid_thinking_signature_error
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    build_recovered_provider_error_from_exception,
+    log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
+)
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_tool_calls,
+    is_anthropic_invalid_thinking_signature_error,
+)
+from litellm.llms.anthropic.messages.utils import litellm_logging_obj_from_kwargs
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.responses.bridge_check import str_keyed_mapping
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    is_claude_code_execution_use,
     requests_openai_code_interpreter,
     with_computer_calls_as_declared,
 )
@@ -64,6 +77,8 @@ from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
+_OWN_ARGS: Final = frozenset({"replays_claude_code_steps"})
+_CODE_STEP_RESEND_TRIGGER: Final = "thinking_signature_over_code_steps"
 
 
 def _chat_verbosity(responses_api_request: Mapping[str, object]) -> Mapping[str, object]:
@@ -92,7 +107,7 @@ def _chat_completion_request(
         **LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
             **explicit,
             replays_claude_code_steps=replays_claude_code_steps,
-            **{key: value for key, value in request_kwargs.items() if key not in explicit},
+            **{key: value for key, value in request_kwargs.items() if key not in explicit and key not in _OWN_ARGS},
         ),
         **_chat_verbosity(explicit["responses_api_request"]),
     }
@@ -106,22 +121,58 @@ def _replays_claude_code_steps(request_input: str | ResponseInputParam) -> bool:
     )
 
 
-def _rejects_a_thinking_signature(error: litellm.BadRequestError) -> bool:
-    return is_anthropic_invalid_thinking_signature_error(str(error))
+def _rejects_a_thinking_signature(error: Exception) -> bool:
+    return isinstance(error, litellm.BadRequestError) and is_anthropic_invalid_thinking_signature_error(str(error))
+
+
+def _replays_a_claude_code_step(completion_kwargs: Mapping[str, object]) -> bool:
+    messages: Final = completion_kwargs.get("messages")
+    server_calls: Final = chain.from_iterable(
+        map(anthropic_server_tool_calls, messages if isinstance(messages, list) else ())
+    )
+    return any(is_claude_code_execution_use(call.id, call.function.name or "") for call in server_calls)
+
+
+def _recorded_resend_without_code_steps(
+    completion_kwargs: Mapping[str, object], error: Exception, resent: Mapping[str, object]
+) -> AbstractContextManager[None]:
+    logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+    if logging_obj is None:
+        return nullcontext()
+    earlier: Final = tuple(logging_obj.recovered_provider_errors or ())
+    recovered: Final = build_recovered_provider_error_from_exception(
+        error=error, attempt=len(earlier) + 1, trigger=_CODE_STEP_RESEND_TRIGGER
+    )
+    log_recovered_provider_error_retry(
+        handler_name="Responses API bridge",
+        status_code=recovered["status_code"],
+        trigger=_CODE_STEP_RESEND_TRIGGER,
+        model=str(completion_kwargs.get("model") or ""),
+        next_attempt=len(earlier) + 2,
+        max_attempts=len(earlier) + 2,
+    )
+    record_recovered_provider_errors_safely(
+        logging_obj,
+        (*earlier, recovered),
+        retried_request_body={key: resent[key] for key in ("model", "messages") if key in resent},
+    )
+    return logging_obj.preserving_original_request_for_replay()
 
 
 def _completion_resent_without_code_steps(
     completion_kwargs: Mapping[str, object], without_code_steps: Callable[[], Mapping[str, object]] | None
 ) -> ModelResponse | litellm.CustomStreamWrapper:
-    try:
+    if without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
         return _sync_chat_result(litellm.completion(**completion_kwargs))
+    try:
+        with resent_on(_rejects_a_thinking_signature):
+            return _sync_chat_result(litellm.completion(**completion_kwargs))
     except litellm.BadRequestError as error:
-        if without_code_steps is None or not _rejects_a_thinking_signature(error):
+        if not _rejects_a_thinking_signature(error):
             raise
         resent: Final = {**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())}
-        if resent.get("messages") == completion_kwargs.get("messages"):
-            raise
-        return _sync_chat_result(litellm.completion(**resent))
+        with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
+            return _sync_chat_result(litellm.completion(**resent))
 
 
 def _sync_chat_result(result: object) -> ModelResponse | litellm.CustomStreamWrapper:
@@ -134,15 +185,17 @@ async def _acompletion_resent_without_code_steps(
     completion_kwargs: Mapping[str, object],
     kwargs_without_code_steps: Callable[[], Awaitable[Mapping[str, object]]] | None,
 ) -> ModelResponse | litellm.CustomStreamWrapper:
-    try:
+    if kwargs_without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
         return await litellm.acompletion(**completion_kwargs)
+    try:
+        with resent_on(_rejects_a_thinking_signature):
+            return await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        if kwargs_without_code_steps is None or not _rejects_a_thinking_signature(error):
+        if not _rejects_a_thinking_signature(error):
             raise
         resent: Final = await kwargs_without_code_steps()
-        if resent.get("messages") == completion_kwargs.get("messages"):
-            raise
-        return await litellm.acompletion(**resent)
+        with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
+            return await litellm.acompletion(**resent)
 
 
 async def _kwargs_without_code_steps(
