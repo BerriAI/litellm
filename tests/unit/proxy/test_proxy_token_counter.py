@@ -9282,6 +9282,74 @@ async def test_base_model_without_a_tokenizer_leaves_the_deployment_on_its_own_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tokenizer_type"),
+    [
+        ("azure_ai/deepseek-r1", "huggingface_tokenizer"),
+        ("deepseek/deepseek-r1", "huggingface_tokenizer"),
+        ("ollama/deepseek-r1", "openai_tokenizer"),
+        ("ollama_chat/deepseek-r1", "openai_tokenizer"),
+        ("openai/deepseek-r1", "openai_tokenizer"),
+    ],
+)
+async def test_bare_deepseek_r1_deployment_counts_with_the_tokenizer_of_the_model_its_provider_serves(
+    monkeypatch: pytest.MonkeyPatch, model: str, tokenizer_type: str
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "r1",
+                    "litellm_params": {"model": model, "api_key": "sk-test", "api_base": "http://127.0.0.1:9/v1"},
+                }
+            ]
+        ),
+    )
+
+    counted: Final = await _token_counter_route(
+        TokenCountRequest(model="r1", messages=[{"role": "user", "content": _MULTILINGUAL_TEXT}])
+    )
+
+    assert counted.tokenizer_type == tokenizer_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_model", "tokenizer_type"),
+    [
+        ("azure_ai/deepseek-r1", "huggingface_tokenizer"),
+        ("openai/deepseek-r1", "openai_tokenizer"),
+    ],
+)
+async def test_custom_named_deployment_counts_a_bare_deepseek_r1_base_model_by_the_host_in_front_of_it(
+    monkeypatch: pytest.MonkeyPatch, base_model: str, tokenizer_type: str
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "r1",
+                    "litellm_params": {
+                        "model": "azure_ai/my-r1-deployment",
+                        "api_key": "sk-test",
+                        "api_base": "http://127.0.0.1:9/v1",
+                    },
+                    "model_info": {"base_model": base_model},
+                }
+            ]
+        ),
+    )
+
+    counted: Final = await _token_counter_route(
+        TokenCountRequest(model="r1", messages=[{"role": "user", "content": _MULTILINGUAL_TEXT}])
+    )
+
+    assert counted.tokenizer_type == tokenizer_type
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
 async def test_deployment_with_a_custom_tokenizer_never_waits_for_its_base_models_tokenizer_download(
     monkeypatch: pytest.MonkeyPatch,

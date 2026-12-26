@@ -140,6 +140,7 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
     offload_token_count,
     sends_function_tools,
+    tokenizer_choice_model,
 )
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
@@ -17126,7 +17127,7 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     base_model: Final = _deployment_base_model(deployment)
     if base_model is None or deployment.get("model_info", {}).get("custom_tokenizer") is not None:
         return None
-    return base_model.split("/", 1)[-1]
+    return tokenizer_choice_model(base_model, base_model.split("/", 1)[-1])
 
 
 def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
@@ -18519,7 +18520,13 @@ async def _count_request_tokens(
             count_source="local_estimate",
         )
     estimate: Final = await _local_token_estimate(
-        model=openai_model or await _tokenizer_model(model_to_use, _tokenizer_base_model(deployment_view)),
+        model=openai_model
+        or await _tokenizer_model(
+            tokenizer_choice_model(
+                _non_empty_str(deployment_view.get("litellm_params", {}).get("model")), model_to_use
+            ),
+            _tokenizer_base_model(deployment_view),
+        ),
         template_model=template_model,
         prompt=prompt if counted_messages is None else None,
         messages=counted_messages,

@@ -105759,6 +105759,7 @@
         "prompt_cache_min_tokens": 512
     },
     "kyma/deepseek-r1": {
+        "token_count_framing": 23,
         "max_input_tokens": 64000,
         "max_output_tokens": 32768,
         "input_cost_per_token": 7.425e-07,

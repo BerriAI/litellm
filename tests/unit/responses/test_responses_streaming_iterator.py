@@ -297,6 +297,8 @@ async def _failure_payload_after_mid_stream_timeout(
     upstream: _UpstreamThatTimesOutAfterThreeDeltas | None = None,
     background_fields: Mapping[str, object] | None = None,
     replays_stored_stream: bool = False,
+    model: str = "gpt-5.4-nano",
+    provider: str = "openai",
 ) -> tuple[FailureRecorder, StandardLoggingPayload]:
     upstream_response: Final = upstream or _UpstreamThatTimesOutAfterThreeDeltas()
     recorder = FailureRecorder()
@@ -306,17 +308,17 @@ async def _failure_payload_after_mid_stream_timeout(
     monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
     logging_obj = _make_logging_obj()
     logging_obj.update_environment_variables(
-        model="gpt-5.4-nano",
+        model=model,
         optional_params={"stream": True},
-        litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        litellm_params={"custom_llm_provider": provider, "aresponses": True},
     )
     iterator = ResponsesAPIStreamingIterator(
         response=cast(httpx.Response, upstream_response),
-        model="gpt-5.4-nano",
+        model=model,
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
         logging_obj=logging_obj,
-        custom_llm_provider="openai",
-        request_data={"model": "gpt-5.4-nano", "input": request_input, "stream": True, **(background_fields or {})},
+        custom_llm_provider=provider,
+        request_data={"model": model, "input": request_input, "stream": True, **(background_fields or {})},
         replays_stored_stream=replays_stored_stream,
     )
     received = _ChunkRecorder()
@@ -345,6 +347,24 @@ async def test_mid_stream_read_timeout_logs_failure_with_partial_usage_and_no_su
     )
     assert payload["response_cost"] > 0
     assert recorder.success_payloads == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "counted_as"), [("kyma", "kyma/deepseek-r1"), ("hosted_vllm", "deepseek-r1")])
+async def test_mid_stream_failure_counts_a_bare_deepseek_r1_with_the_tokenizer_its_provider_serves(
+    monkeypatch: pytest.MonkeyPatch, provider: str, counted_as: str
+) -> None:
+    prompt: Final = "深度求索的模型使用自己的分词器来计算提示词。" * 20
+    messages: Final = [{"role": "user", "content": prompt}]
+
+    _, payload = await _failure_payload_after_mid_stream_timeout(
+        monkeypatch, prompt, model="deepseek-r1", provider=provider
+    )
+
+    assert litellm.token_counter(model="kyma/deepseek-r1", messages=messages) != litellm.token_counter(
+        model="deepseek-r1", messages=messages
+    )
+    assert payload["prompt_tokens"] == litellm.token_counter(model=counted_as, messages=messages)
 
 
 @pytest.mark.asyncio

@@ -1597,9 +1597,12 @@ def _estimated_prompt_usage(
         ),
         None,
     )
+    dispatched_model: Final = str(model_call_details.get("model") or "")
     return _estimate_dispatched_failure_usage(
         model=usage_tokenizer_model(
-            str(model_call_details.get("model") or ""), get_base_model_from_metadata(model_call_details)
+            dispatched_model,
+            get_base_model_from_metadata(model_call_details),
+            model_call_details.get("custom_llm_provider"),
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
