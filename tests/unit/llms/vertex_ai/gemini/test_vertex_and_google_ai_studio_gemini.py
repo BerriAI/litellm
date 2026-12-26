@@ -4150,6 +4150,65 @@ def test_gemini_reports_and_bills_each_distinct_search_query_once(
 
 
 @pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+def test_gemini_grounding_citations_cover_the_cited_sentence_in_non_ascii_text(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    intro: Final = "ご質問にお答えします。\n"
+    sentences: Final = ("リンツはドナウ川沿いにあります。", "Der Fluss fließt auch durch Wien 🙂.")
+    answer: Final = intro + "\n".join(sentences)
+    first_start: Final = len(intro.encode())
+    first_end: Final = first_start + len(sentences[0].encode())
+    grounding: Final = {
+        "groundingChunks": [
+            {"web": {"uri": "https://example.com/linz", "title": "linz"}},
+            {"web": {"uri": "https://example.com/wien", "title": "wien"}},
+        ],
+        "groundingSupports": [
+            {
+                "segment": {"startIndex": first_start, "endIndex": first_end, "text": sentences[0]},
+                "groundingChunkIndices": [0],
+            },
+            {
+                "segment": {"startIndex": first_end + 1, "endIndex": len(answer.encode()), "text": sentences[1]},
+                "groundingChunkIndices": [1],
+            },
+        ],
+    }
+
+    def event(text: str, **candidate_fields: object) -> dict[str, object]:
+        return {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "index": 0, **candidate_fields}],
+            "usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 12, "totalTokenCount": 18},
+        }
+
+    method: Final = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:{method}").mock(
+        return_value=_gemini_sse(
+            event(answer[:10]), event(answer[10:], finishReason="STOP", groundingMetadata=grounding)
+        )
+        if stream
+        else httpx.Response(200, json=event(answer, finishReason="STOP", groundingMetadata=grounding))
+    )
+
+    response: Final = litellm.completion(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "Which river is Linz on?"}],
+        web_search_options={},
+        stream=stream,
+        api_key="test-api-key",
+    )
+    message: Final = (litellm.stream_chunk_builder(list(response)) if stream else response).choices[0].message
+
+    assert message.content == answer
+    assert [
+        (message.content[citation["start_index"] : citation["end_index"]], citation["url"])
+        for citation in (annotation["url_citation"] for annotation in message.annotations)
+    ] == [(sentences[0], "https://example.com/linz"), (sentences[1], "https://example.com/wien")]
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
 def test_gemini_search_call_ids_differ_for_the_same_query_in_another_response(respx_mock: respx.MockRouter) -> None:
     turn: Final = _SEARCHED_TURNS["tool_calls_only"]
     respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:generateContent").mock(
@@ -5729,15 +5788,15 @@ def test_vertex_ai_annotation_conversion():
     weather_cont_annotation = annotations[1]
     assert weather_cont_annotation["type"] == "url_citation"
     assert weather_cont_annotation["url_citation"]["start_index"] == 32
-    assert weather_cont_annotation["url_citation"]["end_index"] == 60
+    assert weather_cont_annotation["url_citation"]["end_index"] == 59
     assert "google.com" in weather_cont_annotation["url_citation"]["url"]
     assert "Weather information" in weather_cont_annotation["url_citation"]["title"]
 
     # Check third annotation (time)
     time_annotation = annotations[2]
     assert time_annotation["type"] == "url_citation"
-    assert time_annotation["url_citation"]["start_index"] == 62
-    assert time_annotation["url_citation"]["end_index"] == 85
+    assert time_annotation["url_citation"]["start_index"] == 61
+    assert time_annotation["url_citation"]["end_index"] == 84
     assert "google.com" in time_annotation["url_citation"]["url"]
     assert "Current time" in time_annotation["url_citation"]["title"]
 

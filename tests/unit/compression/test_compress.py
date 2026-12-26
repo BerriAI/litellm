@@ -7,20 +7,33 @@ the two agree on what "never compress this" means.
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.compression.message_stubbing import NON_TEXT_REMOVED_NOTE
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 from tests.unit.conftest import write_cost_map_field
 
+
+_COMPRESSED_STUB_KEY: Final = TypeAdapter(str)
+_TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _stub_key(tool_result_stub: object) -> str:
+    match: Final = re.search(r'on "([^"]+)"', _COMPRESSED_STUB_KEY.validate_python(tool_result_stub))
+    assert match is not None, tool_result_stub
+    return match.group(1)
 
 def test_protects_system_last_user_and_last_assistant():
     messages = [
@@ -231,6 +244,465 @@ def test_compress_keeps_part_level_cache_control_row_verbatim():
     assert len(result["cache"]) >= 1
 
 
+def test_a_tool_exchange_left_out_of_the_budget_keeps_its_calls_with_retrievable_results() -> None:
+    tool_calls: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Checking both."},
+            {"type": "tool_use", "id": "toolu_weather", "name": "get_weather", "input": {"city": "Paris"}},
+            {"type": "tool_use", "id": "toolu_time", "name": "get_time", "input": {"city": "Tokyo"}},
+        ],
+    }
+    weather_report: Final = "Wind gusts reach 47 km/h from the north-northwest. " * 150
+    time_report: Final = "Local time 14:32, sunrise 06:41, sunset 16:38. " * 150
+    reminder: Final = {"type": "text", "text": "Reminder: keep answers short."}
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris and the time in Tokyo."},
+        tool_calls,
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_weather", "content": weather_report},
+                {"type": "tool_result", "tool_use_id": "toolu_time", "content": [{"type": "text", "text": time_report}]},
+                reminder,
+            ],
+        },
+        {"role": "assistant", "content": "Bring a jacket, and it is still daytime in Tokyo."},
+        {"role": "user", "content": "Now draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    weather_stub, time_stub, kept_reminder = result["messages"][2]["content"]
+    weather_key: Final = _stub_key(weather_stub["content"])
+    time_key: Final = _stub_key(time_stub["content"])
+    retrievable_keys: Final = result["tools"][0]["input_schema"]["properties"]["key"]["enum"]
+    assert result["messages"][1] == tool_calls
+    assert (weather_stub["tool_use_id"], time_stub["tool_use_id"]) == ("toolu_weather", "toolu_time")
+    assert (result["cache"][weather_key], result["cache"][time_key]) == (weather_report, time_report)
+    assert {weather_key, time_key} <= set(retrievable_keys)
+    assert kept_reminder == reminder
+    assert result["compressed_tokens"] < token_counter(model="gpt-4o", messages=messages)
+
+
+def test_a_left_out_tool_exchange_whose_result_turn_holds_a_bare_string_is_sent_unchanged() -> None:
+    tool_call: Final = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 2000}, "stray text"],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris."},
+        tool_call,
+        tool_result,
+        {"role": "assistant", "content": "Sunny all day."},
+        {"role": "user", "content": "Now draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["messages"][1:3] == [tool_call, tool_result]
+
+
+def _tool_exchange(call_id: str, name: str, result: object) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {"id": call_id}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": result}]},
+    )
+
+
+def _compress_anthropic(messages: Sequence[Mapping[str, object]], trigger: int, target: int) -> CompressedResult:
+    return compress(
+        messages, model="gpt-4o", call_type=CallTypes.anthropic_messages, compression_trigger=trigger, compression_target=target
+    )
+
+
+def test_compression_that_would_send_more_tokens_sends_the_session_unchanged() -> None:
+    messages: Final = [
+        *(
+            {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."}
+            for turn in range(60)
+        ),
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    assert result["messages"] == messages
+    assert result["cache"] == {}
+    assert result["tools"] == []
+
+
+@pytest.mark.parametrize(
+    "unshrinkable_result",
+    [
+        "ok",
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}],
+    ],
+)
+def test_a_left_out_tool_result_a_stub_cannot_shrink_or_read_back_is_sent_whole(unshrinkable_result: object) -> None:
+    long_call, long_result = _tool_exchange("toolu_long", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
+    short_call, short_result = _tool_exchange("toolu_short", "take_screenshot", unshrinkable_result)
+    messages: Final = [
+        {"role": "user", "content": "Check the server."},
+        long_call,
+        long_result,
+        short_call,
+        short_result,
+        {"role": "assistant", "content": "Both checks are done."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    assert result["messages"][2] != long_result
+    assert result["messages"][3:5] == [short_call, short_result]
+
+
+def test_a_web_search_turn_that_fits_the_budget_keeps_its_search_results() -> None:
+    search_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "I found pages on the Paris climate.\n" * 20},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris climate"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": f"Paris climate guide part {page} with monthly rainfall and temperature tables",
+                        "url": f"https://example.com/paris-climate/monthly-rainfall-and-temperature/part-{page}",
+                        "encrypted_content": "opaque",
+                    }
+                    for page in range(40)
+                ],
+            },
+        ],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Search the web for the Paris climate."},
+        search_turn,
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Which pages about the Paris climate did the search find?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=600)
+
+    assert result["messages"][1] == search_turn
+
+
+def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_search_together() -> None:
+    call_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rain"}},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    weather: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rain all week.\n" * 300}],
+    }
+    search_result_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "title": "Paris rain", "url": "https://example.com/rain"}],
+            },
+            {"type": "text", "text": "It rains all week in Paris.\n" * 40},
+        ],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris and search the web for its rainfall."},
+        call_turn,
+        weather,
+        search_result_turn,
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=300)
+
+    assert result["messages"][2] != weather
+    assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
+
+
+_FLOOR_PLAN_TURNS: Final = (
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here is the floor plan."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    },
+    {"role": "assistant", "content": "I see the floor plan."},
+)
+_WEB_SEARCH_TURNS: Final = (
+    {"role": "user", "content": "Search the web for the Paris climate."},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "I found pages on the Paris climate."},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris climate"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": f"Paris climate guide part {page} with monthly rainfall and temperature tables",
+                        "url": f"https://example.com/paris-climate/monthly-rainfall-and-temperature/part-{page}",
+                        "encrypted_content": "opaque",
+                    }
+                    for page in range(25)
+                ],
+            },
+        ],
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("turns", "kept_whole"), [(_FLOOR_PLAN_TURNS, 0), (_WEB_SEARCH_TURNS, 1)], ids=["image", "web_search_result"]
+)
+def test_an_image_or_search_result_kept_whole_counts_toward_the_compression_target(
+    turns: tuple[dict[str, object], dict[str, object]], kept_whole: int
+) -> None:
+    plumber_notes: Final = {"role": "user", "content": "The plumber visits the kitchen on Tuesday.\n" * 30}
+    messages: Final = [
+        *turns,
+        plumber_notes,
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Here is a log:\n" + "worker restarted cleanly\n" * 1500},
+        {"role": "assistant", "content": "Logged."},
+        {"role": "user", "content": "Which day does the plumber visit the kitchen?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=900)
+
+    assert result["messages"][kept_whole] == turns[kept_whole]
+    assert result["messages"][2] != plumber_notes, "the 300 token notes fit only if the kept turn counted as its text"
+    assert result["compressed_tokens"] < 1000
+
+
+def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
+    floor_plan: Final = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here is the floor plan."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    }
+    messages: Final = [
+        floor_plan,
+        {"role": "assistant", "content": "I see the floor plan."},
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    def sent_floor_plan(stub_attachments_past_tokens: int | None) -> object:
+        result: Final = compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=1000,
+            compression_target=300,
+            stub_attachments_past_tokens=stub_attachments_past_tokens,
+        )
+        assert result["messages"][2] != messages[2]
+        return result["messages"][0]
+
+    assert sent_floor_plan(None) == floor_plan
+    assert "iVBORw0KGgo" not in json.dumps(sent_floor_plan(1000))
+
+
+def test_a_truncated_message_can_be_read_back_in_full() -> None:
+    notes: Final = "Trip notes:\n" + "".join(f"Note {note}: receipt {1000 + note}\n" for note in range(300))
+    messages: Final = [
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Which receipt number is on trip note 150?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    sent_notes: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
+    key: Final = _stub_key(sent_notes)
+    assert "Note 150: receipt 1150" not in sent_notes
+    assert result["cache"][key] == notes
+
+
+@pytest.mark.parametrize(
+    "server_call",
+    [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rain"}},
+        {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "create_ticket", "server_name": "tracker", "input": {}},
+    ],
+)
+def test_a_left_out_server_tool_turn_keeps_its_call(server_call: dict[str, object]) -> None:
+    result_block: Final = {
+        "type": "web_search_tool_result" if server_call["type"] == "server_tool_use" else "mcp_tool_result",
+        "tool_use_id": server_call["id"],
+        "content": [{"type": "text", "text": "Done.\n" * 200}],
+    }
+    server_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "On it."}, server_call, result_block],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Do the task."},
+        server_turn,
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=100)
+
+    assert result["messages"][2] != messages[2]
+    assert result["messages"][1] == server_turn
+
+
+def test_a_request_past_the_attachment_threshold_stubs_image_results_too() -> None:
+    screenshot_call, screenshot_result = _tool_exchange(
+        "toolu_1",
+        "take_screenshot",
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}],
+    )
+    messages: Final = [
+        {"role": "user", "content": "Take a screenshot."},
+        screenshot_call,
+        screenshot_result,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    def sent_screenshot(stub_attachments_past_tokens: int | None) -> object:
+        result: Final = compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=1000,
+            compression_target=300,
+            stub_attachments_past_tokens=stub_attachments_past_tokens,
+        )
+        return _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+
+    assert sent_screenshot(None) == screenshot_result["content"][0]["content"]
+    assert sent_screenshot(1000) != screenshot_result["content"][0]["content"]
+
+
+def test_past_the_attachment_threshold_an_image_result_keeps_its_text() -> None:
+    quota_text: Final = {"type": "text", "text": "QUOTA EXCEEDED for team blue"}
+    screenshot_call, screenshot_result = _tool_exchange(
+        "toolu_1",
+        "take_screenshot",
+        [
+            quota_text,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    )
+    messages: Final = [
+        {"role": "user", "content": "Take a screenshot."},
+        screenshot_call,
+        screenshot_result,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        stub_attachments_past_tokens=1000,
+    )
+
+    sent: Final = _TOOL_RESULT_BLOCKS.validate_python(
+        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    )
+    assert sent[0] == quota_text
+    assert "iVBORw0KGgo" not in json.dumps(sent)
+
+
+def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
+    exchanges: Final = [
+        message
+        for call in range(40)
+        for message in _tool_exchange(f"toolu_{call}", "read_file", f"Line {call} of the config.\n" * 120)
+    ]
+    messages: Final = [
+        {"role": "user", "content": "Read every config file."},
+        *exchanges,
+        {"role": "assistant", "content": "All files are read."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=20_000, target=10_000)
+
+    assert result["cache"]
+    assert result["compressed_tokens"] <= 10_000
+
+
+def test_compression_whose_retrieval_tool_costs_more_than_it_saves_sends_the_session_unchanged() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Context:\n" + "a short note\n" * 20},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    assert result["messages"] == messages
+    assert (result["cache"], result["tools"]) == ({}, [])
+
+
+def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_back_their_own_text() -> None:
+    file_call, file_result = _tool_exchange("toolu_1", "read_file", "# auth.py\n" + "def login(): pass\n" * 300)
+    notes: Final = "# auth.py\n" + "Notes: rotate the session secret.\n" * 300
+    messages: Final = [
+        {"role": "user", "content": "Read the auth module."},
+        file_call,
+        file_result,
+        {"role": "assistant", "content": "Read it."},
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=100)
+
+    result_key: Final = _stub_key(_TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"])
+    notes_key: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"]).split()[1]
+    assert result_key != notes_key
+    assert (result["cache"][result_key], result["cache"][notes_key]) == (
+        "# auth.py\n" + "def login(): pass\n" * 300,
+        notes,
+    )
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     auth_context: Final = "Authentication code " * 2000
@@ -400,7 +872,7 @@ def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_tri
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
     messages: Final = [
-        {"role": "user", "content": "Short question about the weather."},
+        {"role": "user", "content": "Notes on the garden: " + "Tomatoes need six hours of sun. " * 80},
         {"role": "assistant", "content": "Sure."},
         {"role": "user", "content": "Call get_weather for Paris."},
         {
@@ -779,3 +1251,38 @@ def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch:
     )
 
     assert result["cache"]
+
+
+def test_a_route_compressed_as_before_drops_a_left_out_tool_exchange_whole_and_offers_nothing_to_read_back() -> None:
+    weather_report: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 150
+    opening: Final = {"role": "user", "content": "Check the weather in Paris."}
+    tail: Final = (
+        {"role": "assistant", "content": "Bring a jacket."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    )
+
+    result: Final = compress(
+        [
+            opening,
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": weather_report}],
+            },
+            *tail,
+        ],
+        model="github_copilot/claude-sonnet-4-5",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+        drops_left_out_tool_exchanges=True,
+    )
+
+    assert result["messages"] == [opening, *tail]
+    assert result["cache"] == {}
+    assert result["tools"] == []
+    assert result.get("compression_skipped_reason") is None
+

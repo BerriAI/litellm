@@ -25,6 +25,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.llms.custom_httpx.stream_close import SyncStreamThatClosesItsResponse
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import LlmProviders
 
@@ -184,9 +185,8 @@ class SagemakerChatConfig(OpenAIGPTConfig, BaseAWSLLM):
             raise SagemakerError(status_code=response.status_code, message=response.text)
 
         custom_stream_decoder: Final = AWSEventStreamDecoder(model="", is_messages_api=True)
-        completion_stream: Final = custom_stream_decoder.iter_bytes(
-            response.iter_bytes(), response_headers=response.headers
-        )
+        chunks: Final = custom_stream_decoder.iter_bytes(response.iter_bytes(), response_headers=response.headers)
+        completion_stream: Final = SyncStreamThatClosesItsResponse(chunks, response)
 
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,

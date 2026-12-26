@@ -6050,7 +6050,7 @@ def _thinking_follows_earlier_text(
     message followed by the message with the thinking, whose blocks keep
     ``text_offset`` to say they do not open the turn.
     """
-    thinking_blocks: Final = message.get("thinking_blocks")
+    thinking_blocks: Final = with_forwarded_text_offsets(message, message.get("thinking_blocks"))
     return (
         isinstance(thinking_blocks, (list, tuple))
         and any(
