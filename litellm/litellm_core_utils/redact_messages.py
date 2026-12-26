@@ -389,6 +389,8 @@ def _redact_streaming_response(streaming_response: object) -> object:
         return perform_redaction({}, streaming_response)
     elif isinstance(streaming_response, litellm.TranscriptionResponse):
         streaming_response.text = REDACTED_BY_LITELLM
+    elif isinstance(streaming_response, litellm.ImageResponse):
+        return redacted_typed_result(streaming_response)
     elif has_attributes(streaming_response, _HasOutput, "output"):
         _redact_responses_api_output(streaming_response.output)
         if has_attributes(streaming_response, _HasReasoning, "reasoning") and streaming_response.reasoning is not None:

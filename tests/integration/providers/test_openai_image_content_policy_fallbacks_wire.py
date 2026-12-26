@@ -299,7 +299,8 @@ def test_streamed_image_blocked_before_its_first_event_falls_back(gateway: Gatew
         assert _targets(wire) == (f"/blocked/images/{path}", f"/fallback/images/{path}")
 
 
-# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22
+# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22,
+# and the same frame from a streamed generation on 2026-12-24
 _AZURE_STREAMED_MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
     "type": "error",
     "error": {
@@ -314,23 +315,48 @@ _AZURE_STREAMED_MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
 }
 
 
-def test_streamed_azure_image_edit_blocked_before_its_first_event_falls_back(gateway: Gateway) -> None:
+@_STREAMED_KINDS
+def test_streamed_azure_image_blocked_before_its_first_event_falls_back(gateway: Gateway, kind: str, path: str) -> None:
     def respond(request: Request) -> Reply:
         if request.target.startswith("/blocked/"):
             return Reply(content_type="text/event-stream", chunks=(_sse(_AZURE_STREAMED_MODERATION_BLOCKED),))
-        return Reply(content_type="text/event-stream", chunks=(_streamed_completed_image("image_edit"),))
+        return Reply(content_type="text/event-stream", chunks=(_streamed_completed_image(f"image_{kind}"),))
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
         blocked: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/blocked", **_AZURE.parameters)
         fallback: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/fallback", **_AZURE.parameters)
         key: Final = scenario.key(router_settings={"content_policy_fallbacks": [{blocked: [fallback]}]})
-        response: Final = _stream_image(gateway, "edit", blocked, key)
+        response: Final = _stream_image(gateway, kind, blocked, key)
         assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/event-stream"), response.headers
         assert _FALLBACK_IMAGE in response.text, response.text
         assert _targets(wire) == (
-            _AZURE.target("blocked", _AZURE.model, "images/edits"),
-            _AZURE.target("fallback", _AZURE.model, "images/edits"),
+            _AZURE.target("blocked", _AZURE.model, f"images/{path}"),
+            _AZURE.target("fallback", _AZURE.model, f"images/{path}"),
         )
+
+
+@pytest.mark.parametrize(
+    ("vendor", "blocked_event"),
+    [
+        (_OPENAI, {"type": "error", "error": _MODERATION_BLOCKED["error"], "sequence_number": 0}),
+        (_AZURE, _AZURE_STREAMED_MODERATION_BLOCKED),
+    ],
+    ids=["openai", "azure"],
+)
+def test_streamed_image_blocked_without_a_fallback_keeps_the_provider_error_fields(
+    gateway: Gateway, vendor: _Provider, blocked_event: dict[str, JsonValue]
+) -> None:
+    with wire_server(lambda _: Reply(content_type="text/event-stream", chunks=(_sse(blocked_event),))) as wire:
+        with gateway.scenario() as scenario:
+            blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+            key: Final = scenario.key()
+            response: Final = _stream_image(gateway, "generation", blocked, key)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["provider_specific_fields"] == _provider_error_fields(blocked_event), (
+            response.text
+        )
+        assert _targets(wire) == (vendor.target("blocked", vendor.model, "images/generations"),)
 
 
 @_STREAMED_KINDS
