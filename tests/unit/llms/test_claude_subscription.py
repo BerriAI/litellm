@@ -14,6 +14,8 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.claude_subscription import MESSAGES_URL, ClaudeCodeSubscriptionClient
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -23,6 +25,7 @@ from litellm.types.router import RouterRateLimitError
 MODEL: Final = "claude-sonnet-5-5"
 TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
 OTHER_TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "other-subscription-test"
+FOREIGN_BASE: Final = "https://example.invalid"
 
 
 @pytest.fixture
@@ -570,10 +573,15 @@ def saved_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
         [
             CredentialItem(
                 credential_name=name,
-                credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token},
+                credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token, **extra},
                 credential_info={"custom_llm_provider": "anthropic"},
             )
-            for name, token in [("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY"), ("secondary", OTHER_TOKEN)]
+            for name, token, extra in [
+                ("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY", {}),
+                ("secondary", OTHER_TOKEN, {}),
+                ("malformed", "api-key", {}),
+                ("foreign_base", TOKEN, {"api_base": FOREIGN_BASE}),
+            ]
         ],
     )
 
@@ -672,36 +680,201 @@ class _FailureRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.failed: Final = asyncio.Event()
-        self.call_types: Final[list[object]] = []
+        self.failures: Final[list[tuple[object, object, object]]] = []
+        self.model_ids: Final[list[object]] = []
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self.call_types.append(kwargs.get("call_type"))
+        logged: Final = kwargs.get("standard_logging_object")
+        assert isinstance(logged, dict)
+        self.failures.append((kwargs.get("call_type"), logged.get("custom_llm_provider"), logged.get("api_base")))
+        self.model_ids.append(logged.get("model_id"))
         self.failed.set()
 
 
+class _DeploymentHookRecorder(_FailureRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.deployment_calls: Final[list[object]] = []
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        self.deployment_calls.append(call_type)
+
+
+_REFUSED_CONFIGS: Final = [
+    (f"anthropic/{MODEL}", {"litellm_credential_name": "unavailable"}, litellm.BadRequestError, "credential is unavailable"),
+    (
+        f"anthropic/{MODEL}",
+        {"litellm_credential_name": "unavailable", "anthropic_auth_type": "claude_subscription"},
+        litellm.BadRequestError,
+        "credential is unavailable",
+    ),
+    (f"anthropic/{MODEL}", {"litellm_credential_name": "malformed"}, litellm.AuthenticationError, "OAuth token"),
+    (f"anthropic/{MODEL}", {"litellm_credential_name": "foreign_base"}, litellm.BadRequestError, "can only be sent to"),
+    (
+        f"anthropic/{MODEL}",
+        {"anthropic_auth_type": "claude_subscription", "api_key": "api-key"},
+        litellm.AuthenticationError,
+        "OAuth token",
+    ),
+    (
+        f"anthropic/{MODEL}",
+        {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN, "api_base": FOREIGN_BASE},
+        litellm.BadRequestError,
+        "can only be sent to",
+    ),
+    (f"anthropic/{MODEL}", {"anthropic_auth_type": "invalid"}, litellm.BadRequestError, "anthropic_auth_type"),
+    (
+        "openai/gpt-5.6",
+        {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
+        litellm.BadRequestError,
+        "anthropic_auth_type",
+    ),
+]
+
+
+_ROUTABLE_REFUSED_CONFIGS: Final = [
+    config for config in _REFUSED_CONFIGS if config[1].get("anthropic_auth_type") != "invalid"
+]
+_REFUSED_BEFORE_DEPLOYMENT_HOOKS: Final = [
+    config for config in _REFUSED_CONFIGS if config[1].get("litellm_credential_name") != "unavailable"
+]
+
+
+def _logged_target(model: str, params: dict[str, str]) -> tuple[str, str]:
+    saved_api_base: Final = FOREIGN_BASE if params.get("litellm_credential_name") == "foreign_base" else ""
+    return model.split("/", 1)[0], params.get("api_base", saved_api_base)
+
+
 @pytest.mark.usefixtures("saved_subscriptions")
-@pytest.mark.parametrize("auth_type", [{}, {"anthropic_auth_type": "claude_subscription"}])
+@pytest.mark.parametrize(("model", "params", "error", "message"), _REFUSED_CONFIGS)
+@pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.asyncio
-async def test_native_messages_reports_an_unavailable_saved_credential_to_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch, auth_type: dict[str, str]
+async def test_native_messages_reports_a_refused_credential_to_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    params: dict[str, str],
+    error: type[litellm.BadRequestError | litellm.AuthenticationError],
+    message: str,
+    cached: bool,
 ) -> None:
     recorder: Final = _FailureRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="credential is unavailable"):
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-api-key")
+    if cached:
+        monkeypatch.setattr(litellm, "cache", Cache(type="local"))
         await litellm.anthropic.messages.acreate(
-            model=f"anthropic/{MODEL}",
-            litellm_credential_name="unavailable",
+            model=model, max_tokens=16, messages=[{"role": "user", "content": "ping"}], mock_response="cached answer"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+    with respx.mock as transport, pytest.raises(error, match=message):
+        await litellm.anthropic.messages.acreate(
+            model=model,
             max_tokens=16,
-            **auth_type,
+            **params,
             messages=[{"role": "user", "content": "ping"}],
         )
     assert not transport.calls
     await asyncio.wait_for(recorder.failed.wait(), timeout=10)
-    assert recorder.call_types == ["anthropic_messages"], (
-        "the refused /v1/messages call never reached failure callbacks"
+    assert recorder.failures == [("anthropic_messages", *_logged_target(model, params))], (
+        "the refused /v1/messages call never reached failure callbacks with its provider and api_base"
     )
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(("model", "params", "error", "message"), _ROUTABLE_REFUSED_CONFIGS)
+@pytest.mark.asyncio
+async def test_routed_refusal_names_its_deployment_in_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    params: dict[str, str],
+    error: type[litellm.BadRequestError | litellm.AuthenticationError],
+    message: str,
+) -> None:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-api-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "refused",
+                "litellm_params": {"model": model, **params},
+                "model_info": {"id": "refused-deployment"},
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock as transport, pytest.raises(error, match=message):
+        await router.aanthropic_messages(model="refused", max_tokens=16, messages=[{"role": "user", "content": "ping"}])
+    assert not transport.calls
+    await asyncio.wait_for(recorder.failed.wait(), timeout=10)
+    assert recorder.model_ids == ["refused-deployment"], "the refused call's failure event lost its deployment"
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(("model", "params", "error", "message"), _REFUSED_BEFORE_DEPLOYMENT_HOOKS)
+@pytest.mark.asyncio
+async def test_refused_credential_runs_no_deployment_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    params: dict[str, str],
+    error: type[litellm.BadRequestError | litellm.AuthenticationError],
+    message: str,
+) -> None:
+    recorder: Final = _DeploymentHookRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-api-key")
+    with respx.mock as transport, pytest.raises(error, match=message):
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            max_tokens=16,
+            **params,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
+    await asyncio.wait_for(recorder.failed.wait(), timeout=10)
+    assert recorder.deployment_calls == [], "a deployment hook such as deployment affinity saw the refused call"
+
+
+class _CredentialFixHook(CustomLogger):
+    def __init__(self, fix: dict[str, str]) -> None:
+        super().__init__()
+        self.fix: Final = fix
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> dict[str, object]:
+        return {**kwargs, **self.fix}
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(
+    ("params", "fix"),
+    [
+        ({"litellm_credential_name": "unavailable"}, {"litellm_credential_name": "secondary"}),
+        (
+            {"litellm_credential_name": "secondary", "anthropic_auth_type": "api_key"},
+            {"anthropic_auth_type": "claude_subscription"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_deployment_hook_can_fix_a_saved_credential_the_request_cannot_use(
+    monkeypatch: pytest.MonkeyPatch,
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+    params: dict[str, str],
+    fix: dict[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_CredentialFixHook(fix)])
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        model=f"anthropic/{MODEL}",
+        client=client,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+        **params,
+    )
+    assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {OTHER_TOKEN}"]
 
 
 @pytest.mark.usefixtures("saved_subscriptions")

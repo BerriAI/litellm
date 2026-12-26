@@ -24,6 +24,7 @@ from enum import Enum
 from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
@@ -879,10 +880,25 @@ def _prompt_management_hooks_run_without_prompt_id(
 
 
 def mask_api_base_credentials(api_base: str) -> str:
-    if "key=" not in api_base:
+    unpassworded: Final = _mask_url_password(api_base)
+    if "key=" not in unpassworded:
+        return unpassworded
+    key_end: Final = unpassworded.find("key=") + 4
+    return unpassworded[:key_end] + "*" * 5 + unpassworded[-4:]
+
+
+def _mask_url_password(api_base: str) -> str:
+    if "@" not in api_base:
         return api_base
-    key_end: Final = api_base.find("key=") + 4
-    return api_base[:key_end] + "*" * 5 + api_base[-4:]
+    try:
+        parts: Final = urlsplit(api_base)
+        password: Final = parts.password
+    except ValueError:
+        return "*****"
+    if password is None:
+        return api_base
+    userinfo, _, host = parts.netloc.rpartition("@")
+    return urlunsplit(parts._replace(netloc=f"{userinfo.split(':', 1)[0]}:*****@{host}"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2669,6 +2685,10 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_call_target(self, api_base: str | None, api_key: object, headers: object) -> None:
         self.record_call_credential(api_key, headers)
         self.model_call_details["litellm_params"]["api_base"] = self._get_masked_api_base(api_base)
+
+    def record_refused_target(self, custom_llm_provider: str | None, api_base: str | None) -> None:
+        self._copy_logged_provider_to_litellm_params(custom_llm_provider)
+        self.litellm_params["api_base"] = self._get_masked_api_base(api_base)
 
     def _pre_call(
         self,

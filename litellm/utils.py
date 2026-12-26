@@ -2257,6 +2257,9 @@ async def async_pre_call_deployment_hook(
     """
     typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
+    saved_credential_unread: Final = (
+        typed_call_type is CallTypes.anthropic_messages and _refuse_subscription_before_hooks(kwargs)
+    )
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
     if isinstance(resolved, MalformedField):
@@ -2288,7 +2291,18 @@ async def async_pre_call_deployment_hook(
                 if result is not None:
                     modified_kwargs = result
 
+    hooked_kwargs: Final = as_str_mapping(modified_kwargs)
+    if saved_credential_unread and hooked_kwargs is not None:
+        from litellm.messages.dispatch import refuse_subscription_after_hooks
+
+        refuse_subscription_after_hooks(hooked_kwargs)
     return _unstreamed_when_post_call_guardrails_apply(modified_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
+
+
+def _refuse_subscription_before_hooks(kwargs: Mapping[str, object]) -> bool:
+    from litellm.messages.dispatch import refuse_subscription_before_hooks
+
+    return refuse_subscription_before_hooks(kwargs)
 
 
 def _start_pre_deployment(
