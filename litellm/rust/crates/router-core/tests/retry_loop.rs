@@ -172,21 +172,37 @@ async fn a_lone_deployments_retry_waits_at_least_the_routers_retry_after() {
     assert_eq!(*host.sleeps.lock(), [Duration::from_secs(3) + HALF_JITTER]);
 }
 
+fn rate_limited_for(retry_after: Duration) -> AttemptError {
+    AttemptError::new(FailureKind::RateLimit, Some(429)).with_retry_after(retry_after)
+}
+
+/// Each retry the budget grants waits its backoff first. Once the last one failed, the loop
+/// raises at once: a sleep after it would only delay the error.
+#[rstest]
+#[case::a_server_error(server_error(), 1, &[Duration::from_millis(500)])]
+#[case::a_rate_limit_with_retry_after(rate_limited_for(Duration::from_secs(2)), 1, &[Duration::from_secs(2)])]
+#[case::two_retries(server_error(), 2, &[Duration::from_millis(500), Duration::from_secs(1)])]
 #[tokio::test]
-async fn the_unary_loop_sleeps_once_more_after_its_last_failed_retry() {
-    let host = SleepingHost::failing("solo", vec![server_error(), server_error()]);
-    let router = router(lone_groups(), json!({"num_retries": 1}), Arc::default());
+async fn the_unary_loop_raises_right_after_its_last_failed_retry(
+    #[case] failure: AttemptError,
+    #[case] num_retries: u32,
+    #[case] backoffs: &[Duration],
+) {
+    let host = SleepingHost::failing("solo", vec![failure; num_retries as usize + 1]);
+    let router = router(
+        lone_groups(),
+        json!({"num_retries": num_retries}),
+        Arc::default(),
+    );
     let failed = router
         .call(&host, Op::from("acompletion"), request_for("solo"))
         .await;
     assert!(failed.is_err());
-    assert_eq!(
-        *host.sleeps.lock(),
-        [
-            Duration::from_millis(500) + HALF_JITTER,
-            Duration::from_secs(1) + HALF_JITTER
-        ]
-    );
+    let expected: Vec<Duration> = backoffs
+        .iter()
+        .map(|backoff| *backoff + HALF_JITTER)
+        .collect();
+    assert_eq!(*host.sleeps.lock(), expected);
 }
 
 #[rstest]

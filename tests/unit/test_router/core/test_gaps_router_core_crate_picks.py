@@ -74,7 +74,7 @@ async def test_a_retry_policy_retries_a_group_whose_deployments_all_cool_down(
     assert isinstance(error, litellm.RouterRateLimitError)
     assert isinstance(error.__context__, litellm.RouterRateLimitError)
     assert host.calls == []
-    assert len(host.sleeps) == 2
+    assert len(host.sleeps) == 1
     assert all(sleep > 0 for sleep in host.sleeps)
 
 
@@ -89,7 +89,7 @@ async def test_a_retry_policy_retries_an_unknown_model_and_stamps_the_error(
     assert isinstance(error, litellm.BadRequestError)
     assert (getattr(error, "num_retries", None), getattr(error, "max_retries", None)) == (1, 1)
     assert isinstance(error.__context__, litellm.BadRequestError)
-    assert len(host.sleeps) == 2
+    assert len(host.sleeps) == 1
 
 
 @pytest.mark.asyncio
@@ -104,7 +104,7 @@ async def test_invalid_router_weights_are_retried_while_a_deployment_is_healthy(
     assert isinstance(error, ValidationError)
     assert isinstance(error.__context__, ValidationError)
     assert host.calls == []
-    assert host.sleeps == [0, 0, 0]
+    assert host.sleeps == [0, 0]
     assert all(type(sleep) is int for sleep in host.sleeps)
 
 

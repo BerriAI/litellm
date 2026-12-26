@@ -1466,7 +1466,8 @@ impl<H: RouterHost> Call<'_, H> {
             let step = level.retry_step(&failure, budget, retry, (healthy, untried), all, &lookup);
             let backoff = match step {
                 RetryStep::Raise => return Err(refused_or(refusal, failed)),
-                RetryStep::Retry { backoff } | RetryStep::Exhausted { backoff } => backoff,
+                RetryStep::Retry { backoff } => Some(backoff),
+                RetryStep::Exhausted => None,
             };
             let uncounted = request.uncounted_retries.filter(|_| !policy_applies);
             if retry == 0 && uncounted.is_none() {
@@ -1509,9 +1510,7 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 return Err(refused_or(refusal, failed));
             }
-            let delay = backoff.delay(|| self.rng.next_f64());
-            self.host.sleep(delay).await;
-            if matches!(step, RetryStep::Exhausted { .. }) {
+            let Some(backoff) = backoff else {
                 let raised = refused_or(refusal, failed);
                 self.host.observe(&RouterEvent::RetriesExhausted {
                     model_group: target.group.clone(),
@@ -1521,7 +1520,9 @@ impl<H: RouterHost> Call<'_, H> {
                     picked: raised.error.attempt().is_none(),
                 });
                 return Err(raised);
-            }
+            };
+            let delay = backoff.delay(|| self.rng.next_f64());
+            self.host.sleep(delay).await;
             self.host.observe(&RouterEvent::Retry {
                 model_group: target.group.clone(),
                 retry: retry + 1,
