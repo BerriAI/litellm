@@ -137,6 +137,9 @@ IGNORE_FUNCTIONS = [
     "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
     "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_node_events",  # config linter: stops at a node already on its path (a YAML alias that refers to itself), and lint_file turns a RecursionError from a deeper alias chain into an error finding.
+    "_config_strings",  # config linter: stops at a value already on its path (a YAML alias that refers to itself), and lint_file turns a RecursionError from a deeper alias chain into an error finding.
+    "_included_files",  # config linter: one call per include entry, each file read once, the list resolve_includes already walked.
     "_nests_deeper_than",  # vertex batch json_schema depth check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
