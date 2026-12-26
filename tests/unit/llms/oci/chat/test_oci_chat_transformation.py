@@ -2514,7 +2514,7 @@ def _oci_cost(model: str, prompt_tokens: int, completion_tokens: int, cached_tok
 
 
 @pytest.mark.parametrize("include_usage", [None, False, True])
-def test_only_a_streamed_generic_request_asks_oci_for_its_usage(include_usage):
+def test_only_a_streamed_on_demand_generic_request_asks_oci_for_its_usage(include_usage):
     sent: Final[list[dict]] = []
     _oci_call("oci/xai.grok-4.3", _GROK_STREAM_TAIL, sent, stream=True, **_caller_stream_options(include_usage))
     _oci_call("oci/xai.grok-4.3", (), sent)
@@ -2525,11 +2525,21 @@ def test_only_a_streamed_generic_request_asks_oci_for_its_usage(include_usage):
         stream=True,
         **_caller_stream_options(include_usage),
     )
+    _oci_call(
+        "oci/meta.llama-3.3-70b-instruct",
+        _LLAMA_STREAM_TAIL,
+        sent,
+        stream=True,
+        oci_serving_mode="DEDICATED",
+        oci_endpoint_id="test-dedicated-endpoint",
+        **_caller_stream_options(include_usage),
+    )
 
-    streamed_generic, unstreamed_generic, streamed_cohere = sent
+    streamed_generic, unstreamed_generic, streamed_cohere, streamed_dedicated = sent
     assert streamed_generic["streamOptions"] == {"isIncludeUsage": True}
     assert "streamOptions" not in unstreamed_generic
     assert "streamOptions" not in streamed_cohere
+    assert "streamOptions" not in streamed_dedicated
     assert "stream_options" not in streamed_generic
 
 

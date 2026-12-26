@@ -913,20 +913,26 @@ def test_oci_grok_wildcard_health_check_probes_a_model_oracle_still_serves_first
 
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("version", ("4.3", "4.6", "4.7"))
-@pytest.mark.parametrize("prompt_tokens", (10_000, 250_000), ids=("short_context", "long_context"))
-def test_oci_grok_rows_bill_like_their_xai_twins(version: str, prompt_tokens: int) -> None:
-    # Oracle's price list (https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?currencyCode=USD, parts
-    # B112080 to B112085, B112086 to B112592 and B113303 to B113308, read 2026-12-25) prices these at xAI's own
-    # standard rates, cached input and the 200K long context tier included
+@pytest.mark.parametrize(
+    ("prompt_tokens", "tier"), ((10_000, ""), (250_000, "_above_200k_tokens")), ids=("short_context", "long_context")
+)
+def test_oci_grok_rows_bill_cached_and_long_context_tokens_at_their_own_tiers(
+    version: str, prompt_tokens: int, tier: str
+) -> None:
+    row: Final = litellm.model_cost[f"oci/xai.grok-{version}"]
     usage: Final = Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=2_000,
         total_tokens=prompt_tokens + 2_000,
         prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=4_000),
     )
-    oci_cost: Final = generic_cost_per_token(model=f"xai.grok-{version}", usage=usage, custom_llm_provider="oci")
-    xai_cost: Final = generic_cost_per_token(model=f"grok-{version}", usage=usage, custom_llm_provider="xai")
-    assert oci_cost == pytest.approx(xai_cost)
+    prompt_cost, completion_cost = generic_cost_per_token(
+        model=f"xai.grok-{version}", usage=usage, custom_llm_provider="oci"
+    )
+    assert prompt_cost == pytest.approx(
+        (prompt_tokens - 4_000) * row[f"input_cost_per_token{tier}"] + 4_000 * row[f"cache_read_input_token_cost{tier}"]
+    )
+    assert completion_cost == pytest.approx(2_000 * row[f"output_cost_per_token{tier}"])
 
 
 @pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))

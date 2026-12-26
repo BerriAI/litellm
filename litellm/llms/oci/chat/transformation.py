@@ -807,7 +807,7 @@ class OCIChatConfig(BaseConfig):
                 servingMode=serving_mode,
                 chatRequest=(
                     generic_request.model_copy(update={"streamOptions": OCIStreamOptions(isIncludeUsage=True)})
-                    if generic_request.isStream
+                    if generic_request.isStream and oci_serving_mode == "ON_DEMAND"
                     else generic_request
                 ),
             )
