@@ -2159,6 +2159,7 @@ def test_batch_bills_cached_tokens_at_a_batch_cache_rate(
 
 
 _CUSTOM_CACHE_READ_RATE: Final = 1e-8
+_CUSTOM_LONG_CONTEXT_CACHE_READ_RATE: Final = 2e-8
 
 
 @pytest.mark.parametrize(
@@ -2188,6 +2189,64 @@ _CUSTOM_CACHE_READ_RATE: Final = 1e-8
             lambda row: row["cache_read_input_token_cost_batches"],
             id="cost-map-cache-price-long",
         ),
+        pytest.param(
+            lambda _: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            },
+            276000,
+            lambda _: _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE / 2,
+            id="own-long-context-cache-price-long",
+        ),
+        pytest.param(
+            lambda row: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": row["cache_read_input_token_cost_above_272k_tokens"],
+            },
+            276000,
+            lambda row: row["cache_read_input_token_cost_above_272k_tokens_batches"],
+            id="cost-map-long-context-cache-price-long",
+        ),
+        pytest.param(
+            lambda _: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens_batches": _CUSTOM_CACHE_READ_RATE / 4,
+            },
+            276000,
+            lambda _: _CUSTOM_CACHE_READ_RATE / 4,
+            id="own-long-context-cache-batch-price-long",
+        ),
+        pytest.param(
+            lambda _: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+                "cache_read_input_token_cost_batches": _CUSTOM_CACHE_READ_RATE / 4,
+            },
+            276000,
+            lambda _: _CUSTOM_CACHE_READ_RATE / 4,
+            id="own-cache-batch-price-long",
+        ),
+        pytest.param(
+            lambda _: {
+                "input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10,
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            },
+            20000,
+            lambda _: _CUSTOM_CACHE_READ_RATE / 2,
+            id="own-input-batch-price-short",
+        ),
+        pytest.param(
+            lambda _: {
+                "input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10,
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            },
+            276000,
+            lambda _: _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE / 2,
+            id="own-input-batch-price-long",
+        ),
         pytest.param(lambda _: {}, 20000, lambda row: row["cache_read_input_token_cost_batches"], id="unset-short"),
         pytest.param(
             lambda _: {},
@@ -2204,6 +2263,7 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
 ) -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import Usage
 
     deployment_id: Final = "batch-input-and-cache-price"
@@ -2235,17 +2295,498 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
             ),
             model=backend_model,
             custom_llm_provider="openai",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
-        assert prompt_cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE / 2 + cached_tokens * cached_rate(catalog))
+        uncached_rate: Final = cache_prices(catalog).get("input_cost_per_token_batches", _CUSTOM_INPUT_RATE / 2)
+        assert prompt_cost == pytest.approx(1000 * uncached_rate + cached_tokens * cached_rate(catalog))
     finally:
         _restore_model_cost_entries(original_entries)
         del router
 
 
+def test_batch_keeps_the_cost_map_batch_rate_of_a_long_context_cache_price_equal_to_the_cost_maps() -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import Usage
+
+    deployment_id: Final = "batch-input-and-cost-map-long-context-cache-price"
+    backend_model: Final = "gemini/gemini-3.1-pro-preview"
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    catalog: Final = litellm.model_cost[backend_model]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-input-and-cost-map-long-context-cache",
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                    "cache_read_input_token_cost_above_200k_tokens": catalog[
+                        "cache_read_input_token_cost_above_200k_tokens"
+                    ],
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=210000,
+                completion_tokens=0,
+                total_tokens=210000,
+                prompt_tokens_details={"cached_tokens": 209000},
+            ),
+            model=backend_model,
+            custom_llm_provider="gemini",
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+        )
+        assert prompt_cost == pytest.approx(
+            1000 * _CUSTOM_INPUT_RATE / 2 + 209000 * catalog["cache_read_input_token_cost_above_200k_tokens_batches"]
+        )
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+@pytest.mark.parametrize(
+    "input_batch_price",
+    [
+        pytest.param({}, id="no-input-batch-price"),
+        pytest.param({"input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10}, id="own-input-batch-price"),
+    ],
+)
+def test_batch_bills_long_context_cached_tokens_at_the_batch_rate_of_the_price_real_time_bills(
+    input_batch_price: Mapping[str, float],
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import ModelResponse, Usage
+
+    deployment_id: Final = "batch-gemini-input-and-cache-price"
+    backend_model: Final = "gemini/gemini-3.1-pro-preview"
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    catalog: Final = litellm.model_cost[backend_model]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-gemini-input-and-cache",
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                    **input_batch_price,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+
+    def usage() -> Usage:
+        return Usage(
+            prompt_tokens=210000,
+            completion_tokens=0,
+            total_tokens=210000,
+            prompt_tokens_details={"cached_tokens": 209000},
+        )
+
+    try:
+        real_time_cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(model=backend_model, usage=usage()),
+            model=backend_model,
+            custom_llm_provider="gemini",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        batch_prompt_cost, _ = batch_cost_calculator(
+            usage(),
+            model=backend_model,
+            custom_llm_provider="gemini",
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+        )
+        real_time_cached_rate: Final = (real_time_cost - 1000 * _CUSTOM_INPUT_RATE) / 209000
+        batch_cached_rate: Final = (
+            catalog["cache_read_input_token_cost_above_200k_tokens_batches"]
+            if real_time_cached_rate == pytest.approx(catalog["cache_read_input_token_cost_above_200k_tokens"])
+            else real_time_cached_rate / 2
+        )
+        uncached_rate: Final = input_batch_price.get("input_cost_per_token_batches", _CUSTOM_INPUT_RATE / 2)
+        assert batch_prompt_cost == pytest.approx(1000 * uncached_rate + 209000 * batch_cached_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+@pytest.mark.parametrize(
+    ("backend_model", "catalog_model", "ttl_write_price", "ttl_written_tokens", "prompt_tokens"),
+    [
+        pytest.param(
+            "openai/gpt-5.6",
+            "gpt-5.6",
+            "cache_creation_input_token_cost_above_12hr",
+            "ephemeral_12h_input_tokens",
+            20000,
+            id="12-hour",
+        ),
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            "claude-opus-5-6",
+            "cache_creation_input_token_cost_above_1hr",
+            "ephemeral_1h_input_tokens",
+            20000,
+            id="1-hour",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "claude-haiku-5-5",
+            "cache_creation_input_token_cost_above_1hr",
+            "ephemeral_1h_input_tokens",
+            150000,
+            id="1-hour-over-the-long-context-threshold",
+        ),
+    ],
+)
+def test_batch_bills_a_ttl_cache_write_price_beside_a_custom_input_price_at_half_that_price(
+    backend_model: str, catalog_model: str, ttl_write_price: str, ttl_written_tokens: str, prompt_tokens: int
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import CacheCreationTokenDetails, PromptTokensDetailsWrapper, Usage
+
+    deployment_id: Final = f"batch-input-and-{ttl_write_price}"
+    original_entries: Final = _snapshot_model_cost_entries([catalog_model, backend_model, deployment_id])
+    write_rate: Final = 2e-6
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"batch-input-and-{ttl_write_price}",
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_creation_input_token_cost": write_rate / 2,
+                    ttl_write_price: write_rate,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=0,
+                total_tokens=prompt_tokens,
+                prompt_tokens_details=PromptTokensDetailsWrapper(
+                    cache_creation_tokens=prompt_tokens - 1000,
+                    cache_creation_token_details=CacheCreationTokenDetails(**{ttl_written_tokens: prompt_tokens - 1000}),
+                ),
+            ),
+            model=backend_model,
+            custom_llm_provider=backend_model.split("/")[0],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+        )
+        assert prompt_cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE / 2 + (prompt_tokens - 1000) * write_rate / 2)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+def test_a_deployments_own_1_hour_write_price_leaves_a_sibling_deployments_batch_bill_alone() -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import CacheCreationTokenDetails, PromptTokensDetailsWrapper, Usage
+
+    backend_model: Final = "anthropic/claude-opus-5-6"
+    sibling_id: Final = "batch-1-hour-write-sibling"
+    own_price_id: Final = "batch-1-hour-write-own-price"
+    sibling: Final = {
+        "model_name": "batch-1-hour-write",
+        "litellm_params": {"model": backend_model, "api_key": "unused", "input_cost_per_token": _CUSTOM_INPUT_RATE},
+        "model_info": {"id": sibling_id},
+    }
+    own_price: Final = {
+        "model_name": "batch-1-hour-write",
+        "litellm_params": {
+            "model": backend_model,
+            "api_key": "unused",
+            "input_cost_per_token": _CUSTOM_INPUT_RATE,
+            "cache_creation_input_token_cost_above_1hr": 4e-5,
+        },
+        "model_info": {"id": own_price_id},
+    }
+    usage: Final = Usage(
+        prompt_tokens=20000,
+        completion_tokens=0,
+        total_tokens=20000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cache_creation_tokens=19000,
+            cache_creation_token_details=CacheCreationTokenDetails(ephemeral_1h_input_tokens=19000),
+        ),
+    )
+
+    def sibling_batch_cost(model_list: list[dict[str, object]]) -> float:
+        original_entries: Final = _snapshot_model_cost_entries(
+            ["claude-opus-5-6", backend_model, sibling_id, own_price_id]
+        )
+        router: Final = Router(model_list=model_list)
+        try:
+            return batch_cost_calculator(
+                usage,
+                model=backend_model,
+                custom_llm_provider="anthropic",
+                model_info=batch_pricing_model_info(model_id=sibling_id, deployment_model=backend_model),
+            )[0]
+        finally:
+            _restore_model_cost_entries(original_entries)
+            del router
+
+    assert sibling_batch_cost([own_price, sibling]) == pytest.approx(sibling_batch_cost([sibling]))
+
+
+@pytest.mark.parametrize(
+    ("backend_model", "provider", "own_prices", "cost_map_price", "prompt_tokens"),
+    [
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            "anthropic",
+            {"cache_creation_input_token_cost": 1e-6},
+            "cache_creation_input_token_cost_above_1hr",
+            20000,
+            id="cost-map-1-hour-price-beside-an-own-5-minute-price",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "anthropic",
+            {"cache_creation_input_token_cost": 1.5e-6},
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens",
+            150000,
+            id="cost-map-long-context-1-hour-price-beside-an-own-5-minute-price",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "anthropic",
+            {"cache_creation_input_token_cost_above_100k_tokens": 2e-6},
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens",
+            150000,
+            id="cost-map-long-context-1-hour-price-beside-an-own-long-context-5-minute-price",
+        ),
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            "anthropic",
+            {"input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10},
+            "cache_creation_input_token_cost_above_1hr",
+            20000,
+            id="cost-map-1-hour-price-beside-an-own-input-batch-price",
+        ),
+        pytest.param(
+            "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "bedrock",
+            {},
+            "cache_creation_input_token_cost_above_1hr_above_200k_tokens",
+            210000,
+            id="cost-map-long-context-1-hour-price-beside-an-own-input-price",
+        ),
+        pytest.param(
+            "vertex_ai/gemini-3.1-pro-preview",
+            "vertex_ai",
+            {},
+            "cache_read_input_token_cost_above_200k_tokens",
+            210000,
+            id="cost-map-long-context-read-price-beside-an-own-input-price",
+        ),
+    ],
+)
+def test_batch_bills_a_cost_map_cache_price_beside_an_own_input_price_at_the_batch_rate_of_the_price_real_time_bills(
+    backend_model: str, provider: str, own_prices: Mapping[str, float], cost_map_price: str, prompt_tokens: int
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    deployment_id: Final = f"batch-own-input-beside-{cost_map_price}"
+    catalog_model: Final = backend_model.split("/", 1)[1]
+    original_entries: Final = _snapshot_model_cost_entries([catalog_model, backend_model, deployment_id])
+    catalog: Final = litellm.model_cost[catalog_model]
+    cache_tokens: Final = prompt_tokens - 1000
+    uncached_batch_rate: Final = own_prices.get("input_cost_per_token_batches", _CUSTOM_INPUT_RATE / 2)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_id,
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    **own_prices,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+
+    def usage() -> Usage:
+        details: Final = (
+            PromptTokensDetailsWrapper(cached_tokens=cache_tokens)
+            if cost_map_price.startswith("cache_read")
+            else PromptTokensDetailsWrapper(
+                cache_creation_tokens=cache_tokens,
+                cache_creation_token_details=CacheCreationTokenDetails(ephemeral_1h_input_tokens=cache_tokens),
+            )
+        )
+        return Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=details,
+        )
+
+    try:
+        real_time_cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(model=backend_model, usage=usage()),
+            model=backend_model,
+            custom_llm_provider=provider,
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        batch_prompt_cost, _ = batch_cost_calculator(
+            usage(),
+            model=backend_model,
+            custom_llm_provider=provider,
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+        )
+        real_time_cache_rate: Final = (real_time_cost - 1000 * _CUSTOM_INPUT_RATE) / cache_tokens
+        assert real_time_cache_rate == pytest.approx(catalog[cost_map_price])
+        batch_cache_rate: Final = catalog.get(f"{cost_map_price}_batches", real_time_cache_rate / 2)
+        assert batch_prompt_cost == pytest.approx(1000 * uncached_batch_rate + cache_tokens * batch_cache_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+
+@pytest.mark.parametrize(
+    ("backend_model", "provider", "own_prices", "ttl_field", "prompt_tokens"),
+    [
+        pytest.param(
+            "openai/gpt-5.6",
+            "openai",
+            {"input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10},
+            "ephemeral_12h_input_tokens",
+            20000,
+            id="12-hour-writes-beside-an-own-input-batch-price",
+        ),
+        pytest.param("openai/gpt-5.6", "openai", {}, "ephemeral_12h_input_tokens", 20000, id="12-hour-writes"),
+        pytest.param(
+            "openai/gpt-5.6", "openai", {}, "ephemeral_12h_input_tokens", 280000, id="long-context-12-hour-writes"
+        ),
+        pytest.param("anthropic/claude-opus-5-6", "anthropic", {}, "ephemeral_1h_input_tokens", 20000, id="1-hour-writes"),
+    ],
+)
+def test_batch_bills_every_cache_write_beside_an_own_input_price_at_the_write_batch_rate_the_deployment_sets(
+    backend_model: str, provider: str, own_prices: Mapping[str, float], ttl_field: str, prompt_tokens: int
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import CacheCreationTokenDetails, PromptTokensDetailsWrapper, Usage
+
+    deployment_id: Final = f"batch-own-write-batch-rate-{ttl_field}-{prompt_tokens}"
+    catalog_model: Final = backend_model.split("/", 1)[1]
+    original_entries: Final = _snapshot_model_cost_entries([catalog_model, backend_model, deployment_id])
+    write_batch_rate: Final = _CUSTOM_INPUT_RATE / 50
+    cache_tokens: Final = prompt_tokens - 1000
+    uncached_batch_rate: Final = own_prices.get("input_cost_per_token_batches", _CUSTOM_INPUT_RATE / 2)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_id,
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_creation_input_token_cost_batches": write_batch_rate,
+                    **own_prices,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=0,
+        total_tokens=prompt_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cache_creation_tokens=cache_tokens,
+            cache_creation_token_details=CacheCreationTokenDetails(**{ttl_field: cache_tokens}),
+        ),
+    )
+
+    try:
+        batch_prompt_cost, _ = batch_cost_calculator(
+            usage,
+            model=backend_model,
+            custom_llm_provider=provider,
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+        )
+        assert batch_prompt_cost == pytest.approx(1000 * uncached_batch_rate + cache_tokens * write_batch_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+def test_batch_bills_a_long_context_cache_price_written_as_text_under_model_info_at_half_of_it() -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+    deployment_id: Final = "batch-long-context-cache-price-as-text"
+    long_cache_rate: Final = 2e-8
+    original_entries: Final = _snapshot_model_cost_entries(["gpt-5.4", "openai/gpt-5.4", deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_id,
+                "litellm_params": {
+                    "model": "openai/gpt-5.4",
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_read_input_token_cost": long_cache_rate / 2,
+                },
+                "model_info": {"id": deployment_id, "cache_read_input_token_cost_above_272k_tokens": str(long_cache_rate)},
+            }
+        ]
+    )
+
+    try:
+        batch_prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=300000,
+                completion_tokens=0,
+                total_tokens=300000,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=299000),
+            ),
+            model="openai/gpt-5.4",
+            custom_llm_provider="openai",
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model="openai/gpt-5.4"),
+        )
+        assert batch_prompt_cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE / 2 + 299000 * long_cache_rate / 2)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
 def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_that_price() -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import Usage
 
     deployment_id: Final = "batch-input-and-cache-write-price"
@@ -2278,7 +2819,7 @@ def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_tha
             ),
             model=backend_model,
             custom_llm_provider="anthropic",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         assert prompt_cost == pytest.approx(
             100 * _CUSTOM_INPUT_RATE / 2
@@ -2323,16 +2864,16 @@ _LONG_WRITE_CATALOG: Final = {
             {_WRITE: 1e-4, "input_cost_per_token": 2e-6},
             0,
             300_000,
-            2e-6,
-            id="write-and-input-price-keep-long-context-rate",
+            5e-5,
+            id="write-and-input-price-bill-long-writes-at-half-the-write-price",
         ),
         pytest.param(
             _LONG_WRITE_CATALOG,
             {_WRITE: 1e-4, _LONG_WRITE: 3e-4, "input_cost_per_token": 2e-6},
             0,
             300_000,
-            5e-5,
-            id="own-long-context-write-and-input-price-bill-half-the-flat-price",
+            1.5e-4,
+            id="own-long-context-write-and-input-price-bill-half-the-long-context-price",
         ),
     ],
 )

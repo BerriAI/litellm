@@ -101,6 +101,9 @@ _BATCH_TIER_PREFIXES: Final = (*_BATCH_RATE_PREFIXES, *_TTL_PRICED_CACHE_WRITE_R
 _BATCH_TIER_KEY: Final = re.compile(rf"^({'|'.join(_BATCH_TIER_PREFIXES)})_above_(\d+k?)_tokens{_BATCH_KEY_SUFFIX}$")
 
 
+_FLAT_BATCH_RATE_KEYS: Final = frozenset(f"{prefix}{_BATCH_KEY_SUFFIX}" for prefix in _BATCH_TIER_PREFIXES)
+
+
 _NON_STANDARD_THRESHOLD_SUFFIXES: Final = (*_SERVICE_TIER_SUFFIXES, _BATCH_KEY_SUFFIX)
 
 
@@ -180,8 +183,13 @@ class BatchCostRates:
     cache_read_image: float | None = None
 
 
-def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
-    value: Final = model_info.get(key)
+def is_batch_rate_key(key: str) -> bool:
+    """Whether the batch cost calculator reads ``key`` as a batch rate"""
+    return key in _FLAT_BATCH_RATE_KEYS or _BATCH_TIER_KEY.match(key) is not None
+
+
+def rate_value(value: object) -> float | None:
+    """``value`` as a per-token rate, reading a numeric string such as YAML's ``2e-8`` the way a number is read"""
     if isinstance(value, (int, float)):
         return float(value)
     if not isinstance(value, str):
@@ -190,6 +198,10 @@ def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
         return float(value)
     except ValueError:
         return None
+
+
+def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
+    return rate_value(model_info.get(key))
 
 
 def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | None:

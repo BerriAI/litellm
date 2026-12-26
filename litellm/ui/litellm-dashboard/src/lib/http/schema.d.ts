@@ -41309,6 +41309,8 @@ export interface components {
             cache_creation_input_token_cost_above_1hr?: number | null;
             /** Cache Creation Input Token Cost Above 1Hr Above 100K Tokens */
             cache_creation_input_token_cost_above_1hr_above_100k_tokens?: number | null;
+            /** Cache Creation Input Token Cost Above 1Hr Batches */
+            cache_creation_input_token_cost_above_1hr_batches?: number | null;
             /** Cache Creation Input Token Cost Above 200K Tokens */
             cache_creation_input_token_cost_above_200k_tokens?: number | null;
             /** Cache Creation Input Token Cost Above 200K Tokens Batches */
@@ -59436,6 +59438,8 @@ export interface components {
             cache_creation_input_token_cost_above_12hr_ultrafast?: number | null;
             /** Cache Creation Input Token Cost Above 1Hr */
             cache_creation_input_token_cost_above_1hr?: number | null;
+            /** Cache Creation Input Token Cost Above 1Hr Batches */
+            cache_creation_input_token_cost_above_1hr_batches?: number | null;
             /** Cache Read Input Token Cost */
             cache_read_input_token_cost?: number | null;
             /** Codex Priority */
@@ -59758,6 +59762,8 @@ export interface components {
             cache_creation_input_token_cost_above_1hr?: number | null;
             /** Cache Creation Input Token Cost Above 1Hr Above 100K Tokens */
             cache_creation_input_token_cost_above_1hr_above_100k_tokens?: number | null;
+            /** Cache Creation Input Token Cost Above 1Hr Batches */
+            cache_creation_input_token_cost_above_1hr_batches?: number | null;
             /** Cache Creation Input Token Cost Above 200K Tokens */
             cache_creation_input_token_cost_above_200k_tokens?: number | null;
             /** Cache Creation Input Token Cost Above 200K Tokens Batches */
