@@ -6,6 +6,7 @@ Calls done in OpenAI/openai.py as OpenRouter is openai-compatible.
 Docs: https://openrouter.ai/docs/parameters
 """
 
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import replace
 from enum import Enum
@@ -15,7 +16,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -75,6 +76,33 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
+def _lower_max_openrouter_cannot_take(
+    params: dict[str, object],  # mutable-ok: returned as is when nothing changes, since logging holds this dict
+) -> dict[str, object]:  # mutable-ok: the http handler pops extra_body off the returned dict
+    # With a fallback list OpenRouter answers from the next model instead of returning the rejection of "max",
+    # and it refuses a "reasoning_effort" that differs from "reasoning.effort"
+    if params.get("reasoning_effort") != "max":
+        return params
+    extra_body: Final = as_str_mapping(params.get("extra_body")) or {}
+    reasoning: Final = as_str_mapping(extra_body.get("reasoning", params.get("reasoning"))) or {}
+    if params.get("models") or extra_body.get("models") or reasoning.get("effort") == "xhigh":
+        return {**params, "reasoning_effort": "xhigh"}
+    return params
+
+
+_EFFORT_PARAMETER: Final = re.compile(r"reasoning[\s_.]effort|effort level", re.IGNORECASE)
+_MAX: Final = re.compile(r"\bmax\b", re.IGNORECASE)
+
+
+def _rejects_max_effort(e: httpx.HTTPStatusError) -> bool:
+    return (
+        e.response.status_code in (400, 422)
+        and _EFFORT_PARAMETER.search(e.response.text) is not None
+        and _MAX.search(e.response.text) is not None
+        and _JSON_OBJECT.validate_json(e.request.content or b"{}").get("reasoning_effort") == "max"
+    )
+
+
 class OpenrouterConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
@@ -90,10 +118,6 @@ class OpenrouterConfig(OpenAIGPTConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        # OpenRouter expects "xhigh" instead of "max" for reasoning_effort.
-        if non_default_params.get("reasoning_effort") == "max":
-            non_default_params = {**non_default_params, "reasoning_effort": "xhigh"}
-
         mapped_openai_params: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
 
         # OpenRouter-only parameters
@@ -301,6 +325,23 @@ class OpenrouterConfig(OpenAIGPTConfig):
             json_mode=json_mode,
         )
 
+    def should_retry_llm_api_inside_llm_translation_on_http_error(
+        self, e: httpx.HTTPStatusError, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return _rejects_max_effort(e)
+
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        return "max_effort_lowered_to_xhigh"
+
+    @property
+    def max_retry_on_unprocessable_entity_error(self) -> int:
+        return 2
+
+    def transform_request_on_unprocessable_entity_error(
+        self, e: httpx.HTTPStatusError, request_data: Mapping[str, object]
+    ) -> dict[str, object]:  # mutable-ok: the base hook returns the request body as a dict
+        return {**request_data, "reasoning_effort": "xhigh"}
+
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return replace(
             target,
@@ -318,8 +359,10 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
                 **(target.headers or litellm.headers or {}),
             },
-            optional_params=with_class_defaults(
-                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+            optional_params=_lower_max_openrouter_cannot_take(
+                with_class_defaults(
+                    target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+                )
             ),
         )
 
