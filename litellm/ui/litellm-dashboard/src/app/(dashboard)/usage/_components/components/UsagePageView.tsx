@@ -116,6 +116,7 @@ import {
   type UsageTab,
 } from "../usageUrlState";
 import { overviewTotals, providerSpendRows } from "./overview/overviewData";
+import { useClientUsage } from "../hooks/useClientUsage";
 import TopAgents from "./overview/TopAgents";
 import { parseUsageClient, topAgents, type AgentRow } from "./overview/agentCatalog";
 import ClientUsagePanel from "./ClientUsagePanel";
@@ -319,12 +320,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     enabled: dailyActivityRequest !== null && !reconciliationSelected,
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
-  // Tag data is deployment-wide with no per-user dimension, so Top agents only appears where the
-  // rest of the page is deployment-wide too: an admin's global view with no user selected.
-  const showTopAgents = isAdmin && usageView === "global" && effectiveUserId === null;
+  const showGlobalTopAgents = isAdmin && usageView === "global" && effectiveUserId === null;
   const globalClientScope = clientUserId === null && clientTeamId === null && !clientScope.error;
   const globalClientSelected = isAdmin && selectedClient !== null && globalClientScope;
-  const needsAgentSummary = showTopAgents || globalClientSelected;
+  const needsAgentSummary = showGlobalTopAgents || globalClientSelected;
   const tagDailyRequest = useMemo<DailyActivityRequest | null>(
     () => (accessToken && startTime && endTime ? { accessToken, startTime, endTime, entityIds: null } : null),
     [accessToken, startTime, endTime],
@@ -832,7 +831,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         ) : null
                       }
                       topAgents={
-                        showTopAgents ? (
+                        showGlobalTopAgents ? (
                           <TopAgents
                             compact
                             rows={tagSummary}
@@ -841,7 +840,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                             totalTokens={totals.tokens}
                             onOpenAgent={openAgentActivity}
                           />
-                        ) : null
+                        ) : (
+                          effectiveUserId && (
+                            <UserTopAgents
+                              accessToken={accessToken}
+                              userId={effectiveUserId}
+                              startTime={startTime}
+                              endTime={endTime}
+                            />
+                          )
+                        )
                       }
                       providerBreakdown={
                         <SpendByProvider loading={loading} isDateChanging={false} providerSpend={providerSpend} />
@@ -1157,3 +1165,23 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 // Add this helper function to process model-specific activity data
 
 export default UsagePage;
+
+function UserTopAgents(props: {
+  accessToken: string | null;
+  userId: string;
+  startTime: Date | null;
+  endTime: Date | null;
+}) {
+  const { agents, data, loading, error } = useClientUsage({ ...props, client: "all" });
+  const daily = useMemo(() => toDailyData(data), [data]);
+  const { t } = useTranslation();
+  if (error) {
+    return (
+      <Alert variant="warning">
+        <AlertTitle>{t("usage.topAgents.title")}</AlertTitle>
+        <AlertDescription>{error}</AlertDescription>
+      </Alert>
+    );
+  }
+  return <TopAgents rows={agents} daily={daily} loading={loading} totalTokens={data.metadata?.total_tokens ?? 0} />;
+}

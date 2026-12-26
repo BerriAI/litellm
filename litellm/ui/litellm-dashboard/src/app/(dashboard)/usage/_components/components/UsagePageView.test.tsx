@@ -92,6 +92,7 @@ vi.mock("@/components/networking", () => ({
   gatewayDailyActivityCall: vi.fn(),
   requestErrorActivityCall: vi.fn(),
   tagListCall: vi.fn(),
+  uiSpendLogsCall: vi.fn().mockResolvedValue({ data: [], total: 0, page: 1, total_pages: 0, total_is_capped: false }),
 }));
 
 // Mock child components to simplify testing
@@ -2107,6 +2108,14 @@ describe("UsagePage", () => {
       const lastQuery = (): string | undefined => onUrlUpdate.mock.lastCall?.[0].queryString;
       return { ...view, onUrlUpdate, lastQuery };
     };
+
+    it("shows Top agents for the selected user without including other users", async () => {
+      renderAt("?user=user-001");
+      expect(await screen.findByRole("heading", { name: "Top agents" })).toBeInTheDocument();
+      expect(networking.uiSpendLogsCall).toHaveBeenCalledWith(
+        expect.objectContaining({ params: expect.objectContaining({ user_id: "user-001" }) }),
+      );
+    });
 
     it("preselects the user filter from ?user= and links back to that user's record", async () => {
       renderAt("?user=user-001");

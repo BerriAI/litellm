@@ -45,6 +45,37 @@ const scope: ClientUsageScope = {
 };
 
 describe("client usage from request logs", () => {
+  it("counts each request once across agents and keeps untagged tokens in the coverage total", () => {
+    const codexRequest = {
+      request_id: "second",
+      metadata: null,
+      request_tags: ["project", "User-Agent: codex_cli_rs", "User-Agent: codex_cli_rs/1"],
+      spend: 0.02,
+      total_tokens: 700,
+    };
+    const codex = log(codexRequest);
+    const unknown = log({ request_id: "third", metadata: null, request_tags: [] });
+    const result = clientUsageFromLogs(page([log(), codex, codex, unknown]), { ...scope, client: "all" });
+    expect(result.data.metadata?.total_tokens).toBe(3100);
+    expect(result.agents).toMatchObject([
+      { tag: "User-Agent: claude-desktop", total_tokens: 1200, total_requests: 1, total_spend: 0.013 },
+      { tag: "User-Agent: codex_cli_rs", total_tokens: 700, total_requests: 1, total_spend: 0.02 },
+    ]);
+    expect(result.data.results[0].breakdown?.entities).toMatchObject({
+      "User-Agent: claude-desktop": { metrics: { total_tokens: 1200 } },
+      "User-Agent: codex_cli_rs": { metrics: { total_tokens: 700 } },
+    });
+  });
+
+  it("withholds rankings for mixed users and incomplete results", () => {
+    const all = { ...scope, client: "all" as const };
+    for (const response of [page([log(), log({ user: "other" })]), page([log()], { total_pages: 2 })]) {
+      const result = clientUsageFromLogs(response, all);
+      expect(result.error).toBeTruthy();
+      expect(result.agents).toBeUndefined();
+    }
+  });
+
   it.each([
     ["claude-desktop/1.0", "claude-desktop"],
     ["Claude_Desktop/1.0", "claude-desktop"],
