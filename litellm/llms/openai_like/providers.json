@@ -451,6 +451,12 @@
       "supports_reasoning": true
     }
   },
+  "clod": {
+    "base_url": "https://api.clod.io/v1",
+    "api_key_env": "CLOD_API_KEY",
+    "api_base_env": "CLOD_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
+  },
   "lyceum": {
     "base_url": "https://api.lyceum.technology/openai/v1",
     "api_key_env": "LYCEUM_API_KEY",
