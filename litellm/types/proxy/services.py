@@ -4,7 +4,7 @@ import re
 from typing import Annotated, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
 SERVICE_PATH_PREFIX: Final = "/apis"
 SERVICES_ROUTE: Final = "/v1/services"
@@ -55,13 +55,16 @@ def _checked_ref(value: str) -> str:
 SecretRef: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=512), AfterValidator(_checked_ref)]
 
 
+_REF: Final = "The name of the secret that holds the key. Left out when each person connects their own"
+
+
 class HeaderPlacement(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)
 
     place: Literal["header"] = Field(alias="in")
     name: PlacedName
     prefix: str | None = Field(default=None, description="Written before the key with a space, like Bearer")
-    ref: SecretRef
+    ref: SecretRef | None = Field(default=None, description=_REF)
 
 
 class BasicPlacement(BaseModel):
@@ -71,7 +74,7 @@ class BasicPlacement(BaseModel):
 
     place: Literal["basic"] = Field(alias="in")
     username: Annotated[str, StringConstraints(pattern=r"^[^:\x00-\x1f\x7f]+$")] | None = None
-    ref: SecretRef
+    ref: SecretRef | None = Field(default=None, description=_REF)
 
 
 class QueryPlacement(BaseModel):
@@ -79,7 +82,7 @@ class QueryPlacement(BaseModel):
 
     place: Literal["query"] = Field(alias="in")
     name: PlacedName
-    ref: SecretRef
+    ref: SecretRef | None = Field(default=None, description=_REF)
 
 
 Placement: TypeAlias = Annotated[HeaderPlacement | BasicPlacement | QueryPlacement, Field(discriminator="place")]
@@ -108,7 +111,10 @@ class ServiceDefinition(BaseModel):
         description=f"Other hosts of the same API. A request picks one with the {SERVICE_HOST_HEADER} header",
     )
     allow: tuple[ServiceRule, ...] = Field(default=_READ_ONLY, min_length=1)
-    source: Literal["default"] = Field(default="default", description="The secret manager that holds the key")
+    source: Literal["default", "user"] = Field(
+        default="default",
+        description="`default` for a key everyone shares, in the secret manager. `user` when each person connects theirs",
+    )
     auth: tuple[Placement, ...] = Field(min_length=1, max_length=8)
     how_to_use: str = Field(default="", max_length=4000)
     enabled: bool = True
@@ -118,6 +124,15 @@ class ServiceDefinition(BaseModel):
         places: Final = tuple(placement_target(placement) for placement in self.auth)
         if len(frozenset(places)) != len(places):
             raise ValueError("two keys can't go to the same place")
+        return self
+
+    @model_validator(mode="after")
+    def _one_key_from_one_owner(self) -> "ServiceDefinition":
+        named: Final = tuple(placement.ref is not None for placement in self.auth)
+        if self.source == "user" and (any(named) or len(named) != 1):
+            raise ValueError("a service with source user has one place for the key, without a ref")
+        if self.source != "user" and not all(named):
+            raise ValueError("every place for a key needs a ref, unless source is user")
         return self
 
 
@@ -132,7 +147,7 @@ def placement_target(placement: HeaderPlacement | BasicPlacement | QueryPlacemen
             return "query", name.lower()
 
 
-ServiceStatus: TypeAlias = Literal["ready", "not_allowed"]
+ServiceStatus: TypeAlias = Literal["ready", "not_connected", "not_allowed"]
 
 
 class ServiceAccess(BaseModel):
@@ -143,6 +158,9 @@ class ServiceAccess(BaseModel):
     name: str
     base_url: str
     status: ServiceStatus
+    connect_url: str | None = Field(
+        default=None, description="Where the person connects their own key, for a service that is `not_connected`"
+    )
 
 
 class ServiceListing(ServiceAccess):
@@ -156,6 +174,19 @@ class ServicesResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     services: tuple[ServiceListing, ...]
+
+
+class ConnectServiceRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    key: SecretStr
+
+
+class ServiceConnectionResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    connected: bool
 
 
 class DeleteServiceResponse(BaseModel):

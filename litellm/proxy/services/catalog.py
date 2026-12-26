@@ -1,15 +1,15 @@
 """The services this proxy knows, from its config file and its database, and which of them a session gets."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.agent_session import SessionStanding
-from litellm.models.service import StoredService
+from litellm.models.service import PersonServices, StoredService
 from litellm.types.proxy.services import (
     SERVICE_PATH_PREFIX,
     ServiceAccess,
@@ -18,6 +18,8 @@ from litellm.types.proxy.services import (
     ServiceStatus,
 )
 
+ConnectUrl: TypeAlias = Callable[[str], str]
+
 _CONFIG: Final = TypeAdapter(tuple[ServiceDefinition, ...])
 
 
@@ -25,6 +27,11 @@ _CONFIG: Final = TypeAdapter(tuple[ServiceDefinition, ...])
 class Service:
     service_id: str
     definition: ServiceDefinition
+
+    @property
+    def personal(self) -> bool:
+        """Whether each person connects their own key for it."""
+        return self.definition.source == "user"
 
 
 def parse_config_services(raw: object) -> Mapping[str, Service]:
@@ -54,15 +61,37 @@ def granted_names(standing: SessionStanding) -> frozenset[str]:
 
 
 def usable_services(
-    standing: SessionStanding, configured: Mapping[str, Service], asked: Sequence[str] | None = None
+    standing: SessionStanding,
+    configured: Mapping[str, Service],
+    user_id: str | None,
+    asked: Sequence[str] | None = None,
 ) -> Mapping[str, Service]:
+    """The services a session gets. One that acts for no person gets none that need a person's own key."""
     names: Final = granted_names(standing) if asked is None else granted_names(standing) & frozenset(asked)
-    stored_names: Final = frozenset(row.name for row in standing.stored_services)
+    known: Final = _known_services(names, standing.stored_services, configured)
+    return (
+        known
+        if user_id is not None
+        else MappingProxyType({name: service for name, service in known.items() if not service.personal})
+    )
+
+
+def reachable_services(person: PersonServices, configured: Mapping[str, Service]) -> Mapping[str, Service]:
+    """What a person's teams give them, whichever agent they use it through."""
+    given: Final = frozenset(person.team_services)
+    names: Final = given & frozenset(person.person_services) if person.person_services else given
+    return _known_services(names, person.stored_services, configured)
+
+
+def _known_services(
+    names: frozenset[str], rows: Sequence[StoredService], configured: Mapping[str, Service]
+) -> Mapping[str, Service]:
+    stored_names: Final = frozenset(row.name for row in rows)
     for name in sorted(names & stored_names & configured.keys()):
         verbose_proxy_logger.error("Service %s is in the config file and in the database, so neither is used", name)
     stored: Final = tuple(
         service
-        for row in standing.stored_services
+        for row in rows
         if row.name in names - configured.keys() and (service := read_stored_service(row)) is not None
     )
     known: Final = {
@@ -76,21 +105,32 @@ def base_url(name: str) -> str:
     return f"{SERVICE_PATH_PREFIX}/{name}"
 
 
-def service_access(asked: Sequence[str], usable: Mapping[str, Service]) -> tuple[ServiceAccess, ...]:
-    def status(name: str) -> ServiceStatus:
-        return "ready" if name in usable else "not_allowed"
+def _status(service: Service | None, connected: Collection[str]) -> ServiceStatus:
+    if service is None or not service.definition.enabled:
+        return "not_allowed"
+    return "not_connected" if service.personal and service.definition.name not in connected else "ready"
 
-    return tuple(
-        ServiceAccess(name=name, base_url=base_url(name), status=status(name)) for name in dict.fromkeys(asked)
+
+def service_access(
+    name: str, service: Service | None, connected: Collection[str], connect_url: ConnectUrl
+) -> ServiceAccess:
+    status: Final = _status(service, connected)
+    return ServiceAccess(
+        name=name,
+        base_url=base_url(name),
+        status=status,
+        connect_url=connect_url(name) if status == "not_connected" else None,
     )
 
 
-def service_listing(service: Service) -> ServiceListing:
+def service_listing(service: Service, connected: Collection[str], connect_url: ConnectUrl) -> ServiceListing:
     definition: Final = service.definition
+    access: Final = service_access(definition.name, service, connected, connect_url)
     return ServiceListing(
-        name=definition.name,
-        base_url=base_url(definition.name),
-        status="ready" if definition.enabled else "not_allowed",
+        name=access.name,
+        base_url=access.base_url,
+        status=access.status,
+        connect_url=access.connect_url,
         url=definition.url,
         extra_hosts=definition.extra_hosts,
         allow=definition.allow,

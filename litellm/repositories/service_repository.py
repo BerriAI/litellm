@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
-from litellm.models.service import StoredService
+from litellm.models.service import PersonServices, StoredService
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustServiceRepository
 from litellm.types.proxy.services import ServiceDefinition
@@ -45,3 +45,6 @@ class ServiceRepository:
         """The stored services with these names, or every one."""
         rows: Final = await _services().find(names)
         return tuple(StoredService.model_validate_json(row) for row in rows)
+
+    async def find_for_person(self, user_id: str) -> PersonServices:
+        return PersonServices.model_validate_json(await _services().find_for_person(user_id))

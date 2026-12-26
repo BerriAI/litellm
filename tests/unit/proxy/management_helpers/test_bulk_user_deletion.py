@@ -130,6 +130,7 @@ class _Db:
         tokens: Sequence[Mapping[str, object]] = (),
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
+        saved_keys: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
     ) -> None:
         self.litellm_usertable = _UserTable(users, after_user_read)
@@ -139,6 +140,7 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows()
         self.litellm_invitationlink = _Rows(invitations)
         self.litellm_organizationmembership = _Rows(org_memberships)
+        self.litellm_userprovidercredentials = _Rows(saved_keys)
 
 
 class _Tx:
@@ -160,6 +162,7 @@ class _Tx:
         self.litellm_deletedverificationtoken = db.litellm_deletedverificationtoken
         self.litellm_invitationlink = db.litellm_invitationlink
         self.litellm_organizationmembership = db.litellm_organizationmembership
+        self.litellm_userprovidercredentials = db.litellm_userprovidercredentials
         self._on_lock = on_lock
         self._fail_locks = fail_locks
         self.locks: list[str] = []
@@ -240,8 +243,9 @@ class _FakePrisma:
         before_key_delete: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
+        saved_keys: Sequence[Mapping[str, object]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, saved_keys, after_user_read)
         self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
@@ -552,6 +556,37 @@ async def test_user_delete_takes_the_user_off_a_team_a_push_added_them_to_and_le
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["bulk", "user_delete", "scim"])
+async def test_deleting_a_user_deletes_the_service_keys_they_connected_and_nobody_elses(route: str) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("leaver"), _user("stayer")],
+        saved_keys=[
+            {"id": "leavers-key", "user_id": "leaver", "provider": "agent_service"},
+            {"id": "leavers-model-login", "user_id": "leaver", "provider": "github_copilot"},
+            {"id": "stayers-key", "user_id": "stayer", "provider": "agent_service"},
+        ],
+    )
+
+    if route == "bulk":
+        await _delete(prisma, ["leaver"])
+    else:
+        await delete_users_from_current_teams(
+            prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+            user_ids=["leaver"],
+            user_api_key_dict=ADMIN,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=None,
+            litellm_changed_by=None,
+            user_keys="delete" if route == "user_delete" else "keep",
+        )
+
+    assert list(prisma.db.litellm_usertable.rows) == ["stayer"]
+    assert [row["id"] for row in prisma.db.litellm_userprovidercredentials.rows] == [
+        "leavers-model-login",
+        "stayers-key",
+    ]
+
+
 async def test_bulk_delete_deletes_nothing_when_pushes_keep_adding_the_user_to_new_teams():
     team_numbers = itertools.count()
 

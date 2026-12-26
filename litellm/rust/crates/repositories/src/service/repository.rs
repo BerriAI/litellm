@@ -2,7 +2,7 @@
 
 use litellm_db::Call;
 
-use super::queries::{self, Service, ServiceDefinition};
+use super::queries::{self, PersonServices, Service, ServiceDefinition};
 use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
@@ -27,6 +27,12 @@ const DELETE_SERVICE: Call = Call {
 const FIND_SERVICES: Call = Call {
     call_type: "find_services",
     table: Some("LiteLLM_ServiceTable"),
+    operation: Some("find_many"),
+};
+
+const FIND_PERSON_SERVICES: Call = Call {
+    call_type: "find_person_services",
+    table: Some("LiteLLM_TeamTable"),
     operation: Some("find_many"),
 };
 
@@ -92,6 +98,21 @@ impl ServiceRepository {
                 self.database
                     .query(Side::Writer, DefaultSchema::Public, async |db| {
                         queries::find_services(db, names).await
+                    })
+            })
+            .await
+    }
+
+    /// What the teams this person is in are given.
+    pub async fn find_for_person(
+        &self,
+        user_id: &str,
+    ) -> Result<PersonServices, litellm_db::Error> {
+        self.database
+            .run(FIND_PERSON_SERVICES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::find_person_services(db, user_id).await
                     })
             })
             .await

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserProviderCredentials\" (\n    id, user_id, credential_name, provider, credential_b64, created_at, updated_at\n)\nVALUES ($1, $2, $3, 'agent_service', $4, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC')\nON CONFLICT (user_id, credential_name) DO UPDATE\nSET credential_b64 = EXCLUDED.credential_b64,\n    updated_at = EXCLUDED.updated_at\nWHERE \"LiteLLM_UserProviderCredentials\".provider = 'agent_service'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "813c50f2c8507269a501ceee574afe02cb560e9c8c9154cfc2a21dfc7b7edbb8"
+}
