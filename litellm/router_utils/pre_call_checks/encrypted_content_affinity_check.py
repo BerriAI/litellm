@@ -240,6 +240,13 @@ class EncryptedContentAffinityCheck(CustomLogger):
         )
 
     @staticmethod
+    def encrypted_reasoning_origin(request_input: object, anthropic_messages: object) -> str | None:
+        """The deployment id a litellm marker on the request's encrypted reasoning names, if any."""
+        return EncryptedContentAffinityCheck._extract_model_id_from_input(
+            request_input
+        ) or EncryptedContentAffinityCheck._extract_model_id_from_anthropic_messages(anthropic_messages)
+
+    @staticmethod
     def _deployment_model_id(deployment: Mapping[str, object]) -> str | None:
         model_info: Final = deployment.get("model_info")
         if not isinstance(model_info, Mapping):
@@ -617,9 +624,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
 
         request_input: Final = typed_request_kwargs.get("input")
         anthropic_messages: Final = messages or typed_request_kwargs.get("messages")
-        model_id: Final = self._extract_model_id_from_input(
-            request_input
-        ) or self._extract_model_id_from_anthropic_messages(anthropic_messages)
+        model_id: Final = self.encrypted_reasoning_origin(request_input, anthropic_messages)
         if not model_id:
             return typed_healthy_deployments
 

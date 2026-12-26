@@ -119,6 +119,8 @@ MORE_DEPLOYMENTS: Final = (
         "model_name": "deepseek-high-effort",
         "litellm_params": {"model": "deepseek/deepseek-v4-pro", "reasoning_effort": "high"},
     },
+    {"model_name": "claude-then-kimi", "litellm_params": {**DEPLOYMENTS["claude"], "order": 1}},
+    {"model_name": "claude-then-kimi", "litellm_params": {**DEPLOYMENTS["kimi-anthropic"], "order": 2}},
 )
 
 
@@ -1636,3 +1638,42 @@ async def test_a_blocking_guardrail_lets_claude_continue_from_a_reply_with_sever
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
 
     assert data["messages"][1] == claude_reply
+
+
+SUMMARY_BESIDE_OTHER_MINTED_THINKING: Final = {
+    **_minted_item("The user wants OK."),
+    **_summary_item(f"Note {CANARY}"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "router_settings", "request_params"),
+    [
+        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
+        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
+        ("claude-then-kimi", {}, {}),
+    ],
+)
+async def test_a_blocking_guardrail_stops_a_summary_a_fallback_hop_sends_once_its_encrypted_content_is_stripped(
+    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = {**_responses_request(model_group, deepcopy(SUMMARY_BESIDE_OTHER_MINTED_THINKING)), **request_params}
+
+    with pytest.raises(GuardrailRaisedException):
+        await _responses_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+            data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_summary_kimi_never_receives_beside_encrypted_thinking_is_left_alone_on_a_direct_request(
+    targets: litellm.Router,
+) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _responses_request("kimi-anthropic", deepcopy(SUMMARY_BESIDE_OTHER_MINTED_THINKING))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["input"][1] == SUMMARY_BESIDE_OTHER_MINTED_THINKING
+    assert not guardrail.saw_canary()

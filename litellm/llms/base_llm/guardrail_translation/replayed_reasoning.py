@@ -29,12 +29,15 @@ from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE
 from litellm.integrations.custom_guardrail import guardrail_scope
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import strip_encrypted_reasoning_from_messages
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
 from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import fallback_target_name, fallbacks_disabled
 from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import GenericGuardrailAPIInputs, LlmProviders, LlmProvidersSet
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_JSON_LIST: Final = TypeAdapter(list[object])
 _PLACEHOLDER_TEXT: Final = "x"
 _PLACEHOLDER_IMAGE_DATA: Final = "iVBORw0KGgo="
 _UNPROBED_PARAMS: Final = frozenset({"messages", "stream", "stream_options", "user", "metadata", "n"})
@@ -135,12 +139,15 @@ class _Target:
     model_info: Mapping[str, object]
     primary: bool = True
     resolved: bool = True
+    fallback_hop: bool = False
 
     @property
     def probe_key(self) -> str:
         shaping: Final = {key: value for key, value in self.litellm_params.items() if key not in _BODY_NEUTRAL_PARAMS}
         return json.dumps(
-            [self.provider, self.model, self.api_base, self.base_model, shaping], sort_keys=True, default=str
+            [self.provider, self.model, self.api_base, self.base_model, self.fallback_hop, shaping],
+            sort_keys=True,
+            default=str,
         )
 
     @property
@@ -230,7 +237,9 @@ def _unresolved(model: str, model_info: Mapping[str, object], primary: bool) -> 
     return _Target(model, "", None, None, _NO_FIELDS, model_info, primary=primary, resolved=False)
 
 
-def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool) -> _Target:
+def _target(
+    litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool, fallback_hop: bool = False
+) -> _Target:
     model: Final = _optional_str(litellm_params.get("model")) or ""
     api_base: Final = _optional_str(litellm_params.get("api_base"))
     resolved: Final = _provider_and_model(litellm_params, model)
@@ -253,7 +262,17 @@ def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, objec
         ),
         model_info=model_info,
         primary=primary,
+        fallback_hop=fallback_hop,
     )
+
+
+def _order(deployment: Mapping[str, object]) -> int | None:
+    order: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS).get("order")
+    return order if isinstance(order, int) else None
+
+
+def _later_order(order: int | None, first_order: int | None) -> bool:
+    return order is not None and first_order is not None and order > first_order
 
 
 def _group_targets(group: str, request: Mapping[str, object], registry: DeploymentLookup | None) -> Iterator[_Target]:
@@ -263,11 +282,14 @@ def _group_targets(group: str, request: Mapping[str, object], registry: Deployme
         routing: Final = {key: request[key] for key in _ROUTING_KEYS if key in request}
         yield _target({**(routing if primary else {}), "model": group}, _NO_FIELDS, primary)
         return
+    orders: Final = tuple(order for order in map(_order, deployments) if order is not None)
+    first_order: Final = min(orders) if orders else None
     for deployment in deployments:
         yield _target(
             as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
             as_str_mapping(deployment.get("model_info")) or _NO_FIELDS,
             primary,
+            fallback_hop=not primary or _later_order(_order(deployment), first_order),
         )
 
 
@@ -527,34 +549,47 @@ async def _built(target: _Target, skeleton_json: str, request: Mapping[str, obje
 
 
 async def _probe(
-    target: _Target, scannable: frozenset[int], skeleton_json: str, request: Mapping[str, object], body: _Body
+    target: _Target, scannable: frozenset[int], skeletons: Sequence[str], request: Mapping[str, object], body: _Body
 ) -> frozenset[int]:
     if not target.resolved:
         return scannable
-    built: Final = await _built(target, skeleton_json, request, body)
-    if isinstance(built, Exception):
+    built: Final = [await _built(target, skeleton_json, request, body) for skeleton_json in skeletons]
+    failed: Final = next((error for error in built if isinstance(error, Exception)), None)
+    if failed is not None:
         verbose_logger.warning(
             "Scanned all replayed reasoning for %s on %s because its request body could not be built: %r",
             target.model,
             target.provider,
-            built,
+            failed,
         )
         return scannable
     sent: Final = frozenset(map(int, _MARKER_PATTERN.findall(json.dumps(built, default=str))))
     return scannable & sent
 
 
-async def _probed(
-    probed: Sequence[tuple[_Target, frozenset[int]]], skeleton_json: str, request: Mapping[str, object], body: _Body
-) -> frozenset[int]:
-    probes: Final = [await _probe(target, scannable, skeleton_json, request, body) for target, scannable in probed]
+_Probed: TypeAlias = tuple[tuple[_Target, frozenset[int], tuple[str, ...]], ...]
+
+
+async def _probed(probed: _Probed, request: Mapping[str, object], body: _Body) -> frozenset[int]:
+    probes: Final = [
+        await _probe(target, scannable, skeletons, request, body) for target, scannable, skeletons in probed
+    ]
     return frozenset[int]().union(*probes)
 
 
-def _probed_in_thread(
-    probed: Sequence[tuple[_Target, frozenset[int]]], skeleton_json: str, request: Mapping[str, object], body: _Body
-) -> frozenset[int]:
-    return asyncio.run(_probed(probed, skeleton_json, request, body))
+def _probed_in_thread(probed: _Probed, request: Mapping[str, object], body: _Body) -> frozenset[int]:
+    return asyncio.run(_probed(probed, request, body))
+
+
+def _stripped_skeleton(skeleton_json: str) -> str | None:
+    entries: Final = _JSON_LIST.validate_json(skeleton_json)
+    ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(entries)
+    strip_encrypted_reasoning_from_messages(entries)
+    stripped: Final = json.dumps(entries, default=str)
+    return None if stripped == skeleton_json else stripped
+
+
+_StripsOnRejection: TypeAlias = Callable[[_Target], bool]
 
 
 def _distinct(targets: Sequence[_Target]) -> tuple[_Target, ...]:
@@ -567,6 +602,7 @@ async def _sent_texts(
     request: Mapping[str, object],
     lookups: ReasoningLookups,
     body: _Body,
+    strips_on_rejection: _StripsOnRejection | None = None,
 ) -> tuple[ReplayedReasoningText, ...]:
     if not texts:
         return ()
@@ -580,10 +616,27 @@ async def _sent_texts(
     if not probed:
         return ()
     skeleton_json: Final = _skeleton_json(entries, texts)
+    stripped_json: Final = _stripped_skeleton(skeleton_json)
+    pinned_to_origin: Final = EncryptedContentAffinityCheck.encrypted_reasoning_origin(entries, entries) is not None
+    with_skeletons: Final = tuple(
+        (
+            target,
+            scannable,
+            (skeleton_json, stripped_json)
+            if stripped_json is not None
+            and (
+                target.fallback_hop
+                or pinned_to_origin
+                or (strips_on_rejection is not None and strips_on_rejection(target))
+            )
+            else (skeleton_json,),
+        )
+        for target, scannable in probed
+    )
     sent: Final = (
-        await asyncio.to_thread(_probed_in_thread, probed, skeleton_json, request, body)
+        await asyncio.to_thread(_probed_in_thread, with_skeletons, request, body)
         if len(entries) > _OFF_LOOP_ENTRIES
-        else await _probed(probed, skeleton_json, request, body)
+        else await _probed(with_skeletons, request, body)
     )
     return tuple(item for index, item in enumerate(texts) if index in sent)
 
@@ -659,24 +712,32 @@ def _reasoning_item_texts(item_idx: int, item: Mapping[str, object]) -> Iterator
         yield ReplayedReasoningText(item_idx, ("encrypted_content", block_idx), "thinking", text, signed=True)
 
 
-async def _responses_body(
-    target: _Target, skeleton: Sequence[Mapping[str, object]], request: Mapping[str, object]
-) -> object:
-    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+def _bridges_responses_to_chat(target: _Target) -> bool:
     from litellm.responses.main import will_bridge_to_chat_completions
 
-    plain_items: Final = [dict(item) for item in skeleton]
-    items: Final = cast("ResponseInputParam", plain_items)  # cast-ok: the skeleton keeps each item's Responses shape
-    bridged: Final = will_bridge_to_chat_completions(
+    return will_bridge_to_chat_completions(
         target.model,
         target.provider,
         target.litellm_params.get("use_chat_completions_api") is True,
         target.model_info,
         target.api_base,
     )
+
+
+def _resends_responses_without_encrypted_reasoning(target: _Target) -> bool:
+    return not _bridges_responses_to_chat(target)
+
+
+async def _responses_body(
+    target: _Target, skeleton: Sequence[Mapping[str, object]], request: Mapping[str, object]
+) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    plain_items: Final = [dict(item) for item in skeleton]
+    items: Final = cast("ResponseInputParam", plain_items)  # cast-ok: the skeleton keeps each item's Responses shape
     native: Final = (
         None
-        if bridged
+        if _bridges_responses_to_chat(target)
         else ProviderConfigManager.get_provider_responses_api_config(
             provider=target.provider, model=target.model, api_base=target.api_base
         )
@@ -706,7 +767,12 @@ async def sent_responses_reasoning(
     request: Mapping[str, object], input_items: Sequence[object], lookups: ReasoningLookups
 ) -> tuple[ReplayedReasoningText, ...]:
     return await _sent_texts(
-        input_items, _texts_of(input_items, _reasoning_item_texts), request, lookups, _responses_body
+        input_items,
+        _texts_of(input_items, _reasoning_item_texts),
+        request,
+        lookups,
+        _responses_body,
+        _resends_responses_without_encrypted_reasoning,
     )
 
 
