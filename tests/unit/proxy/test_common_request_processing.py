@@ -14562,6 +14562,144 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrap_hidden", [False, True])
+    async def test_disconnect_on_anthropic_sse_stream_adapter_drains_late_usage(
+        self, monkeypatch: pytest.MonkeyPatch, wrap_hidden: bool
+    ) -> None:
+        from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
+            AnthropicSSEStream,
+            AnthropicStreamWrapper,
+        )
+        from litellm.proxy import common_request_processing
+        from litellm.proxy.common_request_processing import HiddenParamsAsyncIteratorWrapper
+        from litellm.proxy.utils import ProxyLogging
+
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(
+            common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset({"late"})
+        )
+        monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+        raw_response: Final = await litellm.acompletion(
+            model="late/m",
+            messages=[{"role": "user", "content": "tell me a long story"}],
+            stream=True,
+        )
+        sse_stream: Final = AnthropicSSEStream(
+            AnthropicStreamWrapper(
+                completion_stream=raw_response, model="m", litellm_logging_obj=raw_response.logging_obj
+            )
+        )
+        response: object = HiddenParamsAsyncIteratorWrapper(sse_stream) if wrap_hidden else sse_stream
+
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=MagicMock())
+        user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="test-key")
+        gen: Final = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=response,
+            user_api_key_dict=user_api_key_dict,
+            request_data={"litellm_logging_obj": raw_response.logging_obj, "model": "m"},
+            proxy_logging_obj=proxy_logging_obj,
+            serialize_chunk=lambda chunk: chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk),
+            serialize_error=lambda err: str(err),
+        )
+
+        # Read enough SSE frames so the inner CustomStreamWrapper enters the held tail.
+        for _ in range(5):
+            await gen.__anext__()
+
+        waiting: Final = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.05)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        await gen.aclose()
+
+        provider.tail.set()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        await asyncio.sleep(0.2)
+
+        assert provider.tail_streamed is True
+        assert provider.stream_closed is True
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
+
+    @pytest.mark.asyncio
+    async def test_disconnect_on_fallback_aware_anthropic_sse_stream_drains_late_usage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
+            AnthropicSSEStream,
+            AnthropicStreamWrapper,
+        )
+        from litellm.proxy import common_request_processing
+        from litellm.proxy.utils import ProxyLogging
+        from litellm.router_rust.invoke.streaming import StreamAttempt, wrap_anthropic_stream
+
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(
+            common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset({"late"})
+        )
+        monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+        raw_response: Final = await litellm.acompletion(
+            model="late/m",
+            messages=[{"role": "user", "content": "tell me a long story"}],
+            stream=True,
+        )
+        sse_stream: Final = AnthropicSSEStream(
+            AnthropicStreamWrapper(
+                completion_stream=raw_response, model="m", litellm_logging_obj=raw_response.logging_obj
+            )
+        )
+        attempt: Final = MagicMock(spec=StreamAttempt)
+        attempt.group = "m"
+        attempt.level = 0
+        attempt.request = {}
+        attempt.policy.return_value = {}
+        attempt.aclose_pod_lease = AsyncMock()
+        routed_stream: Final = wrap_anthropic_stream(attempt, sse_stream)
+
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=MagicMock())
+        user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="test-key")
+        gen: Final = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=routed_stream,
+            user_api_key_dict=user_api_key_dict,
+            request_data={"litellm_logging_obj": raw_response.logging_obj, "model": "m"},
+            proxy_logging_obj=proxy_logging_obj,
+            serialize_chunk=lambda chunk: chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk),
+            serialize_error=lambda err: str(err),
+        )
+
+        # Read enough SSE frames so the inner CustomStreamWrapper enters the held tail.
+        for _ in range(5):
+            await gen.__anext__()
+
+        waiting: Final = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.05)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        await gen.aclose()
+
+        assert provider.stream_closed is False
+        provider.tail.set()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        await asyncio.sleep(0.2)
+
+        assert provider.tail_streamed is True
+        assert provider.stream_closed is True
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
+        attempt.report_success.assert_called_once()
+        attempt.aclose_pod_lease.assert_awaited()
+
 
 async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch, router: Router) -> tuple[int, int]:
     """The router keys usage by wall-clock minute and counts the request when it starts and its tokens when it

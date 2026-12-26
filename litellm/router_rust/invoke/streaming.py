@@ -1828,6 +1828,19 @@ def wrap_chat_stream_sync(
 # --- /v1/messages -------------------------------------------------------------------------------
 
 
+def _bridged_chat_stream(stream: object) -> CustomStreamWrapper | None:
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
+        AnthropicSSEStream,
+        _CombinedChunkSplitter,
+    )
+    from litellm.types.utils import AdapterCompletionStreamWrapper
+
+    current: object = stream
+    while isinstance(current, (AnthropicSSEStream, AdapterCompletionStreamWrapper, _CombinedChunkSplitter)):
+        current = current.completion_stream
+    return current if isinstance(current, CustomStreamWrapper) else None
+
+
 class FallbackAwareAnthropicMessagesStream:
     """A ``/v1/messages`` byte stream that carries the ``_hidden_params`` the proxy reads its response
     headers off, through retries and fallbacks of the stream it wraps."""
@@ -1838,6 +1851,7 @@ class FallbackAwareAnthropicMessagesStream:
         self._async_generator: Final = async_generator
         self._closer: Final = AsyncStreamCloser()
         self._iteration_started = False
+        self._kept_source_open = False
         self._source_iterator: object = source_iterator
         self.attempt: Final = attempt
         self.fallback_headers_adopted = False
@@ -1858,6 +1872,29 @@ class FallbackAwareAnthropicMessagesStream:
     @property
     def source_logging(self) -> "LiteLLMLogging | None":
         return _stream_logging(self._source_iterator)
+
+    @property
+    def completion_stream(self) -> object | None:
+        return None if self.fallback_headers_adopted else self._source_iterator
+
+    def mark_source_kept_open(self) -> None:
+        self._kept_source_open = True
+
+    def report_disconnect_drain(self, last: object, error: Exception | None = None) -> None:
+        if error is not None:
+            self.attempt.report_failure(error)
+        else:
+            source_stream: Final = _bridged_chat_stream(self._source_iterator)
+            final_usage: Final = source_stream.final_usage() if source_stream is not None else None
+            slo: Final = (
+                source_stream.logging_obj.model_call_details.get("standard_logging_object")
+                if source_stream is not None
+                else None
+            )
+            self.attempt.report_success(
+                _chat_total_tokens(last) or _usage_total_tokens(final_usage) or _usage_total_tokens(slo),
+                last,
+            )
 
     @property
     def has_buffered_provider_output(self) -> bool:
@@ -1933,7 +1970,7 @@ class FallbackAwareAnthropicMessagesStream:
             await self._async_generator.aclose()
         finally:
             try:
-                if not self._iteration_started:
+                if not self._iteration_started or self._kept_source_open:
                     await aclose_if_supported(self._source_iterator)
             finally:
                 await self.attempt.aclose_pod_lease()
@@ -2408,7 +2445,11 @@ def wrap_anthropic_stream(
             ):
                 yield item
         finally:
-            await close_source(reads)
+            bridged: Final = None if wrapper.fallback_headers_adopted else _bridged_chat_stream(source_iterator)
+            if bridged is not None and bridged.disconnect_drain_target() is not None:
+                wrapper.mark_source_kept_open()
+            else:
+                await close_source(reads)
             await attempt.aclose_pod_lease()
 
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)

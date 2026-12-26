@@ -299,6 +299,10 @@ class _CombinedChunkSplitter:
         self._thinking_index: int | None = None
         self._closed = False
 
+    @property
+    def completion_stream(self) -> _ChunkStream:
+        return self._stream
+
     async def aclose(self) -> None:
         if self._closed:
             return
@@ -1693,6 +1697,10 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
         self._anthropic_wrapper = anthropic_wrapper
         self._byte_stream: Final[AsyncIterator[bytes]] = anthropic_wrapper.async_anthropic_sse_wrapper()
         self._hidden_params: dict[str, object] = dict(bridged_hidden_params or {})  # mutable-ok: the proxy tags it
+
+    @property
+    def completion_stream(self) -> AnthropicStreamWrapper:
+        return self._anthropic_wrapper
 
     @property
     def stream_failure(self) -> Exception | None:

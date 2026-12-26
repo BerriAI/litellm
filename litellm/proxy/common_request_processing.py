@@ -876,8 +876,63 @@ async def _log_disconnect_before_provider_output(
 _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep drains from GC
 
 
+@runtime_checkable
+class _DisconnectDrainOwner(Protocol):
+    def report_disconnect_drain(self, last: object, error: Exception | None = None) -> None: ...
+
+
 def _unwrapped_stream(response: object) -> object:
-    return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
+        AnthropicSSEStream,
+        _CombinedChunkSplitter,
+    )
+    from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+    from litellm.types.utils import AdapterCompletionStreamWrapper
+
+    current: object = response
+    while True:
+        if isinstance(current, HiddenParamsAsyncIteratorWrapper):
+            current = current.inner
+        elif isinstance(
+            current,
+            (
+                FallbackAwareAnthropicMessagesStream,
+                AnthropicSSEStream,
+                AdapterCompletionStreamWrapper,
+                _CombinedChunkSplitter,
+            ),
+        ):
+            current = current.completion_stream
+        else:
+            return current
+
+
+def _disconnect_drain_owner(response: object, stream: CustomStreamWrapper) -> _DisconnectDrainOwner:
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
+        AnthropicSSEStream,
+        _CombinedChunkSplitter,
+    )
+    from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+    from litellm.types.utils import AdapterCompletionStreamWrapper
+
+    current: object = response
+    while True:
+        if isinstance(current, HiddenParamsAsyncIteratorWrapper):
+            current = current.inner
+        elif isinstance(current, _DisconnectDrainOwner):
+            return current
+        elif isinstance(
+            current,
+            (
+                FallbackAwareAnthropicMessagesStream,
+                AnthropicSSEStream,
+                AdapterCompletionStreamWrapper,
+                _CombinedChunkSplitter,
+            ),
+        ):
+            current = current.completion_stream
+        else:
+            return stream
 
 
 def arm_disconnect_drain(response: object) -> None:
@@ -912,7 +967,7 @@ def _spawn_detached_stream_drain(drain: Coroutine[object, object, None]) -> bool
     return True
 
 
-async def _read_stream_to_end(stream: CustomStreamWrapper, owner: CustomStreamWrapper) -> bool:
+async def _read_stream_to_end(stream: CustomStreamWrapper, owner: _DisconnectDrainOwner) -> bool:
     """Read ``stream`` to its end and tell ``owner``, the wrapper the request was served through, how it ended."""
     last: object = None  # rebind-ok: the newest item
     try:
@@ -947,8 +1002,7 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
     A drain still running at the time limit bills the chunks it has read and
     closes the provider stream instead.
     """
-    unwrapped: Final = _unwrapped_stream(disconnected.response)
-    owner: Final = unwrapped if isinstance(unwrapped, CustomStreamWrapper) else stream
+    owner: Final = _disconnect_drain_owner(disconnected.response, stream)
     try:
         drained: Final = await asyncio.wait_for(
             _read_stream_to_end(stream, owner), timeout=CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
@@ -988,7 +1042,7 @@ async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
 
 
 async def _settle_detached_stream(
-    disconnected: _DisconnectedStream, drained: bool, *, partially_read: CustomStreamWrapper | None = None
+    disconnected: _DisconnectedStream, drained: bool, *, partially_read: _DisconnectDrainOwner | None = None
 ) -> None:
     try:
         if partially_read is not None:
@@ -6521,6 +6575,7 @@ class ProxyBaseLLMRequestProcessing:
         block, so the hook's answer reaches the client.
         """
         verbose_proxy_logger.debug("inside generator")
+        arm_disconnect_drain(response)
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
         # is needed. When no callback overrides ``async_post_call_streaming_hook``
         # and cost injection is disabled, the
