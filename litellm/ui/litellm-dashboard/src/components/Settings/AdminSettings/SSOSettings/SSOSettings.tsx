@@ -237,7 +237,10 @@ export default function SSOSettings() {
 
   const renderSSOSettings = () => {
     if (!ssoSettings?.values || !selectedProvider) return null;
-    const config = providerConfigs[selectedProvider as keyof typeof providerConfigs];
+    const config =
+      providerConfigs[
+        (selectedProvider === "authentik" ? "generic" : selectedProvider) as keyof typeof providerConfigs
+      ];
     if (!config) return null;
 
     return (
@@ -255,7 +258,7 @@ export default function SSOSettings() {
                 className="size-6 object-contain"
               />
             )}
-            <span>{config.providerText}</span>
+            <span>{ssoProviderDisplayNames[selectedProvider]?.(t) ?? config.providerText}</span>
           </div>
         </DetailRow>
         {config.fields.map(
