@@ -6034,9 +6034,12 @@ def test_responses_bridge_fake_stream_is_bounded_by_the_request_timeout_not_the_
 
 
 def test_maritalk_stream_sends_the_stream_timeout_to_the_upstream_request(respx_mock: respx.MockRouter) -> None:
-    chunk: Final = {"id": "chatcmpl-maritalk", "choices": [{"index": 0, "delta": {"content": "oi"}}]}
+    chunks: Final = (
+        {"id": "chatcmpl-maritalk", "choices": [{"index": 0, "delta": {"content": "oi"}}]},
+        {"id": "chatcmpl-maritalk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    )
     route: Final = respx_mock.post("https://maritalk.example/api/chat/completions").respond(
-        200, content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+        200, content=("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
     )
 
     response: Final = litellm.completion(

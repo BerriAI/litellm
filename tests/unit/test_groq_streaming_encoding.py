@@ -28,8 +28,11 @@ _UNICODE_TEXTS: Final = (
 
 
 def _utf8_stream_transport(text: str) -> httpx.MockTransport:
-    chunk: Final = {"choices": [{"index": 0, "delta": {"content": text}}]}
-    body: Final = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
+    chunks: Final = (
+        {"choices": [{"index": 0, "delta": {"content": text}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    )
+    body: Final = "".join(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n" for chunk in chunks).encode()
     return httpx.MockTransport(lambda request: httpx.Response(200, stream=httpx.ByteStream(body)))
 
 
@@ -50,7 +53,7 @@ def test_utf8_streaming_sync(text: str) -> None:
         client=HTTPHandler(client=httpx.Client(transport=_utf8_stream_transport(text))), **_call_args()
     )
 
-    assert "".join(chunk["text"] for chunk in completion_stream) == text
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in completion_stream) == text
 
 
 @pytest.mark.asyncio
@@ -60,4 +63,4 @@ async def test_utf8_streaming_async(text: str) -> None:
         client=AsyncHTTPHandler(transport=_utf8_stream_transport(text)), **_call_args()
     )
 
-    assert "".join([chunk["text"] async for chunk in completion_stream]) == text
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in completion_stream]) == text
