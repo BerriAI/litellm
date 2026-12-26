@@ -1,6 +1,7 @@
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from http import HTTPStatus
 from typing import Final, Protocol, TypeVar
 
@@ -857,8 +858,49 @@ async def call_with_db_reconnect_retry(
         return await coro_factory()
 
 
+class CommitOutcomeUnknownError(Exception):
+    """COMMIT failed without proof of a rollback, so the transaction may have applied."""
+
+
+_TransactionT = TypeVar("_TransactionT")
+
+
+def _commit_was_rolled_back(e: Exception) -> bool:
+    """Whether the failed COMMIT provably applied nothing: it never reached Postgres, Postgres answered with a write
+    conflict or a deadlock, or prisma had already closed the expired transaction, which it answers with a bare 422."""
+    import prisma.engine.errors
+
+    return (
+        db_write_never_sent(e)
+        or PrismaDBExceptionHandler.is_deadlock_error(e)
+        or isinstance(e, _exception_types(prisma.engine.errors.UnprocessableEntityError))
+    )
+
+
+@asynccontextmanager
+async def transaction_reporting_lost_commits(
+    transaction_manager: AbstractAsyncContextManager[_TransactionT],
+) -> AsyncGenerator[_TransactionT]:
+    """``transaction_manager``, raising ``CommitOutcomeUnknownError`` when COMMIT fails without proof of a rollback.
+
+    Prisma reports a session lost mid-statement and one lost mid-COMMIT with the same P1017, yet only the first
+    proves a rollback, so the phase has to be recorded here. A pooler adds its own wordings for a lost server, so any
+    failure not known to be a rollback counts as unknown."""
+    committing = False  # rebind-ok: flips once the caller's statements have all been answered
+    try:
+        async with transaction_manager as transaction:
+            yield transaction
+            committing = True  # rebind-ok: the body ended without raising, so only COMMIT is left
+    except Exception as e:
+        if committing and not _commit_was_rolled_back(e):
+            raise CommitOutcomeUnknownError(f"COMMIT may have applied: {e}") from e
+        raise
+
+
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
+    if isinstance(e, CommitOutcomeUnknownError):
+        return False
     if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
