@@ -2680,6 +2680,7 @@ class RustEndpoints:
         stream: bool = False,
         **kwargs: object,  # kwargs-ok: the request
     ) -> object:
+        from litellm.exceptions import BadRequestError
         from litellm.litellm_core_utils.hidden_params import get_hidden_params
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.types.utils import ModelResponse
@@ -2694,9 +2695,10 @@ class RustEndpoints:
             except Exception as error:  # noqa: BLE001  # see _no_exceptions
                 return error
 
+        tasks: Final = tuple(asyncio.create_task(no_exceptions(m)) for m in models)
         pending: set[  # mutable-ok: the request kwargs the Python router mutates in place  # rebind-ok: rebound as the Python router rebinds it
             asyncio.Task[object]
-        ] = {asyncio.create_task(no_exceptions(m)) for m in models}
+        ] = set(tasks)
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -2708,6 +2710,11 @@ class RustEndpoints:
                     if hidden is not None:
                         hidden["fastest_response_batch_completion"] = True
                     return result
+        client_errors: Final = tuple(
+            result for result in (task.result() for task in tasks) if isinstance(result, BadRequestError)
+        )
+        if tasks and len(client_errors) == len(tasks):
+            raise client_errors[0]
         raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
 
     # -- moderation, text completion and adapter --------------------------------------------
