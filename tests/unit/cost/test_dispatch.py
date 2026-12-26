@@ -2059,6 +2059,31 @@ def test_realtime_transcription_per_second_override_keeps_public_token_rates(
     assert cost_for({"type": "duration", "seconds": 120.0}) == pytest.approx(120.0 * per_second_rate, rel=1e-9)
 
 
+def test_realtime_transcription_text_tokens_are_priced_on_top_of_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.cost.realtime.calculator import handle_realtime_transcription_cost_calculation
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    def cost_for(usage: dict[str, object]) -> float:
+        return handle_realtime_transcription_cost_calculation(
+            results=[
+                {"type": "session.created", "session": {"model": "stt-rt-v6"}},
+                {"type": "conversation.item.input_audio_transcription.completed", "usage": usage},
+            ],
+            custom_llm_provider="soniox",
+            litellm_model_name="stt-rt-v6",
+        )
+
+    row = litellm.model_cost["soniox/stt-rt-v6"]
+    audio_only = cost_for({"type": "duration", "seconds": 4.0})
+    with_context = cost_for({"type": "duration", "seconds": 4.0, "input_text_tokens": 2_000})
+
+    assert audio_only == pytest.approx(4.0 * row["input_cost_per_second"])
+    assert with_context - audio_only == pytest.approx(2_000 * row["input_cost_per_token"])
+    assert with_context > 10 * audio_only
+
+
 def test_realtime_transcription_no_completed_events_is_zero(monkeypatch):
     """A realtime stream without transcription completed events adds no extra cost."""
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
