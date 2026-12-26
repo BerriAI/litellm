@@ -14115,6 +14115,61 @@ def test_response_cost_calculator_prices_proxy_vertex_calls_on_the_configured_lo
     assert cost_at("us-east5") == pytest.approx(info["regional_endpoint_uplift_multiplier"] * expected_global)
 
 
+class _ImageResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: list[tuple[object, object]] = []
+
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.append((response_obj, kwargs.get("standard_logging_object")))
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.append((response_obj, kwargs.get("standard_logging_object")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["image_generation", "aimage_generation"])
+async def test_success_callbacks_get_an_image_response_without_the_edit_state_the_caller_keeps(call_type: str) -> None:
+    recorder: Final = _ImageResponseRecorder()
+    start: Final = datetime.datetime(2026, 1, 1)
+    is_async: Final = call_type.startswith("a")
+    logging_obj: Final = Logging(
+        model="gpt-image-2.6-sunburst",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=start,
+        litellm_call_id=f"edit-state-{call_type}",
+        function_id="fn",
+        dynamic_success_callbacks=None if is_async else [recorder],
+        dynamic_async_success_callbacks=[recorder] if is_async else None,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-image-2.6-sunburst",
+        user="",
+        optional_params={},
+        litellm_params={"api_base": ""},
+        custom_llm_provider="openai",
+    )
+    response: Final = ImageResponse(data=[{"b64_json": "aW1n", "encrypted_edit_state": "state-1"}])
+
+    if is_async:
+        await logging_obj.async_success_handler(response, start, start + datetime.timedelta(seconds=1))
+    else:
+        logging_obj.success_handler(response, start, start + datetime.timedelta(seconds=1))
+
+    assert response.data[0].get("encrypted_edit_state") == "state-1"
+    logged_response, standard_logging_object = recorder.logged[0]
+    assert isinstance(logged_response, ImageResponse)
+    assert [image.get("b64_json") for image in logged_response.data or ()] == ["aW1n"]
+    assert "state-1" not in json.dumps(logged_response.model_dump())
+    assert "state-1" not in json.dumps(standard_logging_object, default=str)
+
+
 def test_response_cost_calculator_prices_proxy_vertex_image_calls_on_the_configured_location(monkeypatch):
     from datetime import datetime
 

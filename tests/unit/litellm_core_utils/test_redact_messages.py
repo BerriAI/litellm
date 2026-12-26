@@ -4293,6 +4293,23 @@ def test_redaction_removes_a_vector_store_query_image_from_every_logged_copy() -
     assert SECRET not in json.dumps(details, default=str)
 
 
+def test_redaction_removes_an_image_edit_state_from_every_logged_copy() -> None:
+    details: Final = {
+        "optional_params": {"encrypted_edit_state": SECRET, "size": "1024x1024"},
+        "litellm_params": {"proxy_server_request": {"body": {"encrypted_edit_state": SECRET}}},
+        "standard_logging_object": {
+            "model_parameters": {"encrypted_edit_state": SECRET},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["optional_params"]["size"] == "1024x1024"
+
+
 def test_redaction_removes_a_query_image_sent_inside_extra_body() -> None:
     image: Final = {"type": "base64", "media_type": "image/jpeg", "data": SECRET}
     details: Final[dict[str, object]] = {

@@ -1060,6 +1060,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
     "instructions",
     "query_image",
     "images",
+    "encrypted_edit_state",
     "retried_request_body",
     *RETRIEVAL_QUERY_PARAMS,
 )
