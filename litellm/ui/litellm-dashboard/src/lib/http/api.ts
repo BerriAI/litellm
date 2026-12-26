@@ -2,7 +2,7 @@ import createFetchClient, { type Middleware } from "openapi-fetch";
 import createQueryClient from "openapi-react-query";
 import type { paths } from "./schema";
 import { ApiError, deriveErrorMessage, retryAfterMs } from "./client";
-import { getAuthHeaderName, getAuthToken, getRequestBaseUrl, reportError } from "./runtime";
+import { assertRequestAllowed, getAuthHeaderName, getAuthToken, getRequestBaseUrl, reportError } from "./runtime";
 import { resolveRequestUrl } from "./resolveApiBase";
 import { proxyFetch } from "./controlPlaneProxy";
 
@@ -61,6 +61,11 @@ const jsonMiddleware = (report: (message: string) => void): Middleware => ({
   },
 });
 
+const fetchProxyRequest = async (request: Request): Promise<Response> => {
+  assertRequestAllowed();
+  return proxyFetch(request);
+};
+
 /**
  * The typed, schema-bound HTTP client. Use it inside TanStack Query hooks
  * (`fetchClient.GET("/path", { params })`) and for imperative calls; path
@@ -75,13 +80,13 @@ const jsonMiddleware = (report: (message: string) => void): Middleware => ({
  */
 export const fetchClient = createFetchClient<paths>({
   Request: BaseAwareRequest,
-  fetch: (request) => proxyFetch(request),
+  fetch: fetchProxyRequest,
 });
 fetchClient.use(jsonMiddleware(reportError));
 
 export const backgroundFetchClient = createFetchClient<paths>({
   Request: BaseAwareRequest,
-  fetch: (request) => proxyFetch(request),
+  fetch: fetchProxyRequest,
 });
 backgroundFetchClient.use(jsonMiddleware(() => {}));
 

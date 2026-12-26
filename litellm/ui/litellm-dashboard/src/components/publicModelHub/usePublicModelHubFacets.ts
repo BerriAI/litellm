@@ -2,7 +2,8 @@
 
 import { useQueries } from "@tanstack/react-query";
 
-import { apiClient } from "@/components/networking";
+import { apiClient, getProxyBaseUrl } from "@/components/networking";
+import { useWorkerRouteLoading } from "@/contexts/AuthContext";
 import type { components } from "@/lib/http/schema";
 
 import { PUBLIC_MODEL_HUB_PATH } from "./usePublicModelHubList";
@@ -32,12 +33,14 @@ const fetchFacet = (facet: ModelHubFacet, signal: AbortSignal): Promise<FacetRes
  * The values each filter dropdown offers, read from the route rather than derived from a
  * page of rows, which can only ever show the values that page happens to contain.
  */
-export const usePublicModelHubFacets = (enabled: boolean): PublicModelHubFacets => {
+export const usePublicModelHubFacets = (enabled: boolean, deployment?: string): PublicModelHubFacets => {
+  const isWorkerLoading = useWorkerRouteLoading();
+  const resolvedDeployment = deployment ?? getProxyBaseUrl();
   const results = useQueries({
     queries: MODEL_HUB_FACETS.map((facet) => ({
-      queryKey: ["publicModelHub", "facet", facet],
+      queryKey: ["publicModelHub", "facet", resolvedDeployment, facet],
       queryFn: ({ signal }: { signal: AbortSignal }) => fetchFacet(facet, signal),
-      enabled,
+      enabled: enabled && !isWorkerLoading,
       staleTime: Infinity,
     })),
   });

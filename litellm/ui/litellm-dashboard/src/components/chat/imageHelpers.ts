@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { TFunction } from "i18next";
 import { v4 as uuid } from "uuid";
 import { getGatewayBaseUrl } from "@/components/networking";
+import { guardedFetch } from "@/lib/http/runtime";
 import i18n from "@/i18n/i18n";
 import type { ChatImageAttachment } from "./types";
 
@@ -53,7 +54,13 @@ export async function generateChatImages(
   },
   t: TFunction = i18n.t.bind(i18n),
 ): Promise<ChatImageAttachment[]> {
-  const client = new OpenAI({ apiKey: accessToken, baseURL: getGatewayBaseUrl(), dangerouslyAllowBrowser: true });
+  const options = {
+    apiKey: accessToken,
+    baseURL: getGatewayBaseUrl(),
+    dangerouslyAllowBrowser: true,
+    fetch: guardedFetch,
+  };
+  const client = new OpenAI(options);
   const response = await client.images.generate({ model, prompt }, { signal });
   const mimeType = `image/${response.output_format ?? "png"}`;
   const images = (response.data ?? []).flatMap((image, index): ChatImageAttachment[] => {
