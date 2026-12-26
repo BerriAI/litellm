@@ -11766,6 +11766,7 @@ class ProviderConfigManager:
             LlmProviders.PARALLEL_AI,
             LlmProviders.VERCEL_AI_GATEWAY,
             LlmProviders.LITELLM_PROXY,
+            LlmProviders.SNOWFLAKE,
         ):
             configs: Final = {
                 LlmProviders.EEVO: litellm.EevoDecisionsConfig,
@@ -11778,6 +11779,7 @@ class ProviderConfigManager:
                 LlmProviders.PARALLEL_AI: litellm.ParallelAIDecisionsConfig,
                 LlmProviders.VERCEL_AI_GATEWAY: litellm.VercelAIGatewayDecisionsConfig,
                 LlmProviders.LITELLM_PROXY: litellm.LiteLLMProxyDecisionsConfig,
+                LlmProviders.SNOWFLAKE: litellm.SnowflakeDecisionsConfig,
             }
             return configs[provider]()
         return None
