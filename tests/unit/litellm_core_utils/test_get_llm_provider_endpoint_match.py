@@ -10,15 +10,19 @@ server's real provider key to an attacker-controlled host on the
 outbound request.
 """
 
+from itertools import chain
+from typing import Final
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import pytest
 
-
+import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     _endpoint_matches_api_base,
     get_llm_provider,
 )
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
 
 class TestEndpointMatchesApiBase:
@@ -207,3 +211,83 @@ class TestGigachatApiBaseResolvesProvider:
         assert dynamic_api_key == "gigachat-key-from-env"
         assert returned_api_base == "https://gigachat.devices.sberbank.ru/api/v1"
         assert model == "GigaChat-2"
+
+
+_UNLISTED_MODEL: Final = "unlisted-model-for-origin-checks"
+_JSON_PROVIDERS: Final = tuple(
+    filter(None, map(JSONProviderRegistry.get_by_base_url, litellm.openai_compatible_endpoints))
+)
+_PROVIDER_KEY_ENV_NAMES: Final = frozenset(
+    chain(
+        ("GROQ_API_KEY", "NADIR_API_KEY", "HYPERBOLIC_API_KEY", "CEREBRAS_API_KEY", "PERPLEXITYAI_API_KEY"),
+        chain.from_iterable(provider.api_key_envs for provider in _JSON_PROVIDERS),
+    )
+)
+
+
+def _sentinel(env_name: str) -> str:
+    return f"sentinel-{env_name.lower()}"
+
+
+def _host_and_path(endpoint: str) -> tuple[str, str]:
+    parsed: Final = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+    return parsed.hostname or "", parsed.path
+
+
+def _inferred_provider_and_key(api_base: str) -> tuple[str | None, str | None] | None:
+    try:
+        _, provider, dynamic_api_key, _ = get_llm_provider(model=_UNLISTED_MODEL, api_base=api_base)
+    except litellm.BadRequestError:
+        return None
+    return provider, dynamic_api_key
+
+
+@pytest.fixture
+def provider_keys_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_name in _PROVIDER_KEY_ENV_NAMES:
+        monkeypatch.setenv(env_name, _sentinel(env_name))
+
+
+_OTHER_ORIGIN_MESSAGE: Final = "known provider's host on another scheme or port"
+
+
+@pytest.mark.usefixtures("provider_keys_in_env")
+@pytest.mark.parametrize("origin", ["http://{host}", "https://{host}:8443", "http://{host}:443", "https://{host}:abc"])
+@pytest.mark.parametrize("endpoint", litellm.openai_compatible_endpoints)
+def test_registered_host_on_another_scheme_or_port_is_refused(endpoint: str, origin: str) -> None:
+    host, path = _host_and_path(endpoint)
+
+    with pytest.raises(litellm.BadRequestError, match=_OTHER_ORIGIN_MESSAGE):
+        get_llm_provider(model=_UNLISTED_MODEL, api_base=origin.format(host=host) + path)
+
+
+@pytest.mark.usefixtures("provider_keys_in_env")
+def test_openai_model_name_on_a_registered_host_over_http_is_refused() -> None:
+    openai_model: Final = min(litellm.open_ai_chat_completion_models)
+
+    with pytest.raises(litellm.BadRequestError, match=_OTHER_ORIGIN_MESSAGE):
+        get_llm_provider(model=openai_model, api_base="http://api.groq.com/openai/v1")
+
+
+@pytest.mark.usefixtures("provider_keys_in_env")
+@pytest.mark.parametrize("origin", ["https://{host}", "{host}", "https://{host}:443", "HTTPS://{host}"])
+def test_groq_base_on_its_own_origin_attaches_the_env_key(origin: str) -> None:
+    host, path = _host_and_path("api.groq.com/openai/v1")
+
+    assert _inferred_provider_and_key(origin.format(host=host) + path) == ("groq", _sentinel("GROQ_API_KEY"))
+
+
+@pytest.mark.usefixtures("provider_keys_in_env")
+@pytest.mark.parametrize("origin", ["https://{host}", "{host}", "https://{host}:443"])
+def test_json_provider_base_on_its_own_origin_attaches_the_env_key(origin: str) -> None:
+    provider: Final = next(
+        candidate
+        for candidate in _JSON_PROVIDERS
+        if _inferred_provider_and_key(candidate.base_url) == (candidate.slug, _sentinel(candidate.api_key_envs[0]))
+    )
+    host, path = _host_and_path(provider.base_url)
+
+    assert _inferred_provider_and_key(origin.format(host=host) + path) == (
+        provider.slug,
+        _sentinel(provider.api_key_envs[0]),
+    )
