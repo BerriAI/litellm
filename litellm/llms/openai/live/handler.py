@@ -415,13 +415,14 @@ async def _forward_live_backend_frames(
     client_gone: asyncio.Event,
     event_retention: _LiveEventRetention,
     upstream_ended_abnormally: asyncio.Event,
+    ends_at_session_closed: bool = False,
 ) -> None:
     from starlette.websockets import WebSocketDisconnect
     from websockets.exceptions import ConnectionClosed
 
     event_loop: Final = asyncio.get_running_loop()
     async for message, close_deadline in _live_backend_messages(
-        websocket, backend_websocket, upstream_ended_abnormally
+        websocket, backend_websocket, upstream_ended_abnormally, ends_at_session_closed
     ):
         if (event := _metering_event(message)) is not None:
             event_retention.retain(event)
@@ -443,6 +444,7 @@ async def _live_backend_messages(
     websocket: LiveClientWebSocket,
     backend_websocket: LiveBackendWebSocket,
     upstream_ended_abnormally: asyncio.Event,
+    ends_at_session_closed: bool = False,
 ) -> AsyncIterator[tuple[str, float | None]]:
     from starlette.websockets import WebSocketDisconnect
     from websockets.exceptions import ConnectionClosed
@@ -461,6 +463,8 @@ async def _live_backend_messages(
     close_deadline: Final = event_loop.time() + OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS
     try:
         yield message, close_deadline
+        if ends_at_session_closed:
+            return
         while True:
             yield (
                 _decode_live_websocket_frame(
@@ -573,6 +577,7 @@ class OpenAILiveSessions(OpenAIRealtime):
                         upstream_ended_abnormally=session_ended_abnormally,
                         closes_session_with_client=attach is None,
                         client_frame_gate=client_frame_gate,
+                        ends_at_session_closed=attach is not None and attach.closes_session,
                     )
                 except Exception:
                     session_ended_abnormally.set()
@@ -620,6 +625,7 @@ class OpenAILiveSessions(OpenAIRealtime):
         upstream_ended_abnormally: asyncio.Event,
         closes_session_with_client: bool = True,
         client_frame_gate: LiveClientFrameGate | None = None,
+        ends_at_session_closed: bool = False,
     ) -> None:
         from websockets.exceptions import ConnectionClosed
 
@@ -641,6 +647,7 @@ class OpenAILiveSessions(OpenAIRealtime):
                 client_gone=client_gone,
                 event_retention=event_retention,
                 upstream_ended_abnormally=upstream_ended_abnormally,
+                ends_at_session_closed=ends_at_session_closed,
             )
         )
         client_gone_task: Final = asyncio.create_task(client_gone.wait())

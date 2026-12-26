@@ -1485,6 +1485,32 @@ async def test_a_closing_sideband_ends_the_session_and_bills_what_the_provider_r
     ]
 
 
+@pytest.mark.asyncio
+async def test_a_closing_sideband_is_done_once_the_provider_says_the_session_closed() -> None:
+    upstream: Final = _FakeUpstream(
+        client_frames=(),
+        upstream_frames=(),
+        close_response='{"type":"session.closed","reason":"close_requested","usage":{"seconds":15}}',
+        never_respond_after_close=True,
+    )
+    upstream.client_frames_sent.set()
+
+    await asyncio.wait_for(
+        OpenAILiveSessions(logging_worker=_FakeLoggingWorker(), websocket_connector=_FakeConnector(upstream)).async_live_session(
+            model="gpt-live-1",
+            websocket=_FakeClientWebSocket(messages=()),
+            logging_obj=cast(Logging, _FakeLogging()),
+            session_start={"type": "session.start", "session": {"model": "gpt-live-1"}},
+            api_base="https://api.openai.com/",
+            api_key="live-test-key",
+            attach=LiveAttach(session_id="live_abc", metered=True, closes_session=True),
+        ),
+        OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS / 2,
+    )
+
+    assert upstream.closed, "the sideband must let go of the provider connection, and the deployment slot it holds"
+
+
 @dataclass(frozen=True)
 class _GatedFrame:
     frame: str

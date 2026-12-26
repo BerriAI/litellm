@@ -314,8 +314,9 @@ async def _create(body: dict[str, object]) -> httpx.Response:
     [
         (200, (logging.WARNING, "The proxy hung up Live session live_upstream on deployment deployment-1")),
         (404, (logging.ERROR, "The proxy could neither meter nor end Live session live_upstream on deployment deployment-1")),
+        (None, (logging.ERROR, "The proxy could neither meter nor end Live session live_upstream on deployment deployment-1")),
     ],
-    ids=["hung-up", "could-not-end"],
+    ids=["hung-up", "could-not-end", "hangup-timed-out"],
 )
 async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_hangs_it_up(
     live_client: TestClient,
@@ -323,7 +324,7 @@ async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_ha
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     session_ended: asyncio.Event,
-    hangup_status: int,
+    hangup_status: int | None,
     outcome: tuple[int, str],
 ) -> None:
     from litellm.proxy import proxy_server
@@ -334,7 +335,9 @@ async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_ha
         )
     )
     hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_upstream/hangup").mock(
-        return_value=httpx.Response(hangup_status)
+        side_effect=httpx.ReadTimeout("the provider never answered the hangup")
+        if hangup_status is None
+        else httpx.Response(hangup_status)
     )
 
     async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:

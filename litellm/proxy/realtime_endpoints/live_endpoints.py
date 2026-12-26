@@ -217,7 +217,7 @@ async def _hung_up(upstream: LiveUpstream, session_id: str) -> bool:
             headers=dict(upstream.headers),
             timeout=SIDEBAND_ATTACH_TIMEOUT_SECONDS,
         )
-    except httpx.HTTPError:
+    except Exception:  # noqa: BLE001  # a hangup that fails in any way, a timeout included, leaves the error log below
         return False
     return response.is_success
 
