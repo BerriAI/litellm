@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial, reduce
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, Union, cast, get_args
 
@@ -94,6 +94,8 @@ from litellm.types.llms.vertex_ai import (
     GeminiImageURLListItem,
     GeminiThinkingConfig,
     GenerateContentResponseBody,
+    GroundingSegment,
+    GroundingSupport,
     HttpxContentType,
     HttpxPartType,
     LogprobsResult,
@@ -414,6 +416,28 @@ def _candidate_finish_fields(candidate: Candidates) -> Mapping[str, str] | None:
 
 def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
     return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
+
+
+def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], piece_starts: Sequence[int]) -> int:
+    """
+    The byte of the answer that ``segments`` are counted from. Some Gemini models count
+    from the last text part when the answer has several, and a stream does not mark where
+    that part begins, only each segment's own text shows it.
+    """
+    placed: Final = tuple(
+        (segment.get("startIndex", 0), text.encode()) for segment in segments if (text := segment.get("text"))
+    )
+    if all(utf8_text.startswith(text, start) for start, text in placed):
+        return 0
+    return max(
+        (0, *reversed(piece_starts)),
+        key=lambda origin: sum(utf8_text.startswith(text, origin + start) for start, text in placed),
+    )
+
+
+def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str, ...]:
+    contents: Final = (VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
+    return tuple(filter(None, contents))
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -3586,6 +3610,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _convert_grounding_metadata_to_annotations(
         grounding_metadata: list[dict],
         content_text: str | None,
+        piece_starts: Sequence[int] = (),
     ) -> list[ChatCompletionAnnotation]:
         """
         Convert Vertex AI grounding metadata to OpenAI-style annotations.
@@ -3598,7 +3623,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
 
         for metadata in grounding_metadata:
             # Extract groundingSupports - these map text segments to sources
-            grounding_supports = metadata.get("groundingSupports", [])
+            grounding_supports = cast(  # cast-ok: Candidates types these supports, the caller only widens them
+                Sequence[GroundingSupport], metadata.get("groundingSupports", [])
+            )
             grounding_chunks = metadata.get("groundingChunks", [])
 
             # Build a map of chunk indices to web URIs
@@ -3610,6 +3637,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         "url": web_data.get("uri", ""),
                         "title": web_data.get("title", ""),
                     }
+
+            origin = (
+                0
+                if utf8_text is None
+                else _segment_origin(
+                    utf8_text, tuple(support.get("segment", {}) for support in grounding_supports), piece_starts
+                )
+            )
 
             # Process each grounding support to create annotations
             for support in grounding_supports:
@@ -3627,8 +3662,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         uri_info = chunk_to_uri_map[chunk_index]
 
                         url_citation: ChatCompletionAnnotationURLCitation = {
-                            "start_index": start_index if utf8_text is None else _char_offset(utf8_text, start_index),
-                            "end_index": end_index if utf8_text is None else _char_offset(utf8_text, end_index),
+                            "start_index": start_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + start_index),
+                            "end_index": end_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + end_index),
                             "url": uri_info["url"],
                             "title": uri_info["title"],
                         }
@@ -3742,9 +3781,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     chat_completion_message["reasoning_content"] = reasoning_content
 
                 if candidate_grounding_metadata:
+                    pieces = (
+                        *streamed_answers.get(candidate.get("index", idx), ()),
+                        *_answer_pieces(candidate["content"]["parts"]),
+                    )
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text="".join((*streamed_answers.get(candidate.get("index", idx), ()), content or "")),
+                        content_text="".join(pieces),
+                        piece_starts=tuple(accumulate((len(piece.encode()) for piece in pieces[:-1]), initial=0)),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -5158,9 +5202,8 @@ class ModelResponseIterator:
             streamed_function_calls=streamed.fragments,
             streamed_answers=self._streamed_answers,
         )
-        for choice in model_response.choices:
-            if choice.delta.content:
-                self._streamed_answers[choice.index].append(choice.delta.content)
+        for idx, candidate in enumerate(streamed.candidates):
+            self._streamed_answers[candidate.get("index", idx)].extend(_answer_pieces(_candidate_parts(candidate)))
 
         # Track whether tool_calls have been seen across streaming chunks.
         # Gemini sends tool_calls and finishReason in separate chunks,

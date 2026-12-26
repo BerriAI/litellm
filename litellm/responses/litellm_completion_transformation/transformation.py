@@ -984,15 +984,30 @@ def _turns_with_an_unreplayed_tool_step(
     return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
 
 
-def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
-    blocks: Final = tuple(
+def _thinking_blocks_of(reasoning_messages: Sequence[object]) -> tuple[object, ...]:
+    return tuple(
         chain.from_iterable(
             as_object_list((as_str_mapping(message) or {}).get("thinking_blocks")) or ()
             for message in reasoning_messages
         )
     )
+
+
+def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
+    blocks: Final = _thinking_blocks_of(reasoning_messages)
     return len(blocks) > 1 and all(
         message_field(block, "type") == "thinking" and message_field(block, "text_offset") is None for block in blocks
+    )
+
+
+def _are_written_by_a_model_that_does_not_bind_them(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo, thinking_block_writer
+
+    writers: Final = frozenset(map(thinking_block_writer, _thinking_blocks_of(reasoning_messages)))
+    return bool(writers) and not any(
+        writer is None
+        or AnthropicModelInfo.supports_model_capability(writer, "supports_thinking_block_binding", "anthropic")
+        for writer in writers
     )
 
 
@@ -2024,7 +2039,7 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-            request_has_remote_mcp=False if target_binds_thinking_blocks(model, custom_llm_provider) else None,
+            target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
         converted_messages: Final = (
@@ -2134,6 +2149,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
     ) -> list[
         AllMessageValues
@@ -2227,6 +2243,7 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            target_binds_thinking_blocks=target_binds_thinking_blocks,
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart,
         )
         try:
@@ -2468,6 +2485,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
@@ -2481,10 +2499,13 @@ class LiteLLMCompletionResponsesConfig:
         ``request_has_remote_mcp`` is on when the request offers a remote MCP
         tool. Claude returns no item for a remote MCP step, so the thinking
         blocks it wrote on both sides of that step arrive in one reasoning item
-        and every turn is read as one that may hold such a step. It stays off
-        for a model that binds thinking blocks to their history, which writes
-        several blocks in a row with no step between them and rejects a turn
-        resent without any of them.
+        and every turn is read as one that may hold such a step.
+
+        ``target_binds_thinking_blocks`` is on for a model that binds thinking
+        blocks to their history. It writes several blocks in a row with no step
+        between them and rejects a turn resent without any of them, so its own
+        turns keep every block. A turn an older Claude model wrote is still read
+        as one that may hold a remote MCP step.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
@@ -2513,7 +2534,7 @@ class LiteLLMCompletionResponsesConfig:
                 frozenset[int]()
                 if not replay_reasoning
                 else frozenset(turns)
-                if request_has_remote_mcp
+                if request_has_remote_mcp and not target_binds_thinking_blocks
                 else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
@@ -2543,7 +2564,18 @@ class LiteLLMCompletionResponsesConfig:
                     index in reasoning_items_before_text_and_a_client_tool_call
                     and _are_side_by_side_thinking_blocks_of_unknown_place(chat_completion_messages)
                 )
-                if sits_in_a_turn_with_an_unreplayed_tool_step or holds_blocks_of_unknown_place:
+                may_surround_an_unreplayed_remote_mcp_step = (
+                    replay_reasoning
+                    and request_has_remote_mcp
+                    and target_binds_thinking_blocks
+                    and _input.get("type") == "reasoning"
+                    and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
+                )
+                if (
+                    sits_in_a_turn_with_an_unreplayed_tool_step
+                    or holds_blocks_of_unknown_place
+                    or may_surround_an_unreplayed_remote_mcp_step
+                ):
                     reasoning_run_start = _trailing_reasoning_run_start(messages)
                     messages[reasoning_run_start:] = _with_only_the_newest_thinking_block_per_step(
                         (*messages[reasoning_run_start:], *chat_completion_messages)

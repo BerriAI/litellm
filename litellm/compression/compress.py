@@ -111,6 +111,9 @@ def _content_to_text(content: object) -> str:
     return " ".join(parts)
 
 
+_READABLE_RESULT_BLOCK_TYPES: Final = frozenset({"text", "search_result"})
+
+
 def _readable_text(content: object) -> str | None:
     if isinstance(content, str):
         return content
@@ -118,9 +121,12 @@ def _readable_text(content: object) -> str | None:
         blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
         return None
-    if not all(block.get("type") == "text" for block in blocks):
+    if not all(block.get("type") in _READABLE_RESULT_BLOCK_TYPES for block in blocks):
         return None
-    return _content_to_text(blocks)
+    return " ".join(
+        _content_to_text(block.get("content", "") if block.get("type") == "search_result" else block)
+        for block in blocks
+    )
 
 
 def _normalize_messages_for_compression(
@@ -699,6 +705,25 @@ def _server_tool_turns_kept_whole(
     return _server_tool_turns(messages) - frozenset(chain.from_iterable(tool_exchange_spans))
 
 
+def _opening_request_crowded_out(
+    messages: Sequence[Mapping[str, object]],
+    normalized_messages: Sequence[Mapping[str, object]],
+    model: str,
+    compression_target: int,
+    kept_tool_call_tokens: int,
+) -> frozenset[int]:
+    """The first user message states the task and its standing rules. The tool calls a long session keeps can use up
+    the target before any message is ranked, so when they leave no room for it, it is kept ahead of the ranking."""
+    opening: Final = next(
+        (index for index, message in enumerate(normalized_messages) if message.get("role") == "user"), None
+    )
+    if opening is None or _has_attachment(messages[opening].get("content")):
+        return frozenset()
+    tokens: Final = token_counter(model=model, text=str(normalized_messages[opening].get("content", "") or ""))
+    crowded_out: Final = tokens <= compression_target < kept_tool_call_tokens + tokens
+    return frozenset({opening}) if crowded_out else frozenset()
+
+
 def _left_out_tool_results(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
@@ -977,6 +1002,16 @@ def compress(
         else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
+    if not drops_left_out_tool_exchanges and not any(0 in span for span in tool_exchange_spans):
+        kept_indices.update(
+            _opening_request_crowded_out(
+                original_messages,
+                normalized_messages,
+                model,
+                compression_target,
+                kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
+            )
+        )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
