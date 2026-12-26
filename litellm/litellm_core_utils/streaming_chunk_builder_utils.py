@@ -933,6 +933,7 @@ class ChunkProcessor:
                 tool_calls_list.append(
                     ChatCompletionMessageCustomToolCall(
                         id=tool_call_data.id,
+                        type="custom",
                         custom=ChatCompletionCustomToolCallPayload(
                             name=_join_name_pieces(custom_name_pieces),
                             input=joined_fragments.get((index, "custom_input"), ""),
