@@ -10,7 +10,7 @@ from httpx import Request, Response
 import litellm
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.exceptions import GuardrailRaisedException
+from litellm.exceptions import GuardrailRaisedException, Timeout
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.llm_shield_proxy import (
     GUARDRAIL_NAME,
     LLMShieldProxyGuardrail,
@@ -190,6 +190,46 @@ def test_llm_shield_guardrail_config(monkeypatch: pytest.MonkeyPatch):
     registered = [cb for cb in litellm.callbacks if isinstance(cb, LLMShieldProxyGuardrail)]
     assert len(registered) == 1
     assert registered[0].guardrail_name == "llm_shield_proxy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "used"),
+    [({}, 10.0), ({"timeout": 45}, 45.0), ({"timeout": "2.5"}, 2.5), ({"timeout": 0}, 10.0), ({"timeout": -1}, 10.0)],
+)
+async def test_configured_timeout_reaches_every_shield_call(
+    monkeypatch: pytest.MonkeyPatch, configured: dict[str, object], used: float
+):
+    monkeypatch.setattr(litellm, "guardrail_name_config_map", {})
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": "shield-with-timeout",
+                "litellm_params": {
+                    "guardrail": "llm_shield_proxy",
+                    "mode": ["pre_call", "post_call"],
+                    "default_on": True,
+                    "api_base": "http://shield.test",
+                    **configured,
+                },
+            }
+        ],
+        config_file_path="",
+    )
+    guardrail = next(cb for cb in litellm.callbacks if isinstance(cb, LLMShieldProxyGuardrail))
+    shield = _mock_post(guardrail, {"texts": ["[EMAIL_1]"]}, {"texts": ["a@b.com"]}, {"text": "a@b.com", "carry": ""})
+    data: dict = {"messages": [{"role": "user", "content": "a@b.com"}]}
+
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+    await guardrail.async_post_call_success_hook(
+        data=data,
+        user_api_key_dict=None,
+        response=ModelResponse(choices=[Choices(message=Message(content="[EMAIL_1]"))]),
+    )
+    await _restore_stream(guardrail, [_chunk("[EMAIL_1]", finish_reason="stop")])
+
+    assert [call.kwargs["timeout"] for call in shield.await_args_list] == [used, used, used]
 
 
 class TestLLMShieldProxyInitialization:
@@ -1358,6 +1398,148 @@ class TestFailClosed:
                 data={"messages": [{"role": "user", "content": "a@b.com"}]},
                 call_type="completion",
             )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("shield_answer", "expected_status"),
+        [
+            (ConnectionError("refused"), 503),
+            (Timeout(message="Read timed out", model="", llm_provider=""), 503),
+            (_response({"error": {"message": "Rate limit exceeded"}}, status_code=429), 503),
+            (_response({"error": {"message": "Redaction failed"}}, status_code=500), 503),
+            (_response({"texts": []}), 503),
+            (_response({"error": {"message": "'texts' exceeds 4096 entries"}}, status_code=413), 400),
+            (_response({"error": {"message": "Invalid Proxy API Key"}}, status_code=401), 400),
+        ],
+    )
+    async def test_only_a_failure_worth_retrying_is_a_503(
+        self, shield_answer: Response | Exception, expected_status: int
+    ):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(side_effect=[shield_answer])
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert blocked.value.status_code == expected_status
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_names_the_limit_that_was_passed(self):
+        guardrail = _guardrail(timeout=2.5)
+        guardrail.async_handler.post = AsyncMock(
+            side_effect=Timeout(message="Read timed out", model="", llm_provider="")
+        )
+
+        with pytest.raises(GuardrailRaisedException, match=r"did not answer within 2\.5 seconds"):
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_shield_outage_does_not_put_the_model_in_cooldown(self, monkeypatch: pytest.MonkeyPatch):
+        guardrail = _guardrail(event_hook=["pre_call", "post_call"], default_on=False)
+        guardrail.async_handler.post = AsyncMock(side_effect=ConnectionError("refused"))
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "chat",
+                    "litellm_params": {"model": f"openai/{name}", "api_key": "not-needed", "mock_response": "hi"},
+                }
+                for name in ("first", "second")
+            ],
+            allowed_fails=0,
+            cooldown_time=60,
+            num_retries=0,
+        )
+        messages = [{"role": "user", "content": "a@b.com"}]
+
+        for _ in range(12):
+            with pytest.raises(GuardrailRaisedException):
+                await router.acompletion(model="chat", messages=messages, guardrails=[GUARDRAIL_NAME])
+        reply = await router.acompletion(model="chat", messages=messages)
+
+        assert reply.choices[0].message.content == "hi"
+
+    @pytest.mark.asyncio
+    async def test_the_shields_own_error_message_reaches_the_caller(self):
+        guardrail = _guardrail()
+        reason = "'texts' exceeds 4096 entries. Raise GUARD_MAX_TEXTS_PER_REQUEST on the proxy to accept more."
+        guardrail.async_handler.post = AsyncMock(
+            return_value=_response({"error": {"message": reason, "type": "invalid_request_error"}}, status_code=413)
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert f"LLM Shield Proxy returned 413; blocking the request. {reason}" in blocked.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"",
+            b"<html>Bad gateway for a@b.com</html>",
+            b'["a@b.com"]',
+            b'{"error": "a@b.com"}',
+            b'{"error": {"message": ["a@b.com"]}}',
+            b'{"detail": [{"loc": ["body"], "input": "a@b.com"}]}',
+        ],
+    )
+    async def test_an_error_body_without_a_message_is_not_shown(self, body: bytes):
+        """A gateway page or a validation dump can quote the caller's text, so only `error.message` is passed on."""
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(
+            return_value=Response(status_code=502, content=body, request=Request("POST", "http://shield.test"))
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert blocked.value.message.endswith("LLM Shield Proxy returned 502; blocking the request.")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reason", "shown"),
+        [
+            ("first line\r\nsecond\tline\x1b[31m\x00", " first line second line [31m"),
+            ("x" * 501, f" {'x' * 500}"),
+            ("\r\n", ""),
+        ],
+    )
+    async def test_the_shields_message_is_one_short_printable_line(self, reason: str, shown: str):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(
+            return_value=_response({"error": {"message": reason}}, status_code=500)
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert blocked.value.message.endswith(f"LLM Shield Proxy returned 500; blocking the request.{shown}")
 
     @pytest.mark.asyncio
     async def test_short_payload_blocks_the_request(self):
