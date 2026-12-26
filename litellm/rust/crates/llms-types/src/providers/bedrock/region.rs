@@ -45,8 +45,26 @@ pub enum BedrockRegion {
     ApSoutheast1,
     #[strum(serialize = "ap-southeast-2")]
     ApSoutheast2,
+    #[strum(serialize = "ap-southeast-3")]
+    ApSoutheast3,
+    #[strum(serialize = "ap-southeast-4")]
+    ApSoutheast4,
+    #[strum(serialize = "ap-southeast-5")]
+    ApSoutheast5,
+    #[strum(serialize = "ap-southeast-6")]
+    ApSoutheast6,
+    #[strum(serialize = "ap-southeast-7")]
+    ApSoutheast7,
+    #[strum(serialize = "ap-east-2")]
+    ApEast2,
     #[strum(serialize = "ca-central-1")]
     CaCentral1,
+    #[strum(serialize = "ca-west-1")]
+    CaWest1,
     #[strum(serialize = "sa-east-1")]
     SaEast1,
+    #[strum(serialize = "il-central-1")]
+    IlCentral1,
+    #[strum(serialize = "me-central-1")]
+    MeCentral1,
 }

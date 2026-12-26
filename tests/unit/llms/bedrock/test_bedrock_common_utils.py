@@ -1887,6 +1887,22 @@ class TestGetBedrockBaseModel:
         assert get_bedrock_base_model(input_model) == expected
 
 
+_REGION_PATH: Final = re.compile(r"[a-z]{2}-(?:gov-)?[a-z]+-\d+")
+
+
+def _regional_bedrock_cost_map_keys() -> Iterator[str]:
+    for key in litellm.model_cost:
+        parts: Final = key.split("/")
+        if len(parts) == 3 and parts[0] == "bedrock" and _REGION_PATH.fullmatch(parts[1]):
+            yield key
+
+
+@pytest.mark.parametrize("key", sorted(_regional_bedrock_cost_map_keys()))
+def test_region_path_of_a_bedrock_cost_map_key_is_stripped_from_its_base_model(key: str) -> None:
+    _, region, _ = key.split("/", 2)
+    assert not get_bedrock_base_model(key).startswith(f"{region}/")
+
+
 def test_region_only_deployment_takes_no_traffic_from_a_valid_model_group() -> None:
     valid_model: Final = "bedrock/us.anthropic.claude-opus-4-6-v1"
     router: Final = litellm.Router(
