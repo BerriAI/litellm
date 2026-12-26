@@ -11919,6 +11919,12 @@ class ProviderConfigManager:
             from litellm.llms.gnani.audio_transcription.transformation import GnaniAudioTranscriptionConfig
 
             return GnaniAudioTranscriptionConfig()
+        elif litellm.LlmProviders.SARVAM == provider:
+            from litellm.llms.sarvam.audio_transcription.transformation import (
+                SarvamAudioTranscriptionConfig,
+            )
+
+            return SarvamAudioTranscriptionConfig()
         elif litellm.LlmProviders.ELEVENLABS == provider:
             from litellm.llms.elevenlabs.audio_transcription.transformation import (
                 ElevenLabsAudioTranscriptionConfig,
