@@ -838,6 +838,9 @@ class CustomStreamWrapper:
         self.stream_options = stream_options or getattr(logging_obj, "stream_options", None)
         self.messages = getattr(logging_obj, "messages", None)
         self.sent_stream_usage = False
+        self._sync_end_lock = threading.Lock()
+        self._sync_end_started = False
+        self._pending_async_success: tuple[_CompleteStreamingResponse, bool] | None = None
         self.send_stream_usage = True if self.check_send_stream_usage(self.stream_options) else False
         self.caller_requested_stream_usage: Final = (
             self.check_send_stream_usage(getattr(logging_obj, "stream_options", None))
@@ -3044,6 +3047,9 @@ class CustomStreamWrapper:
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
+        if self.sent_stream_usage:
+            self.close()
+            raise StopIteration
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
@@ -3146,9 +3152,13 @@ class CustomStreamWrapper:
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
+                # Claim EOF before building or calling out to caches, which can reenter the iterator.
+                with self._sync_end_lock:
+                    if self._sync_end_started:
+                        raise
+                    self._sync_end_started = True
                 complete_streaming_response: Final = self._build_complete_streaming_response()
                 response = self._new_usage_chunk()
-                logs_stream_end: Final = not self.sent_stream_usage
                 if complete_streaming_response is not None:
                     self._propagate_usage_cost_to_hidden_params(
                         complete_streaming_response, self.custom_llm_provider, self.chunks
@@ -3173,13 +3183,12 @@ class CustomStreamWrapper:
                         processed_chunk=_cache_copy,
                         cache_hit=cache_hit,
                     )
-                    if logs_stream_end:
-                        executor.submit(
-                            _with_agent_context(self.logging_obj.stream_end_success_handler),
-                            _log_copy,
-                            cache_hit,
-                        )
-                elif logs_stream_end:
+                    executor.submit(
+                        _with_agent_context(self.logging_obj.stream_end_success_handler),
+                        _log_copy,
+                        cache_hit,
+                    )
+                else:
                     executor.submit(
                         _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
                     )
@@ -3199,7 +3208,7 @@ class CustomStreamWrapper:
                     if final_usage is not None:
                         self._last_returned_hidden_params["usage"] = final_usage
 
-                if self.sent_stream_usage is False and self.send_stream_usage is True:
+                if self.send_stream_usage:
                     self.sent_stream_usage = True
                     return response
                 self.close()
@@ -3269,6 +3278,10 @@ class CustomStreamWrapper:
     async def __anext__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopAsyncIteration
+        if self._pending_async_success is not None:
+            pending = self._pending_async_success
+            self._pending_async_success = None
+            await self._finish_async_stream(*pending)
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
@@ -3384,11 +3397,10 @@ class CustomStreamWrapper:
             await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
-        from litellm.responses.streaming_iterator import spawn_logging_task
-
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()
             response: Final = self._new_usage_chunk()
+            snapshot: _CompleteStreamingResponse = None
             if complete_streaming_response is not None:
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
@@ -3405,8 +3417,12 @@ class CustomStreamWrapper:
                 await self._async_record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
+                    if self.send_stream_usage:
+                        snapshot = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
                     _copy = complete_streaming_response.model_copy()
+                    if self.send_stream_usage:
+                        snapshot = complete_streaming_response.model_copy()
                 asyncio.create_task(
                     self.async_cache_streaming_response(
                         processed_chunk=_copy,
@@ -3424,47 +3440,13 @@ class CustomStreamWrapper:
                 if final_usage is not None:
                     self._last_returned_hidden_params["usage"] = final_usage
 
-            if self.sent_stream_usage is False and self.send_stream_usage is True:
+            if self.send_stream_usage:
+                # Keep success dispatch after usage without rebuilding from caller-owned chunks.
+                self._pending_async_success = (snapshot, cache_hit)
                 self.sent_stream_usage = True
                 return response
 
-            _deferred_cb: Final = getattr(
-                self.logging_obj,
-                "_on_deferred_stream_complete",
-                None,
-            )
-            if _deferred_cb is not None:
-                # Proxy has post-call guardrails. Store the assembled
-                # response so the outer streaming consumer
-                # (ProxyLogging.async_post_call_streaming_iterator_hook)
-                # can fire the deferred callback AFTER all guardrail
-                # end-of-stream blocks complete.  Scheduling here via
-                # create_task would race with unified_guardrail's
-                # end-of-stream block for short-stream providers.
-                self.logging_obj._deferred_stream_complete_args = (
-                    complete_streaming_response,
-                    cache_hit,
-                )
-            elif self.logging_obj.claim_stream_success():
-                # prefer_async_handlers routes CustomLogger to async_success_handler
-                # when consumers use ``async for`` on sync-SDK streams. Legacy string
-                # callbacks still run via executor.submit inside dispatch_success_handlers.
-                self.logging_obj.track_stream_success_log(
-                    spawn_logging_task(
-                        asyncio.get_running_loop(),
-                        self.logging_obj.dispatch_success_handlers(
-                            complete_streaming_response,
-                            cache_hit=cache_hit,
-                            start_time=None,
-                            end_time=None,
-                            prefer_async_handlers=True,
-                        ),
-                        task_name="Chat completions stream success log",
-                    )
-                )
-
-            await self.aclose()
-            raise StopAsyncIteration  # Re-raise StopIteration
+            await self._finish_async_stream(complete_streaming_response, cache_hit)
         else:
             self.sent_last_chunk = True
             processed_chunk: Final = self.finish_reason_handler()
@@ -3479,6 +3461,49 @@ class CustomStreamWrapper:
             # cleaned up on the next __anext__() call; one that stops here
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
+
+    async def _finish_async_stream(
+        self, complete_streaming_response: _CompleteStreamingResponse, cache_hit: bool
+    ) -> NoReturn:
+        from litellm.responses.streaming_iterator import spawn_logging_task
+
+        _deferred_cb: Final = getattr(
+            self.logging_obj,
+            "_on_deferred_stream_complete",
+            None,
+        )
+        if _deferred_cb is not None:
+            # Proxy has post-call guardrails. Store the assembled
+            # response so the outer streaming consumer
+            # (ProxyLogging.async_post_call_streaming_iterator_hook)
+            # can fire the deferred callback AFTER all guardrail
+            # end-of-stream blocks complete.  Scheduling here via
+            # create_task would race with unified_guardrail's
+            # end-of-stream block for short-stream providers.
+            self.logging_obj._deferred_stream_complete_args = (
+                complete_streaming_response,
+                cache_hit,
+            )
+        elif self.logging_obj.claim_stream_success():
+            # prefer_async_handlers routes CustomLogger to async_success_handler
+            # when consumers use ``async for`` on sync-SDK streams. Legacy string
+            # callbacks still run via executor.submit inside dispatch_success_handlers.
+            self.logging_obj.track_stream_success_log(
+                spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.logging_obj.dispatch_success_handlers(
+                        complete_streaming_response,
+                        cache_hit=cache_hit,
+                        start_time=None,
+                        end_time=None,
+                        prefer_async_handlers=True,
+                    ),
+                    task_name="Chat completions stream success log",
+                )
+            )
+
+        await self.aclose()
+        raise StopAsyncIteration
 
     async def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)
