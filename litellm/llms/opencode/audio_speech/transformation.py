@@ -198,18 +198,18 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> "HttpxBinaryResponseContent":
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
-        if not self._bills_audio_tokens(model):
-            spoken_text: Final = _requested_field(raw_response.request, "input")
+        bills_audio_tokens: Final = self._bills_audio_tokens(model)
+        spoken_text: Final = _requested_field(raw_response.request, "input")
+        billed_characters: Final = (
+            {"billed_characters": len(spoken_text)} if spoken_text is not None and not bills_audio_tokens else {}
+        )
+        if not bills_audio_tokens and "text/event-stream" not in raw_response.headers.get("content-type", ""):
             character_priced: Final = HttpxBinaryResponseContent(raw_response)
-            if spoken_text is not None:
-                character_priced.hidden_params = {
-                    **character_priced.hidden_params,
-                    "billed_characters": len(spoken_text),
-                }
+            character_priced.hidden_params = {**character_priced.hidden_params, **billed_characters}
             return character_priced
         events: Final = _speech_events(raw_response.content)
         usage: Final = next((event.usage for event in reversed(events) if event.usage is not None), None)
-        if usage is None:
+        if usage is None and bills_audio_tokens:
             raise OpenCodeError(
                 status_code=502,
                 message=f"OpenCode returned speech for {model} without usage, so the audio cannot be billed.",
@@ -231,9 +231,11 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 content=audio,
                 request=raw_response.request,
             ),
-            usage=_token_usage(usage),
+            **({"usage": _token_usage(usage)} if usage is not None and bills_audio_tokens else {}),
         )
-        set_response_cost_in_hidden_params(speech_response, opencode_reported_cost(usage, self.llm_provider))
+        speech_response.hidden_params = {**speech_response.hidden_params, **billed_characters}
+        if usage is not None:
+            set_response_cost_in_hidden_params(speech_response, opencode_reported_cost(usage, self.llm_provider))
         return speech_response
 
     def get_error_class(

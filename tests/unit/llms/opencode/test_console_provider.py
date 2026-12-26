@@ -1652,3 +1652,26 @@ async def test_systemone_forwards_the_callers_safety_identifier(
             safety_identifier="user-123",
         )
     assert json.loads(route.calls.last.request.content)["safety_identifier"] == "user-123"
+
+
+def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for_events(
+    opencode_catalog: None,
+) -> None:
+    chunk: Final = base64.b64encode(b"audio-bytes").decode()
+    events: Final = (
+        f'data: {{"type":"speech.audio.delta","audio":"{chunk}"}}\n\ndata: {{"type":"speech.audio.done"}}\n\n'
+    )
+    with respx.mock(using="httpx") as transport:
+        transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
+            return_value=httpx.Response(200, content=events.encode(), headers={"content-type": "text/event-stream"})
+        )
+        response: Final = litellm.speech(
+            model="opencode/fixture-speech",
+            input="Hi  there.",
+            voice="eve",
+            api_key="console-key",
+            stream_format="sse",
+        )
+    assert response.content == b"audio-bytes"
+    assert response.response.headers["content-type"] == "audio/wav"
+    assert response.hidden_params["billed_characters"] == len("Hi  there.")
