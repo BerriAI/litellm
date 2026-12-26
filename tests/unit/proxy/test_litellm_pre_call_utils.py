@@ -1457,12 +1457,13 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "sent, expected",
+    "sent, endpoints, key_pairs",
     [
-        ({}, []),
+        ({}, [], []),
         (
             {"api_base": "https://caller.example", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "x"},
-            [("api_base", "https://caller.example", ("aws_access_key_id", "aws_secret_access_key"), True, False)],
+            [("api_base", "https://caller.example")],
+            [(("aws_access_key_id", "aws_secret_access_key"), False)],
         ),
         (
             {
@@ -1470,33 +1471,52 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
                 "base_url": "https://ignored.example",
                 "fallbacks": [{"model": "b", "api_base": "https://fallback.example", "aws_session_token": "t"}],
             },
-            [
-                ("aws_bedrock_runtime_endpoint", "https://caller.example", (), False, False),
-                ("api_base", "https://fallback.example", ("aws_session_token",), False, True),
-            ],
+            [("aws_bedrock_runtime_endpoint", "https://caller.example"), ("api_base", "https://fallback.example")],
+            [],
         ),
-        ({"api_base": "", "aws_bedrock_runtime_endpoint": None}, []),
+        (
+            {
+                "user_config": {
+                    "model_list": [
+                        {
+                            "model_name": "m",
+                            "litellm_params": {
+                                "model": "bedrock/cohere.rerank-v3-5:0",
+                                "api_base": "https://user-config.example",
+                                "aws_access_key_id": "caller-key-id",
+                                "aws_secret_access_key": "x",
+                                "aws_session_token": "t",
+                            },
+                        }
+                    ]
+                }
+            },
+            [("api_base", "https://user-config.example")],
+            [(("aws_access_key_id", "aws_secret_access_key", "aws_session_token"), True)],
+        ),
+        ({"api_base": "", "aws_bedrock_runtime_endpoint": None}, [], []),
     ],
-    ids=["no-endpoint", "api-base-with-a-key-pair", "runtime-endpoint-and-fallback-target", "blank-endpoints"],
+    ids=[
+        "no-endpoint",
+        "api-base-with-a-key-pair",
+        "runtime-endpoint-and-fallback-target",
+        "user-config-deployment",
+        "blank-endpoints",
+    ],
 )
-async def test_the_proxy_records_each_endpoint_the_caller_sent_with_the_aws_fields_beside_it(
-    sent: dict[str, object], expected: list[tuple[str, str, tuple[str, ...], bool, bool]]
+async def test_the_proxy_records_the_endpoints_and_key_pairs_the_caller_sent(
+    sent: dict[str, object],
+    endpoints: list[tuple[str, str]],
+    key_pairs: list[tuple[tuple[str, ...], bool]],
 ) -> None:
     updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
 
-    records: Final = updated["proxy_server_request"].get("caller_endpoints", ())
+    recorded: Final = updated["proxy_server_request"].get("caller_endpoints") or {"endpoints": (), "aws_key_pairs": ()}
+    assert [(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]] == endpoints
     assert [
-        (
-            record["field"],
-            record["endpoint"],
-            record["aws_fields"],
-            record["aws_key_pair_sha256"] is not None,
-            record["aws_session_token_sha256"] is not None,
-        )
-        for record in records
-    ] == expected
-    assert "caller-key-id" not in json.dumps(records)
-
+        (pair["aws_fields"], pair["aws_session_token_sha256"] is not None) for pair in recorded["aws_key_pairs"]
+    ] == key_pairs
+    assert "caller-key-id" not in json.dumps(recorded)
 
 
 async def _request_data_added_by_the_proxy(

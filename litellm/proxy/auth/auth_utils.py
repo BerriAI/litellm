@@ -1321,7 +1321,7 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
             )
-    for user_config_params in _user_config_litellm_params(request_body):
+    for user_config_params in user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
     return True
@@ -1356,7 +1356,7 @@ def _reject_request_credential_params(litellm_params: Mapping[str, object], *, m
         reject_api_key_secret_reference(nested_params)
 
 
-def _user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
     if user_config is None:
         return ()
