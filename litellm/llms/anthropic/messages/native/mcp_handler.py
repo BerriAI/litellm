@@ -144,11 +144,10 @@ async def anthropic_messages_with_mcp(
     classified_here: Final = await proxy_classifies_tool_uses(
         model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, kwargs
     )
-    loop_call_args: Final[Mapping[str, object]] = (
-        {key: value for key, value in base_call_args.items() if key != "safeguards"}
-        if classified_here
-        else base_call_args
-    )
+    keys_kept_off_rounds: Final = ("cache_key", "safeguards") if classified_here else ("cache_key",)
+    loop_call_args: Final[Mapping[str, object]] = {
+        key: value for key, value in base_call_args.items() if key not in keys_kept_off_rounds
+    }
     working_messages: Sequence[Mapping[str, object]] = tuple(messages)
     response: AnthropicMessagesResponse = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
         messages=list(working_messages), stream=False, **loop_call_args
