@@ -4,6 +4,7 @@ import ClassifierPrimarySettings from "./ClassifierPrimarySettings";
 import { AutoRouterAllowanceNote } from "./AutoRouterAvailability";
 import { transitionClassifierType } from "./classifier_type_transition";
 import JevClassifierConfig from "./JevClassifierConfig";
+import CallerSystemPromptSetting from "./CallerSystemPromptSetting";
 import { Info } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { MultiSelect } from "@/components/shared/MultiSelect";
@@ -33,6 +34,7 @@ import HeuristicKeywordOverrides from "./HeuristicKeywordOverrides";
 import type { ReasoningEffort } from "./complexity_router_tiers";
 import { useComplexityScorerDefaults } from "@/app/(dashboard)/hooks/autoRouter/useComplexityScorerDefaults";
 import {
+  ClassifierCallerSystemPrompt,
   ClassifierFallback,
   ClassifierLLMConfig,
   ClassifierType,
@@ -49,6 +51,7 @@ import {
   usesHeuristicV2,
   usesLlmClassifier,
   usesClassifierContext,
+  usesCallerSystemPrompt,
   DEFAULT_HYBRID_BOUNDARY_MARGIN,
   HEURISTIC_FIRST_MAX_TIER_KEYS,
   effectiveClassifierType,
@@ -364,6 +367,10 @@ const ClassificationMethodConfig: React.FC<ClassificationMethodConfigProps> = ({
       ...value,
       classifier_context_include_assistant_turns: includeAssistantTurns,
     });
+  };
+
+  const handleClassifierCallerSystemPromptChange = (mode: ClassifierCallerSystemPrompt) => {
+    onChange({ ...value, classifier_caller_system_prompt: mode });
   };
 
   return (
@@ -762,6 +769,12 @@ const ClassificationMethodConfig: React.FC<ClassificationMethodConfigProps> = ({
               {t("addModel.classificationMethodConfig.assistantTurns.help")}
             </span>
           </div>
+          {usesCallerSystemPrompt(classifierType) && (
+            <CallerSystemPromptSetting
+              value={value.classifier_caller_system_prompt}
+              onChange={handleClassifierCallerSystemPromptChange}
+            />
+          )}
         </div>
       )}
 

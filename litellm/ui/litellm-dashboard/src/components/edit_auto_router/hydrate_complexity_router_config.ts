@@ -16,7 +16,11 @@ import {
   hydrateTokenThresholds,
 } from "../add_model/heuristic_scoring_knobs";
 import type { ComplexityRouterConfigValue } from "../add_model/ComplexityRouterConfig";
-import { DEFAULT_DEPLOYMENT_AFFINITY, DEFAULT_SESSION_AFFINITY } from "../add_model/ComplexityRouterConfig";
+import {
+  CLASSIFIER_CALLER_SYSTEM_PROMPT_MODES,
+  DEFAULT_DEPLOYMENT_AFFINITY,
+  DEFAULT_SESSION_AFFINITY,
+} from "../add_model/ComplexityRouterConfig";
 import {
   type ActiveTierSet,
   activeTierRows,
@@ -99,6 +103,9 @@ export const hydrateComplexityRouterConfig = (
       typeof parsedConfig.classifier_context_include_assistant_turns === "boolean"
         ? parsedConfig.classifier_context_include_assistant_turns
         : undefined,
+    classifier_caller_system_prompt: CLASSIFIER_CALLER_SYSTEM_PROMPT_MODES.find(
+      (mode) => mode === parsedConfig.classifier_caller_system_prompt,
+    ),
     classifier_fallback:
       parsedConfig.classifier_fallback === "default_model" || parsedConfig.classifier_fallback === "heuristic"
         ? parsedConfig.classifier_fallback

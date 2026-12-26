@@ -78,6 +78,9 @@ DEFAULT_CLASSIFICATION_RUBRIC: Final[ClassificationRubric] = ClassificationRubri
 # "is the classifier model a real dependency of this router" resolves it here, including the ones
 # that only hold the raw config mapping and cannot reach ComplexityRouterConfig.uses_llm_classifier.
 LLM_CLASSIFIER_TYPES: Final[frozenset[str]] = frozenset({"llm", "capability", "llm_v2", "heuristic_first", "hybrid"})
+CALLER_SYSTEM_PROMPT_TYPES: Final[frozenset[str]] = frozenset(
+    {"llm", "llm_v2", "heuristic_first", "hybrid", "oss_classifier"}
+)
 
 
 def configured_local_heuristic(config: Mapping[str, object]) -> Literal["heuristic", "heuristic_v2"] | None:
@@ -1413,8 +1416,8 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "classifier_context_include_assistant_turns is enabled. These turns are sent to the classifier "
             "model (the configured TypeSafe endpoint for JEV), which may "
             "be a different deployment or provider than the routed completion model; that call carries "
-            "the current user ask and, except for Claude Code requests, the extracted system-role text in full. "
-            "Claude Code system text is omitted to avoid classifying harness instructions; the routed "
+            "the current user ask and the extracted system-role text in full, unless "
+            "classifier_caller_system_prompt omits it; the routed "
             "completion still receives it. Set to 0 to omit prior turns and the conversation-depth summary; "
             "the current ask and selected system text are still sent. Applies to LLM and JEV classification."
         ),
@@ -1427,8 +1430,8 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "context window, per classification call. Turns are taken newest first and quoted whole "
             "while they fit, so a conversation small enough to quote entirely is never cut; once the "
             "budget runs out the older turns are dropped whole and only the turn straddling the "
-            "boundary is truncated, into whatever space is left. The current ask and, except for Claude "
-            "Code requests, the extracted system-role text sit outside this budget and are sent in full, as does "
+            "boundary is truncated, into whatever space is left. The current ask and the extracted "
+            "system-role text, when classifier_caller_system_prompt sends it, sit outside this budget and are sent in full, as does "
             "the numbering each quoted turn carries. A budget under 120 leaves no room to quote a turn and "
             "suppresses the block; set classifier_context_window_size to 0 to turn context off "
             "deliberately. Applies to LLM and JEV classification."
@@ -1458,6 +1461,20 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "alongside user turns, so raise it if the oldest turns stop being quoted once replies "
             "join the window. Off by default because enabling it shifts tier decisions, and therefore "
             "spend, for an already-deployed router. Applies to LLM and JEV classification."
+        ),
+    )
+    classifier_caller_system_prompt: Literal["auto", "include", "omit"] = Field(
+        default="auto",
+        description=(
+            "Whether the caller's system prompt is quoted to the LLM or JEV classifier as task context. "
+            "'auto' omits it for Claude Code requests, whose system text is harness instructions and "
+            "tool catalogs rather than the task, and quotes the last system-role message for every other client. "
+            "'omit' never sends it, which suits any coding agent or harness whose system prompt is a per-session "
+            "constant that says nothing about the request being routed. 'include' always sends every system "
+            "and developer message, Claude Code included, and is the only mode that also sends the top-level "
+            "system of a /v1/messages request. "
+            "The routed completion receives the original system prompt in every mode, and the classifier's "
+            "conversation-size line still counts the whole request. Applies to LLM and JEV classification."
         ),
     )
 
@@ -1922,6 +1939,16 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             raise ValueError(
                 f"classifier_plugin is set but classifier_type is {self.classifier_type!r}; "
                 "the plugin would never run. Set classifier_type 'custom' or remove classifier_plugin"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_caller_system_prompt_classifier(self) -> "ComplexityRouterConfig":
+        if self.classifier_caller_system_prompt != "auto" and self.classifier_type not in CALLER_SYSTEM_PROMPT_TYPES:
+            raise ValueError(
+                f"classifier_caller_system_prompt {self.classifier_caller_system_prompt!r} has no effect when "
+                f"classifier_type is {self.classifier_type!r}; only the LLM and open source classifiers read "
+                "the caller's system prompt"
             )
         return self
 

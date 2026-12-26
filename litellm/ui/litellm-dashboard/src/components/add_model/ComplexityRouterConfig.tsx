@@ -6,7 +6,12 @@ import ClassifierPrimarySettings from "./ClassifierPrimarySettings";
 import { AutoRouterAllowanceNote } from "./AutoRouterAvailability";
 import type { JevClassifierConfig } from "./jev_classifier_config";
 import { isHeuristicChain, type ClassifierType, type LocalHeuristic } from "./classifier_types";
-export { type ClassifierType, usesLlmClassifier, usesClassifierContext } from "./classifier_types";
+export {
+  type ClassifierType,
+  usesLlmClassifier,
+  usesClassifierContext,
+  usesCallerSystemPrompt,
+} from "./classifier_types";
 import ForecastClassifierConfig, { ForecastSolverModels } from "./ForecastClassifierConfig";
 import { isForecastClassifier, type CapabilitySettings, type FuseSettings } from "./forecast_classifier_config";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -140,6 +145,12 @@ export interface ClassifierLLMConfig {
 export type ClassifierFallback = "heuristic" | "default_model";
 
 export const DEFAULT_CLASSIFIER_FALLBACK: ClassifierFallback = "heuristic";
+
+export const CLASSIFIER_CALLER_SYSTEM_PROMPT_MODES = ["auto", "omit", "include"] as const;
+
+export type ClassifierCallerSystemPrompt = (typeof CLASSIFIER_CALLER_SYSTEM_PROMPT_MODES)[number];
+
+export const DEFAULT_CLASSIFIER_CALLER_SYSTEM_PROMPT: ClassifierCallerSystemPrompt = "auto";
 
 export interface AdaptiveRouterWeights {
   quality: number;
@@ -399,6 +410,7 @@ export interface ComplexityRouterConfigValue {
   classifier_context_budget_chars?: number;
   classifier_context_per_turn_chars?: number;
   classifier_context_include_assistant_turns?: boolean;
+  classifier_caller_system_prompt?: ClassifierCallerSystemPrompt;
   classifier_fallback?: ClassifierFallback;
   /** Classification instructions only; the router appends derived tier bullets after them. */
   classification_prompt?: string;
