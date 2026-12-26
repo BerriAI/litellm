@@ -186,6 +186,19 @@ async def test_boot_refuses_an_unreachable_prisma_pool_even_without_a_rust_pool(
 
 
 @pytest.mark.asyncio
+async def test_boot_retries_prisma_after_reconnecting_on_a_transport_error() -> None:
+    prisma: Final = _prisma(health_check=AsyncMock(side_effect=[httpx.ConnectError("connection refused"), None]))
+    database: Final = Database(prisma=prisma, native=None)
+    raise_unless_tolerated: Final = MagicMock()
+
+    await refuse_unreachable(database, raise_unless_tolerated=raise_unless_tolerated)
+
+    raise_unless_tolerated.assert_not_called()
+    prisma.attempt_db_reconnect.assert_awaited_once()
+    assert prisma.health_check.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_boot_hands_every_unreachable_pool_to_the_caller() -> None:
     prisma_failure: Final = httpx.ConnectError("All connection attempts failed")
     rust_failure: Final = _rust_failure("database query failed: connection refused")

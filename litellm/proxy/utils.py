@@ -9699,7 +9699,7 @@ class PrismaClient:
 
     async def start_db_health_watchdog_task(self) -> None:
         """Start background tasks that monitor DB health:
-        - A periodic SELECT 1 probe that triggers reconnect on network/connection failure.
+        - A periodic status probe that triggers reconnect if the local writer engine is unreachable.
         - A process-level watcher that detects engine death via waitpid thread, pidfd, or os.kill polling.
         """
         if self._closing or self._db_health_watchdog_enabled is not True:
@@ -9824,12 +9824,21 @@ class PrismaClient:
                 break
 
     async def _db_health_watchdog_iteration(self) -> None:
+        from prisma.errors import PrismaError
+
         try:
-            async with db_span("db_health_watchdog", None):
-                await asyncio.wait_for(
-                    query_raw_rows(self.db, "SELECT 1"),
-                    timeout=self._db_health_watchdog_probe_timeout_seconds,
+            try:
+                async with db_span("db_health_watchdog", None):
+                    await asyncio.wait_for(
+                        self.writer_db.query_engine_status(),
+                        timeout=self._db_health_watchdog_probe_timeout_seconds,
+                    )
+            except (asyncio.TimeoutError, httpx.TransportError, PrismaError):
+                await self.attempt_db_reconnect(
+                    reason="db_health_watchdog_connection_error",
+                    timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
                 )
+                return
             if isinstance(self.db, RoutingPrismaWrapper) and self.db.writer_unavailable:
                 await self.attempt_db_reconnect(
                     reason="db_health_watchdog_writer_unavailable",
@@ -9849,13 +9858,7 @@ class PrismaClient:
             self._db_read_only_recreate_streak = 0
             self._db_read_only_recreate_ts = 0.0
         except Exception as e:
-            if isinstance(e, asyncio.TimeoutError) or PrismaDBExceptionHandler.is_database_infrastructure_error(e):
-                await self.attempt_db_reconnect(
-                    reason="db_health_watchdog_connection_error",
-                    timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
-                )
-            else:
-                verbose_proxy_logger.debug("Prisma DB health watchdog observed non-DB error: %s", e)
+            verbose_proxy_logger.debug("Prisma DB health watchdog check failed: %s", e)
 
     async def recreate_read_only_writer(self, reason: str, timeout_seconds: float | None = None) -> bool:
         """Force-recreate the client behind a writer session that rejects writes

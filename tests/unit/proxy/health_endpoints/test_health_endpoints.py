@@ -141,73 +141,24 @@ async def test_db_health_transport_error_never_raises(transport_error):
     result = await _db_health_readiness_check(_database(mock_prisma))
 
     assert result["status"] == "disconnected"
-    mock_prisma.attempt_db_reconnect.assert_called_once_with(
-        reason="database_health_check",
-        timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
-        lock_timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
-    )
+    mock_prisma.attempt_db_reconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "transport_error",
-    [
-        httpx.ConnectError("All connection attempts failed"),
-        ClientNotConnectedError(),
-        HTTPClientClosedError(),
-    ],
-)
-async def test_db_health_transport_error_reconnect_succeeds(transport_error):
-    """
-    When health_check raises a transport error and attempt_db_reconnect
-    succeeds, the second health_check passes and we return 'connected'.
-    """
-    mock_prisma = MagicMock()
-    mock_prisma.health_check = AsyncMock(side_effect=[transport_error, None])
-    mock_prisma.attempt_db_reconnect = AsyncMock(return_value=True)
-
-    _health_endpoints_module.db_health_cache = {
-        "status": "connected",
-        "last_updated": datetime.now() - timedelta(seconds=20),
-    }
-
-    result = await _db_health_readiness_check(_database(mock_prisma))
-
-    assert result["status"] == "connected"
-    mock_prisma.attempt_db_reconnect.assert_called_once_with(
-        reason="database_health_check",
-        timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
-        lock_timeout_seconds=_health_endpoints_module.DB_READINESS_CHECK_TIMEOUT_SECONDS,
+async def test_db_health_transport_error_keeps_disconnected_cache() -> None:
+    prisma: Final = MagicMock(
+        health_check=AsyncMock(side_effect=[httpx.ConnectError("database unavailable"), None]),
+        attempt_db_reconnect=AsyncMock(),
     )
-    assert mock_prisma.health_check.call_count == 2
+    database: Final = _database(prisma)
+    _forget_db_health_cache()
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "transport_error",
-    [
-        httpx.ConnectError("All connection attempts failed"),
-        ClientNotConnectedError(),
-        HTTPClientClosedError(),
-    ],
-)
-async def test_db_health_transport_error_reconnect_fails(transport_error):
-    """
-    When health_check raises a transport error and attempt_db_reconnect also
-    fails, return 'disconnected' without raising.
-    """
-    mock_prisma = MagicMock()
-    mock_prisma.health_check = AsyncMock(side_effect=transport_error)
-    mock_prisma.attempt_db_reconnect = AsyncMock(side_effect=RuntimeError("reconnect failed"))
-
-    _health_endpoints_module.db_health_cache = {
-        "status": "connected",
-        "last_updated": datetime.now() - timedelta(seconds=20),
-    }
-
-    result = await _db_health_readiness_check(_database(mock_prisma))
+    result: Final = await _db_health_readiness_check(database)
 
     assert result["status"] == "disconnected"
+    assert _health_endpoints_module.db_health_cache is result
+    prisma.health_check.assert_awaited_once()
+    prisma.attempt_db_reconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3579,19 +3530,22 @@ async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its
 
 
 @pytest.mark.asyncio
-async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_pool_is_unreachable(
+async def test_db_health_reports_disconnected_when_both_pools_are_unreachable(
     _rust_pool_ping: AsyncMock,
 ) -> None:
-    prisma: Final = MagicMock()
-    prisma.health_check = AsyncMock(side_effect=[httpx.ConnectError("All connection attempts failed"), None])
-    prisma.attempt_db_reconnect = AsyncMock(return_value=True)
+    prisma: Final = MagicMock(
+        health_check=AsyncMock(side_effect=httpx.ConnectError("All connection attempts failed")),
+        attempt_db_reconnect=AsyncMock(),
+    )
     _forget_db_health_cache()
     _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
 
     result: Final = await _db_health_readiness_check(_database(prisma, _rust_pool_ping))
 
     assert result["status"] == "disconnected"
-    assert prisma.health_check.await_count == 2
+    prisma.health_check.assert_awaited_once()
+    _rust_pool_ping.assert_awaited_once()
+    prisma.attempt_db_reconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3794,38 +3748,18 @@ async def test_db_health_readiness_check_bounds_hung_health_check():
 
 
 @pytest.mark.asyncio
-async def test_db_health_readiness_check_overall_deadline_bounds_hung_reconnect():
-    """
-    The whole probe-path DB check (initial check + reconnect + re-check,
-    including reconnect lock waits) runs under one deadline, so a reconnect
-    that hangs on the lock still returns disconnected within the deadline.
-    """
-    from litellm.proxy.health_endpoints._health_endpoints import (
-        _db_health_readiness_check,
-    )
+async def test_db_health_readiness_check_reports_disconnected_at_the_probe_deadline() -> None:
+    prisma: Final = _connected_prisma()
+    _forget_db_health_cache()
 
-    async def hang(**kwargs):
-        await asyncio.sleep(60)
-
-    mock_prisma = MagicMock()
-    mock_prisma.health_check = AsyncMock(side_effect=httpx.ConnectError("down"))
-    mock_prisma.attempt_db_reconnect = hang
-
-    _health_endpoints_module.db_health_cache = {
-        "status": "unknown",
-        "last_updated": datetime.now() - timedelta(seconds=60),
-    }
-
-    with patch(  # test-quality-ok: lowers the module-level probe timeout so the hung-call test finishes fast
+    with patch(  # test-quality-ok: make the deadline expire without waiting on the clock
         "litellm.proxy.health_endpoints._health_endpoints.DB_READINESS_PROBE_DEADLINE_SECONDS",
-        0.05,
+        0.0,
     ):
-        start = time.monotonic()
-        result = await _db_health_readiness_check(_database(mock_prisma))
-        elapsed = time.monotonic() - start
+        result: Final = await _db_health_readiness_check(_database(prisma))
 
     assert result["status"] == "disconnected"
-    assert elapsed < 5
+    prisma.health_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio
