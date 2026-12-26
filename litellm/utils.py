@@ -12011,6 +12011,12 @@ class ProviderConfigManager:
             return GeminiAudioTranscriptionConfig()
         elif litellm.LlmProviders.EDENAI == provider:
             return litellm.EdenAIAudioTranscriptionConfig()
+        elif litellm.LlmProviders.CLOUDFLARE == provider:
+            from litellm.llms.cloudflare.audio_transcription.transformation import (
+                CloudflareAudioTranscriptionConfig,
+            )
+
+            return CloudflareAudioTranscriptionConfig()
         return None
 
     @staticmethod
@@ -13176,6 +13182,12 @@ class ProviderConfigManager:
             from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
 
             return OpenRouterTextToSpeechConfig()
+        elif litellm.LlmProviders.CLOUDFLARE == provider:
+            from litellm.llms.cloudflare.text_to_speech.transformation import (
+                CloudflareTextToSpeechConfig,
+            )
+
+            return CloudflareTextToSpeechConfig()
         return None
 
     @staticmethod

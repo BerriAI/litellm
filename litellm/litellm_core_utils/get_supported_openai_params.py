@@ -228,6 +228,12 @@ def get_supported_openai_params(
             "stop",
         ]
     elif custom_llm_provider == "cloudflare":
+        if request_type == "transcription":
+            from litellm.llms.cloudflare.audio_transcription.transformation import (
+                CloudflareAudioTranscriptionConfig,
+            )
+
+            return CloudflareAudioTranscriptionConfig().get_supported_openai_params(model=model)
         return litellm.CloudflareChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "nlp_cloud":
         return litellm.NLPCloudConfig().get_supported_openai_params(model=model)
