@@ -6,6 +6,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import re
 import secrets
 import time
@@ -48,6 +49,7 @@ from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LENGTH_OF_LITELLM_GENERATED_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -2424,7 +2426,9 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
-_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/."""
+_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/.#?&*\\"""
+_LOGGED_TOKEN_END: Final = "(?=$|[" + _LOGGED_TOKEN_SEPARATORS + "])"
+_GENERATED_KEY_BODY_LENGTH: Final = math.ceil(LENGTH_OF_LITELLM_GENERATED_KEY * 4 / 3)
 _LOGGED_VALUE_SCAN_LIMIT: Final = 8192
 _JWT_CHECKS_PER_LOGGED_HEADERS: Final = 8
 
@@ -2449,7 +2453,6 @@ def _litellm_credential_markers() -> tuple[tuple[str, re.Pattern[str]], ...]:
     )
 
     prefixes: Final = (
-        LITELLM_VIRTUAL_KEY_PREFIX,
         LITELLM_SESSION_TOKEN_PREFIX,
         V2_GCM_PREFIX,
         ENVELOPE_PREFIX,
@@ -2457,7 +2460,15 @@ def _litellm_credential_markers() -> tuple[tuple[str, re.Pattern[str]], ...]:
         SESSION_TOKEN_PREFIX,
         SESSION_REFRESH_PREFIX,
     )
-    return tuple((prefix, _token_start_pattern(prefix)) for prefix in prefixes)
+    virtual_key: Final = _token_start_pattern(
+        LITELLM_VIRTUAL_KEY_PREFIX, "[A-Za-z0-9_-]{" + str(_GENERATED_KEY_BODY_LENGTH) + ",}"
+    )
+    return ((LITELLM_VIRTUAL_KEY_PREFIX, virtual_key), *((prefix, _token_start_pattern(prefix)) for prefix in prefixes))
+
+
+@functools.lru_cache(maxsize=8)
+def _master_key_token(master_key: str) -> re.Pattern[str]:
+    return _token_start_pattern(master_key, _LOGGED_TOKEN_END)
 
 
 def _is_litellm_jwt(token: str, master_key: str | None) -> bool:
@@ -2487,7 +2498,7 @@ def _jwt_tokens(text: str) -> tuple[str, ...]:
 def _shows_litellm_credential(text: str, master_key: str | None, *, verify_jwts: bool) -> bool:
     if any(marker in text and pattern.search(text) is not None for marker, pattern in _litellm_credential_markers()):
         return True
-    if master_key and master_key in text:
+    if master_key and master_key in text and _master_key_token(master_key).search(text) is not None:
         return True
     tokens: Final = _jwt_tokens(text)
     if not tokens:
@@ -2496,9 +2507,10 @@ def _shows_litellm_credential(text: str, master_key: str | None, *, verify_jwts:
 
 
 def _basic_credential(value: str) -> str:
-    scheme, _, encoded = value.strip().partition(" ")
-    if scheme.lower() != "basic":
+    parts: Final = value.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "basic":
         return ""
+    encoded: Final = parts[1]
     try:
         return base64.b64decode(encoded.strip(), validate=True).decode()
     except (binascii.Error, UnicodeDecodeError):
@@ -2517,6 +2529,10 @@ def _logs_as_litellm_credential(value: str, master_key: str | None, *, verify_jw
     if _shows_litellm_credential(value, master_key, verify_jwts=verify_jwts):
         return True
     return basic != "" and _shows_litellm_credential(basic, master_key, verify_jwts=False)
+
+
+def _masked_by_name(header: str, custom: str | None) -> bool:
+    return _is_credential_header(header) or matches_proxy_key_header(header, custom)
 
 
 def _logged_value(value: str, master_key: str | None, *, verify_jwts: bool) -> str:
@@ -2542,13 +2558,15 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     configured_master_key: Final = attribute_or_none(proxy_server, "master_key")
     master_key: Final = configured_master_key if isinstance(configured_master_key, str) else None
     jwt_shaped: Final = sum(
-        len(_jwt_tokens(value)) for value in headers.values() if len(value) <= _LOGGED_VALUE_SCAN_LIMIT
+        len(_jwt_tokens(value))
+        for header, value in headers.items()
+        if len(value) <= _LOGGED_VALUE_SCAN_LIMIT and not _masked_by_name(header, custom)
     )
     verify_jwts: Final = jwt_shaped <= _JWT_CHECKS_PER_LOGGED_HEADERS
     return {
         header: (
             REDACTED_HEADER_VALUE
-            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            if _masked_by_name(header, custom)
             else _logged_value(
                 _without_subprotocol_api_keys(value) if header.lower() == "sec-websocket-protocol" else value,
                 master_key,

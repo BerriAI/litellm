@@ -9587,9 +9587,10 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "listed-virtual-key": f"trace-1, {virtual_key}",
         "colon-prefixed-virtual-key": f"id:{virtual_key}",
         "path-virtual-key": f"/keys/{virtual_key}",
+        "query-virtual-key": f"https://callback.example.com/hook?{virtual_key}",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
-        "embedded-master-key": f"prefix{master_key}suffix",
+        "listed-master-key": f"trace-1, {master_key}",
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
     }[kind]
 
@@ -9603,9 +9604,10 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "listed-virtual-key",
     "colon-prefixed-virtual-key",
     "path-virtual-key",
+    "query-virtual-key",
     "basic-encoded-virtual-key",
     "master-key",
-    "embedded-master-key",
+    "listed-master-key",
     "master-signed-jwt",
     "dashboard-session-token",
     "mcp-session-token",
@@ -9680,6 +9682,8 @@ def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_acc
         "x-file": "heyJude.mp3.bak",
         "x-files": " ".join(["heyJude.mp3.bak"] * 10),
         "x-task": "risk-score",
+        "Accept-Language": "sk-SK,sk;q=0.9,en;q=0.8",
+        "x-cost-center": "sk-learn-team",
         "x-trace": "eyJunk.part.two",
         "x-auth-hint": "Basic not-base64!",
     }
@@ -9688,6 +9692,32 @@ def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_acc
 
     assert redacted["x-id-token"] == ("***REDACTED***" if jwt_auth else f"Bearer {identity_token}")
     assert {name: redacted[name] for name in plain} == plain
+
+
+def test_a_short_master_key_is_masked_only_as_a_whole_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", "admin")
+
+    redacted: Final = redact_credential_headers({"x-user-role": "admin", "x-team": "platform-admins"})
+
+    assert redacted == {"x-user-role": "***REDACTED***", "x-team": "platform-admins"}
+
+
+def test_jwts_in_headers_masked_by_name_leave_the_check_budget_for_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    outside_token: Final = jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
+    session_cookie: Final = "; ".join(
+        f"s{index}={jwt.encode({'sub': uuid.uuid4().hex}, uuid.uuid4().hex, algorithm='HS256')}" for index in range(12)
+    )
+
+    redacted: Final = redact_credential_headers({"Cookie": session_cookie, "x-id-token": outside_token})
+
+    assert redacted == {"Cookie": "***REDACTED***", "x-id-token": outside_token}
 
 
 def test_a_logged_value_too_costly_to_check_is_masked_whole(monkeypatch: pytest.MonkeyPatch) -> None:
