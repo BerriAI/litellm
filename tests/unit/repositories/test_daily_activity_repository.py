@@ -594,7 +594,7 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
     transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
     client: Final = MagicMock()
-    client.read_db._engine = AsyncMock()
+    transaction._engine = AsyncMock()
     client.read_db._copy.return_value = transaction
     hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
     repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
@@ -668,6 +668,35 @@ async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_alr
     assert snapshot.groups.api_keys == frozenset(("pooled-key",))
     assert database.isolation_of_reads == frozenset(("RepeatableRead",))
     assert database.finished == ("commit report",)
+
+
+class _RotatingDatabase:
+    """A wrapper whose engine is replaced between two reads of it, as a database token refresh does."""
+
+    def __init__(self) -> None:
+        self.copies: tuple[_PooledDatabase, ...] = ()
+
+    @property
+    def _engine(self) -> _PooledDatabase:
+        return _PooledDatabase()
+
+    def _copy(self) -> _PooledDatabase:
+        self.copies = (*self.copies, _PooledDatabase())
+        return self.copies[-1]
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_starts_its_transaction_on_the_engine_it_reads_from() -> None:
+    database: Final = _RotatingDatabase()
+    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
+
+    snapshot: Final = await repository.report_snapshot(
+        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+    )
+
+    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
+    assert tuple(copy.isolation_of_reads for copy in database.copies) == (frozenset(("RepeatableRead",)),)
+    assert tuple(copy.finished for copy in database.copies) == (("commit report",),)
 
 
 @pytest.mark.asyncio

@@ -331,11 +331,11 @@ class _ReadEngine(Protocol):
 class _EngineTransaction(_ReadTransaction, Protocol):
     _tx_id: str | None
 
-
-class _ReadConnection(Protocol):
     @property
     def _engine(self) -> _ReadEngine: ...
 
+
+class _ReadConnection(Protocol):
     def _copy(self) -> _EngineTransaction: ...
 
 
@@ -344,7 +344,8 @@ async def _repeatable_read_transaction(
     database: _ReadConnection, *, max_wait: timedelta, timeout: timedelta
 ) -> AsyncGenerator[_ReadTransaction]:
     """Prisma's `tx()` cannot set an isolation level, and in pgbouncer mode no later statement can either."""
-    engine: Final = database._engine  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
+    transaction: Final = database._copy()  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
+    engine: Final = transaction._engine  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
     transaction_id: Final = await engine.start_transaction(
         content=json.dumps(
             {
@@ -354,7 +355,6 @@ async def _repeatable_read_transaction(
             }
         )
     )
-    transaction: Final = database._copy()  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
     transaction._tx_id = transaction_id  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
     try:
         yield transaction
