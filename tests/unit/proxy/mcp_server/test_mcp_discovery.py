@@ -32,18 +32,18 @@ class TestMCPRegistryFile:
         assert isinstance(data, dict)
         assert "servers" in data
 
-    def test_registry_servers_have_required_fields(self, registry_path):
+    def test_registry_servers_have_required_fields(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
-            data = json.load(f)
-        servers = data["servers"]
+            data: Final = json.load(f)
+        servers: Final = data["servers"]
         assert len(servers) > 0, "Registry should have at least one server"
 
-        required_fields = ["name", "title", "description", "category", "transport"]
+        required_fields: Final = ("name", "title", "description", "category", "transport")
         for server in servers:
+            assert isinstance(server, dict), server
             for field in required_fields:
-                assert (
-                    field in server
-                ), f"Server {server.get('name', '?')} missing field '{field}'"
+                value = server.get(field)
+                assert isinstance(value, str) and value.strip(), f"Server {server.get('name', '?')} invalid {field}"
 
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
@@ -100,13 +100,28 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon", "thine"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
         entry: Final = next(server for server in data["servers"] if server["name"] == name)
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
+
+    def test_thine_catalog_entry(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        entry: Final = next(server for server in data["servers"] if server["name"] == "thine")
+        assert entry["title"] == "Thine"
+        assert entry["description"] == "Search recorded conversations, meeting notes and transcripts in Thine."
+        assert entry["icon_url"] == "/ui/assets/logos/mcp/thine.png"
+        assert entry["category"] == "Productivity"
+        assert entry["registry_url"] == "https://registry.modelcontextprotocol.io/servers/io.github.foyer-work%2Fthine"
+        assert entry["transport"] == "http"
+        assert entry["url"] == "https://mcp.thine.com/mcp"
+        assert entry["auth_type"] == "oauth2"
+        assert entry["env_vars"] == []
+        assert "oauth2_flow" not in entry
 
     def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
@@ -298,6 +313,31 @@ class TestMCPDiscoverEndpoint:
         assert self_hosted_names, "expected non-empty self_hosted catalog from shipped registry"
         assert remote_names.isdisjoint(self_hosted_names)
         assert remote_names | self_hosted_names == all_names
+
+    def test_shipped_registry_discovers_thine_as_remote_productivity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+        from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", load_mcp_catalog)
+
+        response: Final = client.get("/v1/mcp/discover", params={"query": "thine"})
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["thine"]
+        entry: Final = body["servers"][0]
+        assert entry["url"] == "https://mcp.thine.com/mcp"
+        assert entry["transport"] == "http"
+        assert entry["auth_type"] == "oauth2"
+        assert entry["category"] == "Productivity"
+        assert entry["icon_url"] == "/ui/assets/logos/mcp/thine.png"
+        assert entry["one_click"] is True
+
+        remote: Final = client.get(
+            "/v1/mcp/discover", params={"category": "Productivity", "deployment_mode": "remote"}
+        )
+        assert remote.status_code == 200, remote.text
+        assert "thine" in {s["name"] for s in remote.json()["servers"]}
 
     def test_fallback_classifies_loopback_http_as_self_hosted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy.management_endpoints import mcp_management_endpoints
