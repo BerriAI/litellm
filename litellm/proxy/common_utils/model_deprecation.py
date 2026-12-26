@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
-from itertools import groupby
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -327,21 +327,46 @@ def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> 
     )
 
 
+def _usage_is_looked_up_together(deployment: _DeploymentInfo, earlier: _DeploymentInfo) -> bool:
+    return deployment.info.litellm_model == earlier.info.litellm_model or (
+        deployment.own_usage_model is None and earlier.own_usage_model is None
+    )
+
+
+def _listed_once_per_usage_model(group: Sequence[_DeploymentInfo]) -> tuple[_DeploymentInfo, ...]:
+    """The group's deployments in config order, without those whose usage an earlier one already answers for"""
+    listed: Final[list[_DeploymentInfo]] = []  # mutable-ok: local accumulator
+    for deployment in group:
+        if not any(_usage_is_looked_up_together(deployment, earlier) for earlier in listed):
+            listed.append(deployment)
+    return tuple(listed)
+
+
+def _merge_whole_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> tuple[ModelDeprecationInfo, ...]:
+    return tuple(
+        _merge_group((entry, *(other for other in group if other is not entry)), successor_log_level)
+        for entry in _listed_once_per_usage_model(group)
+    )
+
+
 def _dedupe(
     models: Sequence[_DeploymentInfo],
     successor_log_level: int,
 ) -> tuple[ModelDeprecationInfo, ...]:
     """Report a model group carrying the same date on several deployments once
 
-    Regional Bedrock deployments whose spend is recorded under different models stay apart, so each one's usage is found.
+    Regional Bedrock deployments whose spend is recorded under different models stay apart, so each one's usage is found,
+    and every entry still names a successor any deployment of the group and date names.
     """
 
-    def reported_once(model: _DeploymentInfo) -> tuple[str, date, str]:
-        return (model.info.model_name, model.info.deprecation_date, model.own_usage_model or "")
+    def reported_once(model: _DeploymentInfo) -> tuple[str, date]:
+        return (model.info.model_name, model.info.deprecation_date)
 
     return tuple(
-        _merge_group(tuple(group), successor_log_level)
-        for _, group in groupby(sorted(models, key=reported_once), key=reported_once)
+        chain.from_iterable(
+            _merge_whole_group(tuple(group), successor_log_level)
+            for _, group in groupby(sorted(models, key=reported_once), key=reported_once)
+        )
     )
 
 

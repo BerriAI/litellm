@@ -22,6 +22,7 @@ from litellm.proxy.common_utils.model_deprecation import (
     collect_model_deprecations,
     format_deprecation_alert_message,
 )
+from litellm.types.proxy.model_deprecation import SuccessorModelSource
 
 
 def _make_router(deployments):
@@ -915,3 +916,57 @@ def test_model_group_mixing_ways_of_writing_the_region_lists_each_model_its_spen
         ("eu-llama", "eu-west-1/meta.llama3-2-3b-instruct-v1:0", date(2027, 1, 20)),
         ("eu-llama", "meta.llama3-2-3b-instruct-v1:0", date(2027, 1, 20)),
     ], snapshot.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "regional_model",
+    [
+        pytest.param("bedrock/mistral.mistral-7b-instruct-v0:2", id="spend_recorded_under_the_same_model"),
+        pytest.param("bedrock/eu-west-1/mistral.mistral-7b-instruct-v0:2", id="spend_recorded_under_another_model"),
+    ],
+)
+@pytest.mark.parametrize("regional_first", [False, True])
+@pytest.mark.parametrize(
+    "regional_row_successor", [None, "bedrock/eu-west-1/mistral.ministral-3-8b-instruct"], ids=["none", "regional"]
+)
+def test_successor_set_on_one_deployment_reaches_the_groups_regional_bedrock_deployment(
+    monkeypatch: pytest.MonkeyPatch, regional_model: str, regional_first: bool, regional_row_successor: str | None
+) -> None:
+    cost_map: Final[Mapping[str, Mapping[str, str]]] = {
+        "mistral.mistral-7b-instruct-v0:2": {"deprecation_date": "2027-01-20", "litellm_provider": "bedrock"},
+        "bedrock/eu-west-1/mistral.mistral-7b-instruct-v0:2": {
+            "deprecation_date": "2027-01-20",
+            "litellm_provider": "bedrock",
+            **({"successor_model": regional_row_successor} if regional_row_successor else {}),
+        },
+    }
+    monkeypatch.setattr(litellm, "model_cost", cost_map)
+    deployments: Final = [
+        {
+            "model_name": "mistral-7b",
+            "litellm_params": {"model": "bedrock/mistral.mistral-7b-instruct-v0:2"},
+            "model_info": {"id": "1", "successor_model": "admin-choice"},
+        },
+        {
+            "model_name": "mistral-7b",
+            "litellm_params": {"model": regional_model, "aws_region_name": "eu-west-1"},
+            "model_info": {"id": "2"},
+        },
+        {
+            "model_name": "admin-choice",
+            "litellm_params": {"model": "bedrock/mistral.ministral-3-8b-instruct"},
+            "model_info": {"id": "3"},
+        },
+    ]
+    router: Final = _make_router([deployments[1], deployments[0], deployments[2]] if regional_first else deployments)
+
+    snapshot: Final = collect_model_deprecations(
+        llm_router=router, warn_within_days=30, today=date(2026, 12, 23), loaded_catalog=lambda: cost_map
+    )
+
+    listed: Final = {(m.litellm_model, m.successor_model, m.successor_model_source) for m in snapshot.imminent}
+    assert listed == {
+        (model.split("/", 1)[1], "admin-choice", SuccessorModelSource.DEPLOYMENT_CONFIG)
+        for model in ("bedrock/mistral.mistral-7b-instruct-v0:2", regional_model)
+    }, snapshot.model_dump_json()
+    assert len(snapshot.imminent) == len(listed)
