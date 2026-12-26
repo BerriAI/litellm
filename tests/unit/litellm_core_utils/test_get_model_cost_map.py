@@ -1203,37 +1203,63 @@ def test_server_described_models_wider_than_the_default_lru_cache_recover_once_a
 
 
 @pytest.mark.parametrize("server_is_down", [False, True], ids=["server answers", "server is down"])
-def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_without_waiting_on_the_server(
+def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_while_the_server_has_not_answered(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock, server_is_down: bool
 ) -> None:
     from litellm.constants import SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
 
     upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
     lister: Final = threading.current_thread()
-    asked_by_the_lister: Final[list[str]] = []
+    server_answers: Final = threading.Event()
 
     def get(url: str, **kwargs: object) -> object:
-        if threading.current_thread() is lister:
-            asked_by_the_lister.append(url)
+        if threading.current_thread() is not lister:
+            server_answers.wait(timeout=30)
         return upstream.get(url, **kwargs)
 
     monkeypatch.setattr(litellm.module_level_client, "get", get)
     litellm.get_model_info.cache_clear()
-    assert _huggingface_max_tokens() == {4096}
-    first_listing: Final = len(asked_by_the_lister)
-    upstream.down = server_is_down
-
-    for _ in range(3):
+    try:
+        assert _huggingface_max_tokens() == {4096}
+        upstream.max_position_embeddings = 8192
+        upstream.down = server_is_down
         clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
-        _huggingface_max_tokens()
+
+        while_the_server_is_silent: Final = (_huggingface_max_tokens(), server_answers.is_set())
+        server_answers.set()
         _wait_for_model_info_refreshes()
 
-    assert (first_listing, len(asked_by_the_lister), _huggingface_max_tokens()) == (
-        len(_HUGGINGFACE_MODELS),
-        len(_HUGGINGFACE_MODELS),
-        {None if server_is_down else 4096},
-    )
-    litellm.get_model_info.cache_clear()
+        assert (while_the_server_is_silent, _huggingface_max_tokens()) == (
+            ({4096}, False),
+            {None if server_is_down else 8192},
+        )
+    finally:
+        server_answers.set()
+        _wait_for_model_info_refreshes()
+        litellm.get_model_info.cache_clear()
+
+
+def test_refreshing_one_model_in_a_full_cache_sends_no_caller_back_to_the_server_for_another(clock: _Clock) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    lister: Final = threading.current_thread()
+    asked_by_the_lister: Final[list[str]] = []
+    models: Final = [f"model-{number}" for number in range(8)]
+
+    def look_up(model: str) -> str:
+        if threading.current_thread() is lister:
+            asked_by_the_lister.append(model)
+        return model
+
+    cached: Final = VersionCached(look_up, maxsize=len(models), refreshed_every=60)
+    assert cached(models[0]) == models[0]
+    clock.now += 30
+    assert [cached(model) for model in models[1:]] == models[1:]
+    clock.now += 30
+    assert cached(models[0]) == models[0]
+    _wait_for_model_info_refreshes()
+
+    assert ([cached(model) for model in models], asked_by_the_lister) == (models, models)
 
 
 def test_a_second_listing_of_more_server_described_models_than_the_default_lru_cache_asks_the_server_nothing(
