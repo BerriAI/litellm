@@ -1,4 +1,5 @@
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -25,6 +26,7 @@ from litellm.types.llms.openai import (
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
+    ResponsesAPIStreamingResponse,
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -47,6 +49,7 @@ _CHATGPT_SERVICE_TIERS: Final = {"default": "default", "priority": "priority", "
 CODEX_RESPONSES_LITE_HEADER: Final = "x-openai-internal-codex-responses-lite"
 _FALSY_HEADER_VALUES: Final = frozenset({"", "0", "false", "no"})
 _OBJECT_DICT: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _responses_lite_reasoning(reasoning: object) -> Mapping[str, object]:
@@ -70,6 +73,74 @@ def _system_item_as_developer(item: ResponseInputItemParam) -> ResponseInputItem
     return cast(  # cast-ok: only the role changes, and developer is valid wherever system is
         ResponseInputItemParam, {**item, "role": "developer"}
     )
+
+
+def _json_object_caller_instructions(request: object, base_instructions: str) -> str | None:
+    match request:
+        case {
+            "text": {"format": {"type": "json_object"}},
+            "instructions": str() as instructions,
+        } if instructions.startswith(base_instructions):
+            return instructions.removeprefix(base_instructions).strip() or None
+        case _:
+            return None
+
+
+def _input_items(request_input: object) -> tuple[object, ...] | None:
+    match request_input:
+        case str() if request_input:
+            return ({"role": "user", "content": request_input},)
+        case Sequence() if request_input:
+            return tuple(_OBJECT_LIST.validate_python(request_input))
+        case _:
+            return None
+
+
+def _codex_json_object_request(request: Mapping[str, object], base_instructions: str) -> Mapping[str, object] | None:
+    caller_instructions: Final = _json_object_caller_instructions(request, base_instructions)
+    items: Final = _input_items(request.get("input"))
+    if caller_instructions is None or items is None:
+        return None
+    return {
+        **request,
+        "instructions": base_instructions,
+        "input": [{"role": "developer", "content": caller_instructions}, *items],
+    }
+
+
+def _httpx_json_body(request: Mapping[str, object]) -> bytes | None:
+    try:
+        return json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+
+
+def _requested_instructions(logging_obj: "LiteLLMLoggingObj") -> str | None:
+    additional_args: Final[object] = logging_obj.model_call_details.get("additional_args")
+    match additional_args:
+        case {"complete_input_dict": {"instructions": str() as instructions}}:
+            return instructions
+        case _:
+            return None
+
+
+def _reply_instructions(echoed: object, requested_instructions: str | None) -> object:
+    if requested_instructions is None or echoed != get_chatgpt_default_instructions():
+        return echoed
+    return requested_instructions
+
+
+def _event_with_requested_instructions(
+    event: Mapping[str, object], requested_instructions: str | None
+) -> Mapping[str, object]:
+    response: Final = event.get("response")
+    if not isinstance(response, Mapping):
+        return event
+    fields: Final = _OBJECT_DICT.validate_python(response)
+    return {
+        **event,
+        "response": {**fields, "instructions": _reply_instructions(fields.get("instructions"), requested_instructions)},
+    }
 
 
 class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
@@ -125,11 +196,12 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, object],
     ) -> dict[str, object]:
+        normalized_input: Final = self._validate_input_param(input)
         request: Final = super().transform_responses_api_request(
             model,
-            [{"role": "user", "content": input}]
-            if isinstance(input, str)
-            else [_system_item_as_developer(item) for item in input],
+            [{"role": "user", "content": normalized_input}]
+            if isinstance(normalized_input, str)
+            else [_system_item_as_developer(item) for item in normalized_input],
             response_api_optional_request_params,
             litellm_params,
             headers,
@@ -180,7 +252,53 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             **lite_overrides,
         }
 
+    def sign_request(
+        self,
+        headers: dict[str, object],  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        optional_params: dict[str, object],  # mutable-ok: same
+        request_data: dict[str, object],  # mutable-ok: same
+        api_base: str,
+        api_key: str | None = None,
+        model: str | None = None,
+        stream: bool | None = None,
+        fake_stream: bool | None = None,
+    ) -> "tuple[dict[str, object], bytes | None]":  # mutable-ok: signature fixed by the override contract
+        """
+        The Codex backend looks for JSON mode's required "json" only in input messages, so a json_object request's
+        instructions go out as a leading developer item. Only the sent bytes change, so logging, redaction and the
+        reply's instructions keep the request as the caller made it. A body httpx's own JSON encoding rejects goes out
+        unsigned, so httpx fails on it exactly as it does for every other request.
+        """
+        codex_request: Final = _codex_json_object_request(request_data, get_chatgpt_default_instructions())
+        if codex_request is None:
+            return headers, None
+        return headers, _httpx_json_body(codex_request)
+
     def transform_response_api_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIResponse:
+        requested_instructions: Final = _requested_instructions(logging_obj)
+        response: Final = self._transform_codex_response(model, raw_response, logging_obj)
+        return response.model_copy(
+            update={"instructions": _reply_instructions(response.instructions, requested_instructions)}
+        )
+
+    def transform_streaming_response(
+        self,
+        model: str,
+        parsed_chunk: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIStreamingResponse:
+        return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # parent types parsed_chunk as a bare dict
+            model=model,
+            parsed_chunk=dict(_event_with_requested_instructions(parsed_chunk, _requested_instructions(logging_obj))),
+            logging_obj=logging_obj,
+        )
+
+    def _transform_codex_response(
         self,
         model: str,
         raw_response: httpx.Response,
