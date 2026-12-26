@@ -1620,6 +1620,14 @@ def route_in_additonal_public_routes(current_route: str):
         return False
 
 
+def route_without_root_path(path: str, root_path: str) -> str:
+    # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+    # comes off only as written and on a whole segment.
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
 def get_request_route(request: Request) -> str:
     """
     Resolve the request route from the ASGI scope, with ``root_path`` stripped.
@@ -1640,16 +1648,10 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
-        if not isinstance(raw_path, str):
-            return str(request.url.path)
-        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
-        # comes off only as written and on a whole segment.
-        if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
-            stripped: Final = raw_path[len(root_path) :]
-            return stripped or "/"
-        return raw_path
+        return route_without_root_path(
+            str(scope_fields.get("path", request.url.path)),
+            str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
+        )
     except Exception as e:
         verbose_proxy_logger.debug(
             "error on get_request_route: %s, defaulting to request.url.path=%s", e, request.url.path

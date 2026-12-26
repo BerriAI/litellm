@@ -5199,3 +5199,20 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
         getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
 
     assert [error["type"] for error in raised.value.errors()] == ["model_type"]
+
+
+def test_the_proxy_answers_a_google_client_on_v1_agents_with_gemini_404_carrying_security_and_cors_headers() -> None:
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.get(
+        "/v1/agents",
+        headers={
+            "x-goog-api-client": "google-genai-sdk/3.12.0 gl-python/3.12.3",
+            "x-goog-api-key": "caller-key",
+            "origin": "https://app.example.com",
+        },
+    )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["status"] == "NOT_FOUND"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "access-control-allow-origin" in response.headers
