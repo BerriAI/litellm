@@ -770,6 +770,55 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     )
 
 
+_OUTPUT_TOKEN_BUDGET_FIELDS: Final[tuple[str, ...]] = (
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+)
+
+
+def _clamp_output_token_budget_fields(budgets: MutableMapping[str, object], cap: int) -> None:
+    for name in _OUTPUT_TOKEN_BUDGET_FIELDS:
+        requested = budgets.get(name)
+        if isinstance(requested, bool) or not isinstance(requested, (int, float)):
+            continue
+        if requested > cap:
+            budgets[name] = cap  # rebind-ok: the clamped budget rides the request kwargs to the provider call
+
+
+def apply_max_output_tokens_cap_to_request(
+    deployment: Mapping[str, object],
+    kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
+) -> None:
+    """
+    Lower caller-requested completion token budgets to the deployment's
+    max_output_tokens_cap, when set (see litellm_params.max_output_tokens_cap).
+
+    Only lowers what the request already carries: a smaller caller budget is
+    respected, and requests without an output budget are untouched (a default
+    belongs in the router's default_litellm_params). Applies to the OpenAI token
+    budget fields so provider translation can normalize it afterwards.
+
+    The ceiling covers every representation the caller sent the budget in: a
+    float budget is clamped like an int one (provider adapters convert it to an
+    int later), and a budget repeated in ``extra_body`` — which the OpenAI SDK
+    merges over the top-level fields — is clamped to the same ceiling.
+    """
+    deployment_params: Final = as_dict(deployment.get("litellm_params"))
+    cap: Final[object] = deployment_params.get("max_output_tokens_cap")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return
+    _clamp_output_token_budget_fields(kwargs, cap)
+    extra_body: Final = kwargs.get("extra_body")
+    if isinstance(extra_body, Mapping):
+        sanitized_extra_body: Final = as_dict(extra_body)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
+        if sanitized_extra_body:  # an empty copy means a shape as_dict refuses; the caller's extra_body stays as-is
+            _clamp_output_token_budget_fields(sanitized_extra_body, cap)
+            kwargs["extra_body"] = (
+                sanitized_extra_body  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+            )
+
+
 def update_kwargs_with_deployment(
     shaping: Shaping,
     deployment: Mapping[str, object],
@@ -928,6 +977,7 @@ def update_kwargs_with_deployment(
             STREAM_USAGE_INJECTED_FIELD
         ] = True
     update_kwargs_with_default_litellm_params(shaping, kwargs, metadata_variable_name, caller_only_keys)
+    apply_max_output_tokens_cap_to_request(deployment=deployment, kwargs=kwargs)
     pinned_model_id: Final = deployment_model_id_pin(deployment_params)
     if pinned_model_id is not None:
         kwargs["model_id"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
