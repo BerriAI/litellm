@@ -9,7 +9,7 @@ import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
-_DEFAULT_API_BASE: Final = "https://api.uttapen.ir/v1"
+_DEFAULT_API_BASE: Final = "https://api.uttapen.com/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
 _UPSTREAM_MODEL: Final = "moonshotai/kimi-k3.1-pro"
 _CHAT_MODEL: Final = f"uttapen/{_UPSTREAM_MODEL}"

@@ -4046,7 +4046,7 @@
       {
         "key": "api_base",
         "label": "API Base",
-        "placeholder": "https://api.uttapen.ir/v1",
+        "placeholder": "https://api.uttapen.com/v1",
         "tooltip": null,
         "required": false,
         "field_type": "text",

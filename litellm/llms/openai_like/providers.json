@@ -449,7 +449,7 @@
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
   "uttapen": {
-    "base_url": "https://api.uttapen.ir/v1",
+    "base_url": "https://api.uttapen.com/v1",
     "api_key_env": "UTTAPEN_API_KEY",
     "api_base_env": "UTTAPEN_API_BASE",
     "provider_info": {
