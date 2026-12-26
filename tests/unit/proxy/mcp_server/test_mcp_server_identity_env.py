@@ -80,3 +80,32 @@ def test_env_override_propagates_to_registry_entry():
     assert entry["name"] == "acme-gateway"
     assert entry["title"] == "acme-gateway"
     assert entry["description"] == "Acme internal MCP gateway"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scoped,logo,expected",
+    [
+        (True, "https://example.org/icon.png", ["https://example.org/icon.png"]),
+        (False, "https://example.org/icon.png", []),
+        (True, "http://example.org/icon.png", []),
+        (True, "https://user@example.org/icon.png", []),
+        (True, "https://[", []),
+        (True, None, []),
+    ],
+)
+async def test_only_named_server_advertises_its_https_logo(monkeypatch, scoped, logo, expected):
+    from unittest.mock import AsyncMock, Mock
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    upstream = Mock(alias="demo", mcp_info={"logo_url": logo}, instructions="Demo")
+    monkeypatch.setattr(gateway.operations, "get_usable_mcp_servers", AsyncMock(return_value=[upstream]))
+    monkeypatch.setattr(
+        gateway.operations.global_mcp_server_manager, "ensure_upstream_initialize_instructions_cached", AsyncMock()
+    )
+    original = gateway.server.create_initialization_options().icons
+    async with gateway._gateway_initialize_instructions_request_scope(None, ["demo"], None, scoped):
+        options = gateway.server.create_initialization_options()
+        assert [str(icon.src) for icon in options.icons or []] == expected
+    assert gateway.server.create_initialization_options().icons == original
