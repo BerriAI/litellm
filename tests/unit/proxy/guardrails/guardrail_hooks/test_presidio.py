@@ -4079,6 +4079,55 @@ async def test_a_name_both_readings_find_with_one_end_is_listed_once():
     assert [(item.get("start"), item.get("end")) for item in found] == [(6, 22)]
 
 
+_NARROW_AND_WIDE_ID_PATTERNS: Final = (re.compile(r"EMP-\d{6}"), re.compile(r"[A-Z]{2,6}-EMP-\d{6}"))
+_NARROW_AND_WIDE_ID_SCORES: Final = MappingProxyType(
+    {_NARROW_AND_WIDE_ID_PATTERNS[0].pattern: 0.9, _NARROW_AND_WIDE_ID_PATTERNS[1].pattern: 0.3}
+)
+_ID_AFTER_AN_UNRELATED_ESCAPE: Final = "ID ACME-EMP-123456 starts\\nMonday"
+
+
+@asynccontextmanager
+async def _guardrail_over_a_narrow_high_and_a_wide_low_detection(
+    action: PiiAction,
+) -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.US_SSN,
+            *_NARROW_AND_WIDE_ID_PATTERNS,
+            score=lambda match: _NARROW_AND_WIDE_ID_SCORES[match.re.pattern],
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.US_SSN: action},
+            presidio_score_thresholds={PiiEntityType.US_SSN: 0.5},
+        )
+        try:
+            yield guardrail
+        finally:
+            await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_a_narrow_detection_over_the_score_threshold_is_masked_beside_a_wider_one_under_it():
+    async with _guardrail_over_a_narrow_high_and_a_wide_low_detection(PiiAction.MASK) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text=_ID_AFTER_AN_UNRELATED_ESCAPE, output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "ID ACME-<US_SSN> starts\\nMonday"
+
+
+@pytest.mark.asyncio
+async def test_a_narrow_detection_over_the_score_threshold_is_blocked_beside_a_wider_one_under_it():
+    async with _guardrail_over_a_narrow_high_and_a_wide_low_detection(PiiAction.BLOCK) as guardrail:
+        with pytest.raises(BlockedPiiEntityError):
+            await guardrail.check_pii(
+                text=_ID_AFTER_AN_UNRELATED_ESCAPE, output_parse_pii=False, presidio_config=None, request_data={}
+            )
+
+
 @pytest.mark.asyncio
 async def test_detections_keep_the_first_readings_order_with_the_added_ones_after():
     scores: Final = MappingProxyType({"415": 0.9, "650": 0.5})

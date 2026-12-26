@@ -696,8 +696,19 @@ def _detection_start(item: PresidioAnalyzeResponseItem) -> int:
     return item.get("start") or 0
 
 
-def _detection_end(item: PresidioAnalyzeResponseItem) -> tuple[object, int]:
-    return (item.get("entity_type"), item.get("end") or 0)
+def _detection_end(item: PresidioAnalyzeResponseItem) -> tuple[str, int]:
+    return (str(item.get("entity_type")), item.get("end") or 0)
+
+
+def _detection_order(item: PresidioAnalyzeResponseItem) -> tuple[str, int, int]:
+    return (*_detection_end(item), _detection_start(item))
+
+
+def _not_outscored_by_a_wider(
+    same_end: Sequence[PresidioAnalyzeResponseItem],
+) -> Iterator[PresidioAnalyzeResponseItem]:
+    best_wider_scores: Final = accumulate(map(_detection_score, same_end), max, initial=float("-inf"))
+    return (item for item, best_wider in zip(same_end, best_wider_scores) if _detection_score(item) > best_wider)
 
 
 def _touches_escapes(item: PresidioAnalyzeResponseItem, run_ends: Sequence[int], run_starts: frozenset[int]) -> bool:
@@ -977,9 +988,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         after such a run of escapes, end right before one, or reach across one
         are added after the first reading's. A first-reading detection that
         starts inside such a run starts after it instead, and of the detections
-        of one type that end at the same place only the widest is kept. A
-        lowercase letter after the escape reads as the rest of a word, as in
-        ``\\rho`` or ``C:\\Users\\nancy``, so nothing is added for it.
+        of one type that end at the same place a narrower one is kept only when
+        it scores higher than every wider one, so a score threshold applied
+        later never loses the value. A lowercase letter after the escape reads
+        as the rest of a word, as in ``\\rho`` or ``C:\\Users\\nancy``, so
+        nothing is added for it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1018,19 +1031,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         first: Final = tuple(_moved_past_its_escapes(item, runs, run_starts) for item in found)
         added: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
         candidates: Final = (*first, *added)
-        widest_start_by_end: Final = MappingProxyType(
-            {
-                _detection_end(item): _detection_start(item)
-                for item in sorted(candidates, key=_detection_start, reverse=True)
-            }
+        groups: Final = groupby(sorted(candidates, key=_detection_order), key=_detection_end)
+        kept_spans: Final = frozenset(
+            map(_detection_span, chain.from_iterable(_not_outscored_by_a_wider(tuple(group)) for _, group in groups))
         )
-        widest: Final = tuple(
-            item for item in candidates if _detection_start(item) == widest_start_by_end[_detection_end(item)]
-        )
+        kept: Final = tuple(item for item in candidates if _detection_span(item) in kept_spans)
         best_by_span: Final = MappingProxyType(
-            {_detection_span(item): item for item in sorted(widest, key=_detection_score)}
+            {_detection_span(item): item for item in sorted(kept, key=_detection_score)}
         )
-        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, widest))]
+        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, kept))]
 
     async def _analyze_text_once(
         self,
