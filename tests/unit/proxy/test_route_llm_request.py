@@ -2102,12 +2102,53 @@ async def test_route_request_batches_comma_separated_models_unless_stream_is_tru
 
 
 @pytest.mark.asyncio
-async def test_route_request_streams_comma_separated_models_with_fastest_response() -> None:
+@pytest.mark.parametrize("flag", ["false", "  FALSE ", "0", False])
+async def test_false_fastest_response_keeps_the_full_batch(flag: str | bool) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.abatch_completion.return_value = ["first", "second"]
+
+    result: Final = await route_request({**_COMMA_MODELS_BODY, "fastest_response": flag}, router, None, "acompletion")
+
+    assert result == ["first", "second"]
+    router.abatch_completion_fastest_response.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["false", "0", False])
+async def test_false_fastest_response_rejects_streaming_before_dispatch(flag: str | bool) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+
+    with pytest.raises(ProxyCommaSeparatedModelsStreamError):
+        await route_request(
+            {**_COMMA_MODELS_BODY, "fastest_response": flag, "stream": True}, router, None, "acompletion"
+        )
+
+    router.abatch_completion.assert_not_called()
+    router.abatch_completion_fastest_response.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["maybe", 2, {"enabled": False}])
+async def test_invalid_fastest_response_rejects_before_dispatch(flag: object) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        await route_request({**_COMMA_MODELS_BODY, "fastest_response": flag}, router, None, "acompletion")
+
+    assert exc_info.value.param == "fastest_response"
+    assert exc_info.value.code == "400"
+    router.abatch_completion.assert_not_called()
+    router.abatch_completion_fastest_response.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, "true", "1"])
+async def test_route_request_streams_comma_separated_models_with_fastest_response(flag: bool | str) -> None:
     llm_router: Final = route_entry_points_to_stubs(MagicMock())
     llm_router.abatch_completion_fastest_response.return_value = "fastest stream"
     data: Final = {**_COMMA_MODELS_BODY, "stream": True, "fastest_response": True}
 
-    response: Final = await route_request(dict(data), llm_router, None, "acompletion")
+    response: Final = await route_request({**data, "fastest_response": flag}, llm_router, None, "acompletion")
 
     assert response == "fastest stream"
     llm_router.abatch_completion_fastest_response.assert_called_once_with(**data)
