@@ -115,9 +115,8 @@ def foundry_resource_path(base_url: httpx.URL) -> str:
 def with_foundry_project_scope(params: GenericLiteLLMParams, api_base: str | None) -> GenericLiteLLMParams:
     if api_base is None or not foundry_project_root(httpx.URL(api_base)):
         return params
-    return params.model_copy(
-        update={"azure_scope": params.azure_scope or os.getenv("AZURE_SCOPE") or AZURE_AI_AGENTS_SCOPE}
-    )
+    ambient_scope: Final = None if is_azure_openai_host(api_base) else os.getenv("AZURE_SCOPE")
+    return params.model_copy(update={"azure_scope": params.azure_scope or ambient_scope or AZURE_AI_AGENTS_SCOPE})
 
 
 AZURE_ENTRA_CREDENTIAL_PARAM_KEYS: Final = frozenset({"azure_ad_token", "client_secret", "azure_password"})

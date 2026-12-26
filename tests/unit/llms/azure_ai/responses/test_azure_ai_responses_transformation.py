@@ -1497,16 +1497,33 @@ async def test_aresponses_streams_answers_from_foundry_without_an_agents_own_ins
 @respx.mock
 @pytest.mark.parametrize("model", ["azure_ai/agents/support-agent", "azure_ai/gpt-4.1"])
 @pytest.mark.parametrize(
-    "configured_scope,env_scope,expected_scope",
+    "api_base,configured_scope,env_scope,expected_scope",
     [
-        (None, None, AZURE_AI_AGENTS_SCOPE),
-        ("api://custom-app/.default", None, "api://custom-app/.default"),
-        (None, "https://ai.azure.us/.default", "https://ai.azure.us/.default"),
-        ("api://custom-app/.default", "https://ai.azure.us/.default", "api://custom-app/.default"),
+        (FOUNDRY_PROJECT_BASE, None, None, AZURE_AI_AGENTS_SCOPE),
+        (FOUNDRY_PROJECT_BASE, "api://custom-app/.default", None, "api://custom-app/.default"),
+        (FOUNDRY_PROJECT_BASE, None, "https://cognitiveservices.azure.com/.default", AZURE_AI_AGENTS_SCOPE),
+        (
+            FOUNDRY_PROJECT_BASE,
+            "api://custom-app/.default",
+            "https://cognitiveservices.azure.com/.default",
+            "api://custom-app/.default",
+        ),
+        (
+            "https://res.cognitiveservices.azure.com/api/projects/proj",
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+        ),
+        (
+            "https://res.services.ai.azure.us/api/projects/proj",
+            None,
+            "https://ai.azure.us/.default",
+            "https://ai.azure.us/.default",
+        ),
     ],
 )
 async def test_aresponses_mints_the_service_principal_token_for_the_project_scope(
-    monkeypatch, model, configured_scope, env_scope, expected_scope
+    monkeypatch, model, api_base, configured_scope, env_scope, expected_scope
 ):
     if env_scope is None:
         monkeypatch.delenv("AZURE_SCOPE", raising=False)
@@ -1523,7 +1540,7 @@ async def test_aresponses_mints_the_service_principal_token_for_the_project_scop
         await litellm.aresponses(
             model=model,
             input="What is 2+2?",
-            api_base=FOUNDRY_PROJECT_BASE,
+            api_base=api_base,
             tenant_id="tenant",
             client_id="client",
             client_secret="secret",

@@ -340,7 +340,7 @@ class AzureAIAgentsConfig(BaseConfig):
         from litellm.types.router import GenericLiteLLMParams
 
         # If no api_key is provided, try to get Azure AD token
-        if api_key is None:
+        if not api_key:
             # Try to get Azure AD token using the existing Azure auth mechanisms
             # This uses the scope for Azure AI (ai.azure.com) instead of cognitive services
             # Create a GenericLiteLLMParams with the scope override for Azure Foundry Agents
@@ -348,7 +348,7 @@ class AzureAIAgentsConfig(BaseConfig):
             azure_auth_params["azure_scope"] = "https://ai.azure.com/.default"
             api_key = get_azure_ad_token(GenericLiteLLMParams(**azure_auth_params))
 
-        if api_key is None:
+        if not api_key:
             raise ValueError(
                 "api_key (Azure AD token) is required for Azure Foundry Agents. "
                 "Either pass api_key directly, or set AZURE_TENANT_ID, AZURE_CLIENT_ID, "
