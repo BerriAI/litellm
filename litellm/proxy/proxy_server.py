@@ -286,6 +286,7 @@ if TYPE_CHECKING:
 
     from litellm.integrations.opentelemetry import OpenTelemetry
     from litellm.proxy.common_utils.key_expiry_alert_manager import KeyExpiryAlertManager
+    from litellm.proxy.db.postgres_shared_health_check import PostgresSharedHealthCheck
     from litellm.proxy.health_check_utils.shared_health_check_manager import SharedHealthCheckManager
     from litellm.proxy.hooks.mcp_semantic_filter.hook import SemanticToolFilterConfig
     from litellm.types.proxy.model_listing import ModelInfoResponse
@@ -4440,10 +4441,10 @@ _UNEXPECTED_KWARG: Final = re.compile(r"unexpected keyword argument '(?P<name>[^
 
 
 async def _run_direct_health_check_with_instrumentation(
-    model_list: list,
+    model_list: Sequence[Mapping[str, object]],
     details: bool | None,
     max_concurrency: int | None,
-    instrumentation_context: dict,
+    instrumentation_context: Mapping[str, object],
 ):
     """Call ``perform_health_check``, dropping exactly the optional kwarg each TypeError names.
 
@@ -4542,6 +4543,42 @@ def _schedule_background_health_check_db_save(
     asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl))
 
 
+def shared_health_checks_enabled() -> bool:
+    return use_shared_health_check is not False
+
+
+def _shared_health_check_ttl_seconds() -> int:
+    if use_shared_health_check is True:
+        return DEFAULT_SHARED_HEALTH_CHECK_TTL
+    return min(DEFAULT_SHARED_HEALTH_CHECK_TTL, int(_health_check_interval_seconds()))
+
+
+def _postgres_shared_health_check() -> "PostgresSharedHealthCheck":
+    from litellm.proxy.db.postgres_shared_health_check import PostgresSharedHealthCheck
+
+    return PostgresSharedHealthCheck(_health_check_interval_seconds)
+
+
+def _health_check_interval_seconds() -> float:
+    if isinstance(health_check_interval, (int, float)) and health_check_interval > 0:
+        return float(health_check_interval)
+    return DEFAULT_HEALTH_CHECK_INTERVAL
+
+
+async def _save_shared_health_check(
+    db: PrismaClient,
+    model_list: Sequence[Mapping[str, object]],
+    healthy: Sequence[Mapping[str, object]],
+    unhealthy: Sequence[Mapping[str, object]],
+    checked_by: str,
+) -> bool:
+    from litellm.proxy.health_endpoints._health_endpoints import save_background_health_checks_to_db
+
+    return await save_background_health_checks_to_db(
+        db, list(model_list), healthy, unhealthy, time.time(), checked_by=checked_by, refresh_unchanged=True
+    )
+
+
 def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]) -> int:
     """Return the HTTP status code for an unhealthy endpoint.
 
@@ -4556,10 +4593,70 @@ def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]
     return endpoint.get("exception_status", 500)
 
 
+_SAVED_STATUS_EXCEPTIONS: Final[Mapping[int, type[Exception]]] = {
+    400: litellm.BadRequestError,
+    401: litellm.AuthenticationError,
+    408: litellm.Timeout,
+    404: litellm.NotFoundError,
+    429: litellm.RateLimitError,
+    502: litellm.BadGatewayError,
+    503: litellm.ServiceUnavailableError,
+    504: litellm.Timeout,
+}
+
+
+def _exception_for_saved_status(endpoint: Mapping[str, object], exception_status: int) -> Exception:
+    """
+    The exception a pod counts against a deployment when it reused another pod's unhealthy verdict.
+
+    Only the status code is shared between pods, and allowed_fails_policy matches on the exception type, so the
+    type is rebuilt from the status code.
+    """
+    exception_type: Final = _SAVED_STATUS_EXCEPTIONS.get(exception_status, litellm.InternalServerError)
+    return exception_type(
+        message=str(endpoint.get("error") or f"health check failed with status {exception_status}"),
+        llm_provider="",
+        model=str(endpoint.get("model") or ""),
+    )
+
+
+def _health_check_failure(
+    endpoint: Mapping[str, object], exceptions: Mapping[str, Exception], *, count_saved_verdicts: bool = True
+) -> tuple[str, Exception, int] | None:
+    model_id: Final = endpoint.get("model_id")
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    probed: Final = exceptions.get(model_id)
+    if probed is not None:
+        status: Final = getattr(probed, "status_code", 500)
+        return model_id, probed, status if isinstance(status, int) else 500
+    saved_status: Final = endpoint.get("exception_status")
+    if not count_saved_verdicts or not isinstance(saved_status, int):
+        return None
+    return model_id, _exception_for_saved_status(endpoint, saved_status), saved_status
+
+
+def _counts_reused_verdicts(
+    redis_shared: "SharedHealthCheckManager | None", postgres_shared: "PostgresSharedHealthCheck | None"
+) -> bool:
+    """
+    Whether a failed probe this worker read from another worker counts toward the deployment's allowed fails.
+
+    Each probe counts once per worker, as it did when every worker probed. A fleet that set use_shared_health_check
+    to true never counted a reused probe, and keeps that. With router Redis the fleet shares one counter, and
+    _write_health_state_to_router_cache leaves the count to the worker that probed.
+    """
+    if redis_shared is not None:
+        return use_shared_health_check is not True and not redis_shared.reused_an_already_reused_probe
+    return postgres_shared is None or not postgres_shared.reused_already_counted_verdicts
+
+
 def _write_health_state_to_router_cache(
     healthy_endpoints: list,
     unhealthy_endpoints: list,
     exceptions_by_model_id: dict | None = None,
+    *,
+    count_saved_verdicts: bool = True,
 ) -> None:
     """
     Write deployment health states to the router's health state cache
@@ -4607,21 +4704,15 @@ def _write_health_state_to_router_cache(
         if not health_check_routing_enabled:
             return
 
+        fleet_shares_one_counter: Final = llm_router.health().cooldowns.cooldown_store.has_redis
         for endpoint in unhealthy_endpoints:
-            model_id = endpoint.get("model_id")
-            if not model_id:
+            failure = _health_check_failure(
+                endpoint, _exceptions, count_saved_verdicts=count_saved_verdicts and not fleet_shares_one_counter
+            )
+            if failure is None:
                 continue
-
-            original_exception = _exceptions.get(model_id)
-            if original_exception is None:
-                continue
-
-            exception_status = getattr(original_exception, "status_code", 500)
-
-            if router_settings.health_check_ignore_transient_errors and exception_status in (
-                429,
-                408,
-            ):
+            model_id, original_exception, exception_status = failure
+            if router_settings.health_check_ignore_transient_errors and exception_status in (429, 408):
                 continue
 
             llm_router.health().record_failure(model_id, original_exception, exception_status)
@@ -4712,17 +4803,24 @@ async def _run_background_health_check():
 
     # Initialize shared health check manager if Redis is available and feature is enabled
     shared_health_manager = None
-    if use_shared_health_check and redis_usage_cache is not None:
+    if shared_health_checks_enabled() and redis_usage_cache is not None:
         from litellm.proxy.health_check_utils.shared_health_check_manager import (
             SharedHealthCheckManager,
         )
 
         shared_health_manager = SharedHealthCheckManager(
             redis_cache=redis_usage_cache,
-            health_check_ttl=DEFAULT_SHARED_HEALTH_CHECK_TTL,
+            health_check_ttl=_shared_health_check_ttl_seconds(),
             lock_ttl=DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
         )
         verbose_proxy_logger.info("Initialized shared health check manager")
+    from litellm.proxy.db.postgres_shared_health_check import with_own_deployments_covered
+
+    postgres_shared_health_check: Final = (
+        _postgres_shared_health_check()
+        if shared_health_checks_enabled() and shared_health_manager is None and prisma_client is not None
+        else None
+    )
 
     while True:
         background_health_check_cycle_seq += 1
@@ -4784,18 +4882,28 @@ async def _run_background_health_check():
         details_bool = health_check_details if health_check_details is not None else True
         _hc_filter = health_check_filter_kwargs_from_general_settings(general_settings)
 
+        direct_probe = partial(
+            _run_direct_health_check_with_instrumentation,
+            details=details_bool,
+            max_concurrency=health_check_concurrency,
+            instrumentation_context=instrumentation_context,
+        )
         if shared_health_manager is not None:
             try:
                 (
                     healthy_endpoints,
                     unhealthy_endpoints,
                     _exceptions_by_model_id,
-                ) = await shared_health_manager.perform_shared_health_check(
-                    model_list=_llm_model_list,
-                    details=details_bool,
-                    max_concurrency=health_check_concurrency,
-                    router=llm_router,
-                    **_hc_filter,
+                ) = await with_own_deployments_covered(
+                    _llm_model_list,
+                    await shared_health_manager.perform_shared_health_check(
+                        model_list=_llm_model_list,
+                        details=details_bool,
+                        max_concurrency=health_check_concurrency,
+                        router=llm_router,
+                        **_hc_filter,
+                    ),
+                    direct_probe,
                 )
             except Exception as e:
                 verbose_proxy_logger.error(
@@ -4812,6 +4920,15 @@ async def _run_background_health_check():
                     health_check_concurrency,
                     instrumentation_context,
                 )
+        elif postgres_shared_health_check is not None and prisma_client is not None:
+            shared_outcome = await postgres_shared_health_check.run_cycle(
+                prisma_client,
+                _llm_model_list,
+                details=bool(details_bool),
+                probe=direct_probe,
+                save=partial(_save_shared_health_check, prisma_client, _llm_model_list),
+            )
+            healthy_endpoints, unhealthy_endpoints, _exceptions_by_model_id = shared_outcome
         else:
             (
                 healthy_endpoints,
@@ -4853,19 +4970,24 @@ async def _run_background_health_check():
                 health_check_interval,
             )
 
-        # Save background health checks to database (non-blocking)
-        _schedule_background_health_check_db_save(
-            prisma_client,
-            shared_health_manager,
-            _llm_model_list,
-            healthy_endpoints,
-            unhealthy_endpoints,
-            pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
-            lock_ttl=health_check_interval,
-        )
+        if postgres_shared_health_check is None:
+            _schedule_background_health_check_db_save(
+                prisma_client,
+                shared_health_manager,
+                _llm_model_list,
+                healthy_endpoints,
+                unhealthy_endpoints,
+                pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
+                lock_ttl=health_check_interval,
+            )
 
         # Write health state to router cache for health-check-driven routing
-        _write_health_state_to_router_cache(list(routing_healthy), list(routing_unhealthy), _exceptions_by_model_id)
+        _write_health_state_to_router_cache(
+            list(routing_healthy),
+            list(routing_unhealthy),
+            _exceptions_by_model_id,
+            count_saved_verdicts=_counts_reused_verdicts(shared_health_manager, postgres_shared_health_check),
+        )
 
         await asyncio.sleep(health_check_interval)
 
@@ -8203,7 +8325,7 @@ class ProxyConfig:
             # Enable background health checks
             use_background_health_checks = general_settings.get("background_health_checks", False)
             # Enable shared health check state across pods (requires Redis)
-            use_shared_health_check = general_settings.get("use_shared_health_check", False)
+            use_shared_health_check = general_settings.get("use_shared_health_check")
             health_check_interval = general_settings.get("health_check_interval", DEFAULT_HEALTH_CHECK_INTERVAL)
             health_check_concurrency = general_settings.get("health_check_concurrency", None)
             health_check_details = general_settings.get("health_check_details", True)
