@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Securi
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import Never, ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm import get_llm_provider
@@ -974,6 +974,7 @@ async def vllm_proxy_route(
                 team_id=user_api_key_dict.team_id,
             ),
         )
+        vllm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
         try:
             result: Final = cast(
                 httpx.Response,
@@ -993,7 +994,7 @@ async def vllm_proxy_route(
                     params=None,
                     headers=None,
                     cookies=None,
-                    litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                    litellm_metadata=vllm_metadata,
                 ),
             )
         except httpx.HTTPStatusError as upstream_error:
@@ -1005,6 +1006,8 @@ async def vllm_proxy_route(
                 endpoint,
             )
             return await _relay_upstream_response(upstream_error.response)
+        except Exception as error:  # noqa: BLE001  # every other router failure is answered as the proxy answers it
+            await _raise_router_relay_failure(error, request_body.get("model"), vllm_metadata, user_api_key_dict)
 
         if is_streaming_request:
             upstream_bytes: Final = _relay_response_bytes(result)
@@ -2992,6 +2995,20 @@ async def _relay_azure_router_model(
     )
 
 
+async def _raise_router_relay_failure(
+    error: Exception, model: object, litellm_metadata: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Never:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={"model": model, "litellm_metadata": dict(litellm_metadata)}, route_type="allm_passthrough_route"
+    )
+    await processor.handle_llm_api_exception(
+        e=error, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
+    )
+
+
 async def _relay_router_model(
     llm_router: litellm.Router,
     model: str,
@@ -3003,6 +3020,7 @@ async def _relay_router_model(
 ) -> Response:
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
 
+    litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -3021,7 +3039,7 @@ async def _relay_router_model(
                 params=None,
                 headers=None,
                 cookies=None,
-                litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                litellm_metadata=litellm_metadata,
             )
         )
     except httpx.HTTPStatusError as upstream_error:
@@ -3029,7 +3047,7 @@ async def _relay_router_model(
     except Exception as error:
         rejection: Final = entra_rejection_in(error)
         if rejection is None:
-            raise
+            await _raise_router_relay_failure(error, model, litellm_metadata, user_api_key_dict)
         raise ProxyException(
             message=redact_internal_details_from_client_message(rejection.message),
             type=ProxyErrorTypes.auth_error,
