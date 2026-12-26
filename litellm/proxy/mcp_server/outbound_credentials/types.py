@@ -325,12 +325,16 @@ class TokenExchangeConfig(HeaderCarrier):
         `subject_token_type`, `audience` and `resource` are unused in this profile.
 
     Omit unconfigured targets so the authorization server can apply its own default.
+
+    `requested_token_type` (rfc8693 only) is sent only when configured. Some token services, such as
+    Google STS, reject an exchange without it.
     """
 
     model_config = ConfigDict(frozen=True)
     kind: Literal[AuthSpecKind.token_exchange] = AuthSpecKind.token_exchange
     profile: Literal["rfc8693", "entra_obo"] = "rfc8693"
     subject_token_type: str = DEFAULT_SUBJECT_TOKEN_TYPE
+    requested_token_type: str | None = None
     token_exchange_endpoint: str | None = None
     token_exchange_endpoint_field: Literal["token_exchange_endpoint", "token_url"] = "token_exchange_endpoint"
     audience: str | None = None

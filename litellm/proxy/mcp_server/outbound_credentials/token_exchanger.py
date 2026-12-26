@@ -142,6 +142,7 @@ def _rfc8693_form(
     *,
     subject_token: str,
     subject_token_type: str,
+    requested_token_type: str | None,
     audience: str | None,
     resource: str | None,
     scopes: tuple[str, ...],
@@ -150,6 +151,7 @@ def _rfc8693_form(
         "grant_type": _GRANT_TYPE,
         "subject_token": subject_token,
         "subject_token_type": subject_token_type,
+        **({"requested_token_type": requested_token_type} if requested_token_type else {}),
         **({"audience": audience} if audience else {}),
         **({"resource": resource} if resource else {}),
         **({"scope": " ".join(scopes)} if scopes else {}),
@@ -183,6 +185,7 @@ def _exchange_form(subject_token: str, config: TokenExchangeConfig) -> Mapping[s
             return _rfc8693_form(
                 subject_token=subject_token,
                 subject_token_type=config.subject_token_type,
+                requested_token_type=config.requested_token_type,
                 audience=config.audience,
                 resource=config.resource,
                 scopes=config.scopes,

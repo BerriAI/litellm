@@ -530,6 +530,7 @@ class MCPServerConfig(TypedDict, total=False):
     token_exchange_profile: str
     audience: str
     subject_token_type: str
+    requested_token_type: ReadOnly[str]
     upstream_resource: str
     upstream_token_header: ReadOnly[str]
     id_jag_resource_token_endpoint: str
@@ -3511,6 +3512,7 @@ class MCPServerManager:
                     "subject_token_type",
                     DEFAULT_SUBJECT_TOKEN_TYPE,
                 ),
+                requested_token_type=server_config.get("requested_token_type"),
                 upstream_resource=server_config.get("upstream_resource"),
                 upstream_token_header=server_config.get("upstream_token_header", None),
                 # ID-JAG fields
