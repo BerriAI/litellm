@@ -1281,16 +1281,18 @@ def is_bedrock_arn(model: str) -> bool:
     return "arn:" in model_lower and ":bedrock:" in model_lower
 
 
-_ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/")
+_ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/", ":default-prompt-router/")
 
 
 def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
-    if isinstance(base_model, str) and base_model:
-        return get_bedrock_base_model(base_model).startswith("anthropic")
     if get_bedrock_base_model(model).startswith("anthropic"):
         return True
     arn: Final = without_bedrock_route_prefix(model.removeprefix("bedrock/"))
-    return arn.startswith("arn:") and not any(resource in arn for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
+    if not arn.startswith("arn:") or any(resource in arn for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL):
+        return False
+    if not isinstance(base_model, str) or not base_model:
+        return True
+    return get_bedrock_base_model(base_model).startswith("anthropic")
 
 
 def bedrock_capability_model(model: str, base_model: object) -> str:
