@@ -1160,11 +1160,13 @@ def _sent_responses_request(respx_mock: respx.MockRouter, region: str, **request
         json={"id": "resp_test", "object": "response", "created_at": 1, "status": "completed", "output": []}
     )
     litellm.responses(
-        model=f"bedrock/{MODEL}",
-        input="Say hi in one word.",
-        aws_region_name=region,
-        api_key="synthetic-bedrock-token",
-        **request,
+        **{
+            "model": f"bedrock/{MODEL}",
+            "input": "Say hi in one word.",
+            "aws_region_name": region,
+            "api_key": "synthetic-bedrock-token",
+            **request,
+        }
     )
     return json.loads(route.calls.last.request.content)
 
@@ -1232,6 +1234,38 @@ def test_tool_choice_that_still_applies_is_kept_when_web_search_is_dropped(
     )
     assert [tool["type"] for tool in sent["tools"]] == ["function"]
     assert sent["tool_choice"] == sent_choice
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", "required", "none", {"type": "function", "name": "shell"}])
+def test_tool_choice_is_kept_for_a_function_in_additional_tools_when_the_only_top_level_tool_is_a_dropped_web_search(
+    respx_mock: respx.MockRouter, tool_choice: object
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice=tool_choice,
+        drop_params=True,
+    )
+    assert "tools" not in sent
+    assert sent["tool_choice"] == tool_choice
+
+
+def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_a_function_in_additional_tools(
+    respx_mock: respx.MockRouter,
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice={"type": "web_search"},
+        drop_params=True,
+    )
+    assert "tool_choice" not in sent
 
 
 def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_the_tools_left(
