@@ -8856,6 +8856,63 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
 
 
 @pytest.mark.asyncio
+async def test_websocket_passthrough_keeps_key_shaped_tags_for_spend_but_masks_the_logged_header() -> None:
+    from starlette.websockets import WebSocketState
+
+    key_shaped_tag: Final = "-".join(("sk", uuid.uuid4().hex))
+    websocket = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {
+        "x-litellm-tags": f"team-a,{key_shaped_tag}",
+        "x-litellm-spend-logs-metadata": json.dumps({"owner": key_shaped_tag}),
+    }
+    websocket.client_state = WebSocketState.CONNECTED
+    logged_params: Final[list[Mapping[str, object]]] = []
+    record_environment: Final = LiteLLMLoggingObj.update_environment_variables
+
+    def record(self: LiteLLMLoggingObj, *args: object, **kwargs: object) -> None:
+        logged_params.append(dict(kwargs.get("litellm_params") or {}))
+        record_environment(self, *args, **kwargs)
+
+    with (
+        patch.object(LiteLLMLoggingObj, "update_environment_variables", record),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
+    ):
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
+        mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
+        mock_proxy_logging.post_call_success_hook = AsyncMock()
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: async_coroutine.close()
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    metadata: Final = logged_params[0]["metadata"]
+    assert isinstance(metadata, dict)
+    assert {"team-a", key_shaped_tag} <= set(metadata["tags"])
+    assert metadata["spend_logs_metadata"] == {"owner": key_shaped_tag}
+    logged_request: Final = logged_params[0]["proxy_server_request"]
+    assert isinstance(logged_request, dict)
+    assert logged_request["headers"]["x-litellm-tags"] == "***REDACTED***"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("key_team", "runs"), [("team-a", True), ("team-b", False), (None, False)])
 async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_team, runs):
     from starlette.websockets import WebSocketState

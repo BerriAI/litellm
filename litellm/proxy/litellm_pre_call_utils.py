@@ -23,7 +23,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -2426,13 +2426,14 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
-_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/.#?&*\\"""
+_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/.#?&*\\\-_$~"""
 _LOGGED_TOKEN_END: Final = "(?=$|[" + _LOGGED_TOKEN_SEPARATORS + "])"
 _VIRTUAL_KEY_BODY_LENGTH: Final = min(
     MINIMUM_CUSTOM_KEY_LENGTH - len("sk-"), math.ceil(LENGTH_OF_LITELLM_GENERATED_KEY * 4 / 3)
 )
 _LOGGED_VALUE_SCAN_LIMIT: Final = 8192
 _JWT_CHECKS_PER_LOGGED_HEADERS: Final = 8
+_LOGGED_HEADERS_SCAN_BUDGET: Final = 65536
 
 
 def _token_start_pattern(literal: str, rest: str = "") -> re.Pattern[str]:
@@ -2519,17 +2520,20 @@ def _basic_credential(value: str) -> str:
         return ""
 
 
-def _logs_as_litellm_credential(value: str, master_key: str | None, *, verify_jwts: bool) -> bool:
-    """Whether a logged header value holds what may be a LiteLLM credential, or carries one in its Basic credential:
-    a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed or JWT auth
-    may accept, found without a key table lookup. A value too long to scan cheaply counts as one, and so does any
-    JWT-shaped token once the headers hold more than are checked, so no request makes logging cost more than a
-    fixed amount."""
-    if len(value) > _LOGGED_VALUE_SCAN_LIMIT:
+def _logs_as_litellm_credential(value: str, master_key: str | None, *, verify_jwts: bool, over_budget: bool) -> bool:
+    """Whether a logged header value holds what may be a LiteLLM credential, as sent, URL-decoded, or inside its Basic
+    credential: a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed
+    or JWT auth may accept, found without a key table lookup. A value too long to scan cheaply, a value past the
+    request's scan budget, and any JWT-shaped token once the headers hold more than are checked all count as one, so
+    no request makes logging cost more than a fixed amount."""
+    if over_budget or len(value) > _LOGGED_VALUE_SCAN_LIMIT:
         return True
-    basic: Final = _basic_credential(value)
     if _shows_litellm_credential(value, master_key, verify_jwts=verify_jwts):
         return True
+    decoded: Final = unquote(value) if "%" in value else ""
+    if decoded != "" and _shows_litellm_credential(decoded, master_key, verify_jwts=False):
+        return True
+    basic: Final = _basic_credential(value)
     return basic != "" and _shows_litellm_credential(basic, master_key, verify_jwts=False)
 
 
@@ -2537,8 +2541,31 @@ def _masked_by_name(header: str, custom: str | None) -> bool:
     return _is_credential_header(header) or matches_proxy_key_header(header, custom)
 
 
-def _logged_value(value: str, master_key: str | None, *, verify_jwts: bool) -> str:
-    return REDACTED_HEADER_VALUE if _logs_as_litellm_credential(value, master_key, verify_jwts=verify_jwts) else value
+def _skips_scan(header: str, value: str, custom: str | None) -> bool:
+    return _masked_by_name(header, custom) or len(value) > _LOGGED_VALUE_SCAN_LIMIT
+
+
+def _logged_value(value: str, master_key: str | None, *, verify_jwts: bool, over_budget: bool) -> str:
+    shows_credential: Final = _logs_as_litellm_credential(
+        value, master_key, verify_jwts=verify_jwts, over_budget=over_budget
+    )
+    return REDACTED_HEADER_VALUE if shows_credential else value
+
+
+def mask_credential_header_names(headers: Mapping[str, str]) -> Mapping[str, str]:
+    """`headers` with credential-named headers masked and every other value kept, for code that reads request
+    controls such as tags from the headers before `redact_credential_headers` builds the logged copy."""
+    custom: Final = configured_proxy_key_header()
+    return {
+        header: (
+            REDACTED_HEADER_VALUE
+            if _masked_by_name(header, custom)
+            else _without_subprotocol_api_keys(value)
+            if header.lower() == "sec-websocket-protocol"
+            else value
+        )
+        for header, value in headers.items()
+    }
 
 
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
@@ -2559,10 +2586,14 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     custom: Final = configured_proxy_key_header()
     configured_master_key: Final = attribute_or_none(proxy_server, "master_key")
     master_key: Final = configured_master_key if isinstance(configured_master_key, str) else None
+    entries: Final = tuple(headers.items())
+    scanned_through: Final = tuple(
+        itertools.accumulate(0 if _skips_scan(header, value, custom) else len(value) for header, value in entries)
+    )
     jwt_shaped: Final = sum(
         len(_jwt_tokens(value))
-        for header, value in headers.items()
-        if len(value) <= _LOGGED_VALUE_SCAN_LIMIT and not _masked_by_name(header, custom)
+        for (header, value), scanned in zip(entries, scanned_through)
+        if scanned <= _LOGGED_HEADERS_SCAN_BUDGET and not _masked_by_name(header, custom)
     )
     verify_jwts: Final = jwt_shaped <= _JWT_CHECKS_PER_LOGGED_HEADERS
     return {
@@ -2573,9 +2604,10 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
                 _without_subprotocol_api_keys(value) if header.lower() == "sec-websocket-protocol" else value,
                 master_key,
                 verify_jwts=verify_jwts,
+                over_budget=scanned > _LOGGED_HEADERS_SCAN_BUDGET,
             )
         )
-        for header, value in headers.items()
+        for (header, value), scanned in zip(entries, scanned_through)
     }
 
 

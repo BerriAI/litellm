@@ -9590,6 +9590,9 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "colon-prefixed-virtual-key": f"id:{virtual_key}",
         "path-virtual-key": f"/keys/{virtual_key}",
         "query-virtual-key": f"https://callback.example.com/hook?{virtual_key}",
+        "dash-joined-virtual-key": f"trace-{virtual_key}",
+        "underscore-joined-virtual-key": f"token_{virtual_key}",
+        "url-encoded-virtual-key": f"Bearer%20{virtual_key}%22",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
         "listed-master-key": f"trace-1, {master_key}",
@@ -9609,6 +9612,9 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "colon-prefixed-virtual-key",
     "path-virtual-key",
     "query-virtual-key",
+    "dash-joined-virtual-key",
+    "underscore-joined-virtual-key",
+    "url-encoded-virtual-key",
     "basic-encoded-virtual-key",
     "master-key",
     "listed-master-key",
@@ -9740,6 +9746,21 @@ def test_a_logged_value_too_costly_to_check_is_masked_whole(monkeypatch: pytest.
 
     assert oversized == {"x-big": "***REDACTED***", "x-plain": "kept"}
     assert set(many_jwts.values()) == {"***REDACTED***"}
+
+
+def test_logged_values_past_the_request_scan_budget_are_masked_unscanned(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
+
+    redacted: Final = redact_credential_headers({"x-first": "kept", **large_plain_values, "x-last": "short"})
+
+    assert redacted["x-first"] == "kept"
+    assert redacted["x-note-0"] == "a" * 8000
+    assert redacted["x-note-19"] == "***REDACTED***"
+    assert redacted["x-last"] == "***REDACTED***"
 
 
 @pytest.mark.parametrize(
