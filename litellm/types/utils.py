@@ -5082,6 +5082,7 @@ class LlmProviders(str, Enum):
     LYCEUM = "lyceum"
     COREWEAVE = "coreweave"
     SARVAM = "sarvam"
+    AISTUPIDLEVEL = "aistupidlevel"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
     BEDROCK_MANTLE = "bedrock_mantle"

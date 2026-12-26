@@ -79,7 +79,10 @@ That's it! The provider will be automatically loaded and available.
     // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
     // session runs through LiteLLM's HTTP bridge instead
     "special_handling": {
-      "convert_content_list_to_string": true
+      "convert_content_list_to_string": true,
+      // Refuse the request when neither api_key nor api_key_env is set,
+      // instead of falling back to litellm.api_key or OpenAI credentials
+      "require_api_key": true
     },
 
     // Optional: Capabilities every model of this provider has, used when a
