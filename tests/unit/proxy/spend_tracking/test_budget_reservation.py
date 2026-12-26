@@ -882,6 +882,7 @@ def test_a_name_is_held_at_what_its_route_serves_it_as(
     ("route", "path_params", "routed"),
     [
         ("/openai/v1/realtime/client_secrets", {"endpoint": "v1/realtime/client_secrets"}, False),
+        ("/openai_passthrough/v1/realtime", {}, False),
         ("/openai/deployments/team-flash/chat/completions", {"model": "team-flash"}, True),
         ("/v1/chat/completions", {}, True),
     ],

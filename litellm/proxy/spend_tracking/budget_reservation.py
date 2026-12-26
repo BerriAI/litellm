@@ -1541,15 +1541,15 @@ def _served_name(model: str, route: str, llm_router: Router | None, caller: Hold
 def _forwards_the_name_as_sent(
     route: str, model: str, llm_router: Router | None, team_id: str | None, path_params: Mapping[str, object] | None
 ) -> bool:
-    """Whether a provider pass-through forwards `model` to its provider as sent. With the request's path params known,
+    """Whether a provider pass-through forwards `model` to its provider as sent. When the request bound path params,
     the handler that serves it says so, since a provider pass-through binds `endpoint`, even on a route the router
-    lists. Without them, the route decides."""
+    lists. Otherwise (no request, a route with no params, a WebSocket's stand-in request), the route decides."""
     from litellm.proxy.auth.user_api_key_auth import is_codex_native_litellm_turn
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
     if llm_router is not None and is_codex_native_litellm_turn(route, model, llm_router, team_id):
         return False
-    if path_params is not None:
+    if path_params:
         return "endpoint" in path_params
     if RouteChecks.is_router_llm_route(route=route):
         return False
