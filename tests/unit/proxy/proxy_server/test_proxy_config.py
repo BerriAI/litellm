@@ -5269,6 +5269,31 @@ async def test_a_saved_open_pass_through_stays_open_after_an_admin_read_back_on_
 
 
 @pytest.mark.asyncio
+async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back_to_it(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    file_pass_throughs = [
+        {
+            "path": "/config-route/decide",
+            "target": "https://config-route.example/decide",
+            "headers": {"Authorization": "Bearer os.environ/PT_FILE_ROUTE_KEY"},
+        }
+    ]
+    Path(config_file).write_text(yaml.safe_dump({"general_settings": {"pass_through_endpoints": file_pass_throughs}}))
+    monkeypatch.setenv("PT_FILE_ROUTE_KEY", "sk-file-route")
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    await proxy_config.save_config(new_config=await proxy_config.get_config(config_file_path=config_file))
+
+    written = yaml.safe_load(Path(config_file).read_text())
+    assert written["general_settings"]["pass_through_endpoints"] == file_pass_throughs
+
+
+@pytest.mark.asyncio
 async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_settings_write_replaced(
     worker_serving_a_saved_open_pass_through,
 ):
