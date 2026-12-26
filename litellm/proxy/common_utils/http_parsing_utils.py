@@ -635,7 +635,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
         return {}
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
+            return dict(_parsed_or_refused(body, e))
     if not _over_repair_limit(body):
         _refuse_json_nested_too_deep(body)
     return {}
@@ -813,19 +813,12 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     return form_data
 
 
-def _check_json_repair_size(body: bytes, e: Exception) -> None:
+def _check_json_repair_size(body: bytes, e: ValueError) -> None:
     # The surrogate-repair fallback below runs two full-body re.sub
     # passes, which block the event loop on multi-MB malformed bodies.
     # Above the configured size, skip the repair and raise the 400 now.
-    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
-    if repair_limit_bytes > 0 and len(body) > repair_limit_bytes:
-        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
-        raise ProxyException(
-            message=f"Invalid JSON payload: {e}",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+    if _over_repair_limit(body):
+        raise _invalid_json_payload(str(e))
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
@@ -869,10 +862,10 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                 try:
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
-                    _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                    _check_json_repair_size(body, e)
                     utf8: Final = _is_utf8(body)
                     if not utf8 and parses_request_body_like_route():
-                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
                     if not utf8:

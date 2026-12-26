@@ -2128,12 +2128,11 @@ if MCP_AVAILABLE:
                 await _authorize_view(
                     ResolvedMCPServer(table=server, runtime=None, source="db"), caller, server.server_id
                 )
-                today = True  # rebind-ok: one outcome per branch
             except HTTPException:
                 if not by_role:
                     return {}
-                today = False  # rebind-ok: one outcome per branch
-            return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=today).mcp_info or {}
+                return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=False).mcp_info or {}
+            return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=True).mcp_info or {}
 
     async def _server_seen_by_role(
         server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, include_reachability: bool
@@ -2328,7 +2327,6 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
         stamp_omitted_oauth2_flow(payload)
 
-        # AuthZ - restrict only proxy admins and roles that may create mcp servers
         if not may(user_api_key_dict, Permission.MCP_SERVER_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
