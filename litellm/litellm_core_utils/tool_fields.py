@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     raise_if_hosted_tool_choice_unsupported,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, normalize_drop_params
+from litellm.types.llms.anthropic import ANTHROPIC_CLIENT_TOOLSET_PREFIXES
 from litellm.types.utils import (
     ChatCompletionDeltaCustomToolCall,
     ChatCompletionDeltaToolCall,
@@ -498,6 +499,56 @@ def tools_without_mcp_servers(
         MCP_SERVERS_DROP_WARNING, _one_log_line(named_servers), _one_log_line(model), _one_log_line(route)
     )
     return [tool for tool in tools if not _is_mcp_toolset(tool)]
+
+
+CLAUDE_TOOLSETS_DROP_WARNING: Final = (
+    "Dropping the Claude toolset(s) %s for model=%s on %s (drop_params=True) because LiteLLM cannot send them to "
+    "this route."
+)
+
+
+def _claude_toolset_type(tool: object) -> str | None:
+    match tool:
+        case {"type": str() as tool_type} if tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES):
+            return tool_type
+        case _:
+            return None
+
+
+def tools_without_claude_toolsets(
+    tools: Sequence[_ToolT], model: str, route: str, drop_params: bool, remedy: str = ""
+) -> Sequence[_ToolT]:
+    toolset_types: Final = tuple(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
+    if not toolset_types:
+        return tools
+    named_toolsets: Final = ", ".join(f"`{tool_type}`" for tool_type in toolset_types)
+    if not drops_unsupported_params(drop_params):
+        raise UnsupportedParamsError(
+            message=f"LiteLLM cannot send the Claude toolset {named_toolsets} to {model} on {route}. {remedy}"
+            + _drop_params_hint("it"),
+            model=model,
+            llm_provider=route,
+            status_code=400,
+        )
+    verbose_logger.warning(
+        CLAUDE_TOOLSETS_DROP_WARNING, _one_log_line(named_toolsets), _one_log_line(model), _one_log_line(route)
+    )
+    return [tool for tool in tools if _claude_toolset_type(tool) is None]
+
+
+def tools_with_one_claude_toolset(tools: Sequence[_ToolT], model: str, route: str) -> Sequence[_ToolT]:
+    toolset_types: Final = tuple(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
+    if len(toolset_types) < 2:
+        return tools
+    named_toolsets: Final = ", ".join(f"`{tool_type}`" for tool_type in toolset_types)
+    raise UnsupportedParamsError(
+        message=f"{model} on {route} answers a Claude toolset call without its `toolset_name`, and the toolsets "
+        f"{named_toolsets} share member names, so LiteLLM cannot tell which one a call belongs to. Send one toolset "
+        "per request, or use the `bedrock/invoke/` route, which returns `toolset_name`.",
+        model=model,
+        llm_provider=route,
+        status_code=400,
+    )
 
 
 _TOOL_SELECTION_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})

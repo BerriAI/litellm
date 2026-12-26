@@ -906,6 +906,7 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
+ANTHROPIC_CLIENT_TOOLSET_PREFIXES: Final = ("computer_toolset_", "browser_toolset_")
 FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
 
 LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}

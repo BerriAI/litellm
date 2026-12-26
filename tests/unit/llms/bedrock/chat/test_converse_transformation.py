@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import struct
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, TypeAlias, cast
 from unittest.mock import MagicMock, Mock, patch
@@ -4501,6 +4501,399 @@ def test_transform_request_with_computer_tool_only():
     assert "tools" in additional_fields
     assert len(additional_fields["tools"]) == 1
     assert additional_fields["tools"][0]["type"] == "computer_20250124"
+
+
+_CLAUDE_ON_CONVERSE: Final = "bedrock/converse/us.anthropic.claude-sonnet-5-5"
+_COMPUTER_TOOLSET: Final = {"type": "computer_toolset_20260801"}
+_BROWSER_TOOLSET: Final = {"type": "browser_toolset_20260801", "configs": {"navigate": {"enabled": False}}}
+_ANTHROPIC_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+_SCREENSHOT_TURN: Final = {
+    "output": {
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"toolUse": {"toolUseId": "tooluse_shot", "name": "screenshot", "input": {}, "type": "tool_use"}}
+            ],
+        }
+    },
+    "stopReason": "tool_use",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+}
+_SCREENSHOT_HISTORY: Final = (
+    {"role": "user", "content": "Take a screenshot of the screen."},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_shot", "name": "screenshot", "input": {}}]},
+    {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_shot", "content": "A desktop with a browser open."}],
+    },
+)
+
+
+async def _messages_body_sent_to_converse(
+    respx_mock: respx.Router, tools: list[dict[str, object]], messages: Sequence[dict[str, object]]
+) -> tuple[dict[str, object], dict[str, object]]:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+    response: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=list(messages),
+        tools=tools,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+    return json.loads(route.calls.last.request.content), dict(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toolset", "toolset_name"),
+    [(_COMPUTER_TOOLSET, "computer"), (_BROWSER_TOOLSET, "browser")],
+    ids=["computer", "browser"],
+)
+async def test_anthropic_messages_on_converse_sends_claude_toolset_as_sent(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object], toolset_name: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    body, response = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY[:1])
+
+    fields: Final = body["additionalModelRequestFields"]
+    assert fields["tools"] == [toolset]
+    assert not any("computer-use" in beta for beta in fields.get("anthropic_beta", []))
+    assert [
+        (block["name"], block.get("toolset_name")) for block in response["content"] if block["type"] == "tool_use"
+    ] == [("screenshot", toolset_name)]
+
+
+def _converse_stream_screenshot(request: httpx.Request) -> httpx.Response:
+    events: Final = (
+        ("messageStart", {"role": "assistant"}),
+        (
+            "contentBlockStart",
+            {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tooluse_shot", "name": "screenshot"}}},
+        ),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("messageStop", {"stopReason": "tool_use"}),
+        ("metadata", {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}, "metrics": {"latencyMs": 1}}),
+    )
+    return httpx.Response(
+        200,
+        content=b"".join(_build_event_stream_frame(event_type, payload) for event_type, payload in events),
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        request=request,
+    )
+
+
+async def _sse_events(stream: AsyncIterator[bytes]) -> list[dict[str, object]]:
+    chunks: Final = [chunk async for chunk in stream]
+    lines: Final = b"".join(chunks).decode().splitlines()
+    return [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_streams_the_toolset_name_of_a_toolset_call(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=r"https://.*/converse-stream$").mock(side_effect=_converse_stream_screenshot)
+
+    stream: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=list(_SCREENSHOT_HISTORY[:1]),
+        tools=[_BROWSER_TOOLSET],
+        stream=True,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+
+    started_tools: Final = [
+        event["content_block"]
+        for event in await _sse_events(stream)
+        if event.get("type") == "content_block_start" and event["content_block"]["type"] == "tool_use"
+    ]
+    assert [(block["name"], block.get("toolset_name")) for block in started_tools] == [("screenshot", "browser")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_the_callers_own_tool(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"toolUse": {"toolUseId": "tooluse_wx", "name": "get_weather", "input": {"city": "Paris"}}}
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            },
+        )
+    )
+
+    response: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[_COMPUTER_TOOLSET, _ANTHROPIC_WEATHER_TOOL],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+
+    assert [
+        (block["name"], block.get("toolset_name")) for block in dict(response)["content"] if block["type"] == "tool_use"
+    ] == [("get_weather", None)]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_keeps_custom_tools_in_tool_config_next_to_a_toolset(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    body, _ = await _messages_body_sent_to_converse(
+        respx_mock, [_COMPUTER_TOOLSET, _ANTHROPIC_WEATHER_TOOL], _SCREENSHOT_HISTORY
+    )
+
+    assert body["additionalModelRequestFields"]["tools"] == [_COMPUTER_TOOLSET]
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolset", [_COMPUTER_TOOLSET, _BROWSER_TOOLSET], ids=["computer", "browser"])
+async def test_anthropic_messages_on_converse_sends_one_tool_config_on_every_toolset_turn(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object]
+) -> None:
+    """Converse answers 400 "The toolConfig field must be defined when using toolUse and toolResult content blocks."
+    when every tool rides in additionalModelRequestFields, and 400 "The `tools` list differs from the one this block
+    was created with" when a resent thinking block's turn had other tools (live, us-east-1, 2026-12-25)."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    first_turn, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY[:1])
+    continued_turn, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY)
+
+    assert len(continued_turn["toolConfig"]["tools"]) == 1
+    assert continued_turn["toolConfig"] == first_turn["toolConfig"]
+    assert continued_turn["additionalModelRequestFields"]["tools"] == [toolset]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tool", "computer_use_beta"),
+    [
+        (_BROWSER_TOOLSET, False),
+        (_COMPUTER_TOOLSET, False),
+        ({"type": "bash_20250124", "name": "bash"}, True),
+        (
+            {"type": "computer_20251124", "name": "computer", "display_width_px": 1024, "display_height_px": 768},
+            True,
+        ),
+    ],
+    ids=["browser_toolset", "computer_toolset", "bash", "computer"],
+)
+def test_chat_completion_on_converse_carries_a_typed_claude_tool_through_a_continued_turn(
+    respx_mock: respx.Router, tool: dict[str, object], computer_use_beta: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+    tool_call: Final = {"id": "tooluse_shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+    first_turn: Final = [{"role": "user", "content": "Take a screenshot of the screen."}]
+    continued_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
+    ]
+
+    for messages in (first_turn, continued_turn):
+        litellm.completion(
+            model=_CLAUDE_ON_CONVERSE,
+            messages=messages,
+            tools=[tool],
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+    first_body, continued_body = (json.loads(call.request.content) for call in route.calls)
+    fields: Final = continued_body["additionalModelRequestFields"]
+    assert fields["tools"] == [tool]
+    assert any("computer-use" in beta for beta in fields.get("anthropic_beta", [])) is computer_use_beta
+    assert len(continued_body["toolConfig"]["tools"]) == 1
+    assert continued_body["toolConfig"] == first_body["toolConfig"]
+
+
+_FUNCTION_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "names_base_model"),
+    [
+        ("bedrock/converse/us.amazon.nova-2-lite-v1:0", False),
+        ("bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", True),
+    ],
+    ids=["nova", "application-profile-without-base-model"],
+)
+def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
+    monkeypatch: pytest.MonkeyPatch, model: str, names_base_model: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+            tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+    assert ("set `model_info.base_model`" in str(raised.value)) is names_base_model
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_completion_on_converse_drops_a_claude_toolset_a_non_claude_model_cannot_run_under_drop_params(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_converse_reply("ok"))
+    )
+
+    litellm.completion(
+        model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
+        drop_params=True,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "tools" not in body.get("additionalModelRequestFields", {})
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("model", "tool_type", "computer_use_beta"),
+    [
+        (_CLAUDE_ON_CONVERSE, "computer_20251124", "computer-use-2025-11-24"),
+        (_CLAUDE_ON_CONVERSE, "computer_20250124", "computer-use-2025-01-24"),
+        ("bedrock/converse/us.anthropic.claude-opus-4-8", "computer_20251124", "computer-use-2025-11-24"),
+        ("bedrock/converse/us.anthropic.claude-opus-4-5-20251101-v1:0", "computer_20250124", "computer-use-2025-01-24"),
+    ],
+    ids=["sonnet-5-5-20251124", "sonnet-5-5-20250124", "opus-4-8-20251124", "opus-4-5-20250124"],
+)
+def test_chat_completion_on_converse_sends_the_computer_use_beta_of_the_tool_version(
+    respx_mock: respx.Router, model: str, tool_type: str, computer_use_beta: str
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Take a screenshot of the screen."}],
+        tools=[{"type": tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    betas: Final = json.loads(route.calls.last.request.content)["additionalModelRequestFields"]["anthropic_beta"]
+    assert [beta for beta in betas if beta.startswith("computer-use")] == [computer_use_beta]
+
+
+_SONNET_4_5_ON_CONVERSE: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+_COMPUTER_20250124: Final = {
+    "type": "computer_20250124",
+    "name": "computer",
+    "display_width_px": 1024,
+    "display_height_px": 768,
+}
+_SCREENSHOT_TOOL_CALL: Final = {
+    "id": "tooluse_shot",
+    "type": "function",
+    "function": {"name": "screenshot", "arguments": "{}"},
+}
+_CHAT_FIRST_TURN: Final = ({"role": "user", "content": "Take a screenshot of the screen."},)
+_CHAT_CONTINUED_TURN: Final = (
+    *_CHAT_FIRST_TURN,
+    {"role": "assistant", "content": None, "tool_calls": [_SCREENSHOT_TOOL_CALL]},
+    {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
+)
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "messages", "sent_tool_choice", "sends_placeholder"),
+    [
+        (
+            [_COMPUTER_20250124],
+            {"type": "function", "function": {"name": "computer"}},
+            _CHAT_FIRST_TURN,
+            {"type": "tool", "name": "computer"},
+            False,
+        ),
+        ([_COMPUTER_TOOLSET], "required", _CHAT_FIRST_TURN, {"type": "any"}, False),
+        ([_COMPUTER_TOOLSET], "required", _CHAT_CONTINUED_TURN, {"type": "any"}, True),
+        ([_COMPUTER_TOOLSET], "auto", _CHAT_FIRST_TURN, {"type": "auto"}, True),
+    ],
+    ids=["named-first-turn", "required-first-turn", "required-continued-turn", "auto"],
+)
+def test_chat_completion_on_converse_sends_tool_choice_beside_tools_that_ride_outside_tool_config(
+    respx_mock: respx.Router,
+    tools: list[dict[str, object]],
+    tool_choice: object,
+    messages: Sequence[dict[str, object]],
+    sent_tool_choice: dict[str, str],
+    sends_placeholder: bool,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_SONNET_4_5_ON_CONVERSE,
+        messages=list(messages),
+        tools=tools,
+        tool_choice=tool_choice,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["additionalModelRequestFields"]["tool_choice"] == sent_tool_choice
+    assert "toolChoice" not in body.get("toolConfig", {})
+    assert ("toolConfig" in body) is sends_placeholder
 
 
 def test_transform_request_with_bash_tool_only():
