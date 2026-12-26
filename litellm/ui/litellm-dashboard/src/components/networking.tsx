@@ -592,7 +592,8 @@ export const getUiConfig = async () => {
   const controlPlaneOrigin = controlPlaneProxyOrigin();
   if (controlPlaneOrigin) {
     const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
-      credentials: "omit",
+      // Same reason as discoverControlPlane: an authenticating edge proxy needs its cookie on this request.
+      credentials: "same-origin",
       redirect: "error",
     });
     return (await response.json()) as LiteLLMWellKnownUiConfig;

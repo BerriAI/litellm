@@ -37,4 +37,18 @@ describe("root-mounted control plane API", () => {
     );
     await expect(discoverControlPlane()).rejects.toThrow("not a same-origin path");
   });
+
+  it("sends same-origin cookies so an authenticating edge proxy lets discovery through", async () => {
+    const edge = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.credentials === "omit") throw new TypeError("Failed to fetch");
+      return Response.json({ mode: "control_plane_api", control_plane_api_prefix: "/control-plane" });
+    });
+    vi.stubGlobal("fetch", edge);
+
+    await expect(discoverControlPlane()).resolves.toMatchObject({ prefix: "/control-plane" });
+    expect(edge).toHaveBeenCalledWith(
+      "/litellm/.well-known/litellm-ui-config",
+      expect.objectContaining({ credentials: "same-origin", redirect: "error" }),
+    );
+  });
 });
