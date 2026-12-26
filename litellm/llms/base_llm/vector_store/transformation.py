@@ -150,6 +150,12 @@ class RouterVectorStoreEmbeddingExecutor:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SearchAgain:
+    params: VectorStoreSearchOptionalRequestParams
+    keep: int
+
+
 class BaseVectorStoreConfig:
     def combine_search_filters(self, registered: object, requested: object) -> object:
         if registered is None:
@@ -326,6 +332,14 @@ class BaseVectorStoreConfig:
         vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
         litellm_params: Mapping[str, object],
     ) -> VectorStoreSearchOptionalRequestParams | BaseLLMException | None:
+        return None
+
+    def search_again(
+        self,
+        response: httpx.Response,
+        page: VectorStoreSearchResponse,
+        sent: VectorStoreSearchOptionalRequestParams,
+    ) -> SearchAgain | None:
         return None
 
     def calculate_vector_store_cost(

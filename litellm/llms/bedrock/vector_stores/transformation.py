@@ -14,7 +14,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
+from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.integrations.rag.bedrock_knowledgebase import (
@@ -24,6 +24,7 @@ from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBResponse,
     BedrockKBRetrievalConfiguration,
     BedrockKBRetrievalQuery,
+    BedrockKBRetrievalResult,
     BedrockKBUserContext,
 )
 from litellm.types.router import GenericLiteLLMParams
@@ -167,6 +168,53 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 class _KBResponseFields(TypedDict, total=False, extra_items=object):
     pass
+
+
+_MODALITY_KEY: Final = "x-amz-bedrock-kb-source-file-modality"
+
+
+def _kb_response(response: httpx.Response) -> BedrockKBResponse:
+    return BedrockKBResponse(
+        **_KBResponseFields(**keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse))
+    )
+
+
+def _sent_body(response: httpx.Response) -> Mapping[str, object] | None:
+    try:
+        return decoded_json_object(_DECODED_JSON.validate_json(response.request.content))
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _whole_count(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _modality(hit: BedrockKBRetrievalResult) -> object:
+    return (hit.get("metadata") or {}).get(_MODALITY_KEY)
+
+
+def _is_text_hit(hit: BedrockKBRetrievalResult) -> bool:
+    return _result_content(hit.get("content"), hit.get("metadata") or {}, False) is not None
+
+
+def _text_filter_finds_every_text_hit(hits: tuple[BedrockKBRetrievalResult, ...]) -> bool:
+    kept: Final = tuple(_modality(hit) for hit in hits if _is_text_hit(hit))
+    dropped: Final = tuple(_modality(hit) for hit in hits if not _is_text_hit(hit))
+    return (
+        bool(dropped)
+        and all(modality == "TEXT" for modality in kept)
+        and all(isinstance(modality, str) and modality != "TEXT" for modality in dropped)
+    )
+
+
+def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:
+    text_only: Final[Mapping[str, object]] = {"equals": {"key": _MODALITY_KEY, "value": "TEXT"}}
+    return text_only if sent_filter is None else {"andAll": [sent_filter, text_only]}
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -541,11 +589,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         self, response: httpx.Response, litellm_logging_obj: LiteLLMLoggingObj
     ) -> VectorStoreSearchResponse:
         try:
-            response_data: Final = BedrockKBResponse(
-                **_KBResponseFields(
-                    **keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse)
-                )
-            )
+            response_data: Final = _kb_response(response)
             include_images: Final = litellm_logging_obj.model_call_details.get("query_image") is not None
             results: Final[list[VectorStoreSearchResult]] = []
             for item in response_data.get("retrievalResults", []) or []:
@@ -577,6 +621,31 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
+
+    def search_again(
+        self,
+        response: httpx.Response,
+        page: VectorStoreSearchResponse,
+        sent: VectorStoreSearchOptionalRequestParams,
+    ) -> SearchAgain | None:
+        sent_body: Final = _sent_body(response)
+        if sent_body is None or decoded_json_object(sent_body.get("retrievalQuery", {})).get("type") == "IMAGE":
+            return None
+        sent_search: Final = _vector_search_configuration(sent_body.get("retrievalConfiguration", {}))
+        sent_count: Final = sent_search.get("numberOfResults")
+        requested: Final = _whole_count(sent_count)
+        if "rerankingConfiguration" in sent_search or (sent_count is not None and requested is None):
+            return None
+        hits: Final = tuple(_kb_response(response).get("retrievalResults") or ())
+        wanted: Final = len(hits) if requested is None else requested
+        if len(page.get("data") or []) >= wanted or len(hits) < wanted:
+            return None
+        if not _text_filter_finds_every_text_hit(hits):
+            return None
+        return SearchAgain(
+            params={**sent, "max_num_results": wanted, "filters": dict(_text_hits_filter(sent_search.get("filter")))},
+            keep=wanted,
+        )
 
     # Vector store creation is not yet implemented
     def transform_create_vector_store_request(

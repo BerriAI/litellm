@@ -1,6 +1,8 @@
 import json
+import time
 import traceback
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -11,6 +13,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.vector_stores.transformation import BedrockVectorStoreConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -1182,3 +1185,246 @@ def test_search_response_that_is_not_a_json_object_raises_a_bedrock_error(body: 
         )
 
     assert raised.value.status_code == 200
+
+
+SIMULATED_DEFAULT_PAGE: Final = 5
+MODALITY_KEY: Final = "x-amz-bedrock-kb-source-file-modality"
+TEXT_ONLY_FILTER: Final = {"equals": {"key": MODALITY_KEY, "value": "TEXT"}}
+RERANKING: Final = {
+    "type": "BEDROCK_RERANKING_MODEL",
+    "bedrockRerankingConfiguration": {
+        "modelConfiguration": {"modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.rerank-v1:0"}
+    },
+}
+
+
+def _ranked_hits(kinds: str, teams: str) -> list[dict[str, object]]:
+    return [
+        {
+            "content": {"type": "IMAGE", "byteContent": "data:image/jpeg;base64,/9j/"}
+            if kind in "Iu"
+            else {"type": "TEXT", "text": f"text at rank {rank}"},
+            "metadata": {"team": team} | ({} if kind == "u" else {MODALITY_KEY: "TEXT" if kind == "T" else "IMAGE"}),
+            "score": 1 - rank / 1000,
+        }
+        for rank, (kind, team) in enumerate(zip(kinds, teams or "a" * len(kinds), strict=True))
+    ]
+
+
+def _matches(hit: dict[str, object], aws_filter: dict[str, object]) -> bool:
+    if "andAll" in aws_filter:
+        return all(_matches(hit, member) for member in aws_filter["andAll"])
+    condition: Final = aws_filter["equals"]
+    return hit["metadata"].get(condition["key"]) == condition["value"]
+
+
+class _MultimodalKnowledgeBase:
+    def __init__(
+        self,
+        kinds: str,
+        teams: str = "",
+        failing_filters: bool = False,
+        follow_up_kinds: str = "",
+        first_answer_seconds: float = 0,
+    ) -> None:
+        self.hits: Final = _ranked_hits(kinds, teams)
+        self.follow_up_hits: Final = _ranked_hits(follow_up_kinds, "") if follow_up_kinds else None
+        self.failing_filters: Final = failing_filters
+        self.first_answer_seconds: Final = first_answer_seconds
+        self.searches: Final[list[dict[str, object]]] = []
+        self.read_timeouts: Final[list[object]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        search: Final = json.loads(request.read()).get("retrievalConfiguration", {}).get("vectorSearchConfiguration", {})
+        self.searches.append(search)
+        self.read_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+        if len(self.searches) == 1:
+            time.sleep(self.first_answer_seconds)
+        aws_filter: Final = search.get("filter")
+        if aws_filter is not None and self.failing_filters:
+            return httpx.Response(400, json={"message": "filter rejected"})
+        if self.follow_up_hits is not None and len(self.searches) > 1:
+            return httpx.Response(200, json={"retrievalResults": self.follow_up_hits})
+        matching: Final = [hit for hit in self.hits if aws_filter is None or _matches(hit, aws_filter)]
+        return httpx.Response(
+            200, json={"retrievalResults": matching[: int(search.get("numberOfResults", SIMULATED_DEFAULT_PAGE))]}
+        )
+
+
+async def _search_multimodal_knowledge_base(
+    asynchronous: bool, knowledge_base: _MultimodalKnowledgeBase, **search: object
+) -> list[str]:
+    request_kwargs: Final = {
+        "vector_store_id": "T37J8R4WTM",
+        "query": "red circle",
+        "custom_llm_provider": "bedrock",
+        "aws_access_key_id": "test_access_key",
+        "aws_secret_access_key": "test_secret_key",
+        "aws_region_name": "us-east-1",
+        **search,
+    }
+    response: Final = (
+        await litellm.vector_stores.asearch(
+            **request_kwargs, client=AsyncHTTPHandler(transport=httpx.MockTransport(knowledge_base))
+        )
+        if asynchronous
+        else litellm.vector_stores.search(
+            **request_kwargs, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(knowledge_base)))
+        )
+    )
+    return [
+        content["text"] if content["type"] == "text" else content["type"]
+        for result in response["data"]
+        for content in result["content"]
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("kinds", "search", "expected"),
+    [
+        ("IIITT", {"max_num_results": 2}, ["text at rank 3", "text at rank 4"]),
+        ("ITTT", {"max_num_results": 1}, ["text at rank 1"]),
+        ("ITIIIIIIIIIIT", {"max_num_results": 2}, ["text at rank 1", "text at rank 12"]),
+        ("IIIIITTTTTT", {}, [f"text at rank {rank}" for rank in range(5, 10)]),
+        (
+            "IIITT",
+            {"extra_body": {"retrievalConfiguration": {"vectorSearchConfiguration": {"numberOfResults": 2}}}},
+            ["text at rank 3", "text at rank 4"],
+        ),
+        ("IIT", {"max_num_results": 2}, ["text at rank 2"]),
+        ("I" * 150 + "T", {"max_num_results": 1}, ["text at rank 150"]),
+        ("IIITT", {"max_num_results": 2.0}, ["text at rank 3", "text at rank 4"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_text_search_returns_the_top_text_hits_when_image_hits_fill_the_page(
+    asynchronous: bool, kinds: str, search: dict[str, object], expected: list[str]
+) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase(kinds)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, **search)
+
+    assert hits == expected
+    assert len(knowledge_base.searches) == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_text_search_follow_up_keeps_the_callers_own_filter(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IITTT", teams="aaaba")
+
+    hits: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, filters={"type": "eq", "key": "team", "value": "a"}
+    )
+
+    assert hits == ["text at rank 2", "text at rank 4"]
+    assert knowledge_base.searches[1]["filter"] == {
+        "andAll": [knowledge_base.searches[0]["filter"], TEXT_ONLY_FILTER]
+    }
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("kinds", "search", "expected"),
+    [
+        ("TTTTT", {"max_num_results": 2}, ["text at rank 0", "text at rank 1"]),
+        ("IIITT", {"max_num_results": 2, "query": "", "query_image": QUERY_IMAGE}, ["image", "image"]),
+        ("TTI", {"max_num_results": 5}, ["text at rank 0", "text at rank 1"]),
+        ("uuuTT", {"max_num_results": 2}, []),
+        ("cIITT", {"max_num_results": 2}, ["text at rank 0"]),
+        ("IIITT", {"max_num_results": 2.5}, []),
+        (
+            "ITTT",
+            {
+                "max_num_results": 1,
+                "extra_body": {
+                    "retrievalConfiguration": {"vectorSearchConfiguration": {"rerankingConfiguration": RERANKING}}
+                },
+            },
+            [],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_search_that_drops_nothing_reranks_or_cannot_filter_by_modality_sends_one_request(
+    asynchronous: bool, kinds: str, search: dict[str, object], expected: list[str]
+) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase(kinds)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, **search)
+
+    assert hits == expected
+    assert len(knowledge_base.searches) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "knowledge_base_options",
+    [{"failing_filters": True}, {"follow_up_kinds": "I"}],
+    ids=["follow_up_rejected", "follow_up_keeps_fewer_hits"],
+)
+@pytest.mark.asyncio
+async def test_text_search_keeps_its_first_page_when_the_follow_up_does_not_help(
+    asynchronous: bool, knowledge_base_options: dict[str, object]
+) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("ITIIT", **knowledge_base_options)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
+
+    assert hits == ["text at rank 1"]
+    assert len(knowledge_base.searches) == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_text_search_follow_up_logs_the_request_the_caller_sent(asynchronous: bool) -> None:
+    logging_obj: Final = Logging(
+        model="",
+        messages=[],
+        stream=False,
+        call_type="vector_store_search",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="bedrock-text-search-follow-up",
+        function_id="bedrock-text-search-follow-up",
+    )
+
+    hits: Final = await _search_multimodal_knowledge_base(
+        asynchronous, _MultimodalKnowledgeBase("IIITT"), max_num_results=2, litellm_logging_obj=logging_obj
+    )
+
+    assert hits == ["text at rank 3", "text at rank 4"]
+    logged: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
+    logged_search: Final = (json.loads(logged) if isinstance(logged, str) else logged)["retrievalConfiguration"]
+    assert logged_search == {"vectorSearchConfiguration": {"numberOfResults": 2}}
+    assert logging_obj.model_call_details["retried_request_body"]["retrievalConfiguration"] == {
+        "vectorSearchConfiguration": {"numberOfResults": 2, "filter": TEXT_ONLY_FILTER}
+    }
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("timeout", [5, httpx.Timeout(5)], ids=["seconds", "httpx_timeout"])
+@pytest.mark.asyncio
+async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_timeout(
+    asynchronous: bool, timeout: float | httpx.Timeout
+) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", first_answer_seconds=0.3)
+
+    hits: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, timeout=timeout
+    )
+
+    assert hits == ["text at rank 3", "text at rank 4"]
+    assert knowledge_base.read_timeouts[0] == 5
+    assert knowledge_base.read_timeouts[1] <= 4.7
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_text_search_sends_no_follow_up_once_the_callers_timeout_is_spent(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", first_answer_seconds=0.3)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2, timeout=0.2)
+
+    assert hits == []
+    assert len(knowledge_base.searches) == 1

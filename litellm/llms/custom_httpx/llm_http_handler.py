@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import ssl
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -802,6 +803,104 @@ def _vector_store_search_timeout(provider_config: BaseVectorStoreConfig) -> Base
     return provider_config.get_error_class(
         error_message="Vector store search exceeded the caller timeout.", status_code=408, headers=httpx.Headers()
     )
+
+
+_Sent = TypeVar("_Sent")
+_FOLLOW_UP_SEARCH_ERRORS: Final = (httpx.HTTPStatusError, BaseLLMException, openai.APIError)
+
+
+def _less(seconds: float | None, elapsed: float) -> float | None:
+    return None if seconds is None else seconds - elapsed
+
+
+def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float | httpx.Timeout | None:
+    if isinstance(timeout, (int, float)):
+        return timeout - elapsed
+    if isinstance(timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=_less(timeout.connect, elapsed),
+            read=_less(timeout.read, elapsed),
+            write=_less(timeout.write, elapsed),
+            pool=_less(timeout.pool, elapsed),
+        )
+    return timeout
+
+
+def _time_spent(left: float | httpx.Timeout | None) -> bool:
+    phases: Final = (left.connect, left.read, left.write, left.pool) if isinstance(left, httpx.Timeout) else (left,)
+    return any(seconds is not None and seconds <= 0 for seconds in phases)
+
+
+def _follow_up_send(
+    send: Callable[[VectorStoreSearchOptionalRequestParams, float | httpx.Timeout | None], _Sent],
+    timeout: float | httpx.Timeout | None,
+    started: float,
+) -> Callable[[VectorStoreSearchOptionalRequestParams], _Sent] | None:
+    left: Final = _time_left(timeout, time.monotonic() - started)
+    if _time_spent(left):
+        return None
+    return lambda params: send(params, left)
+
+
+def _search_page(
+    provider_config: BaseVectorStoreConfig, response: httpx.Response, logging_obj: LiteLLMLoggingObj
+) -> VectorStoreSearchResponse:
+    return provider_config.transform_search_vector_store_response(response=response, litellm_logging_obj=logging_obj)
+
+
+def _fuller_page(
+    page: VectorStoreSearchResponse, follow_up: VectorStoreSearchResponse, keep: int
+) -> VectorStoreSearchResponse:
+    follow_up_hits: Final = follow_up.get("data") or []
+    if len(follow_up_hits) < len(page.get("data") or []):
+        return page
+    return {**follow_up, "data": follow_up_hits[:keep]}
+
+
+def _search_with_follow_up(
+    provider_config: BaseVectorStoreConfig,
+    send: Callable[[VectorStoreSearchOptionalRequestParams], httpx.Response] | None,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
+    logging_obj: LiteLLMLoggingObj,
+) -> VectorStoreSearchResponse:
+    page: Final = _search_page(provider_config, response, logging_obj)
+    if send is None:
+        return page
+    again: Final = provider_config.search_again(response, page, sent)
+    if again is None:
+        return page
+    try:
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up: Final = _search_page(provider_config, send(again.params), logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    logging_obj.record_recovered_provider_errors(())
+    return _fuller_page(page, follow_up, again.keep)
+
+
+async def _asearch_with_follow_up(
+    provider_config: BaseVectorStoreConfig,
+    send: Callable[[VectorStoreSearchOptionalRequestParams], Awaitable[httpx.Response]] | None,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
+    logging_obj: LiteLLMLoggingObj,
+) -> VectorStoreSearchResponse:
+    page: Final = _search_page(provider_config, response, logging_obj)
+    if send is None:
+        return page
+    again: Final = provider_config.search_again(response, page, sent)
+    if again is None:
+        return page
+    try:
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up: Final = _search_page(provider_config, await send(again.params), logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    logging_obj.record_recovered_provider_errors(())
+    return _fuller_page(page, follow_up, again.keep)
 
 
 def _is_sized_json_body(response: httpx.Response) -> bool:
@@ -11281,7 +11380,9 @@ class BaseLLMHTTPHandler:
             BaseQueryEmbeddingVectorStoreConfig.query_embedding_executor(embedding_executor, None)
         )
 
-        async def send(params: VectorStoreSearchOptionalRequestParams) -> httpx.Response:
+        async def send(
+            params: VectorStoreSearchOptionalRequestParams, request_timeout: float | httpx.Timeout | None = timeout
+        ) -> httpx.Response:
             if isinstance(vector_store_provider_config, BaseQueryEmbeddingVectorStoreConfig):
                 (
                     url,
@@ -11333,7 +11434,11 @@ class BaseLLMHTTPHandler:
             try:
                 return await _asend_with_goaway_retry(
                     partial(
-                        async_httpx_client.post, url=url, headers=signed_headers, data=request_data, timeout=timeout
+                        async_httpx_client.post,
+                        url=url,
+                        headers=signed_headers,
+                        data=request_data,
+                        timeout=request_timeout,
                     )
                 )
             except httpx.TimeoutException:
@@ -11343,6 +11448,7 @@ class BaseLLMHTTPHandler:
             except Exception as e:
                 raise self._handle_error(e=e, provider_config=vector_store_provider_config)
 
+        search_started: Final = time.monotonic()
         try:
             response: Final = await send(search_params)
         except httpx.HTTPStatusError as rejection:
@@ -11358,9 +11464,12 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return vector_store_provider_config.transform_search_vector_store_response(
-            response=response,
-            litellm_logging_obj=logging_obj,
+        return await _asearch_with_follow_up(
+            vector_store_provider_config,
+            _follow_up_send(send, timeout, search_started),
+            search_params,
+            response,
+            logging_obj,
         )
 
     def _vector_store_search_retry_params(
@@ -11472,7 +11581,9 @@ class BaseLLMHTTPHandler:
             BaseQueryEmbeddingVectorStoreConfig.query_embedding_executor(embedding_executor, None)
         )
 
-        def send(params: VectorStoreSearchOptionalRequestParams) -> httpx.Response:
+        def send(
+            params: VectorStoreSearchOptionalRequestParams, request_timeout: float | httpx.Timeout | None = timeout
+        ) -> httpx.Response:
             if isinstance(vector_store_provider_config, BaseQueryEmbeddingVectorStoreConfig):
                 (
                     url,
@@ -11522,7 +11633,13 @@ class BaseLLMHTTPHandler:
 
             try:
                 return _send_with_goaway_retry(
-                    partial(sync_httpx_client.post, url=url, headers=signed_headers, data=request_data, timeout=timeout)
+                    partial(
+                        sync_httpx_client.post,
+                        url=url,
+                        headers=signed_headers,
+                        data=request_data,
+                        timeout=request_timeout,
+                    )
                 )
             except httpx.TimeoutException:
                 raise _vector_store_search_timeout(vector_store_provider_config) from None
@@ -11531,6 +11648,7 @@ class BaseLLMHTTPHandler:
             except Exception as e:
                 raise self._handle_error(e=e, provider_config=vector_store_provider_config)
 
+        search_started: Final = time.monotonic()
         try:
             response: Final = send(search_params)
         except httpx.HTTPStatusError as rejection:
@@ -11546,9 +11664,12 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return vector_store_provider_config.transform_search_vector_store_response(
-            response=response,
-            litellm_logging_obj=logging_obj,
+        return _search_with_follow_up(
+            vector_store_provider_config,
+            _follow_up_send(send, timeout, search_started),
+            search_params,
+            response,
+            logging_obj,
         )
 
     async def async_vector_store_create_handler(
