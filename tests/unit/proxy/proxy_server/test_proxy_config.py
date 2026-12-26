@@ -3282,6 +3282,7 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
         }
         bucket: Final = _FakeBucket({"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]})
         proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
         stored_in_db: Final = _fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
@@ -3296,6 +3297,35 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
 
     assert authorizations == ["Bearer luna-db-key"]
     assert _model_names(router) == {"luna-vault", "luna-new"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_uses_the_files_key_for_a_name_the_api_created_while_db_credentials_are_not_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    vault_model: Final = {
+        "model_name": "luna-vault",
+        "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "luna-vault"},
+    }
+    bucket: Final = _FakeBucket({"model_list": [vault_model]})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    CredentialAccessor.upsert_credentials(
+        [
+            CredentialItem(
+                credential_name="luna-vault",
+                credential_values={"api_key": "luna-api-created-key"},
+                credential_info={"custom_llm_provider": "openai"},
+                source="db",
+            )
+        ]
+    )
+    bucket.config = {"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]}
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert CredentialAccessor.get_credential_values("luna-vault") == _LUNA_CREDENTIAL["credential_values"]
 
 
 @pytest.mark.asyncio
@@ -3813,28 +3843,117 @@ async def test_bucket_config_reload_turns_jwt_auth_off_at_once_for_every_value_t
     assert not any("general_settings.enable_jwt_auth" in line for line in _reload_warnings(caplog, "proxy restart"))
 
 
+def _jwt_config_set_by_a_variable(variable: str, domain: str = "luna.example") -> Mapping[str, object]:
+    return {
+        **_LUNA_V1,
+        "general_settings": {
+            "enable_jwt_auth": "os.environ/LUNA_JWT_AUTH",
+            "litellm_jwtauth": {"user_allowed_email_domain": domain},
+        },
+        "environment_variables": {"LUNA_JWT_AUTH": variable},
+    }
+
+
+async def _jwt_auth_after_uploads(monkeypatch: pytest.MonkeyPatch, uploads: Sequence[Mapping[str, object]]) -> object:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_JWT_AUTH", "")
+    bucket: Final = _FakeBucket(uploads[0])
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    for upload in uploads[1:]:
+        bucket.config = upload
+        await proxy_config.reload_bucket_config_models()
+    return proxy_server.general_settings.get("enable_jwt_auth")
+
+
+@pytest.mark.parametrize(
+    ("at_start", "domain_after", "jwt_auth_after"),
+    [("false", "luna.example", True), ("1", "luna.example", True), ("false", "sol.example", False)],
+    ids=[
+        "started off, same restrictions",
+        "started on a value that is not true, same restrictions",
+        "started off, restrictions the running proxy has not loaded",
+    ],
+)
 @pytest.mark.asyncio
-async def test_bucket_config_reload_keeps_jwt_auth_off_when_its_environment_variable_turns_it_on(
+async def test_bucket_config_reload_turns_jwt_auth_on_when_its_variable_does_only_with_the_restrictions_it_started_with(
+    monkeypatch: pytest.MonkeyPatch, at_start: str, domain_after: str, jwt_auth_after: bool
+) -> None:
+    uploads: Final = (_jwt_config_set_by_a_variable(at_start), _jwt_config_set_by_a_variable("true", domain_after))
+
+    assert (await _jwt_auth_after_uploads(monkeypatch, uploads) is True) is jwt_auth_after
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_the_jwt_auth_value_it_started_with_when_no_master_key_is_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LUNA_JWT_AUTH", "")
-    general_settings: Final = {"enable_jwt_auth": "os.environ/LUNA_JWT_AUTH"}
-    bucket: Final = _FakeBucket(
-        {**_LUNA_V1, "general_settings": general_settings, "environment_variables": {"LUNA_JWT_AUTH": "false"}}
-    )
+    bucket: Final = _FakeBucket(_jwt_config_set_by_a_variable("1"))
     proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
-    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
-    bucket.config = {
-        **_LUNA_V1,
-        "general_settings": general_settings,
-        "environment_variables": {"LUNA_JWT_AUTH": "true"},
-    }
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    at_start: Final = proxy_config.settings.get("enable_jwt_auth")
+    bucket.config = _jwt_config_set_by_a_variable("true", "sol.example")
 
     await proxy_config.reload_bucket_config_models()
 
-    assert proxy_server.general_settings["enable_jwt_auth"] is not True
+    assert at_start is not None
+    assert proxy_config.settings.get("enable_jwt_auth") == at_start
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_jwt_auth_on_when_turning_it_off_would_leave_no_auth_on_a_proxy_started_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_JWT_AUTH", "")
+    bucket: Final = _FakeBucket(_jwt_config_set_by_a_variable("false"))
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    for variable in ("true", "false"):
+        bucket.config = _jwt_config_set_by_a_variable(variable)
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_config.settings.get("enable_jwt_auth") is True
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_jwt_auth_on_when_its_restrictions_change_after_it_was_off_and_on_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uploads: Final = (
+        _jwt_config_set_by_a_variable("true"),
+        _jwt_config_set_by_a_variable("false"),
+        _jwt_config_set_by_a_variable("true"),
+        _jwt_config_set_by_a_variable("true", "sol.example"),
+    )
+
+    assert await _jwt_auth_after_uploads(monkeypatch, uploads) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("revision_test_environment")
+async def test_bucket_config_reload_applies_an_upload_whose_jwt_auth_variable_only_the_database_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_JWT_AUTH", "")
+    monkeypatch.delenv("LUNA_JWT_AUTH")
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"enable_jwt_auth": True}})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    await _sync_environment_variables_row(proxy_config, {"LUNA_JWT_AUTH": "true"}, 1)
+    bucket.config = {**_LUNA_V2, "general_settings": {"enable_jwt_auth": "os.environ/LUNA_JWT_AUTH"}}
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert proxy_config.settings.get("enable_jwt_auth") is True
+    assert _model_names(router) == {"luna-fast", "luna-new"}
 
 
 @pytest.mark.asyncio
@@ -4232,6 +4351,30 @@ async def test_bucket_config_reload_retries_only_the_refused_model_of_an_unchang
     assert [deployment.litellm_params.api_key for deployment in _deployments_named(router, "luna-0")] == [
         "fake-luna-key-rotated"
     ]
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_leaves_an_edited_auto_router_alone_while_retrying_another_refused_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    bucket: Final = _FakeBucket({"model_list": [*_LUNA_V1["model_list"], _luna_auto_router("luna-old")]})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    counting: Final = _RouterCountingUpserts(router)
+    monkeypatch.setattr(proxy_server, "llm_router", counting)
+    unknown_provider: Final = {"model_name": "luna-typo", "litellm_params": {"model": "opneai/gpt-6-luna"}}
+    bucket.config = {"model_list": [*_LUNA_V1["model_list"], _luna_auto_router("luna-fast"), unknown_provider]}
+
+    await proxy_config.reload_bucket_config_models()
+    served_after_first_poll: Final = _deployments_named(router, "luna-smart")
+    first_poll: Final = counting.upserted
+    await proxy_config.reload_bucket_config_models()
+    second_poll: Final = counting.upserted - first_poll
+
+    assert second_poll == 1, f"the second poll of the same refused file upserted {second_poll} deployments"
+    assert _deployments_named(router, "luna-smart") == served_after_first_poll
+    assert _complex_tiers(router) == ("luna-old",)
 
 
 @pytest.mark.asyncio
@@ -8072,6 +8215,104 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
     auth_off_after_working_save: Final = auth_off("/private")
 
     assert (auth_off_after_failed_save, auth_off_after_working_save) == ([False, True], True)
+
+
+@pytest.mark.asyncio
+async def test_get_config_list_returns_pass_through_endpoints_that_save_again_while_a_failed_private_route_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, PassThroughGenericEndpoint, UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "proxy_config", pc)
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_config=SimpleNamespace(find_first=AsyncMock(return_value=None)))),
+    )
+    private: Final[dict[str, JsonValue]] = {
+        "id": "kept-id",
+        "path": "/private",
+        "target": "http://upstream.test",
+        "auth": True,
+    }
+    await pc.serve_pass_through_endpoints([private])
+    await pc.serve_pass_through_endpoints([{**private, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+    listed: Final = await proxy_server.get_config_list(
+        config_type="general_settings", user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    shown: Final = next(field.field_value for field in listed if field.field_name == "pass_through_endpoints")
+    still_private: Final = not pass_through_request_is_open(
+        pc.settings["pass_through_endpoints"],
+        "/private",
+        Request(scope={"type": "http", "method": "GET", "path": "/private", "headers": []}),
+        default_auth=False,
+    )
+
+    assert isinstance(shown, list)
+    assert ([PassThroughGenericEndpoint.model_validate(entry).path for entry in shown], still_private) == (
+        ["/private"],
+        True,
+    )
+
+
+def test_with_auth_kept_where_served_with_auth_reads_the_route_registry_once_for_every_stored_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    reads: Final[list[str]] = []
+
+    class CountsReads(dict[str, object]):
+        def __iter__(self) -> Iterator[str]:
+            reads.append("keys")
+            return super().__iter__()
+
+        def items(self):  # noqa: ANN202  # dict's own view type
+            reads.append("items")
+            return super().items()
+
+    paths: Final = tuple(f"/stored-{number}" for number in range(40))
+    monkeypatch.setattr(
+        pass_through_endpoints,
+        "_registered_pass_through_routes",
+        CountsReads(
+            {
+                f"id-{path}:exact:{path}:GET,POST": {
+                    "endpoint_id": f"id-{path}",
+                    "path": path,
+                    "type": "exact",
+                    "methods": ["GET", "POST"],
+                    "auth": path != "/stored-7",
+                }
+                for path in paths
+            }
+        ),
+    )
+
+    published: Final = proxy_server._with_auth_kept_where_served_with_auth(
+        [{"path": path, "target": "http://upstream.test"} for path in paths]
+    )
+
+    kept: Final = [entry for entry in published if isinstance(entry, dict) and "target" not in entry]
+    assert (len(reads), len(kept), {"path": "/stored-3", "methods": ["GET", "HEAD", "POST"], "auth": True} in kept) == (
+        1,
+        39,
+        True,
+    )
 
 
 @pytest.mark.asyncio

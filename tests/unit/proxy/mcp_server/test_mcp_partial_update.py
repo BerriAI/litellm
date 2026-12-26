@@ -35,13 +35,16 @@ def _credentials_cleared(value) -> bool:
 def _mock_prisma():
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_mcpservertable = AsyncMock()
-    row = models.LiteLLM_MCPServerTable.model_construct(server_id="test-server", transport="http", env={}, env_vars=[])
+    row = models.LiteLLM_MCPServerTable.model_construct(
+        server_id="test-server", transport="http", env={}, env_vars=[], is_byok=False
+    )
     mock_prisma.db.litellm_mcpservertable.update = AsyncMock(return_value=row)
     mock_prisma.db.litellm_mcpservertable.create = AsyncMock(return_value=row)
     mock_prisma.db.litellm_mcpservertable.find_first = AsyncMock(return_value=None)
     mock_prisma.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=row)
     tx_client = MagicMock()
     tx_client.execute_raw = AsyncMock()
+    tx_client.query_raw = AsyncMock(return_value=[])  # no accounts
     tx_client.litellm_mcpservertable = mock_prisma.db.litellm_mcpservertable
     tx = MagicMock()
     tx.__aenter__ = AsyncMock(return_value=tx_client)

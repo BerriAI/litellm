@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { MultiSelect } from "@/components/shared/MultiSelect";
@@ -188,6 +188,10 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   const hasExistingToolAllowlist =
     Boolean(mcpServer.mcp_info?.tool_allowlist_enforced) || (mcpServer.allowed_tools?.length ?? 0) > 0;
   const existingAllowedTools = hasExistingToolAllowlist ? mcpServer.allowed_tools ?? [] : null;
+  const serverPrefixes = useMemo(
+    () => [mcpServer.alias, mcpServer.server_name, mcpServer.server_id],
+    [mcpServer.alias, mcpServer.server_name, mcpServer.server_id],
+  );
 
   const persistEditUiState = () => {
     if (typeof window === "undefined") {
@@ -1366,6 +1370,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                     onAllowedToolsChange={setAllowedTools}
                     onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
                     keepsUnlisted={showsPartialView}
+                    serverPrefixes={serverPrefixes}
                     toolNameToDisplayName={toolNameToDisplayName}
                     toolNameToDescription={toolNameToDescription}
                     onToolNameToDisplayNameChange={setToolNameToDisplayName}
