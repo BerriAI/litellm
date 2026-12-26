@@ -3593,8 +3593,9 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
         pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aanthropic_messages", True, id="openai_messages"),
         pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "amoderation", False, id="openai_moderation"),
         pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aspeech", False, id="openai_speech"),
-        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aimage_generation", False, id="openai_images"),
+        pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "aimage_generation", True, id="openai_images"),
         pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "acompletion", True, id="gemini_chat"),
+        pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "aembedding", True, id="gemini_embeddings"),
         pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "aimage_generation", False, id="gemini_images"),
         pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "agenerate_content", False, id="gemini_native"),
         pytest.param("anthropic/claude-opus-5-5", "x-api-key", "aanthropic_messages", True, id="anthropic_messages"),
@@ -3615,10 +3616,45 @@ def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
 _KEY_REJECTED: Final = litellm.AuthenticationError(
     message="Incorrect API key provided", llm_provider="openai", model="m"
 )
+
+
+@pytest.mark.parametrize(
+    ("model", "header", "call_type", "rejection", "caller_failure"),
+    [
+        pytest.param("openai/gpt-6.2-sol", "authorization", "acompletion", _KEY_REJECTED, False, id="openai_chat_key"),
+        pytest.param(
+            "openai/gpt-6.2-sol", "openai-organization", "acompletion", _ORGANIZATION_REJECTED, False, id="openai_chat_org"
+        ),
+        pytest.param("openai/gpt-6.2-sol", "authorization", "aembedding", _KEY_REJECTED, False, id="openai_embeddings"),
+        pytest.param(
+            "openai/gpt-6.2-sol", "authorization", "aanthropic_messages", _KEY_REJECTED, False, id="openai_messages"
+        ),
+        pytest.param("openai/gpt-6.2-sol", "AUTHORIZATION", "aresponses", _KEY_REJECTED, True, id="openai_responses"),
+        pytest.param("gemini/gemini-4-neon", "X-Goog-Api-Key", "acompletion", _KEY_REJECTED, False, id="gemini_chat"),
+        pytest.param(
+            "anthropic/claude-opus-5-5", "X-Api-Key", "aanthropic_messages", _KEY_REJECTED, True, id="anthropic_messages"
+        ),
+    ],
+)
+def test_a_caller_header_counts_only_in_a_spelling_that_replaces_the_deployment_value(
+    model: str, header: str, call_type: str, rejection: object, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {header: "caller-value"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is caller_failure
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )
 _UNNAMED_REJECTION: Final = litellm.AuthenticationError(message="401 unauthorized", llm_provider="openai", model="m")
+_PROJECT_MISMATCHED: Final = litellm.AuthenticationError(
+    message="OpenAI-Project header should match project for API key",
+    llm_provider="openai",
+    model="gpt-6.2-sol",
+    body={"code": "mismatched_project"},
+)
 
 
 @pytest.mark.parametrize(
@@ -3638,6 +3674,12 @@ _UNNAMED_REJECTION: Final = litellm.AuthenticationError(message="401 unauthorize
             _PROJECT_REJECTED_IN_MESSAGE,
             True,
             id="project_header_code_kept_only_in_the_message",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}},
+            _PROJECT_MISMATCHED,
+            True,
+            id="project_header_naming_a_project_the_key_is_not_in",
         ),
         pytest.param(
             {"extra_headers": {"OpenAI-Organization": "org-caller"}},
@@ -3722,6 +3764,28 @@ def test_a_caller_authorization_counts_only_when_the_deployment_does_not_send_it
     deployment: Final = Deployment(model_name="shared-model", litellm_params={**litellm_params})
     sent: Final = {"extra_headers": {"Authorization": "caller-token"}}
     details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("call_type", "caller_failure"),
+    [
+        pytest.param("acompletion", False, id="chat_runs_on_the_handler"),
+        pytest.param("aanthropic_messages", False, id="messages_bridge_can_run_on_the_handler"),
+        pytest.param("aresponses", True, id="responses"),
+        pytest.param("aembedding", True, id="embeddings"),
+        pytest.param("atext_completion", True, id="text_completions"),
+    ],
+)
+def test_the_experimental_openai_handler_drops_a_caller_authorization_only_on_the_routes_it_serves(
+    call_type: str, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {"Authorization": "caller-token"}}, "call_type": call_type}
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
 
