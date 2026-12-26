@@ -264,6 +264,8 @@ class CatalogSnapshots:
     def _unchanged_routing(
         self, servers: Mapping[str, MCPServer], routing: Mapping[str, str]
     ) -> MappingProxyType[str, str]:
+        if not routing:
+            return MappingProxyType({})
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
         current: Final = self.manager.live_registry()
