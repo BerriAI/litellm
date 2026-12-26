@@ -686,6 +686,41 @@ async def test_aiml_openai_gpt_image_2_request_uses_openai_param_shape():
     assert "output_format" not in body
 
 
+@pytest.mark.parametrize("model", ("gemini/gemini-2.5-flash-image", "gemini/gemini-3.1-flash-image"))
+def test_gemini_image_generation_replaces_content_type_without_changing_extra_headers(model: str) -> None:
+    headers: Final = httpx.Headers({"Content-Type": "text/plain"})
+    with respx.mock(using="httpx") as upstream:
+        route: Final = upstream.post(host="vertex.test").respond(json=_GEMINI_IMAGE_ANSWER)
+        litellm.image_generation(
+            model=model,
+            prompt="test",
+            api_base="https://vertex.test",
+            api_key="<API_KEY>",
+            extra_headers=headers,
+        )
+
+    assert route.calls.last.request.headers.get_list("content-type") == ["application/json"]
+    assert headers.raw == [(b"Content-Type", b"text/plain")]
+
+
+def test_azure_image_generation_replaces_authorization_without_changing_caller_headers() -> None:
+    headers: Final = httpx.Headers({"Authorization": "old"})
+    with respx.mock(using="httpx") as upstream:
+        route: Final = upstream.post(host="example.azure.com").respond(json=_OPENAI_IMAGE_ANSWER)
+        litellm.image_generation(
+            model="azure/gpt-image-1",
+            prompt="a red circle",
+            api_base="https://example.azure.com",
+            api_key="<API_KEY>",
+            api_version="2025-04-01-preview",
+            headers=headers,
+            extra_headers={"Authorization": "new"},
+        )
+
+    assert route.calls.last.request.headers.get_list("authorization") == ["new"]
+    assert headers.raw == [(b"Authorization", b"old")]
+
+
 @pytest.mark.asyncio
 async def test_azure_image_generation_request_body():
     """Azure deployment URL selects the model; JSON body omits ``model`` (#26316)."""

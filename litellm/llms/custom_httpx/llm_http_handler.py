@@ -303,6 +303,30 @@ def _merge_headers_case_insensitive(
     }
 
 
+def _image_generation_headers(headers: object) -> dict[str, object]:  # mutable-ok: provider validation updates headers
+    if isinstance(headers, httpx.Headers):
+        return require_attributes(headers.copy(), dict[str, object], "update")
+    return dict(as_str_mapping(headers) or {})
+
+
+def _image_wire_headers(
+    config: BaseImageEditConfig | BaseImageGenerationConfig,
+    headers: dict[str, object],  # mutable-ok: non-Vertex calls forward the request dict unchanged
+    handler: HTTPHandler | AsyncHTTPHandler,
+) -> dict[str, object]:  # mutable-ok: the HTTP handlers accept a dict of headers
+    from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import VertexAIGeminiImageEditConfig
+    from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import VertexAIGeminiImageGenerationConfig
+
+    if not isinstance(config, (VertexAIGeminiImageEditConfig, VertexAIGeminiImageGenerationConfig)):
+        return headers
+
+    encoding: Final = next(
+        (value for name, value in reversed(headers.items()) if name.lower() == "accept-encoding"),
+        "identity" if handler.uses_default_accept_encoding else handler.client.headers["accept-encoding"],
+    )
+    return _merge_headers_case_insensitive(headers, {"Accept-Encoding": encoding})
+
+
 def _client_request_headers(
     response_api_optional_request_params: Mapping[str, object],
     extra_headers: Mapping[str, object] | None,
@@ -8170,7 +8194,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = image_edit_provider_config.validate_environment(
+        validated_headers: Final = image_edit_provider_config.validate_environment(
             api_key=litellm_params.api_key,
             headers=image_edit_optional_request_params.get("extra_headers", {}) or {},
             model=model,
@@ -8179,7 +8203,8 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            validated_headers.update(extra_headers)
+        headers: Final = _image_wire_headers(image_edit_provider_config, validated_headers, sync_httpx_client)
 
         api_base: Final = image_edit_provider_config.get_complete_url(
             model=model,
@@ -8219,7 +8244,7 @@ class BaseLLMHTTPHandler:
             if stream_body is not None:
                 return sync_httpx_client.post(  # pyright: ignore[reportUnknownMemberType]  # legacy post signature has untyped parameters
                     url=api_base,
-                    headers=_image_edit_stream_headers(headers, stream_body),  # pyright: ignore[reportUnknownArgumentType]  # legacy provider headers are untyped
+                    headers=_image_edit_stream_headers(headers, stream_body),
                     content=_ImageEditContent(stream_body),
                     timeout=timeout,
                     stream=stream,
@@ -8309,7 +8334,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        validated_headers: Final = await asyncio.to_thread(
             image_edit_provider_config.validate_environment,
             api_key=litellm_params.api_key,
             headers=image_edit_optional_request_params.get("extra_headers", {}) or {},
@@ -8319,7 +8344,8 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            validated_headers.update(extra_headers)
+        headers: Final = _image_wire_headers(image_edit_provider_config, validated_headers, async_httpx_client)
 
         api_base: Final = image_edit_provider_config.get_complete_url(
             model=model,
@@ -8359,7 +8385,7 @@ class BaseLLMHTTPHandler:
             if stream_body is not None:
                 return await async_httpx_client.post(  # pyright: ignore[reportUnknownMemberType]  # legacy post signature has untyped parameters
                     url=api_base,
-                    headers=_image_edit_stream_headers(headers, stream_body),  # pyright: ignore[reportUnknownArgumentType]  # legacy provider headers are untyped
+                    headers=_image_edit_stream_headers(headers, stream_body),
                     content=_AsyncImageEditContent(stream_body),
                     timeout=timeout,
                     stream=stream,
@@ -8472,9 +8498,9 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
+        validated_headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
             api_key=api_key,
-            headers=image_generation_optional_request_params.get("extra_headers", {}) or {},
+            headers=_image_generation_headers(image_generation_optional_request_params.get("extra_headers")),
             model=model,
             messages=[],
             optional_params=image_generation_optional_request_params,
@@ -8482,7 +8508,8 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            validated_headers.update(extra_headers)
+        headers: Final = _image_wire_headers(image_generation_provider_config, validated_headers, sync_httpx_client)
 
         api_base: Final = image_generation_provider_config.get_complete_url(
             model=model,
@@ -8564,7 +8591,7 @@ class BaseLLMHTTPHandler:
         model: str,
         prompt: str,
         image_generation_provider_config: BaseImageGenerationConfig,
-        image_generation_optional_request_params: dict,
+        image_generation_optional_request_params: dict[str, object],
         custom_llm_provider: str,
         litellm_params: dict,
         logging_obj: LiteLLMLoggingObj,
@@ -8590,9 +8617,10 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
+        validated_headers: Final[dict[str, object]] = await asyncio.to_thread(
+            image_generation_provider_config.validate_environment,
             api_key=api_key,
-            headers=image_generation_optional_request_params.get("extra_headers", {}) or {},
+            headers=_image_generation_headers(image_generation_optional_request_params.get("extra_headers")),
             model=model,
             messages=[],
             optional_params=image_generation_optional_request_params,
@@ -8600,7 +8628,8 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            validated_headers.update(extra_headers)
+        headers: Final = _image_wire_headers(image_generation_provider_config, validated_headers, async_httpx_client)
 
         api_base: Final = image_generation_provider_config.get_complete_url(
             model=model,

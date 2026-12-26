@@ -4,6 +4,7 @@ import importlib
 import math
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints, overload
 
 from pydantic import TypeAdapter, ValidationError
@@ -24,6 +25,7 @@ from litellm.exceptions import LiteLLMUnknownProvider
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     callable_of,
     drops_unsupported_params,
     require_attributes,
@@ -367,7 +369,12 @@ def image_generation(
         litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
         client: Final = kwargs.get("client", None)
         extra_headers: Final = kwargs.get("extra_headers", None)
-        headers: Final = require_attributes(kwargs.get("headers", None) or {}, dict[str, str], "update")
+        supplied_headers: Final = as_str_mapping(kwargs.get("headers"))
+        headers: Final = require_attributes(
+            supplied_headers.copy() if isinstance(supplied_headers, httpx.Headers) else dict(supplied_headers or {}),
+            dict[str, str],
+            "update",
+        )
         base_model: Final = str_param(kwargs, "base_model")
         call_kwargs: Final[Mapping[str, object]] = kwargs
         max_retries: Final = call_kwargs.get("max_retries")
@@ -575,6 +582,10 @@ def image_generation(
             litellm.LlmProviders.VOLCENGINE,
             litellm.LlmProviders.CLOUDFLARE,
         ) or (custom_llm_provider == litellm.LlmProviders.TENCENT and image_generation_config is not None):
+            from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import (
+                VertexAIGeminiImageGenerationConfig,
+            )
+
             if image_generation_config is None:
                 raise ValueError(f"image generation config is not supported for {custom_llm_provider}")
 
@@ -592,6 +603,8 @@ def image_generation(
                 else api_base or litellm.api_base
             )
             litellm_params_dict["api_base"] = _api_base
+            http_handler: Final = _image_http_handler(supplied_openai_client, call_kwargs.get("client"))
+            vertex_gemini: Final = isinstance(image_generation_config, VertexAIGeminiImageGenerationConfig)
 
             return llm_http_handler.image_generation_handler(
                 api_key=api_key if supplied_openai_client is None else supplied_openai_client.api_key,
@@ -607,8 +620,24 @@ def image_generation(
                 litellm_params=litellm_params_dict,
                 logging_obj=litellm_logging_obj,
                 timeout=timeout_limit,
-                client=_image_http_handler(supplied_openai_client, call_kwargs.get("client")),
-                _is_async=aimg_generation is True and custom_llm_provider in _ASYNC_IMAGE_HANDLER_PROVIDERS,
+                client=http_handler,
+                extra_headers=(
+                    {
+                        "Accept-Encoding": value
+                        for name, value in chain(
+                            (supplied_headers or {}).items(),
+                            (as_str_mapping(optional_params.get("extra_headers")) or {}).items(),
+                        )
+                        if name.lower() == "accept-encoding"
+                    }
+                    if vertex_gemini
+                    else None
+                ),
+                _is_async=aimg_generation is True
+                and (
+                    custom_llm_provider in _ASYNC_IMAGE_HANDLER_PROVIDERS
+                    or (isinstance(http_handler, AsyncHTTPHandler) and vertex_gemini)
+                ),
                 max_retries=(
                     _sdk_max_retries(max_retries, is_router_call)
                     if custom_llm_provider == litellm.LlmProviders.VOLCENGINE
@@ -1010,6 +1039,18 @@ def _passthrough_edit_params(
     }
 
 
+def _forwarded_image_edit_headers(headers: object, config: BaseImageEditConfig) -> Mapping[str, object]:
+    forwarded: Final = as_str_mapping(headers)
+    if not forwarded or isinstance(forwarded, dict):
+        return forwarded or {}
+
+    from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import VertexAIGeminiImageEditConfig
+
+    if not isinstance(config, VertexAIGeminiImageEditConfig):
+        return {}
+    return {name: value for name, value in forwarded.items() if name.lower() == "accept-encoding"}
+
+
 def _custom_handler_edit_params(
     kwargs: Mapping[str, object], openai_params: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: CustomLLM.image_edit takes optional_params as a dict
@@ -1075,16 +1116,6 @@ def image_edit(
 
         # add images / or return a single image
         images: Final = image if isinstance(image, list) else ([image] if image is not None else [])
-
-        headers_from_kwargs: Final = kwargs.get("headers")
-        merged_extra_headers: Final[dict[str, object]] = {}
-        if isinstance(headers_from_kwargs, dict):
-            merged_extra_headers.update(headers_from_kwargs)
-        if isinstance(extra_headers, dict):
-            merged_extra_headers.update(extra_headers)
-
-        if merged_extra_headers:
-            extra_headers = dict(merged_extra_headers)
 
         # get llm provider logic
         model, custom_llm_provider, _, _ = get_llm_provider(
@@ -1168,6 +1199,11 @@ def image_edit(
 
         if image_edit_provider_config is None:
             raise ValueError(f"image edit is not supported for {custom_llm_provider}")
+
+        forwarded: Final = _forwarded_image_edit_headers(kwargs.get("headers"), image_edit_provider_config)
+        overrides: Final = extra_headers or {}
+        if forwarded or overrides:
+            extra_headers = {**{k: v for k, v in forwarded.items() if k not in overrides}, **overrides}
 
         local_vars.update(kwargs)
         provider_supported_params: Final[frozenset[str]] = frozenset(

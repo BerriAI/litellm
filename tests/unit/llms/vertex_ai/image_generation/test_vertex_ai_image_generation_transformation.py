@@ -1,20 +1,24 @@
 import base64
 import datetime
 import json
+import threading
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from google.oauth2.credentials import Credentials
+from google.auth.transport import Request
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.cost.image.providers.vertex_ai import cost_calculator
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
 from litellm.llms.vertex_ai.image_generation import (
     get_vertex_ai_image_generation_config,
@@ -576,7 +580,6 @@ class TestGetVertexAIImageGenerationConfig:
 class TestVertexAIImageGenerationIntegration:
     """Integration tests for Vertex AI image generation"""
 
-
     def test_gemini_get_complete_url(self):
         """Test Gemini config URL generation"""
         config = VertexAIGeminiImageGenerationConfig()
@@ -955,3 +958,170 @@ def test_vertex_gemini_generation_accepts_the_snake_case_image_config() -> None:
     }
     with pytest.raises(litellm.UnsupportedParamsError, match="`image_config`"):
         _sent_gemini_generation_request(image_config="banana")
+
+
+@pytest.mark.parametrize(
+    ("dispatch", "client_encoding", "forwarded", "extra", "expected"),
+    (
+        ("sync", None, {}, {}, "identity"),
+        ("worker", None, {}, {}, "identity"),
+        ("async", None, {}, {}, "identity"),
+        ("deleted", None, {}, {}, "identity"),
+        ("sync", "gzip, identity;q=0", {}, {}, "gzip, identity;q=0"),
+        ("worker", "gzip, identity;q=0", {}, {}, "gzip, identity;q=0"),
+        ("async", "gzip, identity;q=0", {}, {}, "gzip, identity;q=0"),
+        ("sync", "gzip", {}, {"accept-encoding": "br"}, "br"),
+        ("worker", "gzip", {}, {"accept-encoding": "br"}, "br"),
+        ("async", "gzip, identity;q=0", {}, {"accept-encoding": "br"}, "br"),
+        ("async", "deflate", {"aCcEpT-EnCoDiNg": "gzip, identity;q=0"}, {}, "gzip, identity;q=0"),
+        ("async", "deflate", {"Accept-Encoding": "gzip"}, {"X-Test": "1"}, "gzip"),
+        ("async", "deflate", {"Accept-Encoding": "gzip"}, {"accept-encoding": "br"}, "br"),
+    ),
+)
+async def test_vertex_gemini_generation_accept_encoding_on_the_wire(
+    dispatch: str, client_encoding: str | None, forwarded: dict[str, str], extra: dict[str, str], expected: str
+) -> None:
+    url: Final = "https://vertex.test/generate"
+    async with AsyncExitStack() as stack:
+        if client_encoding is not None:
+            defaults: Final = {"Accept-Encoding": client_encoding, "X-Image-Client": "supplied"}
+            handler = (
+                AsyncHTTPHandler(client=await stack.enter_async_context(httpx.AsyncClient(headers=defaults)))
+                if dispatch == "async"
+                else HTTPHandler(client=stack.enter_context(httpx.Client(headers=defaults)))
+            )
+        elif dispatch in ("async", "deleted"):
+            handler = AsyncHTTPHandler()
+            stack.push_async_callback(handler.close)
+            if dispatch == "deleted":
+                del handler.client.headers["accept-encoding"]
+        else:
+            handler = None
+        original: Final = handler.client.headers.raw if handler else None
+        with respx.mock(using="httpx") as upstream:
+            route: Final = upstream.post(url).respond(json=_GEMINI_IMAGE_REPLY)
+            params: Final = dict(
+                model="vertex_ai/gemini-3.1-flash-image",
+                prompt="a lighthouse",
+                api_base=url,
+                client=handler,
+                headers=forwarded,
+                extra_headers=extra,
+            )
+            if dispatch == "sync":
+                litellm.image_generation(**params)
+            else:
+                await litellm.aimage_generation(**params)
+            sent: Final = route.calls.last.request.headers
+            assert sent.get_list("accept-encoding") == [expected]
+            if client_encoding is not None:
+                assert sent["X-Image-Client"] == "supplied"
+            if handler:
+                assert handler.client.headers.raw == original
+
+
+def test_vertex_gemini_generation_keeps_client_encoding_with_dropped_extra_headers() -> None:
+    url: Final = "https://vertex.test/generate"
+    with httpx.Client(headers={"Accept-Encoding": "deflate"}) as client, respx.mock(using="httpx") as upstream:
+        route: Final = upstream.post(url).respond(json=_GEMINI_IMAGE_REPLY)
+        litellm.image_generation(
+            model="vertex_ai/gemini-3.1-flash-image",
+            prompt="test",
+            api_base=url,
+            client=HTTPHandler(client=client),
+            extra_headers={"Accept-Encoding": "gzip"},
+            additional_drop_params=["extra_headers"],
+        )
+    assert route.calls.last.request.headers.get_list("accept-encoding") == ["deflate"]
+
+
+@pytest.mark.parametrize("asynchronous", (False, True))
+async def test_vertex_gemini_generation_reuses_extra_headers_without_stale_encoding(asynchronous: bool) -> None:
+    url: Final = "https://vertex.test/generate"
+    extra: Final = {"accept-encoding": "gzip"}
+    with respx.mock(using="httpx") as upstream:
+        route: Final = upstream.post(url).respond(json=_GEMINI_IMAGE_REPLY)
+        handler: Final = AsyncHTTPHandler()
+        try:
+            for encoding in ("gzip", "br"):
+                extra["accept-encoding"] = encoding
+                params: Final = dict(
+                    model="vertex_ai/gemini-3.1-flash-image", prompt="test", api_base=url, extra_headers=extra
+                )
+                if asynchronous:
+                    await litellm.aimage_generation(**params, client=handler)
+                else:
+                    litellm.image_generation(**params)
+            assert [call.request.headers.get_list("accept-encoding") for call in route.calls] == [["gzip"], ["br"]]
+            assert extra == {"accept-encoding": "br"}
+        finally:
+            await handler.close()
+
+
+async def test_async_vertex_gemini_generation_keeps_client_encoding_on_connection_retry() -> None:
+    url: Final = "https://vertex.test/generate"
+    encoding: Final = "gzip, identity;q=0"
+    with respx.mock(using="httpx") as upstream:
+        route: Final = upstream.post(url).mock(
+            side_effect=[httpx.ConnectError("scripted retry"), httpx.Response(200, json=_GEMINI_IMAGE_REPLY)]
+        )
+        handler: Final = AsyncHTTPHandler()
+        handler.client.headers["Accept-Encoding"] = encoding
+        try:
+            await litellm.aimage_generation(
+                model="vertex_ai/gemini-3.1-flash-image", prompt="test", api_base=url, client=handler
+            )
+        finally:
+            await handler.close()
+        assert [call.request.headers.get_list("accept-encoding") for call in route.calls] == [[encoding], [encoding]]
+
+
+async def test_async_vertex_gemini_generation_refreshes_credentials_off_event_loop() -> None:
+    event_loop_thread: Final = threading.get_ident()
+    token: Final = "offline-test"
+
+    class LocalCredentials(Credentials):
+        def refresh(self, request: Request) -> None:
+            assert threading.get_ident() != event_loop_thread
+            self.token = token
+
+    url: Final = "https://us-central1-aiplatform.googleapis.com/v1/projects/local-project/locations/us-central1/publishers/google/models/gemini-3.1-flash-image:generateContent"
+    with (
+        patch("google.auth.default", return_value=(LocalCredentials(token=None), "local-project")),
+        respx.mock(using="httpx") as upstream,
+    ):
+        route: Final = upstream.post(url).respond(json=_GEMINI_IMAGE_REPLY)
+        handler: Final = AsyncHTTPHandler()
+        try:
+            await litellm.aimage_generation(
+                model="vertex_ai/gemini-3.1-flash-image",
+                prompt="test",
+                vertex_project="local-project",
+                vertex_location="us-central1",
+                client=handler,
+            )
+        finally:
+            await handler.close()
+        assert route.calls.last.request.headers["Authorization"] == f"Bearer {token}"
+
+
+async def test_async_vertex_gemini_generation_parses_reply_off_event_loop() -> None:
+    event_loop_thread: Final = threading.get_ident()
+
+    class ImageReply(httpx.Response):
+        parsed_on: int | None = None
+
+        def json(self, **kwargs: object) -> object:
+            self.parsed_on = threading.get_ident()
+            return super().json(**kwargs)
+
+    reply: Final = ImageReply(200, json=_GEMINI_IMAGE_REPLY)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: reply)) as client:
+        await litellm.aimage_generation(
+            model="vertex_ai/gemini-3.1-flash-image",
+            prompt="a lighthouse",
+            api_base="https://vertex.test/generate",
+            client=AsyncHTTPHandler(client=client),
+        )
+    assert reply.parsed_on is not None
+    assert reply.parsed_on != event_loop_thread
