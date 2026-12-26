@@ -1,23 +1,27 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
-
-use futures_util::{SinkExt, StreamExt};
-use litellm_http::{
-    Client,
-    websocket::{self, UpstreamWebSocket},
-};
-use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::{
-    Message,
-    http::{HeaderMap, HeaderName, HeaderValue},
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use litellm_llms::ErrorDetail;
+use litellm_http::{Client, websocket::MessageLimit};
+use litellm_secret_value::SecretValue;
+use litellm_ws_relay::{
+    Provider, ProviderSocket, Received, WebSocket, WebSocketProvider, WebSocketTarget,
+};
 
 use super::Error;
 
 #[derive(Clone)]
-pub struct ResponsesWebSocketConnection {
-    socket: Arc<Mutex<Option<UpstreamWebSocket>>>,
+pub struct ResponsesWebSocketConnection(Arc<Connection>);
+
+struct Connection {
+    socket: WebSocket,
+    closed: AtomicBool,
 }
 
 impl ResponsesWebSocketConnection {
@@ -34,36 +38,23 @@ impl ResponsesWebSocketConnection {
         timeout: Option<Duration>,
     ) -> Result<Self, Error> {
         litellm_inference::diagnostic::operation("litellm.websocket.connect_url", async {
-            let headers = headers
-                .iter()
-                .map(|(name, value)| {
-                    Ok((
-                        name.parse::<HeaderName>().map_err(|error| {
-                            Error::invalid_request(ErrorDetail::invalid(
-                                "WebSocket header name",
-                                error,
-                            ))
-                        })?,
-                        HeaderValue::from_str(value).map_err(|error| {
-                            Error::invalid_request(ErrorDetail::invalid(
-                                "WebSocket header value",
-                                error,
-                            ))
-                        })?,
-                    ))
-                })
-                .collect::<Result<HeaderMap, Error>>()?;
-            let socket = websocket::connect(
-                client,
-                url,
-                headers,
-                timeout,
-                websocket::MessageLimit::Transport,
-            )
-            .await?;
-            Ok(Self {
-                socket: Arc::new(Mutex::new(Some(socket))),
-            })
+            let target = WebSocketTarget {
+                url: SecretValue::new(url),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), SecretValue::new(value.as_str())))
+                    .collect(),
+            };
+            let provider = WebSocketProvider {
+                http: client,
+                limit: MessageLimit::Transport,
+                connect_timeout: timeout,
+            };
+            let socket = provider.connect(&target).await?;
+            Ok(Self(Arc::new(Connection {
+                socket,
+                closed: AtomicBool::new(false),
+            })))
         })
         .await
     }
@@ -76,14 +67,10 @@ impl ResponsesWebSocketConnection {
     )]
     pub async fn send_text(&self, text: String) -> Result<(), Error> {
         litellm_inference::diagnostic::operation("litellm.websocket.send_text", async {
-            let mut socket = self.socket.lock().await;
-            let Some(socket) = socket.as_mut() else {
+            if self.is_closed() {
                 return Err(litellm_http::Error::websocket_closed().into());
-            };
-            socket
-                .send(Message::Text(text))
-                .await
-                .map_err(|error| litellm_http::Error::from(error).into())
+            }
+            self.0.socket.send(text).await
         })
         .await
     }
@@ -96,20 +83,20 @@ impl ResponsesWebSocketConnection {
     )]
     pub async fn recv_text(&self) -> Result<Option<String>, Error> {
         litellm_inference::diagnostic::operation("litellm.websocket.recv_text", async {
-            let mut socket = self.socket.lock().await;
-            let Some(socket) = socket.as_mut() else {
+            if self.is_closed() {
                 return Ok(None);
-            };
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => Ok(Some(text)),
-                Some(Ok(Message::Binary(bytes))) => String::from_utf8(bytes.to_vec())
-                    .map(Some)
-                    .map_err(|error| {
-                        Error::invalid_response(ErrorDetail::invalid("WebSocket text frame", error))
-                    }),
-                Some(Ok(Message::Close(_))) | None => Ok(None),
-                Some(Ok(_)) => Ok(None),
-                Some(Err(error)) => Err(litellm_http::Error::from(error).into()),
+            }
+            match self.0.socket.recv().await? {
+                Received::Frame(text) => Ok(Some(text)),
+                Received::Closed(_) => {
+                    self.0.closed.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                Received::Dropped(reason) => {
+                    self.0.closed.store(true, Ordering::Release);
+                    tracing::debug!(reason, "Responses WebSocket dropped");
+                    Err(litellm_http::Error::websocket_closed().into())
+                }
             }
         })
         .await
@@ -121,18 +108,16 @@ impl ResponsesWebSocketConnection {
         skip_all,
         fields(outcome)
     )]
-    pub async fn close(&self) -> Result<(), Error> {
-        litellm_inference::diagnostic::operation("litellm.websocket.close", async {
-            let mut socket = self.socket.lock().await;
-            if let Some(socket) = socket.as_mut() {
-                socket
-                    .close(None)
-                    .await
-                    .map_err(litellm_http::Error::from)?;
-            }
-            *socket = None;
-            Ok(())
+    pub async fn close(&self) {
+        let Ok(()) = litellm_inference::diagnostic::operation("litellm.websocket.close", async {
+            self.0.closed.store(true, Ordering::Release);
+            self.0.socket.close().await;
+            Ok::<(), Infallible>(())
         })
-        .await
+        .await;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
     }
 }
