@@ -666,3 +666,20 @@ def test_azure_ai_claude_sends_a_system_kwarg_unless_a_system_message_sets_the_p
     )
 
     assert json.loads(route.calls.last.request.content)["system"] == sent_system
+
+
+@pytest.mark.parametrize("base_model", ["claude-haiku-4-5", "azure_ai/claude-haiku-4-5", "anthropic/claude-haiku-4-5"])
+def test_azure_anthropic_drop_params_reads_a_base_model_with_any_provider_prefix(
+    base_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AzureAnthropicConfig().transform_request(
+        model="claude-house-haiku",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "low"}},
+        litellm_params={"api_key": "test-key", "drop_params": True, "base_model": base_model},
+        headers={"api-key": "test-key", "anthropic-version": "2023-06-01"},
+    )
+
+    assert "output_config" not in result

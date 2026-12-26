@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, takewhile
+from itertools import chain, filterfalse, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -175,6 +175,10 @@ _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")
 _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
+EFFORT_CAPABILITY_KEYS: Final = (
+    "supports_output_config",
+    *(f"supports_{level}_reasoning_effort" for level in ("low", "minimal", "medium", "high", "xhigh", "max")),
+)
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
@@ -1376,6 +1380,45 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def is_catalog_model(model: str, custom_llm_provider: str) -> bool:
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        loaded: Final = GetModelCostMap.loaded_model_cost_map()
+        bare: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
+        keys: Final = (*bare, *(AnthropicModelInfo._host_model_map_key(cand, custom_llm_provider) for cand in bare))
+        return any(key in bundled or key in loaded for key in keys)
+
+    @staticmethod
+    def states_effort_support(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
+        from litellm.utils import deployment_model_info
+
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        names: Final = tuple(dict.fromkeys((model, f"{custom_llm_provider}/{model}")))
+        return (
+            any(isinstance(deployment.get(key), bool) for key in EFFORT_CAPABILITY_KEYS)
+            or any(
+                AnthropicModelInfo._get_model_capability(name, key) is not None
+                for name, key in product(names, EFFORT_CAPABILITY_KEYS)
+            )
+            or any(
+                AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
+                for key in EFFORT_CAPABILITY_KEYS
+            )
+        )
+
+    @staticmethod
+    def is_mapped_model(model: str) -> bool:
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        return any(
+            cand in litellm.model_cost or cand in bundled
+            for cand in AnthropicModelInfo._model_map_lookup_candidates(model)
+        )
 
     @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:

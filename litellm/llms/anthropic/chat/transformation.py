@@ -150,6 +150,7 @@ from litellm.utils import (
     Usage,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
+    deployment_model_info,
     get_max_tokens,
     has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
@@ -160,6 +161,7 @@ from litellm.utils import (
 )
 
 from ..common_utils import (
+    EFFORT_CAPABILITY_KEYS,
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
@@ -222,6 +224,9 @@ _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
 _CONTENT_BLOCKS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _RESPONSE_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _REQUEST_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_OUTPUT_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_DECLARED_EFFORT_KEYS: Final = (*EFFORT_CAPABILITY_KEYS, "supports_adaptive_thinking")
+_OUTPUT_CONFIG_EFFORTS: Final = frozenset(("high", "medium", "low", "xhigh", "max"))
 EXTRA_BODY_GUARDED_KEYS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages", "system", "tools", "stream"})
 _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
     ("date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid")
@@ -903,6 +908,8 @@ DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING: Final = (
     "(drop_params=True). Effort is only supported on Opus 4.5+, "
     "Sonnet 4.6+, and Mythos Preview."
 )
+
+DROP_UNSUPPORTED_EFFORT_WARNING: Final = "Dropping `output_config.effort` for model=%s under drop_params: %s"
 
 DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
     "Dropping adaptive `thinking` for model=%s: max_tokens is too small to fit the minimum thinking budget."
@@ -3302,7 +3309,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         request_body: Final = dict(
             with_mcp_toolsets(translated_body, sent_headers) if self.sends_mcp_toolsets() else translated_body
         )
-        self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
+        self._apply_output_config(
+            data=request_body,
+            model=model,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            drop_params=drop_params,
+        )
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
             raise admitted
@@ -3325,7 +3338,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             raise admitted
         return admitted
 
-    def _apply_output_config(self, data: dict[str, object], model: str, optional_params: dict[str, object]) -> None:
+    def _apply_output_config(
+        self,
+        data: dict[str, object],
+        model: str,
+        optional_params: dict[str, object],
+        litellm_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> None:
         """Validate and apply output_config to the request data.
 
         The ``drop_params`` gate here is an effort gate: ``format`` is a
@@ -3338,40 +3358,109 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         output_config: Final = optional_params.get("output_config")
         if not output_config or not isinstance(output_config, dict):
             return
-        if (
-            litellm.drop_params is True
-            and any(key != "format" for key in output_config)
-            and not self._model_supports_effort_param(model, self._resolved_provider)
-        ):
-            litellm.verbose_logger.warning(
-                DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
-                model,
-            )
-            preserved_format: Final = output_config.get("format")
-            if preserved_format is None:
-                optional_params.pop("output_config", None)
-                data.pop("output_config", None)
-                return
-            format_only: Final = {"format": preserved_format}
-            optional_params["output_config"] = format_only  # rebind-ok: out-param store
-            data["output_config"] = format_only  # rebind-ok: out-param store
+        capability_model: Final = self._effort_capability_model(model, litellm_params)
+        sent: Final = self._output_config_to_send(
+            model=model,
+            output_config=_OUTPUT_CONFIG_ADAPTER.validate_python(output_config),
+            effort_model=capability_model or model,
+            drops_unsupported=drop_params and (litellm.drop_params is True or capability_model is not None),
+            declared=self._declared_effort_flags(capability_model or model, litellm_params),
+        )
+        if sent is None:
+            optional_params.pop("output_config", None)
+            data.pop("output_config", None)
             return
+        optional_params["output_config"] = sent  # rebind-ok: out-param store
+        data["output_config"] = sent  # rebind-ok: out-param store
+
+    def _effort_capability_model(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        provider: Final = self._resolved_provider
+        if (
+            AnthropicModelInfo.is_catalog_model(model, provider)
+            or AnthropicModelInfo.states_effort_support(model, provider, litellm_params)
+            or self._model_supports_effort_param(model, provider)
+        ):
+            return model
+        if self._is_adaptive_thinking_model(model, provider):
+            return None
+        base_model: Final = litellm_params.get("base_model")
+        declared: Final = base_model.rpartition("/")[2] if isinstance(base_model, str) else None
+        if declared is not None and AnthropicModelInfo.is_mapped_model(declared):
+            return declared
+        return model if AnthropicModelInfo.is_mapped_model(model) else None
+
+    def _declared_effort_flags(self, model: str, litellm_params: Mapping[str, object]) -> Mapping[str, bool]:
+        provider: Final = self._resolved_provider
+        if AnthropicModelInfo.is_catalog_model(model, provider):
+            return MappingProxyType({})
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        from_rows: Final = {
+            key: row
+            for key in _DECLARED_EFFORT_KEYS
+            if (row := AnthropicModelInfo._get_model_capability(f"{provider}/{model}", key)) is not None
+        }
+        from_deployment: Final = {key: True for key in _DECLARED_EFFORT_KEYS if deployment.get(key) is True}
+        return MappingProxyType({**from_rows, **from_deployment})
+
+    def _effort_flag(self, model: str, key: str, declared: Mapping[str, bool]) -> bool:
+        stated: Final = declared.get(key)
+        if stated is not None:
+            return stated
+        return AnthropicModelInfo._supports_model_capability(model, key, self._resolved_provider)
+
+    def effort_accepted_after_transform(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        effort_model: Final = self._effort_capability_model(model, litellm_params) or model
+        declared: Final = self._declared_effort_flags(effort_model, litellm_params)
+        return any(self._effort_flag(effort_model, key, declared) for key in EFFORT_CAPABILITY_KEYS)
+
+    def _drops_unsupported_output_config(
+        self, model: str, output_config: Mapping[str, object], declared: Mapping[str, bool]
+    ) -> bool:
+        return any(key != "format" for key in output_config) and not any(
+            self._effort_flag(model, key, declared) for key in EFFORT_CAPABILITY_KEYS
+        )
+
+    def _declared_effort_gate(self, model: str, effort: str | None, declared: Mapping[str, bool]) -> str | None:
+        if effort == "max" and not (
+            self._effort_flag(model, "supports_adaptive_thinking", declared)
+            or self._effort_flag(model, "supports_max_reasoning_effort", declared)
+        ):
+            return f"effort='max' is not supported by this model. Got model: {model}"
+        if effort == "xhigh" and not self._effort_flag(model, "supports_xhigh_reasoning_effort", declared):
+            return f"effort='xhigh' is not supported by this model. Got model: {model}"
+        return None
+
+    def _output_config_to_send(
+        self,
+        model: str,
+        output_config: Mapping[str, object],
+        effort_model: str,
+        drops_unsupported: bool,
+        declared: Mapping[str, bool],
+    ) -> Mapping[str, object] | None:
+        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, declared):
+            litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, effort_model)
+            preserved_format: Final = output_config.get("format")
+            return None if preserved_format is None else {"format": preserved_format}
         effort: Final = output_config.get("effort")
-        valid_efforts: Final = ["high", "medium", "low", "xhigh", "max"]
-        if effort is not None and effort not in valid_efforts:
+        valid_effort: Final = effort if isinstance(effort, str) and effort in _OUTPUT_CONFIG_EFFORTS else None
+        if effort is not None and valid_effort is None:
             raise litellm.exceptions.BadRequestError(
                 message=(f"Invalid effort value: {effort!r}. Must be one of: 'high', 'medium', 'low', 'xhigh', 'max'"),
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        gate_error: Final = self._validate_effort_for_model(model, effort, self._resolved_provider)
-        if gate_error is not None:
+        gate_error: Final = self._declared_effort_gate(effort_model, valid_effort, declared)
+        if gate_error is None:
+            return output_config
+        if not drops_unsupported:
             raise litellm.exceptions.BadRequestError(
                 message=gate_error,
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        data["output_config"] = output_config
+        litellm.verbose_logger.warning(DROP_UNSUPPORTED_EFFORT_WARNING, effort_model, gate_error)
+        return {key: value for key, value in output_config.items() if key != "effort"} or None
 
     def _resolve_json_mode_non_streaming(
         self,
