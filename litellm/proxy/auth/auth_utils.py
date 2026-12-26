@@ -480,12 +480,25 @@ def _endpoint_key(url: str) -> str:
     return f"{scheme.lower()}{separator}{host.lower() if host.isascii() else host}{slash}{path}"
 
 
-def _deployment_chose_endpoint(litellm_params: LiteLLMParamsTypedDict, param: str, endpoint: str) -> bool:
-    match litellm_params:
-        case {"api_base": str(configured)} if _endpoint_key(configured) == _endpoint_key(endpoint):
-            return True
+def _named_credential_endpoints(params: Mapping[str, object]) -> Mapping[str, object]:
+    match params:
+        case {"litellm_credential_name": str(name)} if name:
+            credential: Final = CredentialAccessor.find_credential(name)
+            return credential.credential_values if credential is not None else MappingProxyType({})
         case _:
-            return param == "api_base" and _pins_api_base(endpoint, deployment_clientside_auth_params(litellm_params))
+            return MappingProxyType({})
+
+
+def _configured_endpoints(params: Mapping[str, object]) -> frozenset[str]:
+    sources: Final = (params, _named_credential_endpoints(params))
+    values: Final = chain.from_iterable((source.get(param) for param in _CALLER_ENDPOINT_PARAMS) for source in sources)
+    return frozenset(_endpoint_key(value) for value in values if isinstance(value, str) and value.strip())
+
+
+def _deployment_chose_endpoint(litellm_params: LiteLLMParamsTypedDict, param: str, endpoint: str) -> bool:
+    return _endpoint_key(endpoint) in _configured_endpoints(litellm_params) or (
+        param == "api_base" and _pins_api_base(endpoint, deployment_clientside_auth_params(litellm_params))
+    )
 
 
 def _model_group_chose_endpoint(model: str, param: str, endpoint: str, llm_router: Router, team_id: str | None) -> bool:
@@ -1066,36 +1079,43 @@ def _sets_caller_endpoint(params: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(params.get(param)) for param in _CALLER_ENDPOINT_PARAMS)
 
 
-def _inherited_endpoint_levels(
-    target: Mapping[str, object], sources: tuple[Mapping[str, object], ...]
-) -> Iterator[Mapping[str, object]]:
-    yield MappingProxyType({param: target[param] for param in _CALLER_ENDPOINT_PARAMS if param in target})
-    yield from (
-        MappingProxyType({param: source.get(param) for param in _CALLER_ENDPOINT_PARAMS if param not in target})
-        for source in sources
-    )
+def _needs_inherited_judgment(target: Mapping[str, object]) -> bool:
+    return not _sends_caller_key(target) and ("api_key" in target or _sets_caller_endpoint(target))
+
+
+def _endpoint_pairs(params: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    return ((param, params[param]) for param in _CALLER_ENDPOINT_PARAMS if not is_blank_credential(params.get(param)))
 
 
 def _fallback_attempt_levels(
-    target: Mapping[str, object], sources: tuple[Mapping[str, object], ...]
+    root_body: Mapping[str, object], targets: tuple[Mapping[str, object], ...]
 ) -> Iterator[tuple[Mapping[str, object], bool]]:
-    if _sends_caller_key(target) or ("api_key" not in target and not _sets_caller_endpoint(target)):
+    last_judged: Final = max(
+        (index for index, target in enumerate(targets) if _needs_inherited_judgment(target)), default=-1
+    )
+    if last_judged < 0:
         return
-    yield from ((level, False) for level in _inherited_endpoint_levels(target, sources))
+    pairs: Final = chain.from_iterable(_endpoint_pairs(source) for source in (root_body, *targets[: last_judged + 1]))
+    distinct: Final = MappingProxyType(
+        {(param, value if isinstance(value, str) else repr(value)): (param, value) for param, value in pairs}
+    )
+    yield from ((MappingProxyType({param: value}), False) for param, value in distinct.values())
 
 
 def _caller_endpoint_levels(
     request_body: Mapping[str, object], root_body: Mapping[str, object], query_only_fields: frozenset[str]
 ) -> Iterator[tuple[Mapping[str, object], bool]]:
     root_key: Final = "api_key" not in query_only_fields and _sends_caller_key(request_body)
-    yield root_body, root_key
+    root_endpoints: Final = MappingProxyType(
+        {param: root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS if param not in query_only_fields}
+    )
+    yield root_endpoints, root_key
     nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
     yield from ((level, root_key or _sends_caller_key(level)) for level in nested_levels if level is not None)
     targets: Final = tuple(
         target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )
-    sources: Final = (root_body, *targets)
-    yield from chain.from_iterable(_fallback_attempt_levels(target, sources) for target in targets)
+    yield from _fallback_attempt_levels(root_endpoints, targets)
 
 
 def _unkeyed_caller_endpoints(

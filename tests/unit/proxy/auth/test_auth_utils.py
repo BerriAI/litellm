@@ -4627,6 +4627,79 @@ def test_an_api_key_sent_only_in_the_query_string_is_not_the_callers_own_key() -
     )
 
 
+def test_many_repeated_blank_key_fallback_targets_are_checked_in_linear_time() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "api_base": _CONFIGURED_HOST,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+            }
+        ]
+    )
+    targets: Final = [{"model": "gpt-5.6", "api_key": ""}] * 6000
+    started: Final = time.monotonic()
+    _assert_gpt_request({"api_base": _CONFIGURED_HOST, "fallbacks": targets}, {}, router, None)
+    assert time.monotonic() - started < 5
+
+
+def test_an_api_base_sent_only_in_the_query_string_is_ignored_by_the_caller_key_check() -> None:
+    request: Final = _request_with(b"api_base=https%3A%2F%2Fcaller.example%2Fv1", {})
+    assert is_request_body_safe(
+        request_body={"model": "gpt-5.6", "api_base": _CALLER_HOST},
+        general_settings=_PROXY_WIDE,
+        llm_router=None,
+        model="gpt-5.6",
+        query_only_fields=query_only_fields(request),
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "credential_values"),
+    [
+        pytest.param({"base_url": _CONFIGURED_HOST}, None, id="configured_as_base_url"),
+        pytest.param({"litellm_credential_name": "configured-cred"}, {"api_base": _CONFIGURED_HOST}, id="credential"),
+    ],
+)
+def test_a_deployments_endpoint_from_base_url_or_its_named_credential_counts_as_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, object],
+    credential_values: Mapping[str, object] | None,
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        []
+        if credential_values is None
+        else [
+            CredentialItem(
+                credential_name="configured-cred", credential_values=dict(credential_values), credential_info={}
+            )
+        ],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "configurable_clientside_auth_params": ["api_base"],
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+    _assert_gpt_request({"api_base": _CONFIGURED_HOST}, {}, router, None)
+    _assert_gpt_request({"api_base": _CALLER_HOST}, {}, router, _NEEDS_OWN_KEY)
+
+
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
     router: Final = _gpt_router(["api_base"])
     _assert_gpt_request({"api_base": _CALLER_HOST}, {}, router, None, defer_model_checks=True)
