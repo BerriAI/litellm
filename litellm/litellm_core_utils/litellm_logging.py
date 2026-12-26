@@ -4075,6 +4075,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time=start_time,
                 end_time=end_time,
                 cache_hit=cache_hit,
+                ends_stream=True,
                 **kwargs,
             )
             return
@@ -4097,6 +4098,7 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
             cache_hit=cache_hit,
             for_async_request=True,
+            ends_stream=True,
             **kwargs,
         )
 
@@ -5465,10 +5467,14 @@ class Logging(LiteLLMLoggingBaseClass):
         cache_hit: bool | None = None,
         *,
         for_async_request: bool = False,
+        ends_stream: bool = False,
         **kwargs: object,  # kwargs-ok: forwarded to _success_handler_body
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own success
-        logging (including any nested calls its callbacks trigger) is fully done."""
+        logging (including any nested calls its callbacks trigger) is fully done.
+
+        ``ends_stream`` marks a stream's one end-of-stream log, which still reaches callbacks that skip chunk logs
+        when the response builder failed and the result is a chunk carrying best-effort usage."""
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return self._success_handler_body(
@@ -5477,7 +5483,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     end_time=end_time,
                     cache_hit=cache_hit,
                     for_async_request=for_async_request,
-                    ends_stream=False,
+                    ends_stream=ends_stream,
                     request_snapshot=_NO_REQUEST_SNAPSHOT,
                     **kwargs,
                 )
@@ -5502,13 +5508,7 @@ class Logging(LiteLLMLoggingBaseClass):
             self._restore_correlation_context()
 
     def stream_end_success_handler(self, result: object, cache_hit: bool | None) -> None:
-        """The stream wrapper's one end-of-stream log, which still reaches callbacks that skip chunk logs
-        when the response builder failed and the result is a chunk carrying best-effort usage."""
-        try:
-            with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
-                self._success_handler_body(result=result, cache_hit=cache_hit, ends_stream=True)
-        finally:
-            self._restore_correlation_context()
+        self.success_handler(result, cache_hit=cache_hit, ends_stream=True)
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")

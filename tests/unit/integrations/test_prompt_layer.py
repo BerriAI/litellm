@@ -60,6 +60,16 @@ def test_prompt_layer_tracks_metadata_under_the_request_id_it_got_back(monkeypat
     assert posted[1][1] == {"request_id": 42, "api_key": "pl-key", "metadata": {"team": "search"}}
 
 
+def test_prompt_layer_sends_nothing_for_a_request_whose_metadata_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    posted, _ = _log_to_promptlayer(
+        monkeypatch,
+        {"success": True, "request_id": 42},
+        {**REQUEST_KWARGS, "litellm_params": {"metadata": None}},
+    )
+
+    assert posted == [], "a call with no metadata reached PromptLayer, which it never did before this log was restored"
+
+
 @pytest.mark.parametrize(
     ("track_request_body", "logged_error"),
     [
