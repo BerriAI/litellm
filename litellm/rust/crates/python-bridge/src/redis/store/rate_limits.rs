@@ -542,7 +542,7 @@ impl PyRateLimits {
         slot_id: &str,
     ) -> bool {
         self.0
-            .parallel_release_post_call(&request.0, &all(gauges), slot_id)
+            .parallel_release_post_call(&request.0, &all(gauges), slot_id, || ())
     }
 
     fn increment<'py>(

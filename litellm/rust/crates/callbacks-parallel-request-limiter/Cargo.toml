@@ -5,9 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 chrono.workspace = true
 futures-util.workspace = true
+litellm-call-scope.workspace = true
 litellm-callbacks.workspace = true
 litellm-error.workspace = true
 litellm-host.workspace = true
@@ -18,12 +22,16 @@ serde.workspace = true
 serde_json.workspace = true
 strum.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+litellm-cache.workspace = true
+litellm-callbacks-parallel-request-limiter = { workspace = true, features = ["test-support"] }
+litellm-circuit-breaker.workspace = true
 litellm-redis-testing.workspace = true
 litellm-secret-value.workspace = true
+litellm-tracing.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -17,6 +17,7 @@ use litellm_redis_store::{
 use crate::{
     descriptor::{Declared, Descriptor, ITPM_KEYS, Limits, OTPM_KEYS},
     failure::{Failure, python_counter},
+    release_retry::{RELEASE_RETRY_INTERVAL, ReleaseRetries},
     status::{Backend, Code, LimitKind, Response, Status, WindowIdentity, identities},
 };
 
@@ -137,6 +138,7 @@ pub struct Engine {
     settings: Settings,
     now: Now,
     relabel: Option<Relabel>,
+    release_retries: Arc<ReleaseRetries>,
 }
 
 fn limit_kind(kind: Kind) -> LimitKind {
@@ -221,12 +223,22 @@ fn atomic_status(meta: &AtomicMeta, code: Code, limit: i64, count: i64) -> Statu
 
 impl Engine {
     pub fn new(store: Arc<RateLimits>, settings: Settings, now: Now) -> Self {
+        let release_retries =
+            ReleaseRetries::new(Arc::clone(&store), Arc::clone(&now), RELEASE_RETRY_INTERVAL);
         Self {
             store,
             settings,
             now,
             relabel: None,
+            release_retries,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_release_retry_interval(mut self, interval: Duration) -> Self {
+        self.release_retries =
+            ReleaseRetries::new(Arc::clone(&self.store), Arc::clone(&self.now), interval);
+        self
     }
 
     pub fn with_relabel(mut self, relabel: Relabel) -> Self {
@@ -961,6 +973,7 @@ impl Engine {
                     tracing::warn!(
                         "parallel_release_script failed, falling back to in-memory release: {error}"
                     );
+                    self.release_retries.keep(acquisition);
                 }
             }
         }
@@ -975,8 +988,14 @@ impl Engine {
             return false;
         }
         self.release_in_memory(acquisition).await;
-        self.store
-            .parallel_release_post_call(request, &acquisition.gauges, &acquisition.slot_id)
+        let retries = Arc::clone(&self.release_retries);
+        let failed = acquisition.clone();
+        self.store.parallel_release_post_call(
+            request,
+            &acquisition.gauges,
+            &acquisition.slot_id,
+            move || retries.keep(&failed),
+        )
     }
 
     async fn release_in_memory(&self, acquisition: &SlotAcquisition) {
