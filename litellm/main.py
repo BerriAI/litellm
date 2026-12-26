@@ -4519,13 +4519,17 @@ def _bridge_params_with_chat_names_for_converse_fields(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     chat_params: Mapping[str, object],
     dropped_params: Collection[str],
+    responses_only_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    restored: Final = {
-        chat_param: chat_params[chat_param]
+    converse_mapped: Final = tuple(
+        chat_param
         for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
         if converse_field in mapped_params
-        and chat_param not in dropped_params
-        and chat_params.get(chat_param) is not None
+    )
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param in (*converse_mapped, *responses_only_params)
+        if chat_param not in dropped_params and chat_params.get(chat_param) is not None
     }
     resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
     return {
@@ -4577,12 +4581,14 @@ def _responses_bridge_optional_params(
     reached_api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
+    responses_only_sampling_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
         _bridge_params_with_chat_names_for_converse_fields(
             mapped_params,
             chat_params,
             drop_policy(routing_kwargs).additional_drop_params,
+            responses_only_sampling_params,
         )
         if custom_llm_provider == "bedrock"
         else mapped_params
@@ -5430,6 +5436,11 @@ def completion(
         bridges_to_responses_api: Final = (
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
+        responses_only_sampling_params: Final = (
+            litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(model, deployment_base_model)
+            if bridges_to_responses_api and custom_llm_provider == "bedrock"
+            else ()
+        )
         allowed_openai_params: Final[list[str] | None] = (
             [
                 *allowed_openai_param_names(kwargs.get("allowed_openai_params")),
@@ -5513,7 +5524,13 @@ def completion(
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
         )
 
-        mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
+        mapping_args: Final = MappingProxyType(
+            {
+                **optional_param_args,
+                "reasoning_effort": provider_reasoning_effort,
+                **dict.fromkeys(responses_only_sampling_params),
+            }
+        )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
         def optional_params_for_model_info(
@@ -5830,6 +5847,7 @@ def completion(
                 reached_api_base=reached_api_base,
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
+                responses_only_sampling_params=responses_only_sampling_params,
             )
             reasoning_drop_warnings.log_unless_effort_sent(
                 responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)

@@ -1225,6 +1225,29 @@ def test_sampling_params_follow_the_cost_map_row(
 
 
 @pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/us.xai.grok-4.6",
+        "bedrock/chat_completions/global.xai.grok-4.7",
+        "bedrock/chat_completions/us.moonshotai.kimi-k3",
+        "bedrock/chat_completions/us.moonshotai.kimi-k3.1",
+    ],
+)
+def test_converse_only_sampling_refusals_still_send_temperature_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, model: str
+) -> None:
+    """Grok and Kimi rows turn sampling params off for Converse, while AWS's native endpoint takes their
+    ``temperature``, so it reaches AWS unchanged there."""
+    requests, client = _recording_client(
+        json=_chat_completion_json("ok", model.removeprefix("bedrock/").removeprefix("chat_completions/"))
+    )
+    litellm.completion(model=model, messages=[{"role": "user", "content": "hello"}], temperature=0.2, client=client)
+
+    assert str(requests[0].url).endswith("/openai/v1/chat/completions")
+    assert json.loads(requests[0].content)["temperature"] == 0.2
+
+
+@pytest.mark.parametrize(
     "model, param",
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),

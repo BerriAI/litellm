@@ -937,6 +937,44 @@ def test_chat_sampling_params_reach_a_pinned_responses_deployment_of_a_converse_
     assert sent == {"max_output_tokens": 64, "top_p": 0.95, "service_tier": "flex", "parallel_tool_calls": False}
 
 
+@pytest.mark.parametrize(("general", "converse", "sends_temperature"), [(None, False, True), (False, None, False)])
+def test_only_the_converse_sampling_flag_leaves_temperature_on_a_pinned_responses_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    bedrock_responses_route: respx.Route,
+    general: bool | None,
+    converse: bool | None,
+    sends_temperature: bool,
+) -> None:
+    flags: Final = {"supports_sampling_params": general, "bedrock_converse_supports_sampling_params": converse}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "split-sampling-responses-model",
+        {"litellm_provider": "bedrock_converse", "mode": "chat", **{k: v for k, v in flags.items() if v is not None}},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/split-sampling-responses-model",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                    "drop_params": True,
+                },
+                "model_info": {"mode": "responses", "supported_endpoints": ["/v1/responses"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+    router.completion(
+        model="pinned", messages=[{"role": "user", "content": "Look up blue."}], temperature=0.3, max_tokens=64
+    )
+
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("temperature") == 0.3) is sends_temperature, request
+
+
 def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses_deployment(
     bedrock_responses_route: respx.Route,
 ) -> None:

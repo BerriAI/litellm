@@ -1444,22 +1444,32 @@ class AmazonConverseConfig(BaseConfig):
         return self._is_deepseek_r1_model(model=model, base_model=base_model)
 
     @classmethod
-    def _supports_sampling_params(cls, model: str) -> bool:
-        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
-
+    def _supports_sampling_params(
+        cls,
+        model: str,
+        keys: tuple[str, ...] = ("bedrock_converse_supports_sampling_params", "supports_sampling_params"),
+    ) -> bool:
         base_model: Final = BedrockModelInfo.get_base_model(model)
         if base_model.startswith("anthropic"):
             return True
         candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
             if (
-                flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
-                    candidate, "supports_sampling_params"
+                flag := AnthropicModelInfo._get_any_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
+                    candidate, keys
                 )
             ) is not None:
                 return flag
         routed_model: Final = model.removeprefix("converse_like/")
-        return routed_model == model or cls._supports_sampling_params(routed_model)
+        return routed_model == model or cls._supports_sampling_params(routed_model, keys)
+
+    @classmethod
+    def sampling_params_only_converse_rejects(cls, model: str, base_model: object) -> tuple[str, ...]:
+        capability_model: Final = bedrock_capability_model(model, base_model)
+        rejected_only_on_converse: Final = not cls._supports_sampling_params(
+            capability_model
+        ) and cls._supports_sampling_params(capability_model, ("supports_sampling_params",))
+        return ("temperature", "top_p") if rejected_only_on_converse else ()
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         from litellm.utils import supports_function_calling
