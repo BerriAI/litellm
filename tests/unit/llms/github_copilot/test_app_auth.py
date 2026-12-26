@@ -629,8 +629,9 @@ async def test_app_deployment_whose_credential_is_not_loaded_fails_closed_before
     assert respx_mock.calls.call_count == 0
 
 
-async def test_unloaded_credential_name_keeps_inline_app_auth_and_other_providers_working(
-    private_key: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize("model_name", ["copilot", "openai"])
+async def test_an_unloaded_credential_name_is_refused_beside_inline_app_auth_and_on_other_providers(
+    private_key: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model_name: str
 ) -> None:
     clock: Final = Clock()
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -666,11 +667,10 @@ async def test_unloaded_credential_name_keeps_inline_app_auth_and_other_provider
     )
     messages: Final = [{"role": "user", "content": "hi"}]
 
-    await router.acompletion(model="copilot", messages=messages)
-    await router.acompletion(model="openai", messages=messages)
+    with pytest.raises(BadRequestError, match="No credential named 'not-loaded' is loaded"):
+        await router.acompletion(model=model_name, messages=messages)
 
-    assert copilot.calls.last.request.headers["authorization"] == "Bearer installation-token"
-    assert openai.calls.last.request.headers["authorization"] == "Bearer sk-test"
+    assert (copilot.calls.call_count, openai.calls.call_count, respx_mock.calls.call_count) == (0, 0, 0)
 
 
 async def test_numeric_app_id_from_yaml_boots_and_signs_as_that_app(

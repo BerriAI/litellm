@@ -65,6 +65,7 @@ from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
     ServiceUnavailableError,
+    UnloadedCredentialError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
@@ -1632,7 +1633,7 @@ async def anthropic_proxy_route(
     )
 
     ## CREATE PASS-THROUGH
-    auth_header: Final = await anthropic_route_auth_header()
+    auth_header: Final = await anthropic_route_auth_header(request, user_api_key_dict)
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
@@ -3728,13 +3729,29 @@ async def _forwarded_headers_for_credentialless_vertex_passthrough(
     return forwarded
 
 
-async def anthropic_route_auth_header() -> Mapping[str, str] | None:
-    credential: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="anthropic", region_name=None)
+async def anthropic_route_auth_header(request: Request, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str] | None:
+    try:
+        credential: Final = passthrough_endpoint_router.get_credentials(
+            custom_llm_provider="anthropic", region_name=None
+        )
+    except UnloadedCredentialError:
+        if await _caller_sends_anthropic_credential(request, user_api_key_dict):
+            return None
+        raise
     return await AnthropicModelInfo.aget_auth_header(credential or None, allow_workload_identity=True)
 
 
+async def _caller_sends_anthropic_credential(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    caller_headers: Final = await caller_headers_without_litellm_secrets(
+        request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_ANTHROPIC
+    )
+    return not _ANTHROPIC_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(caller_headers)
+
+
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
+    await _upstream_headers_for_anthropic_route(
+        request, user_api_key_dict, await anthropic_route_auth_header(request, user_api_key_dict)
+    )
     return getattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, False) is True
 
 
@@ -4531,6 +4548,15 @@ async def openai_websocket_proxy_route(
     base_target_url: Final = openai_passthrough_base_url()
     try:
         openai_api_key: Final = await openai_passthrough_credential(base_target_url)
+    except UnloadedCredentialError as refused:
+        await websocket.accept(subprotocol=negotiated_subprotocol)
+        unloaded_frame: Final[_OpenAIWebsocketErrorFrame] = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": str(refused)},
+        }
+        await websocket.send_text(json.dumps(unloaded_frame))
+        await websocket.close(code=1008, reason=truncated_close_reason(str(refused)))
+        return
     except (openai.OpenAIError, httpx.HTTPError, LiteLLMOpenAIError):
         verbose_proxy_logger.exception("OpenAI workload identity token exchange failed for websocket passthrough")
         await websocket.close(code=1011, reason=_OPENAI_WS_TOKEN_EXCHANGE_FAILED_REASON)
@@ -4596,6 +4622,16 @@ async def deepgram_listen_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyA
     )
 
 
+def _deepgram_api_key_or_refusal() -> str | None | UnloadedCredentialError:
+    try:
+        return passthrough_endpoint_router.get_credentials(
+            custom_llm_provider=litellm.LlmProviders.DEEPGRAM.value,
+            region_name=None,
+        )
+    except UnloadedCredentialError as refused:
+        return refused
+
+
 @router.websocket("/deepgram/v1/listen")
 @router.websocket("/deepgram/listen")
 async def deepgram_listen_websocket_route(
@@ -4603,10 +4639,11 @@ async def deepgram_listen_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(deepgram_listen_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    deepgram_api_key: Final = passthrough_endpoint_router.get_credentials(
-        custom_llm_provider=litellm.LlmProviders.DEEPGRAM.value,
-        region_name=None,
-    )
+    deepgram_api_key: Final = _deepgram_api_key_or_refusal()
+    if isinstance(deepgram_api_key, UnloadedCredentialError):
+        await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+        await websocket.close(code=1008, reason=truncated_close_reason(str(deepgram_api_key)))
+        return
     if deepgram_api_key is None:
         await websocket.close(code=1011, reason=_DEEPGRAM_WS_MISSING_KEY_REASON)
         return
@@ -4657,10 +4694,11 @@ async def deepgram_speak_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(deepgram_speak_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    deepgram_api_key: Final = passthrough_endpoint_router.get_credentials(
-        custom_llm_provider=litellm.LlmProviders.DEEPGRAM.value,
-        region_name=None,
-    )
+    deepgram_api_key: Final = _deepgram_api_key_or_refusal()
+    if isinstance(deepgram_api_key, UnloadedCredentialError):
+        await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+        await websocket.close(code=1008, reason=truncated_close_reason(str(deepgram_api_key)))
+        return
     if deepgram_api_key is None:
         await websocket.close(code=1011, reason=_DEEPGRAM_WS_MISSING_KEY_REASON)
         return
@@ -5105,6 +5143,17 @@ def _resolve_vertex_live_target(
     )
 
 
+def _vertex_live_target_or_refusal(
+    vertex_project: str | None,
+    vertex_location: str | None,
+    model: str | None,
+) -> _VertexLiveTarget | UnloadedCredentialError:
+    try:
+        return _resolve_vertex_live_target(vertex_project=vertex_project, vertex_location=vertex_location, model=model)
+    except UnloadedCredentialError as refused:
+        return refused
+
+
 def _requested_vertex_live_target(
     credentials: VertexPassThroughCredentials, vertex_project: str | None, vertex_location: str | None
 ) -> tuple[tuple[str, str | None, str | None], ...]:
@@ -5274,11 +5323,14 @@ async def vertex_ai_live_websocket_passthrough(
     await websocket.accept()
 
     incoming_headers: Final = without_configured_proxy_header(websocket.headers, configured_proxy_key_header())
-    live_target: Final = _resolve_vertex_live_target(
+    live_target: Final = _vertex_live_target_or_refusal(
         vertex_project=vertex_project,
         vertex_location=vertex_location,
         model=model,
     )
+    if isinstance(live_target, UnloadedCredentialError):
+        await websocket.close(code=1008, reason=truncated_close_reason(str(live_target)))
+        return
     allow_client_side_credentials: Final = _proxy_general_settings().get("allow_client_side_credentials") is True
     override_reason: Final = _live_target_override_reason(
         live_target,

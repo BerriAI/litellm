@@ -15,8 +15,8 @@ const MODULE: &str = "litellm.rust_bridge.host.preflight";
 pub(crate) enum PythonPreflight {
     #[strum(serialize = "credential_list")]
     CredentialList,
-    #[strum(serialize = "warn_unknown_credential")]
-    WarnUnknownCredential,
+    #[strum(serialize = "refuse_unknown_credential")]
+    RefuseUnknownCredential,
     #[strum(serialize = "check_limits")]
     CheckLimits,
 }
@@ -88,7 +88,7 @@ fn inherit_credentials<'py>(
         .map(|credential| CredentialEntry(credential).name())
         .collect::<PyResult<Vec<_>>>()?;
     let Some(index) = names.iter().position(|name| *name == requested) else {
-        PythonPreflight::WarnUnknownCredential.call(py, (requested, names.len()))?;
+        PythonPreflight::RefuseUnknownCredential.call(py, (arguments,))?;
         return Ok(());
     };
     let selected = CredentialEntry(credentials.get_item(index)?);
@@ -127,10 +127,13 @@ import types
 for name in ('litellm', 'litellm.rust_bridge', 'litellm.rust_bridge.host'):
     sys.modules.setdefault(name, types.ModuleType(name))
 preflight = types.ModuleType('litellm.rust_bridge.host.preflight')
-preflight.warnings = []
+preflight.refused = []
 preflight.checked = []
 preflight.credential_list = lambda: []
-preflight.warn_unknown_credential = lambda name, loaded: preflight.warnings.append((name, loaded))
+def refuse_unknown_credential(kwargs):
+    preflight.refused.append(dict(kwargs))
+    raise LookupError('unknown credential refused')
+preflight.refuse_unknown_credential = refuse_unknown_credential
 preflight.check_limits = lambda kwargs: preflight.checked.append(kwargs)
 sys.modules['litellm.rust_bridge.host.preflight'] = preflight
 ",
@@ -409,7 +412,7 @@ arguments = {'litellm_credential_name': 'ocr-test'}
     }
 
     #[rstest::rstest]
-    fn an_unknown_name_is_reported_with_the_loaded_count_and_leaves_the_arguments_alone() {
+    fn an_unknown_name_is_refused_before_the_limits_are_checked_and_leaves_the_arguments_alone() {
         let _guard = PREFLIGHT_MODULE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -425,14 +428,15 @@ preflight.credential_list = lambda: [Credential(), Credential()]
 arguments = {'litellm_credential_name': 'missing'}
 ",
             );
-            SdkPolicy
+            let error = SdkPolicy
                 .arguments_prepared(py, &argument_dict(&locals).unbind())
-                .unwrap();
+                .unwrap_err();
+            assert!(error.to_string().contains("unknown credential refused"));
             py.run(
                 c"
 assert arguments == {'litellm_credential_name': 'missing'}, arguments
-assert preflight.warnings == [('missing', 2)], preflight.warnings
-assert preflight.checked == [arguments]
+assert preflight.refused == [{'litellm_credential_name': 'missing'}], preflight.refused
+assert preflight.checked == []
 ",
                 Some(&locals),
                 Some(&locals),

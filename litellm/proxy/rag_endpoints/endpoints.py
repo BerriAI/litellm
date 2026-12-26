@@ -1037,7 +1037,7 @@ async def rag_ingest(
     except Exception as e:
         verbose_proxy_logger.exception("RAG Ingest failed: %s", e)
         raise HTTPException(
-            status_code=500,
+            status_code=_upstream_status_code(e),
             detail={"error": str(e)},
         )
 

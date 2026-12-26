@@ -4,6 +4,7 @@ from typing import Final
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import Router
@@ -692,3 +693,81 @@ def test_a_cost_map_row_whose_mode_is_not_a_string_reports_the_group_one_without
         router.retire()
         for key in rows:
             litellm.model_cost.pop(key, None)
+
+
+def _files_router(credential_name: str, api_base: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "batch-files",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-nano",
+                    "api_base": api_base,
+                    "litellm_credential_name": credential_name,
+                },
+            }
+        ]
+    )
+
+
+async def _upload_routed_to_batch_files(router: Router) -> object:
+    from litellm.proxy.openai_files_endpoints.common_utils import (
+        get_credentials_for_model,
+        prepare_data_with_credentials,
+    )
+
+    upload_request: Final[dict[str, object]] = {"file": ("batch.jsonl", b"{}\n"), "purpose": "batch"}
+    prepare_data_with_credentials(
+        data=upload_request, credentials=get_credentials_for_model(router, "batch-files", "file upload")
+    )
+    return await litellm.acreate_file(**upload_request)
+
+
+_UPLOADED_FILE: Final = {
+    "id": "file-1",
+    "object": "file",
+    "bytes": 3,
+    "created_at": 1,
+    "filename": "batch.jsonl",
+    "purpose": "batch",
+    "status": "processed",
+}
+
+
+@pytest.mark.asyncio
+async def test_a_file_upload_routed_to_a_model_naming_an_unloaded_credential_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+    router: Final = _files_router("typo-cred", "https://batch-files.test/v1")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upload: Final = upstream.post("https://batch-files.test/v1/files").respond(200, json=_UPLOADED_FILE)
+        with pytest.raises(litellm.BadRequestError, match="No credential named 'typo-cred' is loaded"):
+            await _upload_routed_to_batch_files(router)
+
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_file_upload_routed_to_a_model_naming_a_loaded_credential_sends_that_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="files-cred", credential_values={"api_key": "sk-files"}, credential_info={})],
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+    router: Final = _files_router("files-cred", "https://batch-files.test/v1")
+
+    with respx.mock(assert_all_called=True) as upstream:
+        upload: Final = upstream.post("https://batch-files.test/v1/files").respond(200, json=_UPLOADED_FILE)
+        await _upload_routed_to_batch_files(router)
+
+    assert upload.calls.last.request.headers["authorization"] == "Bearer sk-files"

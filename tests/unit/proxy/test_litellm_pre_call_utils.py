@@ -7342,16 +7342,16 @@ def test_apply_overrides_leave_a_whitespace_api_key_alone_without_a_team_overrid
     assert data == {"model": "gpt-3.5", "api_key": "   "}
 
 
-def test_apply_overrides_missing_credential_name(setup_test_credentials):
-    """model_config references a credential that doesn't exist -> no override."""
+def test_apply_overrides_refuses_a_credential_that_is_not_loaded(setup_test_credentials):
+    """model_config naming a credential that is not loaded refuses instead of running on the deployment's key."""
     data = {"model": "gpt-4"}
     user_api_key_dict = UserAPIKeyAuth(
         api_key="test-key",
         team_metadata={"model_config": {"gpt-4": {"azure": {"litellm_credentials": "nonexistent-credential"}}}},
     )
-    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
-    assert "api_base" not in data
-    assert "api_key" not in data
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'nonexistent-credential' is loaded"):
+        _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data == {"model": "gpt-4"}
 
 
 def test_apply_overrides_api_version_only_if_present(setup_test_credentials):

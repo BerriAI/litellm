@@ -904,6 +904,25 @@ async def test_bearer_health_check_sends_the_secret_behind_an_oidc_credential(
 
 
 @pytest.mark.asyncio
+async def test_health_check_on_a_credential_that_is_not_loaded_fails_without_opening_a_connection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    connect: Final = _CapturingConnect()
+    with patch("websockets.connect", connect), pytest.raises(
+        litellm.BadRequestError, match="No credential named 'voice-gone' is loaded"
+    ):
+        await realtime_main._realtime_health_check(
+            model="gpt-realtime",
+            custom_llm_provider="openai",
+            api_key=None,
+            model_params={"model": "openai/gpt-realtime", "litellm_credential_name": "voice-gone"},
+        )
+    assert connect.url is None
+
+
+@pytest.mark.asyncio
 async def test_azure_health_check_probes_ga_transcription_url_for_transcription_model(local_model_cost_map):
     """Regression for LIT-6240: transcription-only models (mode audio_transcription
     in the cost map) are GA-only and 400 on the beta path, so the health probe

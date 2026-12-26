@@ -1628,8 +1628,11 @@ def test_per_user_deployment_allows_the_configured_credential_name(per_user_cred
 def test_shared_deployment_keeps_caller_credential_override():
     from litellm.llms.github_copilot.authenticator import Authenticator
 
+    other_credential: Final = CredentialItem(
+        credential_name="other-cred", credential_values={"github_copilot_auth_type": "shared"}, credential_info={}
+    )
     with (
-        patch.object(litellm, "credential_list", [_credential(auth_type="shared")]),
+        patch.object(litellm, "credential_list", [_credential(auth_type="shared"), other_credential]),
         patch.object(Authenticator, "get_api_key", return_value="shared-token"),
     ):
         router: Final = _per_user_router()

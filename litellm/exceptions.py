@@ -353,6 +353,10 @@ class BadRequestError(openai.BadRequestError):
         return _message
 
 
+class UnloadedCredentialError(BadRequestError):
+    pass
+
+
 class ImageFetchError(BadRequestError):
     def __init__(
         self,

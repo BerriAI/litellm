@@ -688,7 +688,7 @@ def test_wildcard_custom_prefix_keeps_org_segment_for_non_provider_first_segment
     assert result == ["my_hf/meta-llama/Llama-3-8B"]
 
 
-def test_wildcard_credential_hydration_preserves_missing_credential_name(
+def test_a_wildcard_naming_a_missing_credential_lists_no_models_and_asks_no_provider(
     monkeypatch,
 ):
     import litellm
@@ -698,12 +698,10 @@ def test_wildcard_credential_hydration_preserves_missing_credential_name(
 
     monkeypatch.setattr(litellm, "credential_list", [])
 
-    captured_params = {}
+    asked = []
 
     def fake_get_provider_models(provider, litellm_params=None):
-        captured_params["provider"] = provider
-        captured_params["api_key"] = litellm_params.api_key
-        captured_params["credential_name"] = litellm_params.litellm_credential_name
+        asked.append(provider)
         return ["gpt-4o"]
 
     monkeypatch.setattr(model_checks, "get_provider_models", fake_get_provider_models)
@@ -718,12 +716,8 @@ def test_wildcard_credential_hydration_preserves_missing_credential_name(
         ),
     )
 
-    assert result == ["openai/gpt-4o"]
-    assert captured_params == {
-        "provider": "openai",
-        "api_key": None,
-        "credential_name": "missing-credential",
-    }
+    assert result == []
+    assert asked == []
 
 
 def test_hydrate_credential_name_none_leaves_params_untouched(monkeypatch):

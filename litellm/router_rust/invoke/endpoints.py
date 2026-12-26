@@ -764,6 +764,18 @@ def _deployment_id(deployment: Mapping[str, object]) -> str:
     return str(as_dict(deployment.get("model_info")).get("id"))
 
 
+def _upload_targets(deployments: Sequence[object]) -> list[object]:  # mutable-ok: the upload fan-out takes a list
+    from litellm.utils import names_unloaded_credential, unloaded_credential_error
+
+    def params(deployment: object) -> Mapping[str, object]:
+        return as_dict(as_dict(deployment).get("litellm_params"))
+
+    loaded: Final = [deployment for deployment in deployments if not names_unloaded_credential(params(deployment))]
+    if deployments and not loaded:
+        raise unloaded_credential_error(params(deployments[0]))
+    return loaded
+
+
 def _covered_targets(
     names_by_target: Mapping[str, Mapping[str, str]],
     deployment_ids: frozenset[str],
@@ -2915,7 +2927,7 @@ class RustEndpoints:
             batch_upload=is_batch_upload(request),
             batch_api=True,
         )
-        deployments: Final = list(healthy) if isinstance(healthy, Sequence) else [healthy]
+        deployments: Final = _upload_targets(list(healthy) if isinstance(healthy, Sequence) else [healthy])
         routing: Final = await self._target_routing(
             request,
             tuple(target for target in dict.fromkeys(target_model_names) if target != requested),

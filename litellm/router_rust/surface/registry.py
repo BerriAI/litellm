@@ -1245,7 +1245,11 @@ class HostRegistry(HostModelInfo):
     async def _arefresh_deployment_model_info(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
     ) -> bool:
+        from litellm.utils import names_unloaded_credential
+
         deployment: Final = Deployment.model_validate(raw_deployment)
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
+            return False
         params: Final = LiteLLM_Params.model_validate(
             MappingProxyType(
                 {
@@ -1902,6 +1906,10 @@ class HostRegistry(HostModelInfo):
     def _initialize_deployment_for_pass_through(self, deployment: Deployment, custom_llm_provider: str) -> None:
         """Register vertex credentials for a pass-through deployment (``_initialize_deployment_for_pass_through``)."""
         if deployment.litellm_params.use_in_pass_through is not True or custom_llm_provider != "vertex_ai":
+            return
+        from litellm.utils import names_unloaded_credential
+
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
             return
         credential_name: Final = deployment.litellm_params.litellm_credential_name
         credential_values: Final = (
@@ -2653,6 +2661,10 @@ class HostRegistry(HostModelInfo):
         resolved["custom_llm_provider"] = (
             deployment.litellm_params.custom_llm_provider or (model.split("/")[0] if "/" in model else None) or "openai"
         )
+        from litellm.utils import names_unloaded_credential
+
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
+            return {**resolved, "litellm_credential_name": credential_name}
         return resolved
 
     # -- routable names ---------------------------------------------------------------------------

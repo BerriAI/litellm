@@ -1314,6 +1314,34 @@ def test_boundary_fallback_matches_deployments_with_same_named_credential_values
     assert [deployment["model_info"]["id"] for deployment in matches] == ["peer-same-boundary"]
 
 
+def test_a_deployment_naming_an_unloaded_credential_shares_no_boundary_and_the_others_still_match(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+    monkeypatch.setattr(litellm, "credential_list", [])
+    router: Final = litellm.Router(
+        model_list=[_default_endpoint_deployment("origin", {"model": "openai/gpt-5.5"})], num_retries=0
+    )
+    check: Final = EncryptedContentAffinityCheck(ctx=RoutingContext(router))
+
+    matches, originating = check._find_deployments_on_same_encryption_boundary(
+        healthy_deployments=[
+            _default_endpoint_deployment(
+                "names-unloaded-credential", {"model": "openai/gpt-5.5", "litellm_credential_name": "gs-nocred"}
+            ),
+            _default_endpoint_deployment("same-environment-key", {"model": "openai/gpt-5.5"}),
+        ],
+        model_id="origin",
+    )
+
+    assert originating is not None
+    assert [deployment["model_info"]["id"] for deployment in matches] == ["same-environment-key"]
+
+
 def test_boundary_key_rejects_non_dict_like_inputs():
     """
     Inputs that don't expose ``.get()`` (None, lists, strings, ints) -> None.

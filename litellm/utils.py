@@ -74,6 +74,8 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_TRIM_RATIO,
     FUNCTION_DEFINITION_TOKEN_COUNT,
+    GITHUB_COPILOT_AUTH_TYPE_KEY,
+    GITHUB_COPILOT_PER_USER_AUTH_TYPE,
     GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS,
     HF_CONFIG_FETCH_TIMEOUT_SECONDS,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
@@ -574,6 +576,7 @@ from .exceptions import (
     RateLimitError,
     ServiceUnavailableError,
     Timeout,
+    UnloadedCredentialError,
     UnprocessableEntityError,
     UnsupportedParamsError,
 )
@@ -857,18 +860,47 @@ def get_applied_guardrails(kwargs: dict[str, object]) -> list[str]:
 
 
 def _named_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    stored: Final = _stored_credential_values(kwargs)
-    if stored is None:
-        verbose_logger.warning(
-            "litellm_credential_name=%s matched none of the %d loaded credentials; the request runs without it",
-            kwargs.get("litellm_credential_name"),
-            len(litellm.credential_list),
-        )
-        return MappingProxyType({})
-    return MappingProxyType({key: copy.deepcopy(value) for key, value in stored.items()})
+    return MappingProxyType({key: copy.deepcopy(value) for key, value in _stored_credential_values(kwargs).items()})
 
 
-def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+def names_unloaded_credential(kwargs: Mapping[str, object]) -> bool:
+    credential_name: Final = kwargs.get("litellm_credential_name")
+    return (
+        isinstance(credential_name, str)
+        and credential_name != ""
+        and litellm_utils.CredentialAccessor.find_credential(credential_name) is None
+        and not names_a_per_user_copilot_connection(kwargs)
+    )
+
+
+def names_a_per_user_copilot_connection(kwargs: Mapping[str, object]) -> bool:
+    return (
+        kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        and _credential_provider(kwargs) == LlmProviders.GITHUB_COPILOT.value
+    )
+
+
+def _credential_provider(kwargs: Mapping[str, object]) -> str | None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    model: Final = kwargs.get("model")
+    provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(model if isinstance(model, str) else None)
+    return provider if isinstance(provider, str) else None
+
+
+def unloaded_credential_error(kwargs: Mapping[str, object]) -> UnloadedCredentialError:
+    model: Final = kwargs.get("model")
+    return UnloadedCredentialError(
+        message=(
+            f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
+            "Create that credential or change the litellm_credential_name that names it."
+        ),
+        model=model if isinstance(model, str) else None,
+        llm_provider=_credential_provider(kwargs),
+    )
+
+
+def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     # Access CredentialAccessor via module to trigger lazy loading if needed
     credential_accessor: Final[type[CredentialAccessor]] = litellm_utils.CredentialAccessor
 
@@ -876,20 +908,10 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
     if not isinstance(credential_name, str) or not credential_name:
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
+    if credential is None and names_a_per_user_copilot_connection(kwargs):
+        return MappingProxyType({})
     if credential is None:
-        from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
-
-        model: Final = kwargs.get("model")
-        provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(
-            model if isinstance(model, str) else None
-        )
-        if provider == "anthropic":
-            raise BadRequestError(
-                message="The named Anthropic credential is unavailable.",
-                model=model if isinstance(model, str) else None,
-                llm_provider="anthropic",
-            )
-        return None
+        raise unloaded_credential_error(kwargs)
     mode: Final = credential.credential_values.get("anthropic_auth_type")
     if credential.credential_values == {"anthropic_auth_type": "claude_code_per_user"}:
         raise BadRequestError(
@@ -1075,12 +1097,12 @@ def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None 
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    credential_values: Final = _stored_credential_values(kwargs) or {}
+    credential_values: Final = _stored_credential_values(kwargs)
     return _api_key_update(_secret_for_api_key(kwargs, credential_values, call_type=call_type), credential_values)
 
 
 async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    credential_values: Final = _stored_credential_values(kwargs) or {}
+    credential_values: Final = _stored_credential_values(kwargs)
     secret: Final = await _resolved_off_the_event_loop(
         partial(_secret_for_api_key, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),

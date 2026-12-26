@@ -457,7 +457,7 @@ pub(crate) async fn build(
         tracing::warn!(
             model_name = missing.model_name,
             credential_name = missing.credential_name,
-            "a model names a credential neither the database nor the config file holds, so it is called without it"
+            "a model names a credential neither the database nor the config file holds, so its calls are refused"
         );
     }
     tracing::info!(

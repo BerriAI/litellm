@@ -49,6 +49,8 @@ from litellm.utils import (
     aresolve_api_key_secret_reference,
     get_base_model_from_metadata,
     lookup_model_info_for_registration,
+    names_unloaded_credential,
+    unloaded_credential_error,
 )
 
 from ..litellm_core_utils.core_helpers import normalize_drop_params
@@ -119,6 +121,8 @@ _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _model_params_with_stored_credentials(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    if names_unloaded_credential(model_params):
+        raise unloaded_credential_error(model_params)
     credential_name: Final = model_params.get("litellm_credential_name")
     credential_values: Final = (
         CredentialAccessor.get_credential_values(credential_name)

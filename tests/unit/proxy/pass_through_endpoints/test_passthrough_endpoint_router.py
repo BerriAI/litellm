@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.exceptions import UnloadedCredentialError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import (
@@ -51,7 +52,8 @@ def test_credential_loaded_after_deployment_registration_still_resolves():
     )
     passthrough_router = _passthrough_router(llm_router)
 
-    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) is None
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'cred_openai' is loaded"):
+        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
 
     CredentialAccessor.upsert_credentials([_credential("cred_openai", "sk-loaded-after-boot")])
 
@@ -150,15 +152,42 @@ def test_inline_api_key_resolves_without_credential_name():
     )
 
 
-def test_missing_credential_and_no_inline_key_falls_back_to_env(monkeypatch):
+@pytest.mark.parametrize("inline_api_key", [{}, {"api_key": "sk-inline"}])
+def test_missing_credential_refuses_instead_of_the_env_key(monkeypatch, inline_api_key):
     llm_router = litellm.Router(
-        model_list=[_flagged_deployment("openai/gpt-4o", litellm_credential_name="cred_deleted")]
+        model_list=[_flagged_deployment("openai/gpt-4o", litellm_credential_name="cred_deleted", **inline_api_key)]
     )
     passthrough_router = _passthrough_router(llm_router)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
 
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'cred_deleted' is loaded"):
+        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
+    with pytest.raises(UnloadedCredentialError, match="cred_deleted"):
+        passthrough_router.get_proxy_wide_credentials(custom_llm_provider="openai")
+
+
+def test_missing_credential_on_one_deployment_leaves_a_loaded_sibling_serving(monkeypatch):
+    CredentialAccessor.upsert_credentials([_credential("cred_live", "sk-live")])
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged_deployment("openai/gpt-4o", litellm_credential_name="cred_deleted"),
+            _flagged_deployment("openai/gpt-4o-mini", litellm_credential_name="cred_live"),
+        ]
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+
+    assert _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None) == "sk-live"
+
+
+def test_missing_credential_on_another_provider_keeps_the_env_key(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged_deployment("anthropic/claude-haiku-5-5", litellm_credential_name="cred_deleted")]
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+
     assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None)
+        == "sk-from-env"
     )
 
 
@@ -289,6 +318,107 @@ def _two_vertex_deployments_router() -> litellm.Router:
 
 
 
+def test_vertex_deployment_with_deleted_credential_refuses(monkeypatch):
+    CredentialAccessor.upsert_credentials(
+        [_vertex_credential("cred_gone", {"vertex_project": "proj-db", "vertex_location": "global"})]
+    )
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment(
+                "gemini-live", "vertex_ai/gemini-live-2.5-flash", litellm_credential_name="cred_gone"
+            )
+        ]
+    )
+    passthrough_router = _passthrough_router(llm_router)
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_deployment_from_router(model=None)
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_deployment_from_router(model="gemini-live")
+
+
+def test_vertex_project_and_location_naming_a_deployment_with_a_missing_credential_refuse():
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment(
+                "gemini-live",
+                "vertex_ai/gemini-live-2.5-flash",
+                litellm_credential_name="cred_gone",
+                vertex_project="proj-inline",
+                vertex_location="us-central1",
+            )
+        ]
+    )
+    passthrough_router = _passthrough_router(llm_router)
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_credentials(project_id="proj-inline", location="us-central1")
+    assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="us-central1") is None
+
+
+def test_a_vertex_project_known_only_from_a_deleted_credential_refuses_its_stale_registration(monkeypatch):
+    CredentialAccessor.upsert_credentials(
+        [
+            _vertex_credential(
+                "cred_gone",
+                {"vertex_project": "proj-db", "vertex_location": "global", "vertex_credentials": "{}"},
+            )
+        ]
+    )
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone")
+        ]
+    )
+    passthrough_router = _passthrough_router(llm_router)
+    passthrough_router.add_vertex_credentials(project_id="proj-db", location="global", vertex_credentials="{}")
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_credentials(project_id="proj-db", location="global")
+    assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="global") is None
+
+
+def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming_a_missing_credential():
+    CredentialAccessor.upsert_credentials(
+        [_vertex_credential("cred_live", {"vertex_credentials": '{"type": "service_account"}'})]
+    )
+    target = {"vertex_project": "proj-shared", "vertex_location": "us-central1"}
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone", **target),
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_live", **target),
+        ]
+    )
+
+    resolved = _passthrough_router(llm_router).get_vertex_credentials(
+        project_id="proj-shared", location="us-central1"
+    )
+
+    assert resolved is not None
+    assert resolved.vertex_credentials == '{"type": "service_account"}'
+
+
+def test_a_vertex_project_served_by_two_loaded_deployments_uses_the_later_ones_account():
+    CredentialAccessor.upsert_credentials(
+        [
+            _vertex_credential("cred_first", {"vertex_credentials": '{"sa": "first"}'}),
+            _vertex_credential("cred_second", {"vertex_credentials": '{"sa": "second"}'}),
+        ]
+    )
+    target = {"vertex_project": "proj-two", "vertex_location": "us-central1"}
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_first", **target),
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_second", **target),
+        ]
+    )
+
+    resolved = _passthrough_router(llm_router).get_vertex_credentials(project_id="proj-two", location="us-central1")
+
+    assert resolved is not None
+    assert resolved.vertex_credentials == '{"sa": "second"}'
 
 
 def _token_file(tmp_path, monkeypatch, value: str):

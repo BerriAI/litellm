@@ -501,6 +501,128 @@ async def test_async_router_acreate_file():
 
 
 @pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_file_upload_to_a_group_with_one_unloaded_credential_creates_the_file_only_on_the_loaded_sibling(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="loaded-cred",
+                credential_values={"api_key": "sk-loaded", "api_base": "https://loaded-files.test/v1"},
+                credential_info={},
+            )
+        ],
+    )
+    loaded_upload: Final = respx_mock.post(url__startswith="https://loaded-files.test").respond(
+        json={"id": "file-loaded", "object": "file", "bytes": 2, "created_at": 1, "filename": "f", "purpose": "assistants"}
+    )
+    other_upload: Final = respx_mock.post(url__startswith="https://api.openai.com").respond(
+        json={"id": "file-proxy", "object": "file", "bytes": 2, "created_at": 1, "filename": "f", "purpose": "assistants"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "files-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "loaded-cred"},
+                "model_info": {"id": "loaded-deployment"},
+            },
+            {
+                "model_name": "files-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "typo-cred"},
+                "model_info": {"id": "typo-deployment"},
+            },
+        ]
+    )
+
+    created: Final = await router.acreate_file(model="files-group", purpose="assistants", file=io.BytesIO(b"hi"))
+
+    assert loaded_upload.call_count == 1
+    assert loaded_upload.calls.last.request.headers["authorization"] == "Bearer sk-loaded"
+    assert other_upload.call_count == 0
+    assert created._hidden_params["model_file_id_mapping"] == {"loaded-deployment": "file-loaded"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_file_upload_to_a_group_whose_every_credential_is_unloaded_creates_no_provider_file(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    upload: Final = respx_mock.post(url__startswith="https://api.openai.com").respond(
+        json={"id": "file-proxy", "object": "file", "bytes": 2, "created_at": 1, "filename": "f", "purpose": "assistants"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "files-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": name},
+            }
+            for name in ("typo-cred-a", "typo-cred-b")
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'typo-cred-a' is loaded"):
+        await router.acreate_file(model="files-group", purpose="assistants", file=io.BytesIO(b"hi"))
+
+    assert upload.call_count == 0
+
+
+_STATEFUL_STRATEGIES: Final = (
+    "usage-based-routing",
+    "usage-based-routing-v2",
+    "latency-based-routing",
+    "least-busy",
+    "cost-based-routing",
+)
+
+
+def _credential_pool(*credential_names: str | None) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": "pool",
+            "litellm_params": {
+                "model": "openai/gpt-5.4-nano",
+                "mock_response": f"served by {name or 'own key'}",
+                **({"litellm_credential_name": name} if name else {"api_key": "sk-own"}),
+            },
+        }
+        for name in credential_names
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", _STATEFUL_STRATEGIES)
+async def test_a_stateful_strategy_serves_a_pool_from_the_sibling_whose_credential_is_loaded(strategy: str) -> None:
+    router: Final = litellm.Router(model_list=_credential_pool("pool-typo-cred", None), routing_strategy=strategy)
+
+    answers: Final = [
+        (await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])).choices[0].message.content
+        for _ in range(6)
+    ]
+
+    assert answers == ["served by own key"] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", _STATEFUL_STRATEGIES)
+async def test_a_stateful_strategy_on_a_pool_of_unloaded_credentials_names_one(strategy: str) -> None:
+    router: Final = litellm.Router(
+        model_list=_credential_pool("pool-typo-a", "pool-typo-b"), routing_strategy=strategy
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=r"No credential named 'pool-typo-[ab]' is loaded"):
+        await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.asyncio
 async def test_async_router_acreate_file_with_jsonl():
     """
     Test router.acreate_file with both JSONL and non-JSONL files
