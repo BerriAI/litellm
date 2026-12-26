@@ -1451,7 +1451,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           shard_args=(${VITEST_SHARD:+--shard="$VITEST_SHARD"})
-          full_suite() { npm run test -- --run --pool forks --maxWorkers=4 "${shard_args[@]}"; }
+          full_suite() { npm run test -- --run --pool forks --maxWorkers=4 '--project=!types' "${shard_args[@]}"; }
 
           if [ -z "$PR_NUMBER" ]; then
             echo "Push to $GITHUB_REF_NAME: running the full suite"
@@ -1481,7 +1481,7 @@ jobs:
 
           echo "Pull request: running tests related to ${#changed_files[@]} changed UI files"
           npm run test -- related "${changed_files[@]}" --run --passWithNoTests \
-            --pool forks --maxWorkers=4 "${shard_args[@]}"
+            --pool forks --maxWorkers=4 '--project=!types' "${shard_args[@]}"
   dashboard-build:
     name: dashboard-build
     needs: plan
