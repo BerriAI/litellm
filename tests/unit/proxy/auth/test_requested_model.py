@@ -6,11 +6,15 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy.auth.requested_model import (
+    MAX_LOGGED_ENTRIES,
+    MAX_LOGGED_MODEL_LENGTH,
+    MAX_LOGGED_MODELS,
     InvalidModel,
     ModelRequest,
     RequestedModels,
     RouterGroups,
     identify,
+    logged_models,
 )
 from litellm.proxy.common_utils.http_parsing_utils import DispatchedUrlModel, ResolvedModelTarget
 
@@ -47,6 +51,13 @@ class _Case(_Frozen):
     expected: tuple[str, ...] | _Invalid
 
 
+class _LoggedCase(_Frozen):
+    name: str
+    route: str
+    body: dict[str, object]
+    expected: tuple[str, ...]
+
+
 class _Groups(_Frozen):
     names: frozenset[str]
     azure: frozenset[str]
@@ -56,6 +67,7 @@ class _Groups(_Frozen):
 class _CaseFile(_Frozen):
     router_groups: _Groups
     cases: tuple[_Case, ...]
+    logged_cases: tuple[_LoggedCase, ...]
 
 
 _FILE: Final = _CaseFile.model_validate_json(Path(__file__).with_name("requested_model_cases.json").read_bytes())
@@ -130,3 +142,29 @@ def test_a_model_already_resolved_past_its_aliases_stays_marked_beside_the_same_
     )
     assert isinstance(answer, RequestedModels)
     assert [type(model) for model in answer.models] == [ResolvedModelTarget]
+
+
+def _logged(route: str, body: dict[str, object]) -> tuple[str, ...]:
+    return tuple(f"{model.provider}/{model.name}" for model in logged_models(route, body))
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=f"{case.name}: {case.route}") for case in _FILE.logged_cases])
+def test_a_forwarded_body_names_the_models_its_case_lists(case: _LoggedCase) -> None:
+    assert _logged(case.route, case.body) == case.expected
+
+
+def _batch(*models: str) -> dict[str, object]:
+    return {"requests": [{"params": {"model": model}} for model in models]}
+
+
+def test_a_batch_of_many_models_is_read_only_up_to_the_limits() -> None:
+    route: Final = "/anthropic/v1/messages/batches"
+    many: Final = _logged(route, _batch(*(f"m{n}" for n in range(MAX_LOGGED_MODELS + 1))))
+    assert many == tuple(f"anthropic/m{n}" for n in range(MAX_LOGGED_MODELS))
+    assert _logged(route, _batch(*["a"] * (MAX_LOGGED_ENTRIES - 1), "last", "unread")) == (
+        "anthropic/a",
+        "anthropic/last",
+    )
+    assert _logged(route, _batch("x" * (MAX_LOGGED_MODEL_LENGTH + 1))) == (
+        "anthropic/" + "x" * MAX_LOGGED_MODEL_LENGTH,
+    )
