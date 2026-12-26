@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Final
 import httpx
 import pytest
+import respx
 import json
 
 import litellm
@@ -2547,6 +2548,39 @@ def test_a_sibling_deployments_declared_levels_leave_the_oci_request_alone():
     sibling_request, declared_request = sent
     assert sibling_request["reasoningEffort"] == "HIGH"
     assert declared_request["reasoningEffort"] == "LOW"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(("model_name", "sent"), [("sibling", "HIGH"), ("declared", "LOW")])
+async def test_a_sibling_deployments_declared_levels_leave_the_oci_messages_request_alone(
+    monkeypatch, model_name, sent
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = {
+        "model": "oci/xai.grok-4.3",
+        "oci_signer": _AcceptingOCISigner(),
+        "oci_compartment_id": TEST_COMPARTMENT_ID,
+        "oci_region": "us-chicago-1",
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "declared", "litellm_params": deployment, "model_info": {"reasoning_effort_levels": ["low"]}},
+            {"model_name": "sibling", "litellm_params": deployment},
+        ]
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__regex=r".*/20231130/actions/chat$").respond(
+            200, json=_UNSTREAMED_GENERIC_ANSWER
+        )
+        await router.aanthropic_messages(
+            model=model_name,
+            max_tokens=64,
+            output_config={"effort": "xhigh"},
+            messages=[{"role": "user", "content": "Reply with ok."}],
+        )
+
+    assert json.loads(route.calls.last.request.content)["chatRequest"]["reasoningEffort"] == sent
 
 
 @pytest.mark.parametrize("include_usage", [None, False, True])

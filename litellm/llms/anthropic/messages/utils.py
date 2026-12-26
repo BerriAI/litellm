@@ -872,9 +872,13 @@ def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deplo
 
 def _provider_rounds_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
     try:
-        _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        provider_model, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
     except litellm.exceptions.BadRequestError:
         return False
+    if provider == "oci":
+        from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
+
+        return bool(declared_reasoning_efforts_for_map_key(f"oci/{provider_model}"))
     return provider in _PROVIDERS_ROUNDING_REASONING_EFFORT
 
 
