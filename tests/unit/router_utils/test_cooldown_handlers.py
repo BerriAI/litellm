@@ -3502,3 +3502,104 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+# OpenRouter's 404 messages, as its API answered on 2026-12-27 (https://openrouter.ai/api/v1/chat/completions).
+_OPENROUTER_REFUSED_THE_REQUEST: Final = (
+    'No endpoints found that support tool use. Try disabling "get_time". To learn more about provider '
+    "routing, visit: https://openrouter.ai/docs/guides/routing/provider-selection",
+    "No endpoints found that can handle the requested parameters. To learn more about provider routing, "
+    "visit: https://openrouter.ai/docs/guides/routing/provider-selection",
+)
+_OPENROUTER_MODEL_IS_GONE: Final = (
+    "example/retired-model is no longer available on OpenRouter: no provider serves this model anymore."
+)
+
+
+def _deployment_at(model_name: str, model: str, host: str, deployment_id: str) -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "k", "api_base": f"https://{host}/api/v1"},
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _mock_404(respx_mock: respx.MockRouter, host: str, message: str) -> None:
+    respx_mock.post(f"https://{host}/api/v1/chat/completions").mock(
+        return_value=httpx.Response(404, json={"error": {"message": message, "code": 404}})
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", _OPENROUTER_REFUSED_THE_REQUEST)
+@pytest.mark.parametrize("deployment_ids", [("only",), ("first", "second")])
+async def test_a_request_no_openrouter_provider_supports_is_not_held_against_the_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_ids: tuple[str, ...], message: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _mock_404(respx_mock, "openrouter.test", message)
+    router: Final = Router(
+        model_list=[
+            _deployment_at("group", "openrouter/example/model", "openrouter.test", each) for each in deployment_ids
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.NotFoundError, match="No endpoints found that"):
+            await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    ctx: Final = RoutingContext(router)
+    assert await async_get_cooldown_deployments(ctx=ctx, parent_otel_span=None) == []
+    assert [get_deployment_failures_for_current_minute(ctx, each) for each in deployment_ids] == [0] * len(
+        deployment_ids
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "message"),
+    [
+        ("openrouter/example/retired-model", _OPENROUTER_MODEL_IS_GONE),
+        *(("openai/example-model", message) for message in _OPENROUTER_REFUSED_THE_REQUEST),
+    ],
+)
+async def test_a_404_that_is_not_openrouter_refusing_the_request_still_cools_the_deployment_down(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str, message: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _mock_404(respx_mock, "provider.test", message)
+    router: Final = Router(model_list=[_deployment_at("group", model, "provider.test", "only")], num_retries=0)
+
+    with pytest.raises(litellm.NotFoundError):
+        await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    assert await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None) == ["only"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "cooled"),
+    [*((message, []) for message in _OPENROUTER_REFUSED_THE_REQUEST), (_OPENROUTER_MODEL_IS_GONE, ["backup-dep"])],
+)
+async def test_a_fallback_deployment_is_not_cooled_down_by_a_request_no_openrouter_provider_supports(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str, cooled: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://primary.test/api/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "down", "code": 500}})
+    )
+    _mock_404(respx_mock, "backup.test", message)
+    router: Final = Router(
+        model_list=[
+            _deployment_at("primary", "openrouter/example/model", "primary.test", "primary-dep"),
+            _deployment_at("backup", "openrouter/example/model", "backup.test", "backup-dep"),
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.APIError, match="down"):
+        await _complete_like_the_proxy(router, "primary")
+
+    assert await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None) == cooled
