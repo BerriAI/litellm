@@ -121,7 +121,6 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
-from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
@@ -220,15 +219,6 @@ def _organization_membership_table(
         OrganizationMembershipRepository(prisma_client).table
     )
     return membership_table
-
-
-def _organization_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
-    organization_table: Final[TableActions[prisma_models.LiteLLM_OrganizationTable]] = OrganizationRepository(
-        prisma_client
-    ).table
-    return organization_table
 
 
 async def _hash_password_in_dict(
@@ -3098,52 +3088,6 @@ async def delete_user(
                 )
             )
     return deleted_users
-
-
-async def add_internal_user_to_organization(
-    user_id: str,
-    organization_id: str,
-    user_role: LitellmUserRoles,
-) -> "prisma_models.LiteLLM_OrganizationMembership":
-    """
-    Helper function to add an internal user to an organization
-
-    Adds the user to LiteLLM_OrganizationMembership table
-
-    - Checks if organization_id exists
-
-    Raises:
-    - Exception if database not connected
-    - Exception if user_id or organization_id not found
-    """
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        raise Exception("Database not connected")
-
-    try:
-        # Check if organization_id exists
-        organization_row: Final = await _organization_table(prisma_client).find_unique(
-            where={"organization_id": organization_id}
-        )
-        if organization_row is None:
-            raise Exception(f"Organization not found, passed organization_id={organization_id}")
-
-        # Create a new organization membership entry
-        new_membership: Final[prisma_models.LiteLLM_OrganizationMembership] = await OrganizationMembershipRepository(
-            prisma_client
-        ).table.create(
-            data={
-                "user_id": user_id,
-                "organization_id": organization_id,
-                "user_role": user_role,
-                # Note: You can also set budget within an organization if needed
-            }
-        )
-
-        return new_membership
-    except Exception as e:
-        raise Exception(f"Failed to add user to organization: {e}")
 
 
 async def _resolve_org_filter_for_user_search(

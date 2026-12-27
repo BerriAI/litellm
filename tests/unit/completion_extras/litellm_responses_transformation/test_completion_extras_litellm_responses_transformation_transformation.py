@@ -7272,6 +7272,32 @@ def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a
     assert assistant_message["content"] == [sent_reply, *expected_middle, sent_reply]
 
 
+@pytest.mark.parametrize(
+    ("carried", "expected_first"),
+    (({}, ()), ({"text": ""}, ()), ({"text": "carried"}, ({"type": "output_text", "text": "carried"},))),
+)
+def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a_reasoning_item_carries(
+    carried: dict[str, str], expected_first: tuple[dict[str, str], ...]
+) -> None:
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+        "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000,
+        **carried,
+    }
+
+    response, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [reasoning_item, {"type": "text", "text": "Hello"}]},
+        ]
+    )
+
+    assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
+    assert assistant_message["content"] == [*expected_first, {"type": "output_text", "text": "Hello"}]
+
+
 def _litellm_encoded_response_id(upstream_id: str) -> str:
     from litellm.responses.utils import ResponsesAPIRequestUtils
 

@@ -573,11 +573,20 @@ async def _run_without_tripping_breaker(
     name: str,
     call: Callable[[], Awaitable[_RedisCallResult]],
 ) -> _RedisCallResult:
-    """Uncounted while the breaker is closed, so a background poll that repeats every second cannot open it
-    during a short Redis outage, but admitted like any call once it is open, so the poll still probes it closed."""
-    if health is None or health.breaker.state == "closed":
-        return await call()
-    return await _run_under_circuit_breaker(health, name, call)
+    """A failure is uncounted while the breaker stays closed, so a background poll that repeats every second cannot
+    open it during a short Redis outage. Everything else settles like any call: a success clears the failure streak,
+    a failure after another caller opened the breaker delays the recovery probe, and the poll still probes it closed."""
+    if health is None or health.breaker.state != "closed":
+        return await _run_under_circuit_breaker(health, name, call)
+    admission: Final = _enter_circuit_breaker(health, name)
+    try:
+        result: Final = await call()
+    except Exception as e:
+        if not (_is_redis_health_failure(e) and health.breaker.state == "closed"):
+            _fail_circuit_breaker(health, admission, e)
+        raise
+    _exit_circuit_breaker(admission)
+    return result
 
 
 def _redis_circuit_breaker_guard(method):
@@ -1648,10 +1657,6 @@ class RedisCache(BaseCache):
             )
         )
         return total
-
-    async def flush_cache_buffer(self):
-        async with self._batch_flush_lock():
-            await self._flush_cache_buffer()
 
     async def _flush_cache_buffer(self) -> None:
         with self._batch_buffer_lock:
