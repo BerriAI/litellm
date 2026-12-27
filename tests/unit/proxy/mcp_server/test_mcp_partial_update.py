@@ -296,10 +296,10 @@ async def test_url_change_clears_stale_oauth_fields():
         assert data_dict[stale_field] is None, f"{stale_field} must be cleared on url change"
 
 
-def _prisma_with_vendor_server(client: dict[str, object] | None):
+def _prisma_with_vendor_server(client: dict[str, object] | None) -> MagicMock:
     """A server at a vendor address whose issuer was discovered, never stored."""
-    mock_prisma = _mock_prisma()
-    existing = MagicMock()
+    mock_prisma: Final = _mock_prisma()
+    existing: Final = MagicMock()
     existing.auth_type = "oauth2"
     existing.url = "https://vendor.example.com/mcp"
     existing.issuer = None
@@ -309,8 +309,8 @@ def _prisma_with_vendor_server(client: dict[str, object] | None):
 
 
 @pytest.mark.asyncio
-async def test_client_added_to_a_server_with_a_discovered_issuer_is_bound_to_that_issuer():
-    mock_prisma = _prisma_with_vendor_server(None)
+async def test_client_added_to_a_server_with_a_discovered_issuer_is_bound_to_that_issuer() -> None:
+    mock_prisma: Final = _prisma_with_vendor_server(None)
 
     await update_mcp_server(
         mock_prisma,
@@ -318,10 +318,10 @@ async def test_client_added_to_a_server_with_a_discovered_issuer_is_bound_to_tha
         "test-user",
         discovered_issuer="https://login.vendor.example.com",
     )
-    written = mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
+    written: Final = mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
 
     assert "issuer" not in written
-    stored = json.loads(written["credentials"])
+    stored: Final = json.loads(written["credentials"])
     assert decrypt_credentials(stored)["client_id"] == "customer-app"
     assert (stored["dcr_issuer"], stored["dcr_server_url"]) == (
         "https://login.vendor.example.com",
@@ -339,8 +339,10 @@ async def test_client_added_to_a_server_with_a_discovered_issuer_is_bound_to_tha
     ],
 )
 @pytest.mark.asyncio
-async def test_moving_a_server_keeps_the_client_registered_with_its_discovered_issuer(client: dict[str, object]):
-    mock_prisma = _prisma_with_vendor_server(client)
+async def test_moving_a_server_keeps_the_client_registered_with_its_discovered_issuer(
+    client: dict[str, object],
+) -> None:
+    mock_prisma: Final = _prisma_with_vendor_server(client)
 
     await update_mcp_server(
         mock_prisma,
@@ -350,7 +352,7 @@ async def test_moving_a_server_keeps_the_client_registered_with_its_discovered_i
         "test-user",
         discovered_issuer="https://login.vendor.example.com",
     )
-    written = mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
+    written: Final = mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
 
     assert written["issuer"] == "https://login.vendor.example.com"
     assert json.loads(written["credentials"]) == {
