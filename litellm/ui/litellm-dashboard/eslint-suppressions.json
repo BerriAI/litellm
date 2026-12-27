@@ -1226,22 +1226,16 @@
       "count": 1
     }
   },
-  "src/app/(dashboard)/users/_components/index.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
-  "src/app/(dashboard)/users/_components/user_edit_view.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
-    },
+  "src/app/(dashboard)/users/_components/BulkUserEditForm.tsx": {
     "local/no-form-write-in-effect": {
       "count": 1
     },
-    "local/require-should-dirty": {
-      "count": 2
-    },
     "react-hooks/set-state-in-effect": {
+      "count": 1
+    }
+  },
+  "src/app/(dashboard)/users/_components/index.tsx": {
+    "local/filename-pascal-case": {
       "count": 1
     }
   },

@@ -3,7 +3,7 @@ import React, { useId, useState } from "react";
 import { useController } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { userBulkUpdateUserCall, teamBulkMemberAddCall, Member } from "@/components/networking";
-import { UserEditView } from "./user_edit_view";
+import { BulkUserEditForm } from "./BulkUserEditForm";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { MoneyCell } from "@/components/shared/table_cells";
@@ -72,7 +72,7 @@ const BulkEditUserModal: React.FC<BulkEditUserModalProps> = ({
     onCancel();
   };
 
-  // Create a mock userData object for the UserEditView
+  // Create a mock userData object for the BulkUserEditForm
   const mockUserData = React.useMemo(
     () => ({
       user_id: "bulk_edit",
@@ -359,18 +359,13 @@ const BulkEditUserModal: React.FC<BulkEditUserModalProps> = ({
           </CardContent>
         </Card>
 
-        <UserEditView
+        <BulkUserEditForm
           userData={mockUserData}
           onCancel={handleCancel}
           onSubmit={handleSubmit}
-          teams={teams}
-          accessToken={accessToken}
-          userID="bulk_edit"
           userRole={userRole}
           userModels={userModels}
           possibleUIRoles={possibleUIRoles}
-          isBulkEdit={true}
-          premiumUser={premiumUser === true}
         />
 
         {loading && (

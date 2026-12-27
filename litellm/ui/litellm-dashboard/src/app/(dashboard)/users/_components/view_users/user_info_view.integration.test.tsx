@@ -115,6 +115,14 @@ vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPAccessGroups", () => ({
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({
   useMCPToolsets: () => ({ data: [], isLoading: false }),
 }));
+const storeUpdates = () =>
+  mockUserUpdateUserCall.mockImplementation(async (_token: string, { object_permission, ...columns }) => {
+    const stored = await mockUserGetInfoV2();
+    const permission = { ...stored.object_permission, ...object_permission };
+    mockUserGetInfoV2.mockResolvedValue({ ...stored, ...columns, object_permission: permission });
+    return {};
+  });
+
 describe("UserInfoView add-to-team form", () => {
   const defaultProps = {
     userId: "user-123",
@@ -145,7 +153,7 @@ describe("UserInfoView add-to-team form", () => {
     mockListMCPTools.mockResolvedValue({ tools: [] });
   });
 
-  it.each(["grant", "revoke", "keep"])("saves direct user skills on %s without dropping MCP grants", async (action) => {
+  it.each(["grant", "revoke"])("sends only the direct user skills on %s", async (action) => {
     mockUserGetInfoV2.mockResolvedValue({
       ...MOCK_USER_DATA,
       object_permission: {
@@ -160,17 +168,14 @@ describe("UserInfoView add-to-team form", () => {
       await user.click(selector);
       await user.click(await screen.findByRole("option", { name: /private-skill/ }));
       await user.keyboard("{Escape}");
-    } else if (action === "revoke") {
+    } else {
       await user.click(screen.getByRole("button", { name: "Clear all skills" }));
     }
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
-    const payload = mockUserUpdateUserCall.mock.calls[0][1];
-    expect(payload).not.toHaveProperty("skills");
-    expect(payload.object_permission).toEqual({
-      ...MOCK_USER_DATA.object_permission,
-      mcp_toolsets: [],
-      skills: action === "revoke" ? [] : ["private-skill"],
+    expect(mockUserUpdateUserCall.mock.calls[0][1]).toStrictEqual({
+      user_id: "user-123",
+      object_permission: { skills: action === "revoke" ? [] : ["private-skill"] },
     });
   });
 
@@ -304,7 +309,7 @@ describe("UserInfoView add-to-team form", () => {
         ...MOCK_USER_DATA,
         model_max_budget: { "gpt-4": { budget_limit: 5, time_period: "30d" } },
       });
-      mockUserUpdateUserCall.mockResolvedValue({});
+      storeUpdates();
     });
 
     it("shows the saved cap, not the pre-save one, when the form is reopened", async () => {
@@ -392,37 +397,37 @@ describe("UserInfoView add-to-team form", () => {
     });
   });
 
-  it.each([
-    { typed: "10", sent: 10, stored: 10 },
-    { typed: "", sent: null, stored: 5 },
-  ])(
-    "sends max parallel requests '$typed' as $sent and reopens the form on the stored $stored",
-    async ({ typed, sent, stored }) => {
-      mockUserGetInfoV2
-        .mockResolvedValueOnce({ ...MOCK_USER_DATA, max_parallel_requests: 5 })
-        .mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: stored });
-      mockUserUpdateUserCall.mockResolvedValue({});
-      const user = setup();
+  it("sends an edited max parallel requests and reopens the form on the stored value", async () => {
+    mockUserGetInfoV2.mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: 5 });
+    storeUpdates();
+    const user = setup();
+    render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
 
-      render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
+    const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+    expect(input).toHaveValue(5);
+    fireEvent.change(input, { target: { value: "10" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
 
-      const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
-      expect(input).toHaveValue(5);
-      fireEvent.change(input, { target: { value: typed } });
-      await user.click(screen.getByRole("button", { name: /save changes/i }));
-      await waitFor(() => {
-        expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
-          "test-token",
-          expect.objectContaining({ max_parallel_requests: sent }),
-          null,
-        );
-      });
+    const sent = { user_id: "user-123", max_parallel_requests: 10 };
+    expect(mockUserUpdateUserCall).toHaveBeenCalledWith("test-token", sent, null);
+    expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(10);
+  });
 
-      await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+  it("keeps the form open and says so when the server does not store a value", async () => {
+    mockUserGetInfoV2.mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: 5 });
+    mockUserUpdateUserCall.mockResolvedValue({});
+    const user = setup();
+    render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
 
-      expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(stored);
-    },
-  );
+    fireEvent.change(await screen.findByRole("spinbutton", { name: /max parallel requests/i }), {
+      target: { value: "" },
+    });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    expect(await screen.findByText("The server did not store this change.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /save changes/i })).toBeVisible();
+  });
 
   it("offers only the teams the user is not already a member of", async () => {
     const user = setup();
