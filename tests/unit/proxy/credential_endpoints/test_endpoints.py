@@ -41,7 +41,7 @@ from litellm.proxy.proxy_server import app
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 
-pytestmark = pytest.mark.usefixtures("rust_auth_stores")
+pytestmark = pytest.mark.usefixtures("rust_auth_stores", "row_stores")
 
 client = TestClient(app)
 
