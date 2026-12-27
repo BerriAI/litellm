@@ -1,5 +1,6 @@
 suite: test monolith mode
 templates:
+  - NOTES.txt
   - monolith/deployment.yaml
   - monolith/service.yaml
   - monolith/hpa.yaml
@@ -62,6 +63,40 @@ tests:
           count: 1
       - isKind:
           of: Deployment
+
+  - it: shows only the gateway port-forward command for a gateway-only release
+    template: NOTES.txt
+    set:
+      backend.enabled: false
+      ui.enabled: false
+      gateway.service.port: 4100
+    asserts:
+      - matchRegexRaw:
+          pattern: '(?m)port-forward svc/\S+-gateway 4100$'
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(backend|ui) '
+
+  - it: skips the gateway command when the backend and UI run without it
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-gateway '
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-backend '
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-ui '
+
+  - it: omits component headings and commands when no components are enabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+      ui.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'Components:|Port-forward examples:|port-forward svc/'
 
   - it: monolith mode renders exactly one Deployment, running the proxy dispatcher
     set:
