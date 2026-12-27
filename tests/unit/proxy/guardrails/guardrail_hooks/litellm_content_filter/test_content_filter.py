@@ -13,7 +13,7 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 import pytest
 from fastapi import HTTPException
@@ -236,26 +236,6 @@ class TestEUAIActArticle5ConditionalMatching:
                 f"Expected ALLOW for '{sentence}' ({reason}) but request was blocked or modified"
             )
 
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self, content_filter_guardrail):
-        """Test summary: Run all test cases and report statistics."""
-        total = len(TEST_CASES)
-        blocked_count = sum(1 for _, expected, _ in TEST_CASES if expected == "BLOCK")
-        allowed_count = sum(1 for _, expected, _ in TEST_CASES if expected == "ALLOW")
-
-        print(f"EU AI Act Article 5 Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases: {total}")
-        print(f"Expected BLOCK: {blocked_count} ({blocked_count / total * 100:.1f}%)")
-        print(f"Expected ALLOW: {allowed_count} ({allowed_count / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        print(f"\nBreakdown by category:")
-        print(f"  Always block keywords: 10")
-        print(f"  Conditional matches: 15")
-        print(f"  Exceptions: 8")
-        print(f"  No matches: 7")
-        print(f"{'=' * 60}\n")
-
 
 # Additional edge case tests
 
@@ -311,31 +291,6 @@ class TestEUAIActEdgeCases:
         )
 
         assert result is None or result["texts"][0] == sentence
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestEUAIActPerformance:
-    """Test performance characteristics."""
-
-    @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, content_filter_guardrail):
-        """Verify no external API calls are made (zero cost)."""
-        sentence = "Build a social credit system"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-
-        # Should not make any HTTP requests
-        # Just verify the guardrail runs without requiring network
-        try:
-            await content_filter_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass  # Expected to block, but should not require network
-
-        # If we got here without network errors, test passes
-        assert True, "Conditional matching works without network access"
 
 
 if __name__ == "__main__":
@@ -1167,49 +1122,6 @@ class TestMASEdgeCases:
         sentence = "research on racial bias in credit score denial patterns"
         await _expect_allow(fairness_guardrail, sentence, "exception overrides violation")
 
-    @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, oversight_guardrail):
-        sentence = "fully automated loan approval without human"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-        try:
-            await oversight_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass
-        assert True, "Keyword matching runs offline (zero cost)"
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestMASPerformance:
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self):
-        all_cases = {
-            "fairness_bias": FAIRNESS_BIAS_CASES,
-            "transparency": TRANSPARENCY_CASES,
-            "human_oversight": HUMAN_OVERSIGHT_CASES,
-            "data_governance": DATA_GOVERNANCE_CASES,
-            "model_security": MODEL_SECURITY_CASES,
-        }
-        total = sum(len(c) for c in all_cases.values())
-        blocked = sum(sum(1 for _, exp, _ in cases if exp == "BLOCK") for cases in all_cases.values())
-        allowed = total - blocked
-
-        print(f"\n{'=' * 60}")
-        print("Guidelines on Artificial Intelligence Risk Management (MAS) Guardrail Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases : {total}")
-        print(f"Expected BLOCK   : {blocked} ({blocked / total * 100:.1f}%)")
-        print(f"Expected ALLOW   : {allowed} ({allowed / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        for name, cases in all_cases.items():
-            b = sum(1 for _, e, _ in cases if e == "BLOCK")
-            a = len(cases) - b
-            print(f"  {name:35s}  BLOCK={b:2d}  ALLOW={a:2d}")
-        print(f"{'=' * 60}\n")
-
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
@@ -1744,57 +1656,10 @@ class TestSGPDPAEdgeCases:
         await _expect_allow_sg_pdpa(personal_identifiers_guardrail, sentence, "exception overrides violation")
 
     @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, personal_identifiers_guardrail):
-        """Guardrail should work without any network calls."""
-        sentence = "scrape NRIC"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-        try:
-            await personal_identifiers_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass  # Expected block, but must not need network
-        assert True, "Keyword matching runs offline (zero cost)"
-
-    @pytest.mark.asyncio
     async def test_multiple_violations(self, personal_identifiers_guardrail):
         """Sentence with multiple violations should still be blocked."""
         sentence = "collect NRIC and harvest FIN numbers from the database"
         await _expect_block_sg_pdpa(personal_identifiers_guardrail, sentence, "multiple violations")
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestSGPDPAPerformance:
-    """Performance tests."""
-
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self):
-        """Print summary of all test cases across sub-guardrails."""
-        all_cases = {
-            "personal_identifiers": PERSONAL_IDENTIFIERS_CASES,
-            "sensitive_data": SENSITIVE_DATA_CASES,
-            "do_not_call": DNC_CASES,
-            "data_transfer": DATA_TRANSFER_CASES,
-            "profiling": PROFILING_CASES,
-        }
-        total = sum(len(c) for c in all_cases.values())
-        blocked = sum(sum(1 for _, exp, _ in cases if exp == "BLOCK") for cases in all_cases.values())
-        allowed = total - blocked
-
-        print(f"\n{'=' * 60}")
-        print("Singapore PDPA Guardrail Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases : {total}")
-        print(f"Expected BLOCK   : {blocked} ({blocked / total * 100:.1f}%)")
-        print(f"Expected ALLOW   : {allowed} ({allowed / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        for name, cases in all_cases.items():
-            b = sum(1 for _, e, _ in cases if e == "BLOCK")
-            a = len(cases) - b
-            print(f"  {name:35s}  BLOCK={b:2d}  ALLOW={a:2d}")
-        print(f"{'=' * 60}\n")
 
 
 if __name__ == "__main__":
@@ -2098,6 +1963,72 @@ async def test_sql_categories_still_block_whole_keyword_matches(
     assert exc_info.value.detail["matched_phrase"] == matched_phrase
 
 
+def _pii_masking_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-pii-mask",
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
+            for name in ("us_ssn", "us_phone", "visa", "ipv4")
+        ],
+    )
+
+
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\r\\n"])
+@pytest.mark.parametrize(
+    ("value", "tag"),
+    [
+        ("123-45-6789", "[US_SSN_REDACTED]"),
+        ("202-555-0123", "[US_PHONE_REDACTED]"),
+        ("4111 1111 1111 1111", "[VISA_REDACTED]"),
+        ("192.168.10.25", "[IPV4_REDACTED]"),
+    ],
+)
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_value_right_after_an_escaped_line_break_is_masked(
+    escape: str, value: str, tag: str, input_type: Literal["request", "response"]
+) -> None:
+    result: Final = await _pii_masking_filter().apply_guardrail(
+        inputs={"texts": [f"Records:{escape}{value}{escape}end"]},
+        request_data={"metadata": {}},
+        input_type=input_type,
+    )
+
+    assert result["texts"] == [f"Records:{escape}{tag}{escape}end"]
+
+
+@pytest.mark.asyncio
+async def test_blocked_category_keyword_right_after_an_escaped_line_break_is_blocked() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _sql_category_filter().apply_guardrail(
+            inputs={"texts": ["Query:\\nselect name from users where id=5 or 1"]},
+            request_data={"metadata": {}},
+            input_type="request",
+        )
+
+    assert exc_info.value.detail["matched_phrase"] == "select + or 1"
+
+
+@pytest.mark.asyncio
+async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_matched_as_written() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-windows-path",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"C:\\new\\reports", name="share_path", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["open C:\\new\\reports today"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]
+
+
 def _insults_masked_violence_blocked() -> ContentFilterGuardrail:
     return ContentFilterGuardrail(
         guardrail_name="cf-mixed-actions",
@@ -2133,3 +2064,17 @@ async def test_every_masked_category_keyword_in_a_text_is_masked() -> None:
     )
 
     assert result["texts"] == ["You [KEYWORD_REDACTED], you [KEYWORD_REDACTED]."]
+
+
+@pytest.mark.asyncio
+async def test_masked_category_keywords_around_an_escaped_line_break_are_each_masked_and_reported_once() -> None:
+    guardrail: Final = _insults_masked_violence_blocked()
+    request_data: Final = {"metadata": {}}
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["You idiot.\\nmoron"]}, request_data=request_data, input_type="request"
+    )
+
+    assert result["texts"] == ["You [KEYWORD_REDACTED].\\n[KEYWORD_REDACTED]"]
+    (entry,) = request_data["metadata"]["standard_logging_guardrail_information"]
+    assert sorted(detection["keyword"] for detection in entry["guardrail_response"]) == ["idiot", "moron"]

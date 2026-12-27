@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import (
     process_response_headers,
     stamp_litellm_bill_on_usage,
 )
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -232,11 +233,17 @@ class ResponseMetadata:
                 logging_obj,
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.response_cost_calculator(
-                result=self.result,
-                litellm_model_name=model,
-                router_model_id=model_id,
-                cache_hit=cache_hit,
+            **(
+                {}
+                if isinstance(self.result, PricedAtStreamEnd)
+                else {
+                    "response_cost": logging_obj.response_cost_calculator(
+                        result=self.result,
+                        litellm_model_name=model,
+                        router_model_id=model_id,
+                        cache_hit=cache_hit,
+                    )
+                }
             ),
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
@@ -292,7 +299,7 @@ class ResponseMetadata:
         # 2. Add callback processing duration
         #########################################################
         callback_duration_ms: Final[float | None] = getattr(logging_obj, "callback_duration_ms", None)
-        if callback_duration_ms is not None:
+        if callback_duration_ms is not None and not isinstance(self.result, PricedAtStreamEnd):
             self._update_hidden_params(
                 {
                     "callback_duration_ms": round(callback_duration_ms, 4),

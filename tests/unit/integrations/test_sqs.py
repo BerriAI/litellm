@@ -449,3 +449,40 @@ async def test_strip_base64_preserves_responses_api_input_and_output_text() -> N
             ],
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queue_status", "queue_url", "expected_status", "expected_error"),
+    [
+        (200, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "healthy", None),
+        (403, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "unhealthy", "status 403"),
+        (200, None, "unhealthy", "not sent (ValueError)"),
+    ],
+    ids=["accepted", "rejected by the queue", "no queue configured"],
+)
+async def test_async_health_check_reports_whether_the_test_message_was_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    queue_status: int,
+    queue_url: str | None,
+    expected_status: str,
+    expected_error: str | None,
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    if queue_url is not None:
+        respx_mock.post(queue_url).mock(return_value=httpx.Response(queue_status))
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+
+    health: Final = await logger.async_health_check()
+
+    assert health["status"] == expected_status
+    assert (health["error_message"] is None) if expected_error is None else (expected_error in health["error_message"])
+    assert "123456789012" not in str(health["error_message"])

@@ -26,6 +26,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
@@ -54,6 +55,11 @@ def set_child_subreaper() -> bool:
 
 
 def _read_comm_and_ppid(pid: int, proc_root: str) -> tuple[str, int] | None:
+    stat: Final = _read_comm_state_and_ppid(pid, proc_root)
+    return None if stat is None else (stat[0], stat[2])
+
+
+def _read_comm_state_and_ppid(pid: int, proc_root: str) -> tuple[str, str, int] | None:
     try:
         with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace") as stat_file:
             data: Final = stat_file.read()
@@ -71,7 +77,7 @@ def _read_comm_and_ppid(pid: int, proc_root: str) -> tuple[str, int] | None:
         ppid: Final = int(fields[1])
     except ValueError:
         return None
-    return comm, ppid
+    return comm, fields[0], ppid
 
 
 def list_orphaned_engine_pids(parent_pid: int, proc_root: str = "/proc") -> tuple[int, ...]:
@@ -90,6 +96,19 @@ def list_orphaned_engine_pids(parent_pid: int, proc_root: str = "/proc") -> tupl
         if (info := _read_comm_and_ppid(pid, proc_root)) is not None
         and info[1] == parent_pid
         and info[0].startswith(QUERY_ENGINE_COMM_PREFIX)
+    )
+
+
+def list_zombie_child_pids(parent_pid: int, proc_root: str = "/proc") -> frozenset[int]:
+    try:
+        entries: Final = os.listdir(proc_root)
+    except (FileNotFoundError, OSError):
+        return frozenset()
+    candidate_pids: Final = (int(entry) for entry in entries if entry.isdigit())
+    return frozenset(
+        pid
+        for pid in candidate_pids
+        if (info := _read_comm_state_and_ppid(pid, proc_root)) is not None and info[1:] == ("Z", parent_pid)
     )
 
 
@@ -168,10 +187,29 @@ def reap_orphaned_engines(parent_pid: int, proc_root: str = "/proc") -> tuple[in
     return orphaned_pids
 
 
-def _reaper_loop(parent_pid: int) -> None:
+def reap_lingering_zombies(
+    parent_pid: int,
+    proc_root: str = "/proc",
+    wait: Callable[[float], None] = time.sleep,
+    reap: Callable[[int], bool] = _try_reap,
+) -> tuple[int, ...]:
+    """Reap the children of ``parent_pid`` that stay zombies across a full
+    scan interval. A supervisor that waits on its own workers reaps them
+    within milliseconds, so only adopted processes nobody waits on linger."""
+    zombies: Final = list_zombie_child_pids(parent_pid, proc_root)
+    if not zombies:
+        return ()
+    wait(REAPER_SCAN_INTERVAL_SECONDS)
+    lingering: Final = zombies & list_zombie_child_pids(parent_pid, proc_root)
+    return tuple(pid for pid in sorted(lingering) if reap(pid))
+
+
+def _reaper_loop(parent_pid: int, reap_adopted_zombies: bool = False) -> None:
     while True:
         try:
             reap_orphaned_engines(parent_pid)
+            if reap_adopted_zombies:
+                _ = reap_lingering_zombies(parent_pid)
         except Exception as scan_error:  # noqa: BLE001  # reaper thread must survive any scan failure
             verbose_proxy_logger.debug("Orphaned query-engine scan failed: %s", scan_error)
         time.sleep(REAPER_SCAN_INTERVAL_SECONDS)
@@ -180,7 +218,7 @@ def _reaper_loop(parent_pid: int) -> None:
 REAPER_THREAD_NAME: Final = "litellm-orphan-query-engine-reaper"
 
 
-def start_query_engine_reaper() -> threading.Thread | None:
+def start_query_engine_reaper(reap_adopted_zombies: bool = False) -> threading.Thread | None:
     """Start the reaper daemon thread in the supervisor process.
 
     Must only be called from a process that never hosts the proxy app
@@ -188,6 +226,8 @@ def start_query_engine_reaper() -> threading.Thread | None:
     single in-process uvicorn worker the query engine is a legitimate
     direct child and must not be touched. Idempotent: a reaper already
     running in this process is returned instead of starting a second one.
+    ``reap_adopted_zombies`` also reaps every other adopted process left a
+    zombie, for a supervisor that only waits on its own workers.
     """
     if not sys.platform.startswith("linux"):
         return None
@@ -200,7 +240,7 @@ def start_query_engine_reaper() -> threading.Thread | None:
     set_child_subreaper()
     reaper_thread: Final = threading.Thread(
         target=_reaper_loop,
-        args=(os.getpid(),),
+        args=(os.getpid(), reap_adopted_zombies),
         daemon=True,
         name=REAPER_THREAD_NAME,
     )
