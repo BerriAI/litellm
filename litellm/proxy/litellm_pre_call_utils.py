@@ -2531,20 +2531,14 @@ class LiteLLMProxyRequestSetup:
         });
         ```
         """
-        timeout_header: Final = headers.get("x-litellm-timeout", None)
-        if timeout_header is not None:
-            return float(timeout_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-timeout")
 
     @staticmethod
     def _get_stream_timeout_from_request(headers: Mapping[str, str]) -> float | None:
         """
         Get the `stream_timeout` from the request headers.
         """
-        stream_timeout_header: Final = headers.get("x-litellm-stream-timeout", None)
-        if stream_timeout_header is not None:
-            return float(stream_timeout_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-stream-timeout")
 
     @staticmethod
     def _get_keepalive_seconds_from_request(headers: Mapping[str, str]) -> float | None:
@@ -2554,10 +2548,20 @@ class LiteLLMProxyRequestSetup:
         fields. Subject to the same deployment-level allow_client_keepalive_override
         gate as the request body field: see _resolve_keepalive_seconds.
         """
-        keepalive_seconds_header: Final = headers.get("x-litellm-keepalive-seconds", None)
-        if keepalive_seconds_header is not None:
-            return float(keepalive_seconds_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-keepalive-seconds")
+
+    @staticmethod
+    def _get_float_header(headers: Mapping[str, str], header_name: str) -> float | None:
+        header_value: Final = headers.get(header_name, None)
+        if header_value is None:
+            return None
+        try:
+            return float(header_value)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {header_name} header: {header_value!r}. Expected a number.",
+            ) from None
 
     @staticmethod
     def _get_num_retries_from_request(headers: Mapping[str, str]) -> int | None:
