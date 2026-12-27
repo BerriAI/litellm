@@ -192,9 +192,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                     model,
                     optional_params.get("language"),
                     optional_params.get("timestamp_granularities"),
-                    None
-                    if _too_long_for_custom_vocabulary(processed_audio.file_content)
-                    else optional_params.get("keywords"),
+                    _keywords_for_audio(optional_params.get("keywords"), processed_audio.file_content),
                 )
             ),
         )
@@ -277,13 +275,15 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
     return tuple(term for term, size in zip(terms, sizes) if size <= _MAX_CUSTOM_VOCABULARY_CHARACTERS)
 
 
-def _too_long_for_custom_vocabulary(audio: bytes) -> bool:
-    """Whether the audio is measured as longer than Vertex transcribes in full with a vocabulary.
+def _keywords_for_audio(keywords: object, audio: bytes) -> object:
+    """The caller's keywords, or None for audio measured as longer than Vertex transcribes in full with them.
 
-    Audio whose length cannot be read keeps its keywords.
+    Audio whose length cannot be read keeps its keywords, and audio sent without any is not measured.
     """
+    if not _custom_vocabulary(keywords):
+        return None
     duration: Final = audio_bytes_duration_seconds(audio)
-    return duration is not None and duration > _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS
+    return None if duration is not None and duration > _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS else keywords
 
 
 def _audio_transcription_config(
