@@ -30,6 +30,14 @@ def _cli_context(view: _CliContextView) -> _CliContext:
     return view.obj
 
 
+def _is_json(text: str) -> bool:
+    try:
+        json_lib.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 @click.group()
 def http():
     """Make HTTP requests to the LiteLLM proxy server"""
@@ -92,14 +100,7 @@ def request(
         except ValueError as e:
             raise click.BadParameter(f"Invalid JSON format: {e}")
 
-    # Parse data if provided
-    request_data = None
-    if data:
-        try:
-            request_data = _DECODED_JSON.validate_python(json_lib.loads(data))
-        except ValueError:
-            # If not JSON, use as raw data
-            request_data = data
+    data_headers: Final = {"Content-Type": "application/json"} if data and _is_json(data) else {}
 
     client: Final = HTTPClient(_cli_context(ctx)["base_url"], _cli_context(ctx)["api_key"])
     try:
@@ -107,9 +108,9 @@ def request(
             "body": client.request(
                 method=method,
                 uri=uri,
-                data=request_data,
+                data=data.encode() if data else None,
                 json=json_data,
-                headers=headers,
+                headers={**data_headers, **headers},
             )
         }
         rich.print_json(data=response["body"])

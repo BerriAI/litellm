@@ -1,12 +1,14 @@
 """Tests for the HTTP command group."""
 
 import json
+from typing import Final
 
 import pytest
 from click.testing import CliRunner
 
 
 
+import requests
 import responses
 
 from litellm.proxy.client.cli.commands.http import http
@@ -237,3 +239,47 @@ def test_request_without_a_context_object_fails_instead_of_assuming_a_default_se
     assert result.exit_code == 1
     assert type(result.exception) is TypeError
     assert result.output == ""
+
+
+def _sent_body(request: requests.PreparedRequest) -> bytes:
+    body: Final = request.body
+    return body.encode() if isinstance(body, str) else body or b""
+
+
+@pytest.mark.parametrize(
+    ("raw_data", "expected_content_type"),
+    [
+        ('{"model": "gpt-4", "messages": [{"role": "user", "content": "héllo"}]}', "application/json"),
+        ('[{"id": 1}, 2, "three"]', "application/json"),
+        ("[1, 2]", "application/json"),
+        ("42", "application/json"),
+        ("true", "application/json"),
+        ('"quoted text"', "application/json"),
+        ("plain text, not JSON, 3 €", None),
+    ],
+)
+@responses.activate
+def test_request_data_is_sent_as_the_exact_string_given(runner, raw_data, expected_content_type):
+    responses.add(responses.POST, "http://localhost:4000/chat/completions", json={"ok": True}, status=200)
+    result = runner.invoke(
+        http,
+        ["request", "POST", "/chat/completions", "-d", raw_data],
+        obj={"base_url": "http://localhost:4000", "api_key": "sk-test-key"},
+    )
+    assert result.exit_code == 0, result.output
+    assert len(responses.calls) == 1
+    assert _sent_body(responses.calls[0].request) == raw_data.encode()
+    assert responses.calls[0].request.headers.get("Content-Type") == expected_content_type
+
+
+@responses.activate
+def test_request_data_keeps_the_callers_content_type_header(runner):
+    responses.add(responses.POST, "http://localhost:4000/chat/completions", json={"ok": True}, status=200)
+    result = runner.invoke(
+        http,
+        ["request", "POST", "/chat/completions", "-d", '{"a": 1}', "-H", "content-type: text/plain"],
+        obj={"base_url": "http://localhost:4000", "api_key": "sk-test-key"},
+    )
+    assert result.exit_code == 0, result.output
+    assert _sent_body(responses.calls[0].request) == b'{"a": 1}'
+    assert responses.calls[0].request.headers.get("Content-Type") == "text/plain"
