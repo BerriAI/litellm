@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ArtifactCommentTable\"\nWHERE artifact_id = $1 AND comment_id = $2 AND body IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8090a86cc2d4031d2357ff0e2f6b7722a725fa95aeb190a691bedf49333e6853"
+}

@@ -681,6 +681,67 @@ pub(super) async fn reset_spend_page(
     .rows_affected())
 }
 
+pub(super) async fn lock_artifact_owner(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_artifact_owner.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn invitable_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    within_own_orgs: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/invitable_users.sql",
+        user_ids,
+        within_own_orgs
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn match_invitee(
+    executor: impl sqlx::PgExecutor<'_>,
+    search: &str,
+    within_own_orgs: Option<&str>,
+    exclude_user: &str,
+    take: i32,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/match_invitee.sql",
+        search,
+        within_own_orgs,
+        exclude_user,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn suggest_invitees(
+    executor: impl sqlx::PgExecutor<'_>,
+    search: &str,
+    within_own_orgs: Option<&str>,
+    exclude_user: &str,
+    take: i32,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/suggest_invitees.sql",
+        search,
+        within_own_orgs,
+        exclude_user,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

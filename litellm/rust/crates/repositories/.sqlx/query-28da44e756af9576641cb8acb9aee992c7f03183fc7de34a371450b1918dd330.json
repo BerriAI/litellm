@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ArtifactCommentTable\"\nWHERE artifact_id = $1 AND comment_id = $2 AND user_id IS NOT DISTINCT FROM $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "28da44e756af9576641cb8acb9aee992c7f03183fc7de34a371450b1918dd330"
+}

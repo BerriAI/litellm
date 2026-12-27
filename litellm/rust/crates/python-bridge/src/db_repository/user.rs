@@ -858,6 +858,92 @@ impl RustUserRepository {
             })?,
         )
     }
+
+    fn lock_artifact_owner<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_artifact_owner(&user_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_ids, within_own_orgs))]
+    fn invitable_users<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        within_own_orgs: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .invitable_users(&user_ids, within_own_orgs.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (search, within_own_orgs, exclude_user, take))]
+    fn match_invitee<'py>(
+        &self,
+        py: Python<'py>,
+        search: String,
+        within_own_orgs: Option<String>,
+        exclude_user: String,
+        take: i32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .match_invitee(&search, within_own_orgs.as_deref(), &exclude_user, take)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (search, within_own_orgs, exclude_user, take))]
+    fn suggest_invitees<'py>(
+        &self,
+        py: Python<'py>,
+        search: String,
+        within_own_orgs: Option<String>,
+        exclude_user: String,
+        take: i32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .suggest_invitees(&search, within_own_orgs.as_deref(), &exclude_user, take)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

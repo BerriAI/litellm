@@ -4,6 +4,7 @@ Three rules keep this small. A key is its user, as everywhere else on the gatewa
 can do what that user can. The database removes an artifact with its owner and an invite with its invited user,
 through foreign keys. A page kept in S3 or Azure Blob that could not be deleted is logged and left behind."""
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -29,7 +30,6 @@ from typing_extensions import ReadOnly, TypedDict, assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
-from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX, S3StorageBackend, S3StorageSettings
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
@@ -39,9 +39,7 @@ from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
-from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
@@ -60,7 +58,6 @@ MAX_SHARE_CHANGES: Final = 10
 _MATCHES_SHOWN: Final = 5
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
-_WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -373,20 +370,16 @@ async def _within_limits(
     )
 
 
-def _table(
-    prisma_client: "PrismaClient | limits.ListingSnapshot",
-) -> TableActions["prisma_models.LiteLLM_ArtifactTable"]:
-    return ArtifactRepository(prisma_client, use_writer=True).table
-
-
 async def _found(
-    prisma_client: "PrismaClient", artifact_id: str, include: Mapping[str, object] = _WITH_SHARES
+    prisma_client: "PrismaClient", artifact_id: str, *, with_page: bool = False
 ) -> "prisma_models.LiteLLM_ArtifactTable | None":
     """The artifact row, without its page unless ``include`` asks for it. An id the gateway could not have
     issued is not looked up, so a caller cannot send the database text it rejects."""
     if _ARTIFACT_ID.fullmatch(artifact_id) is None:
         return None
-    return await _table(prisma_client).find_unique(where={"artifact_id": artifact_id}, include=include)
+    return await database_rows.ArtifactRowsRepository(prisma_client).artifact_with_shares(
+        artifact_id, with_page, use_writer=True
+    )
 
 
 def can_edit(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> bool:
@@ -438,12 +431,34 @@ def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, 
 
 @dataclass(frozen=True, slots=True)
 class _ListPolicy:
-    where: Mapping[str, object]
+    own: bool
+    all_others: bool = False
+    shared: bool = False
+    everyone: bool = False
+    stored: tuple[limits.StoredLimit, ...] = ()
     admits: Callable[["prisma_models.LiteLLM_ArtifactTable", Viewer, Sharing], bool] = can_view
     page_size: int = field(default_factory=lambda: MAX_LISTED_ARTIFACTS)
-    sort_field: Literal["updated_at", "created_at"] = "updated_at"
+    newest: bool = False
     include_team: bool = True
     enabled: bool = True
+    title: str | None = None
+    owner_name: str | None = None
+
+    def filters(self, viewer: Viewer) -> str:
+        return json.dumps(
+            {
+                "viewer": viewer.user_id,
+                "team_ids": sorted(viewer.team_ids),
+                "own": self.own,
+                "all_others": self.all_others,
+                "shared": self.shared,
+                "everyone": self.everyone,
+                "include_team": self.include_team,
+                "newest": self.newest,
+                "title": self.title,
+                "owner_name": self.owner_name,
+            }
+        )
 
 
 def _in_library(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, sharing: Sharing) -> bool:
@@ -453,37 +468,30 @@ def _in_library(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, shar
 def _listed_for(
     viewer: Viewer, sharing: Sharing, scope: ArtifactListScope, stored: Sequence[limits.StoredLimit] = ()
 ) -> _ListPolicy | Refused:
-    own: Final = {"user_id": viewer.user_id}
-    others: Final = {"user_id": {"not": viewer.user_id}}
-    invited: Final = limits.list_grant({"shares": {"some": {"user_id": viewer.user_id}}}, "users", stored)
-    team: Final = limits.list_grant(
-        # bounded-ok: the teams on one user row
-        {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}},
-        "team",
-        stored,
-    )
-    everyone: Final = limits.list_grant({"visibility": ArtifactVisibility.EVERYONE.value}, "everyone", stored)
-    discoverable: Final = [invited, team, *([everyone] if sharing.everyone else [])]
     match scope:
-        case "library":
-            return _ListPolicy({"OR": [own, invited, team]}, admits=_in_library)
-        case "shared":
-            return _ListPolicy({**others, "OR": [invited, team]}, admits=_in_library)
+        case "library" | "shared":
+            return _ListPolicy(own=scope == "library", shared=True, admits=_in_library, stored=tuple(stored))
         case "explore":
             return _ListPolicy(
-                everyone,
+                own=False,
+                everyone=True,
+                stored=tuple(stored),
                 admits=lambda row, _, sharing: _in_explore(row.visibility, sharing),
                 page_size=12,
-                sort_field="created_at",
+                newest=True,
                 include_team=False,
                 enabled=sharing.everyone,
             )
         case "manage":
-            return _ListPolicy({}) if viewer.is_admin else MANAGE_REQUIRES_ADMIN
-        case "others":
-            return _ListPolicy(others if viewer.is_admin else {**others, "OR": discoverable})
-        case "accessible":
-            return _ListPolicy({} if viewer.is_admin else {"OR": [own, *discoverable]})
+            return _ListPolicy(own=True, all_others=True) if viewer.is_admin else MANAGE_REQUIRES_ADMIN
+        case "others" | "accessible":
+            return _ListPolicy(
+                own=scope == "accessible",
+                all_others=viewer.is_admin,
+                shared=True,
+                everyone=sharing.everyone,
+                stored=tuple(stored),
+            )
         case _:
             assert_never(scope)
 
@@ -544,14 +552,10 @@ def _storage_holding(storage_url: str, settings: ArtifactSettings) -> BaseFileSt
 
 
 async def _stored(
-    settings: ArtifactSettings, artifact_id: str, source: ArtifactSource, *, replacing: bool
+    settings: ArtifactSettings, artifact_id: str, source: ArtifactSource
 ) -> Mapping[str, object] | Refused:
-    """What to write so the artifact holds this source: its format on the row, and its content in the page row in
-    Postgres or in object storage. ``replacing`` clears the page row an earlier version left."""
-    cleared: Final[Mapping[str, object]] = {"deleteMany": {}} if replacing else {}
     if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
-        page: Final = {"content": source.content}
-        return {"format": source.format, "storage_url": None, "pages": {**cleared, "create": [page]}}
+        return {"format": source.format, "storage_url": None, "content": source.content}
     try:
         storage_url: Final = await _object_storage(settings).upload_file(
             source.content.encode(),
@@ -563,7 +567,7 @@ async def _stored(
     except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
         verbose_proxy_logger.exception("Could not store artifact %s: %s", artifact_id, error)
         return Refused("The page could not be stored. Ask the gateway admin to check artifact storage.")
-    return {"format": source.format, "storage_url": storage_url, **({"pages": cleared} if replacing else {})}
+    return {"format": source.format, "storage_url": storage_url}
 
 
 async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
@@ -573,9 +577,6 @@ async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
         await _storage_holding(storage_url, settings).delete_file(storage_url)
     except Exception as error:  # noqa: BLE001  # the row is already right, so this only leaves an object behind
         verbose_proxy_logger.warning("Could not delete artifact object %s: %s", storage_url, error)
-
-
-_WITH_PAGE: Final = {**_WITH_SHARES, "pages": True}
 
 
 _AUDIENCE_NEEDED: Final[Mapping[ArtifactVisibility, Audience]] = {
@@ -627,22 +628,6 @@ def _visibility_refused(visibility: ArtifactVisibility, team_id: str | None, sha
     return None
 
 
-_INVITABLE_SQL: Final = """
-SELECT invited.user_id, invited.user_email
-FROM "LiteLLM_UserTable" AS invited
-WHERE invited.user_id = ANY($1::text[])
-  AND (
-    $2::text IS NULL
-    OR EXISTS (
-      SELECT 1
-      FROM "LiteLLM_OrganizationMembership" AS theirs
-      JOIN "LiteLLM_OrganizationMembership" AS mine ON mine.organization_id = theirs.organization_id
-      WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
-    )
-  )
-"""
-
-
 _INVITABLE: Final = TypeAdapter(tuple[ArtifactRecipient, ...])
 _INVALID_INVITES: Final = Refused(
     "One or more share_with entries are not gateway users you can invite. "
@@ -670,33 +655,14 @@ async def _invited(
     if not sharing.limit.allows("users") and any(user_id not in held for user_id in wanted):
         return _over_limit(sharing.limit)
     within_own_orgs: Final = None if viewer.is_admin or sharing.everyone else viewer.user_id
-    async with prisma_client.tx() as tx:
-        found: Final = _INVITABLE.validate_python(await tx.query_raw(_INVITABLE_SQL, list(wanted), within_own_orgs))
+    async with database_transactions.transaction(prisma_client) as tx:
+        found: Final = _INVITABLE.validate_python(
+            await database_rows.UserRowsRepository(tx).invitable_users(list(wanted), within_own_orgs)
+        )
     by_id: Final = {user.user_id: user for user in found}
     if any(user_id not in by_id for user_id in wanted):
         return _INVALID_INVITES
     return tuple(by_id[user_id] for user_id in wanted)
-
-
-_NAMED_SQL: Final = """
-SELECT invited.user_id, invited.user_email
-FROM "LiteLLM_UserTable" AS invited
-WHERE ({named})
-  AND invited.user_id <> $3
-  AND (
-    $2::text IS NULL
-    OR EXISTS (
-      SELECT 1
-      FROM "LiteLLM_OrganizationMembership" AS theirs
-      JOIN "LiteLLM_OrganizationMembership" AS mine ON mine.organization_id = theirs.organization_id
-      WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
-    )
-  )
-ORDER BY invited.user_id
-LIMIT $4::int
-"""
-_EXACTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id = $1 OR lower(invited.user_email) = lower($1)")
-_PARTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id ILIKE $1 OR invited.user_email ILIKE $1")
 
 
 class _Match(ArtifactRecipient):
@@ -716,16 +682,20 @@ async def _in_directory(
     invite by id would refuse."""
     among: Final = (None if viewer.is_admin or sharing.everyone else viewer.user_id, viewer.user_id, _MATCHES_SHOWN + 1)
 
-    async with prisma_client.tx() as tx:
+    async with database_transactions.transaction(prisma_client) as tx:
 
         async def matching(name: str) -> tuple[_Match, ...]:
-            exactly: Final = _INVITABLE.validate_python(await tx.query_raw(_EXACTLY_NAMED_SQL, name, *among))
+            exactly: Final = _INVITABLE.validate_python(
+                await database_rows.UserRowsRepository(tx).match_invitee(name, *among)
+            )
             if not suggest_recipients:
                 return _matches(exactly, exact=True) if len(exactly) == 1 else ()
             if exactly:
                 return _matches(exactly, exact=True)
             pattern: Final = f"%{escape_like(name)}%"
-            partly: Final = _INVITABLE.validate_python(await tx.query_raw(_PARTLY_NAMED_SQL, pattern, *among))
+            partly: Final = _INVITABLE.validate_python(
+                await database_rows.UserRowsRepository(tx).suggest_invitees(pattern, *among)
+            )
             return _matches(partly, exact=False)
 
         return tuple([await matching(name) for name in names])
@@ -809,13 +779,13 @@ class _InviteChange:
         return after if len(after) <= MAX_SHARE_RECIPIENTS else _TOO_MANY_RECIPIENTS
 
 
-def _share_rows(invited: Sequence[ArtifactRecipient]) -> Sequence[Mapping[str, str]]:
-    return [{"user_id": user.user_id} for user in invited]
+def _recipient_ids(invited: Sequence[ArtifactRecipient] | None) -> tuple[str, ...] | None:
+    return None if invited is None else tuple(user.user_id for user in invited)
 
 
-@dataclass(frozen=True, slots=True)
-class _OpenTransaction:
-    db: object
+def _content(fields: Mapping[str, object]) -> str | None:
+    content: Final = fields.get("content")
+    return content if isinstance(content, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,10 +803,6 @@ class _LockedArtifact(BaseModel):
 
 
 _LOCKED_ARTIFACT: Final = TypeAdapter(tuple[_LockedArtifact, ...])
-_OWNER_LOCK_SQL: Final = 'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR NO KEY UPDATE'
-_ARTIFACT_LOCK_SQL: Final = (
-    'SELECT storage_url, updated_at FROM "LiteLLM_ArtifactTable" WHERE artifact_id = $1 FOR UPDATE'
-)
 STALE_ARTIFACT: Final = Refused("This artifact changed. Reopen it and try again.")
 _GONE: Final = Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
 
@@ -854,24 +820,33 @@ async def _created(
     """One write for a new artifact, its page and its invites. The owner's row is locked first, so one user's
     publishes land one at a time and a burst of them cannot pass the limit together. A foreign key refuses the
     write when the owner, the team or an invited user was deleted meanwhile."""
-    from prisma.errors import ForeignKeyViolationError
-
-    invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
     try:
-        async with prisma_client.tx() as tx:
-            table: Final = ArtifactRepository(_OpenTransaction(tx)).table
-            _ = await tx.query_raw(_OWNER_LOCK_SQL, fields["user_id"])
-            if await table.count(where={"user_id": fields["user_id"]}) >= limit:
+        async with database_transactions.transaction(prisma_client) as tx:
+            _ = await database_rows.UserRowsRepository(tx).lock_artifact_owner(str(fields["user_id"]))
+            if (
+                await database_rows.ArtifactRowsRepository(tx).count_records_by_user_id(
+                    str(fields["user_id"]), use_writer=True
+                )
+                >= limit
+            ):
                 return _at_limit(limit)
-            return await table.create(data={**fields, **invites}, include=_WITH_SHARES)
-    except ForeignKeyViolationError:
-        return _GONE
+            return await database_rows.ArtifactRowsRepository(tx).publish_artifact(
+                {key: value for key, value in fields.items() if key != "content"},
+                _recipient_ids(invited),
+                _content(fields),
+            )
+    except database_transactions.QueryFailure as error:
+        if error.sqlstate == "23503":
+            return _GONE
+        raise
 
 
 async def _invites_after(
-    table: TableActions["prisma_models.LiteLLM_ArtifactTable"], artifact_id: str, change: _InviteChange
+    tx: database_transactions.QueryTransaction, artifact_id: str, change: _InviteChange
 ) -> tuple[ArtifactRecipient, ...] | Refused:
-    row: Final = await table.find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
+    row: Final = await database_rows.ArtifactRowsRepository(tx).artifact_with_shares(
+        artifact_id, False, use_writer=True
+    )
     shares: Final = (row.shares if row is not None else None) or ()
     return change.applied_to(tuple(ArtifactRecipient(user_id=share.user_id, user_email=None) for share in shares))
 
@@ -893,11 +868,11 @@ async def _updated(
 
     The revision saved is the one in ``fields``, which the caller has already answered with, unless the row has
     since reached it. Then it is the next one after the row's, so a revision never repeats or goes back."""
-    from prisma.errors import ForeignKeyViolationError
-
     try:
-        async with prisma_client.tx() as tx:
-            locked: Final = _LOCKED_ARTIFACT.validate_python(await tx.query_raw(_ARTIFACT_LOCK_SQL, artifact_id))
+        async with database_transactions.transaction(prisma_client) as tx:
+            locked: Final = _LOCKED_ARTIFACT.validate_python(
+                await database_rows.ArtifactRowsRepository(tx).lock_artifact(artifact_id)
+            )
             if not locked:
                 return NOT_FOUND
             revision: Final = locked[0].updated_at
@@ -905,28 +880,24 @@ async def _updated(
                 expected_updated_at
             ):
                 return STALE_ARTIFACT
-            table: Final = ArtifactRepository(_OpenTransaction(tx)).table
             invites: Final = (
-                await _invites_after(table, artifact_id, invited) if isinstance(invited, _InviteChange) else invited
+                await _invites_after(tx, artifact_id, invited) if isinstance(invited, _InviteChange) else invited
             )
             if isinstance(invites, Refused):
                 return invites
-            replaced: Final[Mapping[str, object]] = (
-                {} if invites is None else {"shares": {"deleteMany": {}, "create": _share_rows(invites)}}
-            )
             answered: Final = fields.get("updated_at")
-            updated: Final = await table.update(
-                where={"artifact_id": artifact_id},
-                data={
-                    **fields,
-                    "updated_at": _next_revision(revision, answered if isinstance(answered, datetime) else None),
-                    **replaced,
-                },
-                include=_WITH_SHARES,
+            changes: Final = {
+                **{key: value for key, value in fields.items() if key != "content"},
+                "updated_at": _next_revision(revision, answered if isinstance(answered, datetime) else None),
+            }
+            updated: Final = await database_rows.ArtifactRowsRepository(tx).edit_artifact(
+                artifact_id, changes, _recipient_ids(invites), _content(fields)
             )
             return NOT_FOUND if updated is None else _Updated(updated, locked[0].storage_url)
-    except ForeignKeyViolationError:
-        return _GONE
+    except database_transactions.QueryFailure as error:
+        if error.sqlstate == "23503":
+            return _GONE
+        raise
 
 
 async def _discard_unless_saved(
@@ -1036,7 +1007,7 @@ async def prepare_publish(
     )
 
     async def save() -> Artifact | Refused:
-        stored: Final = await _stored(settings, artifact_id, request, replacing=existing is not None)
+        stored: Final = await _stored(settings, artifact_id, request)
         if isinstance(stored, Refused):
             return stored
         fields: Final = {
@@ -1132,13 +1103,10 @@ async def _page_of(
     """Return the visible page and whether its selection, including the lookahead, lost a grant."""
     if not policy.enabled:
         return ArtifactPage(artifacts=(), has_more=False), False
+    reader: Final = prisma_client.transaction if isinstance(prisma_client, limits.ListingSnapshot) else prisma_client
     size: Final = policy.page_size
-    rows: Final = await _table(prisma_client).find_many(
-        where=policy.where or None,
-        include={**_WITH_SHARES, "team": True} if policy.include_team else _WITH_SHARES,
-        order=[{policy.sort_field: "desc"}, {"artifact_id": "asc"}],
-        skip=max(offset, 0),
-        take=size + 1,
+    rows: Final = await database_rows.ArtifactRowsRepository(reader).visible_artifacts(
+        policy.filters(viewer), limits.listing_rules(policy.stored), max(offset, 0), size + 1, use_writer=True
     )
     visible: Final = await _visible_rows(prisma_client, rows, policy, viewer, gateway)
     has_more: Final = len(visible) > size
@@ -1152,14 +1120,8 @@ async def list_own(
     prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing | None = None, *, offset: int = 0
 ) -> ArtifactPage:
     """The viewer's own pages. With ``sharing``, each carries the limit on it."""
-    page, _ = await _page_of(
-        prisma_client, _ListPolicy({"user_id": viewer.user_id}, include_team=False), viewer, offset, sharing
-    )
+    page, _ = await _page_of(prisma_client, _ListPolicy(own=True, include_team=False), viewer, offset, sharing)
     return page
-
-
-def _containing(text: str) -> Mapping[str, str]:
-    return {"contains": escape_like(text), "mode": "insensitive"}
 
 
 async def list_visible(
@@ -1177,22 +1139,17 @@ async def list_visible(
         policy: Final = _listed_for(viewer, sharing, scope, stored)
         if isinstance(policy, Refused):
             return policy, False
-        where: Final = {
-            **policy.where,
-            **({"title": _containing(search.strip())} if search.strip() else {}),
-            **(
-                {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
-                if owner
-                else {}
-            ),
-        }
-        return await _page_of(reader, replace(policy, where=where), viewer, offset, sharing)
+        searched: Final = replace(
+            policy,
+            title=f"%{escape_like(search.strip())}%" if search.strip() else None,
+            owner_name=f"%{escape_like(owner)}%" if owner else None,
+        )
+        return await _page_of(reader, searched, viewer, offset, sharing)
 
     page, changed = await read(prisma_client)
     if not changed:
         return page
-    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
-    async with repeatable_read_transaction(writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)) as tx:
+    async with database_transactions.transaction(prisma_client, mode="snapshot") as tx:
         snapshot: Final = await limits.ListingSnapshot.start(tx)
         refreshed, _ = await read(snapshot)
         return refreshed
@@ -1212,11 +1169,6 @@ async def visible_artifact(
 
 
 _COMMENT_LIMIT: Final = 500
-_LOCK_THREADS: Final = """
-SELECT comment_id FROM "LiteLLM_ArtifactCommentTable"
-WHERE artifact_id = $1 AND comment_id = ANY($2::text[]) AND parent_id IS NULL
-ORDER BY comment_id FOR UPDATE
-"""
 
 
 class CommentAnchor(BaseModel):
@@ -1268,10 +1220,6 @@ class Discussion:
     artifact_id: str
     editor: bool
 
-    @property
-    def table(self) -> "TableActions[prisma_models.LiteLLM_ArtifactCommentTable]":
-        return ArtifactCommentRepository(self.client, use_writer=True).table
-
     def _can_delete(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> bool:
         return row.body is not None and (self.editor or row.user_id == self.viewer.user_id)
 
@@ -1293,11 +1241,8 @@ class Discussion:
         )
 
     async def comments(self, *, include_resolved: bool = True) -> ArtifactThreads:
-        rows: Final = await self.table.find_many(
-            where={"artifact_id": self.artifact_id},
-            include={"author": True},
-            order=({"created_at": "asc"}, {"comment_id": "asc"}),
-            take=_COMMENT_LIMIT,
+        rows: Final = await database_rows.ArtifactCommentRowsRepository(self.client).discussion(
+            self.artifact_id, _COMMENT_LIMIT, use_writer=True
         )
         by_parent: Final = sorted((row for row in rows if row.parent_id), key=lambda row: row.parent_id or "")
         replies: Final = {
@@ -1318,21 +1263,24 @@ class Discussion:
         )
 
     async def add(self, body: str, parent_id: str | None, anchor: CommentAnchor | None) -> str | Refused:
-        from prisma.errors import ForeignKeyViolationError
 
         try:
-            async with self.client.tx() as tx:
-                if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+            async with database_transactions.transaction(self.client) as tx:
+                if not await database_rows.ArtifactRowsRepository(tx).lock_artifact(self.artifact_id):
                     return NOT_FOUND
-                table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
-                if parent_id and not await table.find_first(
-                    where={"artifact_id": self.artifact_id, "comment_id": parent_id, "parent_id": None}
+                if parent_id and not await database_rows.ArtifactCommentRowsRepository(tx).thread(
+                    self.artifact_id, parent_id, use_writer=True
                 ):
                     return NOT_FOUND
-                if await table.count(where={"artifact_id": self.artifact_id}) >= _COMMENT_LIMIT:
+                if (
+                    await database_rows.ArtifactCommentRowsRepository(tx).comment_count(
+                        self.artifact_id, use_writer=True
+                    )
+                    >= _COMMENT_LIMIT
+                ):
                     return Refused(f"Each artifact can have up to {_COMMENT_LIMIT} comments and replies.")
-                row: Final = await table.create(
-                    data={
+                row: Final = await database_rows.ArtifactCommentRowsRepository(tx).insert_comment(
+                    {
                         "artifact_id": self.artifact_id,
                         "user_id": self.viewer.user_id,
                         "parent_id": parent_id,
@@ -1344,42 +1292,52 @@ class Discussion:
                     }
                 )
                 return row.comment_id
-        except ForeignKeyViolationError:
-            return NOT_FOUND
+        except database_transactions.QueryFailure as error:
+            if error.sqlstate == "23503":
+                return NOT_FOUND
+            raise
 
     async def resolve(self, ids: tuple[str, ...], resolved: bool) -> bool:
         if not 1 <= len(ids) <= 50:
             return False
-        async with self.client.tx() as tx:
-            locked: Final = await tx.query_raw(_LOCK_THREADS, self.artifact_id, list(ids))
+        async with database_transactions.transaction(self.client) as tx:
+            locked: Final = await database_rows.ArtifactCommentRowsRepository(tx).lock_threads(
+                self.artifact_id, list(ids)
+            )
             if len(locked) != len(ids):
                 return False
-            changed: Final = await ArtifactCommentRepository(_OpenTransaction(tx)).table.update_many(
-                # bounded-ok: the guard above limits each batch to 50 thread IDs
-                where={"artifact_id": self.artifact_id, "comment_id": {"in": ids}, "parent_id": None},
-                data={"resolved": resolved},
+            changed: Final = await database_rows.ArtifactCommentRowsRepository(tx).set_resolved(
+                self.artifact_id, ids, resolved
             )
             return changed == len(ids)
 
     async def remove(self, comment_id: str) -> bool:
-        async with self.client.tx() as tx:
+        async with database_transactions.transaction(self.client) as tx:
             # Serialize with new replies so deleting the last message cannot orphan a thread.
-            if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+            if not await database_rows.ArtifactRowsRepository(tx).lock_artifact(self.artifact_id):
                 return False
-            table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
-            key: Final = {"artifact_id": self.artifact_id, "comment_id": comment_id}
-            row: Final = await table.find_first(where=key)
+            row: Final = await database_rows.ArtifactCommentRowsRepository(tx).comment(
+                self.artifact_id, comment_id, use_writer=True
+            )
             if row is None or not self._can_delete(row):
                 return False
-            target: Final = {**key, "user_id": row.user_id}
-            children: Final = {"artifact_id": self.artifact_id, "parent_id": row.parent_id or comment_id}
-            if row.parent_id is None and await table.find_first(where=children):
-                return bool(await table.update_many(where=target, data={"user_id": None, "body": None}))
-            if not await table.delete_many(where=target):
+            if row.parent_id is None and await database_rows.ArtifactCommentRowsRepository(tx).first_reply(
+                self.artifact_id, row.parent_id or comment_id, use_writer=True
+            ):
+                return bool(
+                    await database_rows.ArtifactCommentRowsRepository(tx).clear_author_and_body(
+                        self.artifact_id, comment_id, row.user_id
+                    )
+                )
+            if not await database_rows.ArtifactCommentRowsRepository(tx).delete_owned_comment(
+                self.artifact_id, comment_id, row.user_id
+            ):
                 return False
-            if row.parent_id and not await table.find_first(where=children):
-                await table.delete_many(
-                    where={"artifact_id": self.artifact_id, "comment_id": row.parent_id, "body": None}
+            if row.parent_id and not await database_rows.ArtifactCommentRowsRepository(tx).first_reply(
+                self.artifact_id, row.parent_id or comment_id, use_writer=True
+            ):
+                await database_rows.ArtifactCommentRowsRepository(tx).delete_empty_thread(
+                    self.artifact_id, row.parent_id
                 )
             return True
 
@@ -1402,7 +1360,7 @@ async def _visible_page(
     if visible is None:
         return None
     _, sharing = visible
-    current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
+    current: Final = await _found(prisma_client, artifact_id, with_page=True)
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 
 

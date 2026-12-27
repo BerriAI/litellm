@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -305,7 +306,7 @@ def test_a_team_artifact_that_lost_its_team_opens_for_nobody_but_its_owner_and_a
 def test_the_listing_holds_exactly_what_the_viewer_can_open_apart_from_link_only_public_pages(viewer, sharing):
     policy = service._listed_for(viewer, sharing, "accessible")
     assert not isinstance(policy, Refused)
-    listed = [matches(row, policy.where) for row in EVERY_ROW]
+    listed = [matches(row, json.loads(policy.filters(viewer))) for row in EVERY_ROW]
     opens_without_a_public_link = [
         service.can_view(row, viewer, Sharing(public_links=False, everyone=sharing.everyone)) for row in EVERY_ROW
     ]
@@ -948,6 +949,7 @@ async def test_sharing_conflict_preserves_the_latest_recipients():
 @pytest.mark.asyncio
 async def test_delete_returns_not_found_if_a_concurrent_delete_committed():
     from unittest.mock import AsyncMock
+
     from prisma.errors import RecordNotFoundError
 
     prisma = fake_prisma()

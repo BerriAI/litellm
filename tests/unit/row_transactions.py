@@ -59,6 +59,17 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
     if isinstance(client, DirectClient):
         yield client
         return
+    if (
+        options.get("mode") == "snapshot"
+        and getattr_static(getattr(client, "writer_db", None), "_copy", None) is not None
+    ):
+        from litellm.repositories.repeatable_read_transaction import repeatable_read_transaction
+
+        async with repeatable_read_transaction(
+            client.writer_db, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)
+        ) as snapshot:
+            yield DirectClient(snapshot)
+        return
     if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
         batch: Final = client.db.batch_()
         yield DirectClient(batch)
@@ -183,6 +194,12 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "lock_artifact": ("artifact", "client", False),
+        "lock_threads": ("artifact_comment", "client", False),
+        "lock_artifact_owner": ("user", "client", False),
+        "invitable_users": ("user", "client", False),
+        "match_invitee": ("user", "client", False),
+        "suggest_invitees": ("user", "client", False),
         "lock_budget": ("project", "client", False),
         "external_budget_reference": ("config", "client", False),
         "lock_organization_keys": ("key_lookup", "client", False),
@@ -606,6 +623,10 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await _accounting(client, table, name, args)
     if name in {"record_turn", "record_user_turn"}:
         return await _target(client, "client", use_writer).execute_raw(name, *args)
+    if table in {"litellm_artifacttable", "litellm_artifactcommenttable"} and name not in _STATEMENTS:
+        from tests.unit.proxy.artifacts.fakes import answer_artifact
+
+        return await answer_artifact(getattr(_target(client, "routed", use_writer), table), name, args)
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

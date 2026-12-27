@@ -10,6 +10,7 @@ from .app_customer_org import AppCustomerOrgRowsRepository as AppCustomerOrgRows
 from .app_group import AppGroupRowsRepository as AppGroupRowsRepository
 from .app_group_customer_org import AppGroupCustomerOrgRowsRepository as AppGroupCustomerOrgRowsRepository
 from .artifact import ArtifactRowsRepository as ArtifactRowsRepository
+from .artifact_comment import ArtifactCommentRowsRepository as ArtifactCommentRowsRepository
 from .audit_log import AuditLogRowsRepository as AuditLogRowsRepository
 from .auto_router_baseline_observation import (
     AutoRouterBaselineObservationRowsRepository as AutoRouterBaselineObservationRowsRepository,

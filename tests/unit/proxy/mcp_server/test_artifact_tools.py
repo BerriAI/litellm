@@ -23,6 +23,8 @@ from litellm.responses.streaming_iterator import drain_logging_tasks
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
 GUEST_KEY = UserAPIKeyAuth(user_id="guest")

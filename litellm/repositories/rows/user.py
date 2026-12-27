@@ -198,3 +198,25 @@ class UserRowsRepository:
 
     async def reset_spend_page(self, rows: str) -> int:
         return await self._repository.reset_spend_page(rows)
+
+    async def lock_artifact_owner(self, user_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_artifact_owner(user_id)
+        return rust_database.raw_rows(stored)
+
+    async def invitable_users(
+        self, user_ids: Sequence[str], within_own_orgs: str | None
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.invitable_users(list(user_ids), within_own_orgs)
+        return rust_database.raw_rows(stored)
+
+    async def match_invitee(
+        self, search: str, within_own_orgs: str | None, exclude_user: str, take: int
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.match_invitee(search, within_own_orgs, exclude_user, take)
+        return rust_database.raw_rows(stored)
+
+    async def suggest_invitees(
+        self, search: str, within_own_orgs: str | None, exclude_user: str, take: int
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.suggest_invitees(search, within_own_orgs, exclude_user, take)
+        return rust_database.raw_rows(stored)

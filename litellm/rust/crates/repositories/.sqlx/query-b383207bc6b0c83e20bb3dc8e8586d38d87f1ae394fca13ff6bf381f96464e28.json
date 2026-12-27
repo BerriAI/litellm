@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ArtifactCommentTable\" SET resolved = $3\nWHERE artifact_id = $1 AND comment_id = ANY($2::text[]) AND parent_id IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b383207bc6b0c83e20bb3dc8e8586d38d87f1ae394fca13ff6bf381f96464e28"
+}

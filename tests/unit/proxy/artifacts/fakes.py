@@ -76,6 +76,9 @@ def _field_matches(value: object, condition: object) -> bool:
 def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
     """Evaluate the Prisma ``where`` shapes the artifact service sends, so a wrong filter returns wrong rows."""
 
+    if where and "viewer" in where:
+        return listed(row, where)
+
     def accepts(field: str, condition: object) -> bool:
         if field == "OR":
             return any(matches(row, clause) for clause in condition)
@@ -484,3 +487,99 @@ def published_minutes_apart(prisma: SimpleNamespace, *artifact_ids: str) -> None
 def stored_pages(prisma: SimpleNamespace) -> list[str]:
     """The content held in page rows, in the order the artifacts were created."""
     return [page.content for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]
+
+
+def listed(row: SimpleNamespace, filters: Mapping[str, object]) -> bool:
+    viewer: Final = filters["viewer"]
+    owner: Final = getattr(row, "owner", None)
+    if filters["title"] and not ilike(row.title, filters["title"]):
+        return False
+    if filters["owner_name"] and not (
+        ilike(row.user_id, filters["owner_name"]) or ilike(owner.user_email, filters["owner_name"])
+    ):
+        return False
+    if row.user_id == viewer and not filters["newest"]:
+        return filters["own"]
+    if filters["all_others"]:
+        return True
+    memberships: Final = getattr(owner, "organization_memberships", ())
+    organization: Final = getattr(row.team, "organization_id", None) or (
+        memberships[0].organization_id if len(memberships) == 1 else None
+    )
+    rules: Final = filters.get("rules", {})
+    scope: Final = (
+        ("artifact", row.artifact_id),
+        ("user", row.user_id),
+        ("team", row.team_id),
+        ("organization", organization),
+        ("gateway", ""),
+    )
+    allowed: Final = next(
+        (rules[level][key] for level, key in scope if key in rules.get(level, {})), ("everyone", "team", "users")
+    )
+    return (filters["everyone"] and row.visibility == "everyone" and "everyone" in allowed) or (
+        filters["shared"]
+        and (
+            (row.visibility == "team" and row.team_id in filters["team_ids"] and "team" in allowed)
+            or ("users" in allowed and any(share.user_id == viewer for share in row.shares or ()))
+        )
+    )
+
+
+async def answer_artifact(rows: object, name: str, args: Sequence[object]) -> object:
+    if name == "artifact_with_shares":
+        return await rows.find_unique(
+            where={"artifact_id": args[0]},
+            include={"owner": True, "shares": True, **({"pages": True} if args[1] else {})},
+        )
+    if name == "visible_artifacts":
+        filters: Final = {**json.loads(args[0]), "rules": json.loads(args[1])}
+        return await rows.find_many(
+            where=filters,
+            include={"owner": True, "shares": True, **({"team": True} if filters["include_team"] else {})},
+            order=[{"created_at" if filters["newest"] else "updated_at": "desc"}, {"artifact_id": "asc"}],
+            skip=args[2],
+            take=args[3],
+        )
+    if name in {"publish_artifact", "edit_artifact"}:
+        fields, recipients, content = args[-3:]
+        shares: Final = (
+            {}
+            if recipients is None
+            else {"shares": {"deleteMany": {}, "create": [{"user_id": key} for key in recipients]}}
+        )
+        pages: Final = (
+            {}
+            if "format" not in fields
+            else {"pages": {"deleteMany": {}, "create": [] if content is None else [{"content": content}]}}
+        )
+        data: Final = {**fields, **shares, **pages}
+        include: Final = {"owner": True, "shares": True}
+        if name == "publish_artifact":
+            return await rows.create(data=data, include=include)
+        return await rows.update(where={"artifact_id": args[0]}, data=data, include=include)
+    if name == "insert_comment":
+        return await rows.create(data=args[0])
+    artifact: Final = {"artifact_id": args[0]}
+    if name == "discussion":
+        return await rows.find_many(
+            where=artifact, include={"author": True}, order=({"created_at": "asc"}, {"comment_id": "asc"}), take=args[1]
+        )
+    if name == "comment_count":
+        return await rows.count(where=artifact)
+    if name == "set_resolved":
+        return await rows.update_many(
+            where={**artifact, "comment_id": {"in": args[1]}, "parent_id": None}, data={"resolved": args[2]}
+        )
+    if name == "first_reply":
+        return await rows.find_first(where={**artifact, "parent_id": args[1]})
+    key: Final = {**artifact, "comment_id": args[1]}
+    if name in {"comment", "thread"}:
+        return await rows.find_first(where={**key, **({"parent_id": None} if name == "thread" else {})})
+    if name == "delete_empty_thread":
+        return await rows.delete_many(where={**key, "body": None})
+    if name == "clear_author_and_body":
+        return await rows.update_many(where={**key, "user_id": args[2]}, data={"user_id": None, "body": None})
+    if name == "delete_owned_comment":
+        return await rows.delete_many(where={**key, "user_id": args[2]})
+    raise AssertionError(name)

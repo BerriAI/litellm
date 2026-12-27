@@ -913,6 +913,98 @@ impl UserRepository {
             })
             .await
     }
+    pub async fn lock_artifact_owner(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_artifact_owner(db, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn invitable_users(
+        &self,
+        user_ids: &[String],
+        within_own_orgs: Option<&str>,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::invitable_users(db, user_ids, within_own_orgs).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn match_invitee(
+        &self,
+        search: &str,
+        within_own_orgs: Option<&str>,
+        exclude_user: &str,
+        take: i32,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::match_invitee(db, search, within_own_orgs, exclude_user, take)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn suggest_invitees(
+        &self,
+        search: &str,
+        within_own_orgs: Option<&str>,
+        exclude_user: &str,
+        take: i32,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::suggest_invitees(db, search, within_own_orgs, exclude_user, take)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

@@ -33,6 +33,83 @@ pub(super) async fn record_by_artifact_id(
     .await?)
 }
 
+pub(super) async fn lock_artifact(
+    executor: impl sqlx::PgExecutor<'_>,
+    artifact_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/artifact/queries/lock_artifact.sql", artifact_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn artifact_with_shares(
+    executor: impl sqlx::PgExecutor<'_>,
+    artifact_id: &str,
+    with_page: bool,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/artifact/queries/artifact_with_shares.sql",
+        artifact_id,
+        with_page
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn publish_artifact(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+    recipients: Option<&[String]>,
+    content: Option<&str>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/artifact/queries/publish_artifact.sql",
+        sqlx::types::Json(values) as _,
+        recipients,
+        content
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn edit_artifact(
+    executor: impl sqlx::PgExecutor<'_>,
+    artifact_id: &str,
+    changes: &serde_json::value::RawValue,
+    recipients: Option<&[String]>,
+    content: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/artifact/queries/edit_artifact.sql",
+        artifact_id,
+        sqlx::types::Json(changes) as _,
+        recipients,
+        content
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn visible_artifacts(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+    rules: &serde_json::value::RawValue,
+    offset: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/artifact/queries/visible_artifacts.sql",
+        sqlx::types::Json(filters) as _,
+        sqlx::types::Json(rules) as _,
+        offset,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, seed_record};

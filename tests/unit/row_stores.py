@@ -111,6 +111,7 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "ArtifactCommentRowsRepository": ("litellm_artifactcommenttable", MappingProxyType({})),
         "DailyModelUsageRowsRepository": ("litellm_dailymodelusage", MappingProxyType({})),
         "OrganizationBudgetEmailRowsRepository": ("litellm_organizationbudgetemail", MappingProxyType({})),
         "CronJobRowsRepository": ("litellm_cronjob", MappingProxyType({})),

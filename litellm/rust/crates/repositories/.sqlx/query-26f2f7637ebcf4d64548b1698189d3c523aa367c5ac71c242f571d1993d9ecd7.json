@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT comment_id FROM \"LiteLLM_ArtifactCommentTable\"\nWHERE artifact_id = $1 AND comment_id = ANY($2::text[]) AND parent_id IS NULL\nORDER BY comment_id FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "26f2f7637ebcf4d64548b1698189d3c523aa367c5ac71c242f571d1993d9ecd7"
+}

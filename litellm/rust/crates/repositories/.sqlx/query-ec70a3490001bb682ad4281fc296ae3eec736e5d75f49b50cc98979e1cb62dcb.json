@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'author', (\n        SELECT (to_jsonb(j0) - 'lens_self_opted_out' - 'lens_admin_excluded') || jsonb_build_object(\n            'budget_limits', j0.\"budget_limits\"::text,\n            'last_breach_check_at', to_char(j0.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'teams', COALESCE(to_jsonb(j0.\"teams\"), '[]'::jsonb),\n            'models', COALESCE(to_jsonb(j0.\"models\"), '[]'::jsonb),\n            'metadata', j0.\"metadata\"::text,\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_cache_controls', COALESCE(to_jsonb(j0.\"allowed_cache_controls\"), '[]'::jsonb),\n            'policies', COALESCE(to_jsonb(j0.\"policies\"), '[]'::jsonb),\n            'model_spend', j0.\"model_spend\"::text,\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_UserTable\" AS j0\n        WHERE j0.\"user_id\" = r.\"user_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ArtifactCommentTable\" AS r\nWHERE r.artifact_id = $1\nORDER BY r.created_at ASC, r.comment_id ASC LIMIT $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ec70a3490001bb682ad4281fc296ae3eec736e5d75f49b50cc98979e1cb62dcb"
+}

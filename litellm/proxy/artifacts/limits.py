@@ -6,28 +6,21 @@ The limits are one ``LiteLLM_Config`` row, like other features' saved settings, 
 they decide something. Nothing ties a limit to its target's row, so one set for a team, user or artifact that is
 later deleted stays until an admin removes it."""
 
+import json
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, get_args
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 
 from pydantic import BaseModel, ConfigDict
 
-from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.repeatable_read_transaction import RepeatableReadTransaction
-from litellm.repositories.table_repositories import (
-    OrganizationMembershipRepository,
-    TeamRepository,
-)
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
     from litellm.proxy.utils import PrismaClient
 
 Audience: TypeAlias = Literal["none", "users", "team", "org", "everyone", "public"]
@@ -132,25 +125,14 @@ def _saved(value: object) -> tuple[StoredLimit, ...]:
     return () if value is None else _SavedLimits.model_validate(value).limits
 
 
-class _ConfigTransaction(Protocol):
-    @property
-    def litellm_config(self) -> object: ...
-
-
 @dataclass(frozen=True, slots=True)
 class ListingSnapshot:
-    writer_db: object
+    transaction: database_transactions.QueryTransaction
     rules: tuple[StoredLimit, ...]
 
     @classmethod
-    async def start(cls, tx: RepeatableReadTransaction) -> "ListingSnapshot":
-        await tx.execute_raw("SET TRANSACTION READ ONLY")
-        config: Final[TableActions[prisma_models.LiteLLM_Config]] = require_attributes(
-            require_attributes(tx, _ConfigTransaction, "litellm_config").litellm_config,
-            TableActions["prisma_models.LiteLLM_Config"],
-            "find_unique",
-        )
-        row: Final = await config.find_unique(where={"param_name": _SAVED_AS})
+    async def start(cls, tx: database_transactions.QueryTransaction) -> "ListingSnapshot":
+        row: Final = await database_rows.ConfigRowsRepository(tx).record_by_param_name(_SAVED_AS, use_writer=True)
         value: Final = row.param_value if row is not None else None
         rules: Final = _SavedLimits.model_validate_json(value).limits if isinstance(value, str) else _saved(value)
         return cls(tx, rules)
@@ -201,66 +183,21 @@ def limit_of(scope: Scope, stored: Sequence[StoredLimit]) -> Limit:
     return first.limit
 
 
-def _target_filter(level: LimitLevel, ids: Sequence[str]) -> Mapping[str, object]:
-    # bounded-ok: set_limit caps all stored targets together at MAX_SHARING_LIMITS
-    matching_ids: Final = {"in": ids}
-    if level == "organization":
-        # A team with an organization decides it. Otherwise exactly one owner membership must match.
-        unplaced: Final = {"OR": [{"team_id": None}, {"team": {"is": {"organization_id": None}}}]}
-        memberships: Final = [
-            {
-                "owner": {
-                    "is": {
-                        "organization_memberships": {
-                            "some": {"organization_id": org},
-                            "every": {"organization_id": org},
-                        }
-                    }
-                }
+def listing_rules(stored: Sequence[StoredLimit]) -> str:
+    def grants(rule: StoredLimit) -> tuple[str, ...]:
+        return tuple(audience for audience in AUDIENCES if rule.limit.allows(audience))
+
+    return json.dumps(
+        {
+            level: {
+                rule.target_id if rule.target_id is not None else "": grants(rule)
+                for rule in stored
+                if rule.level == level
             }
-            for org in ids
-        ]
-        return {
-            "OR": [
-                {"team": {"is": {"organization_id": {**matching_ids, "not": None}}}},
-                {**unplaced, "AND": [{"OR": memberships}]},
-            ]
+            for level in _MOST_SPECIFIC_FIRST
+            if any(rule.level == level for rule in stored)
         }
-    if level == "team":
-        return {"team_id": {**matching_ids, "not": None}}
-    return {"artifact_id" if level == "artifact" else "user_id": matching_ids}
-
-
-def list_grant(grant: Mapping[str, object], audience: Audience, stored: Sequence[StoredLimit]) -> Mapping[str, object]:
-    """A grant survives each limit that denies it only when a more specific exception allows it."""
-    if not stored:
-        return grant
-    denied: Final = tuple(rule for rule in stored if not rule.limit.allows(audience))
-    if not denied:
-        return grant
-
-    def targets(rules: Sequence[StoredLimit], level: LimitLevel) -> tuple[str, ...]:
-        return tuple(rule.target_id for rule in rules if rule.level == level and rule.target_id is not None)
-
-    allowed: Final = tuple(rule for rule in stored if rule.limit.allows(audience))
-    exceptions: Final = {
-        level: _target_filter(level, ids) for level in _MOST_SPECIFIC_FIRST if (ids := targets(allowed, level))
-    }
-
-    def survives(level: LimitLevel, more_specific: Sequence[LimitLevel]) -> Mapping[str, object] | None:
-        if not any(rule.level == level for rule in denied):
-            return None
-        overrides: Final = [exceptions[higher] for higher in more_specific if higher in exceptions]
-        if level == "gateway":
-            return {"OR": overrides} if overrides else {"artifact_id": {"in": []}}
-        return {"OR": [{"NOT": _target_filter(level, targets(denied, level))}, *overrides]}
-
-    conditions: Final = [
-        condition
-        for index, level in enumerate(_MOST_SPECIFIC_FIRST)
-        if (condition := survives(level, _MOST_SPECIFIC_FIRST[:index])) is not None
-    ]
-    return {**grant, "AND": conditions}
+    )
 
 
 async def organizations_of(
@@ -268,19 +205,19 @@ async def organizations_of(
 ) -> Mapping[tuple[str, str | None], str | None]:
     """The organization each owner's page published with each team belongs to: the team's when the team is in
     one, else the owner's when the owner belongs to exactly one."""
+    reader: Final = prisma_client.transaction if isinstance(prisma_client, ListingSnapshot) else prisma_client
     team_ids: Final = sorted({team_id for _, team_id in owners_and_teams if team_id is not None})
     teams: Final = (
         # bounded-ok: the teams of one page of artifacts
-        await TeamRepository(prisma_client, use_writer=True).table.find_many(where={"team_id": {"in": team_ids}})
+        await database_rows.TeamRowsRepository(reader).records_by_team_id_in(team_ids, use_writer=True)
         if team_ids
         else ()
     )
     of_team: Final = {team.team_id: team.organization_id for team in teams if team.organization_id}
     unplaced: Final = sorted({user_id for user_id, team_id in owners_and_teams if of_team.get(team_id or "") is None})
     memberships: Final = (
-        await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
-            # bounded-ok: the owners of one page of artifacts
-            where={"user_id": {"in": unplaced}}
+        await database_rows.OrganizationMembershipRowsRepository(reader).records_by_user_id_in(
+            unplaced, use_writer=True
         )
         if unplaced
         else ()

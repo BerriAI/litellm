@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH saved AS (\n    UPDATE \"LiteLLM_ArtifactTable\" AS r\n    SET (\"title\", \"visibility\", \"format\", \"storage_url\", \"updated_at\") = (\n        SELECT CASE WHEN $2::jsonb ? 'title' THEN v.\"title\" ELSE r.\"title\" END,\n            CASE WHEN $2::jsonb ? 'visibility' THEN v.\"visibility\" ELSE r.\"visibility\" END,\n            CASE WHEN $2::jsonb ? 'format' THEN v.\"format\" ELSE r.\"format\" END,\n            CASE WHEN $2::jsonb ? 'storage_url' THEN v.\"storage_url\" ELSE r.\"storage_url\" END,\n            CASE WHEN $2::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\n        FROM jsonb_populate_record(NULL::\"LiteLLM_ArtifactTable\", $2::jsonb) AS v\n    )\n    WHERE r.\"artifact_id\" = $1\n    RETURNING r.*\n), removed_shares AS (\n    DELETE FROM \"LiteLLM_ArtifactShareTable\" AS s USING saved\n    WHERE s.artifact_id = saved.artifact_id AND $3::text[] IS NOT NULL\n        AND NOT (s.user_id = ANY($3::text[]))\n), removed_pages AS (\n    DELETE FROM \"LiteLLM_ArtifactPageTable\" AS p USING saved\n    WHERE p.artifact_id = saved.artifact_id AND $2::jsonb ? 'format' AND $4::text IS NULL\n), added_shares AS (\n    INSERT INTO \"LiteLLM_ArtifactShareTable\" (artifact_id, user_id)\n    SELECT saved.artifact_id, unnest($3::text[]) FROM saved\n    ON CONFLICT (artifact_id, user_id) DO NOTHING\n), stored_page AS (\n    INSERT INTO \"LiteLLM_ArtifactPageTable\" (artifact_id, html)\n    SELECT saved.artifact_id, $4::text FROM saved WHERE $4::text IS NOT NULL\n    ON CONFLICT (artifact_id) DO UPDATE SET html = EXCLUDED.html\n)\nSELECT to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) || jsonb_build_object(\n    'owner', (SELECT (to_jsonb(owner) - 'lens_self_opted_out' - 'lens_admin_excluded') || jsonb_build_object(\n        'budget_limits', owner.\"budget_limits\"::text,\n        'last_breach_check_at', to_char(owner.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'teams', COALESCE(to_jsonb(owner.\"teams\"), '[]'::jsonb),\n        'models', COALESCE(to_jsonb(owner.\"models\"), '[]'::jsonb),\n        'metadata', owner.\"metadata\"::text,\n        'budget_reset_at', to_char(owner.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'allowed_cache_controls', COALESCE(to_jsonb(owner.\"allowed_cache_controls\"), '[]'::jsonb),\n        'policies', COALESCE(to_jsonb(owner.\"policies\"), '[]'::jsonb),\n        'model_spend', owner.\"model_spend\"::text,\n        'model_max_budget', owner.\"model_max_budget\"::text,\n        'created_at', to_char(owner.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'updated_at', to_char(owner.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n    ) FROM \"LiteLLM_UserTable\" AS owner WHERE owner.user_id = r.user_id),\n    'shares', COALESCE((\n        SELECT jsonb_agg(jsonb_build_object('artifact_id', r.artifact_id, 'user_id', s.user_id, 'user', (SELECT (to_jsonb(recipient) - 'lens_self_opted_out' - 'lens_admin_excluded') || jsonb_build_object(\n        'budget_limits', recipient.\"budget_limits\"::text,\n        'last_breach_check_at', to_char(recipient.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'teams', COALESCE(to_jsonb(recipient.\"teams\"), '[]'::jsonb),\n        'models', COALESCE(to_jsonb(recipient.\"models\"), '[]'::jsonb),\n        'metadata', recipient.\"metadata\"::text,\n        'budget_reset_at', to_char(recipient.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'allowed_cache_controls', COALESCE(to_jsonb(recipient.\"allowed_cache_controls\"), '[]'::jsonb),\n        'policies', COALESCE(to_jsonb(recipient.\"policies\"), '[]'::jsonb),\n        'model_spend', recipient.\"model_spend\"::text,\n        'model_max_budget', recipient.\"model_max_budget\"::text,\n        'created_at', to_char(recipient.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n        'updated_at', to_char(recipient.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n    ) FROM \"LiteLLM_UserTable\" AS recipient WHERE recipient.user_id = s.user_id)))\n        FROM (SELECT prior.user_id FROM \"LiteLLM_ArtifactShareTable\" prior WHERE prior.artifact_id = r.artifact_id AND $3::text[] IS NULL\n            UNION ALL SELECT unnest($3::text[])) s\n    ), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\nFROM saved r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fcaf45d8f716437983f861cbc9ebc35b5811b2a138c1996ec38108f7fe8dd6b0"
+}
