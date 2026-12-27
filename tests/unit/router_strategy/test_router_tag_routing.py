@@ -304,7 +304,9 @@ def _sync_routed_id(router: litellm.Router, call: str, metadata: dict[str, list[
                 "model_id"
             ]
         case "completion_stream":
-            stream: Final = router.completion("chat", [{"role": "user", "content": "hi"}], metadata=metadata, stream=True)
+            stream: Final = router.completion(
+                "chat", [{"role": "user", "content": "hi"}], metadata=metadata, stream=True
+            )
             return next(iter(stream))._hidden_params["model_id"]
         case "text_completion":
             return router.text_completion("chat", "hi", metadata=metadata)._hidden_params["model_id"]
@@ -333,8 +335,17 @@ def test_sync_calls_route_by_tag(call: str, metadata: dict[str, list[str]], expe
 def test_sync_calls_refuse_a_tag_no_deployment_serves(call: str) -> None:
     router: Final = _sync_tag_router(default_tag="free")
 
-    with pytest.raises(Exception, match=RouterErrors.no_deployments_with_tag_routing.value):
+    with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value):
         _sync_routed_id(router, call, {"tags": ["nope"]})
+
+
+@pytest.mark.asyncio
+async def test_sync_completion_routes_by_tag_inside_a_running_event_loop() -> None:
+    router: Final = _sync_tag_router(default_tag="default")
+
+    routed: Final = frozenset(_sync_routed_id(router, "completion", {"tags": ["paid"]}) for _ in range(20))
+
+    assert routed == {"chat-paid"}
 
 
 def test_tag_routing_with_list_of_tags():
