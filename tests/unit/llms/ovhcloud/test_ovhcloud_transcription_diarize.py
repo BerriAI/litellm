@@ -5,6 +5,7 @@ OVHcloud documents `diarize` on /v1/audio/transcriptions, but the OVHcloud trans
 config only forwarded the OpenAI optional params, so `diarize` was dropped without an error.
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -15,14 +16,11 @@ import litellm
 from litellm.llms.ovhcloud.audio_transcription.transformation import OVHCloudAudioTranscriptionConfig
 
 
-def _form_fields(content: bytes) -> dict[str, str]:
-    fields: Final[dict[str, str]] = {}
-    for part in content.decode("latin-1").split("\r\n--"):
-        if 'name="' not in part:
-            continue
-        name = part.split('name="', 1)[1].split('"', 1)[0]
-        fields[name] = part.split("\r\n\r\n", 1)[1].rsplit("\r\n", 1)[0]
-    return fields
+def _form_fields(content: bytes) -> Mapping[str, str]:
+    parts: Final = [part for part in content.decode("latin-1").split("\r\n--") if 'name="' in part]
+    return {
+        part.split('name="', 1)[1].split('"', 1)[0]: part.split("\r\n\r\n", 1)[1].rsplit("\r\n", 1)[0] for part in parts
+    }
 
 
 @pytest.mark.parametrize(
@@ -43,7 +41,7 @@ def test_transcription_sends_diarize_as_a_form_field(diarize: bool | str, expect
         api_key="test-key",
     )
 
-    fields = _form_fields(route.calls.last.request.content)
+    fields: Final = _form_fields(route.calls.last.request.content)
     assert fields["model"] == "whisper-large-v3"
     assert fields["diarize"] == expected_field
 
@@ -62,13 +60,13 @@ def test_transcription_omits_diarize_when_the_caller_does_not_set_it() -> None:
         api_key="test-key",
     )
 
-    fields = _form_fields(route.calls.last.request.content)
+    fields: Final = _form_fields(route.calls.last.request.content)
     assert "diarize" not in fields
     assert fields["language"] == "en"
 
 
 def test_map_openai_params_keeps_diarize_and_the_openai_params() -> None:
-    mapped = OVHCloudAudioTranscriptionConfig().map_openai_params(
+    mapped: Final = OVHCloudAudioTranscriptionConfig().map_openai_params(
         {"diarize": True, "language": "fr", "unknown_param": 1}, {}, "whisper-large-v3", False
     )
 

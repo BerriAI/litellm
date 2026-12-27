@@ -52,11 +52,9 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     ) -> dict[str, object]:
         supported_params: Final = self.get_supported_openai_params(model)
         for k, v in non_default_params.items():
-            if k in supported_params:
+            # OVHcloud documents `diarize` (speaker separation) as its own form field.
+            if k in supported_params or (k == "diarize" and v is not None):
                 optional_params[k] = v
-        # OVHcloud documents `diarize` (speaker separation) as its own form field.
-        if non_default_params.get("diarize") is not None:
-            optional_params["diarize"] = non_default_params["diarize"]
         return optional_params
 
     def get_complete_url(
