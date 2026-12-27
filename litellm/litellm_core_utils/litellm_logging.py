@@ -4404,21 +4404,28 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled = False
         return True
 
-    def bill_parked_success_on_failure(self) -> None:
+    def bill_parked_success_on_failure(self) -> object | None:
         parked: Final = self.deferred_success_result
         if parked is None or self.prepared_cost is not None:
-            return
+            return None
         if self.async_success_log_enqueued or self.success_logged_by_inner_completion:
-            return
+            return None
         if self.model_call_details.get("combined_usage_object") is not None:
-            return
-        served: Final = self.served_round(parked[0])
+            return None
+        served: Final = self.served_round(parked[0]) or self._priced_round_without_usage(parked[0])
         if served is None:
-            return
+            return None
         self.deferred_success_result = None
         self.enqueue_deferred_logging = None
         self._parked_success_billed_on_failure = True
         self.record_partial_usage_for_failure(*served)
+        return parked[0]
+
+    def _priced_round_without_usage(self, response: object) -> ServedRound | None:
+        cost: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False).cost
+        if not isinstance(cost, int | float) or cost <= 0:
+            return None
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0), float(cost)
 
     @property
     def parked_success_billed_on_failure(self) -> bool:

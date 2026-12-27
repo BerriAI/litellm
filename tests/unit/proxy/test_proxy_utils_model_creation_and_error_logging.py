@@ -6930,6 +6930,56 @@ async def test_a_bridged_agentic_loop_that_fails_late_keeps_billing_every_reply_
 
 
 @pytest.mark.asyncio
+async def test_a_passthrough_block_after_the_reply_answers_with_the_usage_it_bills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.exceptions import ModifyResponseException
+    from litellm.llms.base_llm.guardrail_translation.utils import blocked_response_usage
+
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    block: Final = ModifyResponseException(
+        message="flagged after the model answered", model="primary", request_data={}, guardrail_name="late-block"
+    )
+
+    request_data: Final = await _fail(logging_obj, block)
+
+    answered: Final = blocked_response_usage(block.original_response)
+    assert (answered["input_tokens"], answered["output_tokens"]) == _billed_tokens(request_data) == (23, 12)
+
+
+@pytest.mark.asyncio
+async def test_a_parked_reply_priced_per_query_bills_that_price_on_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.base_llm.search.transformation import SearchResponse
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    logging_obj, _ = function_setup(
+        original_function="asearch",
+        rules_obj=Rules(),
+        start_time=PARKED_START,
+        model="perplexity/search",
+        query="q",
+        litellm_call_id="parked-search",
+    )
+    logging_obj.defer_async_logging = True
+    reply: Final = SearchResponse(results=[{"title": "t", "url": "https://example.com", "snippet": "s"}])
+    reply._hidden_params = {"response_cost": 0.005}
+    success_price: Final = logging_obj.response_cost_calculator(result=reply)
+    _schedule_async_success_logging(logging_obj, reply, PARKED_START, PARKED_START, False)
+
+    request_data: Final = await _fail(
+        logging_obj, HTTPException(status_code=400, detail="during_call guardrail blocked the request")
+    )
+
+    assert success_price == pytest.approx(0.005)
+    assert failure_row_response_cost(request_data) == pytest.approx(success_price)
+    assert logging_obj.deferred_success_result is None
+
+
+@pytest.mark.asyncio
 async def test_the_error_answering_a_billed_parked_reply_reports_that_reply_in_its_cost_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
