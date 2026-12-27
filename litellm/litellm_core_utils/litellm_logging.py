@@ -1735,6 +1735,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.truncated_messages_for_logging: str | list | dict | None = None  # mutable-ok: logged messages shape
         ## TIME TO FIRST TOKEN LOGGING ##
         self.completion_start_time: datetime.datetime | None = None
+        self._first_streamed_token_recorded: bool = False
         # The model the proxy shows the client on streamed chunks. The logged streamed response carries it
         # once that response is priced, the same way a non-streamed response is logged
         self.client_facing_stream_model: str | None = None
@@ -1848,6 +1849,7 @@ class Logging(LiteLLMLoggingBaseClass):
             "current_attempt_api_call_start_time": None,
             "litellm_params": litellm_params,
         }
+        new_call._first_streamed_token_recorded = False
         new_call.finalized_cost = None
         new_call.prepared_cost = None
         new_call.cost_allowance_discount = None
@@ -4740,11 +4742,21 @@ class Logging(LiteLLMLoggingBaseClass):
 
     _update_completion_start_time = update_completion_start_time
 
+    def record_first_streamed_token(self, arrived_at: datetime.datetime) -> None:
+        """Stamp when the request's chat stream produced its first token. A later stream of the same request,
+        such as the round after a tool call or a fallback that continues a cut stream, leaves it in place."""
+        if self._first_streamed_token_recorded:
+            self.model_call_details["last_provider_call_completion_start_time"] = arrived_at
+            return
+        self.update_completion_start_time(completion_start_time=arrived_at)
+        self._first_streamed_token_recorded = True
+
     def clear_completion_start_time(self) -> None:
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
         self.model_call_details.pop("first_token_api_call_start_time", None)
         self.model_call_details.pop("last_provider_call_completion_start_time", None)
+        self._first_streamed_token_recorded = False
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type

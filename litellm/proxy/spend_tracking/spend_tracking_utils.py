@@ -1341,8 +1341,8 @@ def sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    if not isinstance(error_information, Mapping):
+        return error_information
 
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}

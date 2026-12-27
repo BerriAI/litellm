@@ -767,7 +767,6 @@ class CustomStreamWrapper:
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
         self._first_token_time_recorded = False
-        self._earlier_round_recorded_first_token_time = False
         self._merged_away_empty_reasoning = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
@@ -3079,7 +3078,7 @@ class CustomStreamWrapper:
                     if response is None:
                         continue
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
-                        self._record_first_token_time()
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
@@ -3295,7 +3294,7 @@ class CustomStreamWrapper:
                         continue
 
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
-                        self._record_first_token_time()
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
@@ -3509,16 +3508,6 @@ class CustomStreamWrapper:
 
     def bill_failure_after_earlier_rounds(self, earlier: "BilledRoundsSpend") -> None:
         self._earlier_rounds_spend = earlier
-
-    def keep_first_token_time_of(self, earlier_round: "CustomStreamWrapper") -> None:
-        self._earlier_round_recorded_first_token_time = earlier_round._first_token_time_recorded
-
-    def _record_first_token_time(self) -> None:
-        first_token_time: Final = datetime.datetime.now()
-        if self._earlier_round_recorded_first_token_time:
-            self.logging_obj.model_call_details["last_provider_call_completion_start_time"] = first_token_time
-        else:
-            self.logging_obj.update_completion_start_time(completion_start_time=first_token_time)
 
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (

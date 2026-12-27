@@ -3366,7 +3366,7 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
 
 @pytest.mark.asyncio
-async def test_stream_auto_execute_keeps_the_first_token_time_of_round_one_through_the_follow_up(
+async def test_stream_auto_execute_measures_time_to_first_token_from_the_provider_call_of_round_one(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
