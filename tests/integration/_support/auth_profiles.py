@@ -111,7 +111,7 @@ async def stored_server(pod: Pod, **fields: object) -> AsyncIterator[str]:
     try:
         yield identity
     finally:
-        await pod.client.db.litellm_mcpservertable.delete_many(where={"server_id": identity})
+        write_rows('DELETE FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', (identity,))
 
 
 async def until(read: Callable[[], Awaitable[object]], expected: object, *, seconds: float = 10) -> None:

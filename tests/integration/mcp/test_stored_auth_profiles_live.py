@@ -285,9 +285,12 @@ def _client_registration(gateway: Gateway, tmp_path: Path) -> None:
             assert tickets.credential(pod, key) == _bearer("first-token")
 
 
+_ACCOUNT_READ: Final = b"to_jsonb(s) -> 'additional_auth'"
+
+
 async def _put_between_reads(private: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """An edit that lands while the reload is reading the accounts is picked up by the next reload."""
-    with held_statement_relay(plaintext_database_url(private), b"additional_auth", armed=False) as (relay, url):
+    with held_statement_relay(plaintext_database_url(private), _ACCOUNT_READ, armed=False) as (relay, url):
         monkeypatch.setenv("DATABASE_URL", url)
         async with local_pod(monkeypatch) as pod, stored_server(pod) as server:
             manager: Final = MCPServerManager()
@@ -312,7 +315,7 @@ async def _put_between_reads(private: str, monkeypatch: pytest.MonkeyPatch) -> N
 
 async def _failed_read_after_loading(private: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A rebuild that can't read the accounts keeps the loaded ones, and a later reload retries."""
-    with database_relay(plaintext_database_url(private), b"additional_auth", outage_seconds=1) as (relay, url):
+    with database_relay(plaintext_database_url(private), _ACCOUNT_READ, outage_seconds=1) as (relay, url):
         async with local_pod(monkeypatch) as pod, stored_server(pod) as server:
             manager: Final = MCPServerManager()
             store_profiles(server, (bearer_profile("build", "first-token"),), SIGNING_VALUE)
@@ -343,7 +346,7 @@ async def test_a_moved_server_drops_loaded_accounts_it_cannot_reread(
     private_database: str, monkeypatch: pytest.MonkeyPatch, moved: str
 ) -> None:
     """An old account's secret is never sent somewhere the new row points to."""
-    with database_relay(plaintext_database_url(private_database), b"additional_auth", outage_seconds=1) as (relay, url):
+    with database_relay(plaintext_database_url(private_database), _ACCOUNT_READ, outage_seconds=1) as (relay, url):
         async with local_pod(monkeypatch) as pod, stored_server(pod) as server:
             manager: Final = MCPServerManager()
             store_profiles(server, (bearer_profile("build", "first-token"),), SIGNING_VALUE)
@@ -421,7 +424,7 @@ async def test_server_edits_keep_profiles(
                 assert _picks(manager, server) == ("second-token" if edit == "equal-updated-at" else "first-token")
         case "failed-re-read":
             private: Final = str(request.getfixturevalue("private_database"))
-            with database_relay(plaintext_database_url(private), b"additional_auth", outage_seconds=1) as (
+            with database_relay(plaintext_database_url(private), _ACCOUNT_READ, outage_seconds=1) as (
                 relay,
                 url,
             ):
@@ -443,7 +446,6 @@ async def test_server_edits_keep_profiles(
                     await until(reread, "first-token", seconds=30)
 
 
-_ACCOUNT_READ: Final = b"to_jsonb(s) -> 'additional_auth'"
 _UNSTORED_PERMISSION_AUTH: Final = """
 import os
 

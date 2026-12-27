@@ -1124,10 +1124,11 @@ async def test_mcp_list_keeps_legacy_servers_and_separates_drafts(writer: str) -
     from litellm.proxy.mcp_server.db import get_all_mcp_servers
 
     legacy, live, draft = (uuid.uuid4().hex for _ in range(3))
-    for server, status in ((legacy, None), (live, "active"), (draft, "draft")):
+    for server, status in ((legacy, ""), (live, "active"), (draft, "draft")):
         write_rows(
-            'INSERT INTO "LiteLLM_MCPServerTable" (server_id, approval_status, mcp_access_groups) VALUES (%s, %s, %s)',
-            (server, status, []),
+            'INSERT INTO "LiteLLM_MCPServerTable" (server_id, approval_status, mcp_access_groups) '
+            "VALUES (%s, NULLIF(%s, ''), '{}')",
+            (server, status),
             database_url=writer,
         )
     async with connected_proxy_database(writer) as client:
