@@ -1,12 +1,14 @@
 import re
+import sys
 import zipfile
 from pathlib import Path
+from typing import Final, cast
 
 import pytest
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:
     import tomli as tomllib
 
 from tests.windows_tests.check_windows_wheel_install import (
@@ -91,15 +93,20 @@ def test_lengths_only_fails_on_an_overlong_path(tmp_path, monkeypatch):
     assert main(["--lengths-only"]) == 1
 
 
-def _excluded_from_the_wheel(entry):
-    excludes = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["tool"]["maturin"]["exclude"]
+def _excluded_from_the_wheel(entry: str) -> bool:
+    pyproject: Final[dict[str, object]] = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())
+    excludes: Final = cast(
+        "list[object]", cast("dict[str, dict[str, object]]", pyproject["tool"])["maturin"]["exclude"]
+    )
     globs = [e for e in excludes if isinstance(e, str)]
     as_regex = (re.escape(g).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") for g in globs)
     return any(re.fullmatch(pattern, entry) for pattern in as_regex)
 
 
 @pytest.mark.parametrize("section", ["fleet-models", "fleet-teams", "fleet-usage", "dataplanes", "roles", "audit"])
-def test_wheel_leaves_out_the_admin_ui_prefetch_files_that_overflowed_store_python(tmp_path, section):
+def test_wheel_leaves_out_the_admin_ui_prefetch_files_that_overflowed_store_python(
+    tmp_path: Path, section: str
+) -> None:
     """All six shipped in v1.115.1, when #60755 put the Admin UI export back in the wheel."""
     out = "litellm/proxy/_experimental/out/control-plane"
     prefetch = f"{out}/{section}/__next.!KGRhc2hib2FyZCk.control-plane.$d$section.__PAGE__.txt"
