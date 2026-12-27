@@ -144,8 +144,11 @@ def _timed_decide_under_liveliness_probes(
     def poll() -> None:
         while not stop.is_set():
             started: Final = time.perf_counter()
-            probe: Final = gateway.client.get("/health/liveliness")
-            liveliness.append((probe.status_code, time.perf_counter() - started))
+            try:
+                status = gateway.client.get("/health/liveliness").status_code
+            except httpx.TimeoutException:
+                status = 0
+            liveliness.append((status, time.perf_counter() - started))
 
     poller: Final = threading.Thread(target=poll)
     poller.start()
