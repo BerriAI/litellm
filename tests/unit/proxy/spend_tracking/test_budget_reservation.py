@@ -1175,6 +1175,8 @@ async def test_a_budget_hold_judges_every_group_an_alias_can_send_the_request_to
     [
         pytest.param({"allowed_openai_params": ["n"]}, {}, id="deployment-allows-n"),
         pytest.param({}, {"allowed_openai_params": ["n"]}, id="request-allows-n"),
+        pytest.param({"extra_body": {"n": 3}}, {}, id="deployment-extra-body-sets-n"),
+        pytest.param({}, {"extra_body": {"n": 3}}, id="request-extra-body-sets-n"),
     ],
 )
 async def test_a_budget_hold_counts_every_choice_allowed_openai_params_lets_through(

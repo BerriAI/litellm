@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -403,8 +403,20 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
+_ROUTE_CHANGING_FIELDS: Final = ("custom_llm_provider", "user_config")
+
+
 def forwards_every_choice(params: Mapping[str, object]) -> bool:
-    return "n" in allowed_openai_param_names(params.get("allowed_openai_params"))
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    return "n" in allowed_openai_param_names(params.get("allowed_openai_params")) or (
+        extra_body is not None and "n" in extra_body
+    )
+
+
+def keeps_every_output(params: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+    return (outputs == "choices" and forwards_every_choice(params)) or any(
+        params.get(name) for name in _ROUTE_CHANGING_FIELDS
+    )
 
 
 def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams") -> bool:
@@ -424,17 +436,27 @@ def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams
 def _route_returns_every_output(model: str, litellm_params: "GenericLiteLLMParams", outputs: RequestedOutputs) -> bool:
     from litellm.google_genai.main import generate_content_returns_every_candidate
 
+    if (litellm_params.model_extra or {}).get("fallbacks"):
+        return True
     try:
         match outputs:
             case "candidates":
                 return generate_content_returns_every_candidate(model, litellm_params)
             case "choices":
                 return _returns_every_chat_choice(model, litellm_params)
-    except (litellm.BadRequestError, ValueError):
+    except Exception:  # noqa: BLE001  # a failed lookup only means this check cannot lower the hold
         return True
 
 
-_ROUTE_FIELDS: Final = ("model", "custom_llm_provider", "api_base", "base_model", "allowed_openai_params")
+_ROUTE_FIELDS: Final = (
+    "model",
+    "custom_llm_provider",
+    "api_base",
+    "base_model",
+    "allowed_openai_params",
+    "extra_body",
+    "fallbacks",
+)
 
 
 def _route_params(entry: "Mapping[str, object] | Deployment") -> Mapping[str, object]:
@@ -453,7 +475,12 @@ def _route_key(params: Mapping[str, object]) -> str:
 @dataclass(frozen=True, slots=True)
 class _Route:
     key: str
+    custom_handlers: tuple[tuple[str, type], ...]
     params: Mapping[str, object] = field(compare=False)
+
+
+def _custom_handler_types() -> tuple[tuple[str, type], ...]:
+    return tuple((entry["provider"], type(entry["custom_handler"])) for entry in litellm.custom_provider_map)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -468,13 +495,14 @@ def group_returns_every_output(
     router: "Router | None", model: str, team_id: str | None, outputs: RequestedOutputs
 ) -> bool:
     from litellm.router_api import RoutingContext
-    from litellm.types.router import GenericLiteLLMParams
 
-    if router is None or (
-        outputs == "choices" and forwards_every_choice(RoutingContext(router).default_litellm_params())
-    ):
+    if router is None or keeps_every_output(RoutingContext(router).default_litellm_params(), outputs):
         return True
     registry: Final = router.registry()
+    if router.settings().router_general_settings.pass_through_all_models and model not in registry.names(
+        kind="group_set"
+    ):
+        return True
     named: Final = (
         None
         if model in registry.names(kind="group_set") or not registry.has_deployment(model)
@@ -482,9 +510,12 @@ def group_returns_every_output(
     )
     serving: Final = (named,) if named is not None else tuple(registry.deployments(model, team_id=team_id) or ())
     if not serving:
-        return _route_returns_every_output(model, GenericLiteLLMParams(), outputs)
+        return True
     routes: Final = MappingProxyType({_route_key(params): params for params in map(_route_params, serving)})
-    return any(_route_returns_every_output_cached(_Route(key, params), outputs) for key, params in routes.items())
+    handlers: Final = _custom_handler_types()
+    return any(
+        _route_returns_every_output_cached(_Route(key, handlers, params), outputs) for key, params in routes.items()
+    )
 
 
 def resolve_returned_outputs(
@@ -494,14 +525,41 @@ def resolve_returned_outputs(
     team_id: str | None,
     outputs: RequestedOutputs,
 ) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import fallback_targets_carry_params
+
+    if router is None or "," in model or keeps_every_output(request, outputs):
+        return True
+    if fallback_targets_carry_params(router, request):
+        return True
+    named: Final = (model, *_sensitive_data_route_targets())
+    groups: Final = tuple(dict.fromkeys(_groups_and_their_fallbacks(router, request, named)))
+    return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
+
+
+def _sensitive_data_route_targets() -> tuple[str, ...]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    guardrails: Final = (callback for callback in litellm.callbacks if isinstance(callback, CustomGuardrail))
+    return tuple(
+        filter(
+            None,
+            (
+                guardrail.sensitive_data_route_to_model
+                for guardrail in guardrails
+                if guardrail.should_route_on_sensitive_data()
+            ),
+        )
+    )
+
+
+def _groups_and_their_fallbacks(
+    router: "Router", request: Mapping[str, object], groups: Sequence[str]
+) -> Iterator[str]:
     from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
 
-    if router is None or "," in model:
-        return True
-    if outputs == "choices" and forwards_every_choice(request):
-        return True
-    groups: Final = (model, *sorted(reachable_fallback_groups(router, request, model)))
-    return any(group_returns_every_output(router, group, team_id, outputs) for group in groups)
+    for group in groups:
+        yield group
+        yield from sorted(reachable_fallback_groups(router, request, group))
 
 
 def _resolve_returned_outputs_via_proxy_router(

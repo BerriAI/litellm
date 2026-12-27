@@ -4643,6 +4643,28 @@ def reachable_fallback_groups(
     )
 
 
+def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str, object]) -> bool:
+    from litellm.router_api import fallbacks_disabled
+
+    if fallbacks_disabled(data):
+        return False
+    override: Final = as_str_mapping(data.get("router_settings_override"))
+    entries: Final = itertools.chain.from_iterable(_fallback_lists(data, llm_router, override, None))
+    return any(map(_names_a_target_with_its_own_params, entries))
+
+
+def _names_a_target_with_its_own_params(value: object) -> bool:
+    entries: Final = as_object_list(value)
+    if entries is not None:
+        return any(map(_names_a_target_with_its_own_params, entries))
+    entry: Final = as_str_mapping(value)
+    if entry is None:
+        return False
+    if "model" in entry:
+        return len(entry) > 1
+    return any(map(_names_a_target_with_its_own_params, entry.values()))
+
+
 def _per_user_credential_names_for_groups(
     llm_router: litellm.Router,
     model_groups: frozenset[str],

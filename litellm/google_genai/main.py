@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextvars
+import itertools
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -114,8 +115,11 @@ def generate_content_returns_every_candidate(model: str, litellm_params: Generic
     )
     custom_handler: Final = _custom_generate_content_handler(provider)
     if custom_handler is not None:
-        return _overrides_native_content_hook(custom_handler, is_async=True) or _overrides_native_content_hook(
-            custom_handler, is_async=False
+        return any(
+            overrides(custom_handler, is_async)
+            for overrides, is_async in itertools.product(
+                (_overrides_native_content_hook, _overrides_native_stream_hook), (True, False)
+            )
         )
     return _native_generate_content_config(resolved_model, provider, litellm_params) is not None
 

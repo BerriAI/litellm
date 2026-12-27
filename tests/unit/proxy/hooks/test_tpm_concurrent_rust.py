@@ -21,7 +21,7 @@ import io
 import json
 import math
 import tracemalloc
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timedelta
@@ -40,6 +40,7 @@ import litellm
 from litellm import Router, get_model_info, token_counter
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.custom_llm import CustomLLM
@@ -56,7 +57,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, RouterGeneralSettings
 from litellm.types.utils import ModelResponse, Usage
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
@@ -915,6 +916,23 @@ class _NativeGenerateContentLLM(CustomLLM):
         return {}
 
 
+class _StreamGenerateContentLLM(CustomLLM):
+    async def agenerate_content_stream(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: object,
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AsyncIterator[Mapping[str, object]]:
+        yield {}
+
+
 @pytest.fixture
 def genai_custom_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
@@ -922,6 +940,7 @@ def genai_custom_providers(monkeypatch: pytest.MonkeyPatch) -> None:
         "custom_provider_map",
         [
             {"provider": "genai_native_test", "custom_handler": _NativeGenerateContentLLM()},
+            {"provider": "genai_stream_test", "custom_handler": _StreamGenerateContentLLM()},
             {"provider": "genai_adapter_test", "custom_handler": CustomLLM()},
         ],
     )
@@ -946,6 +965,7 @@ def genai_custom_providers(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param(("gemini/gemini-3.8-flash",), 3, id="gemini"),
         pytest.param(("vertex_ai/gemini-3.8-flash",), 3, id="vertex-gemini"),
         pytest.param(("genai_native_test/model",), 3, id="custom-native"),
+        pytest.param(("genai_stream_test/model",), 3, id="custom-stream-only"),
         pytest.param(("anthropic/claude-haiku-5-5", "vertex_ai/gemini-3.8-flash"), 3, id="mixed"),
     ],
 )
@@ -991,18 +1011,11 @@ async def test_generate_content_reserves_only_the_candidates_its_deployments_ret
     assert data[config_field] == {"maxOutputTokens": 50, candidate_count_field: 3}
 
 
-@pytest.mark.parametrize(
-    ("model", "returns_every_candidate"),
-    [
-        ("anthropic/claude-haiku-5-5", False),
-        ("vertex_ai/gemini-3.8-flash", True),
-        ("an-alias-no-router-knows", True),
-    ],
-)
-def test_a_model_no_deployment_lists_is_judged_by_its_own_route(model: str, returns_every_candidate: bool) -> None:
+@pytest.mark.parametrize("model", ["anthropic/claude-haiku-5-5", "vertex_ai/gemini-3.8-flash", "an-alias-no-router-knows"])
+def test_a_model_no_deployment_lists_keeps_every_candidate(model: str) -> None:
     router: Final = Router(model_list=[{"model_name": "other-group", "litellm_params": {"model": "openai/gpt-5.5"}}])
 
-    assert resolve_returned_outputs(router, model, {"model": model}, None, "candidates") is returns_every_candidate
+    assert resolve_returned_outputs(router, model, {"model": model}, None, "candidates") is True
     assert resolve_returned_outputs(None, model, {"model": model}, None, "candidates") is True
     assert group_returns_every_output(None, model, None, "candidates") is True
 
@@ -1113,6 +1126,61 @@ _MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "
             id="mistral-router-defaults-allow-n",
         ),
         pytest.param((_CLAUDE,), {}, {"allowed_openai_params": "n"}, 3, id="request-allows-n-as-string"),
+        pytest.param((_MISTRAL,), {}, {"extra_body": {"n": 3}}, 3, id="mistral-request-extra-body-n"),
+        pytest.param((_MISTRAL,), {}, {"extra_body": {"seed": 7}}, 1, id="mistral-request-extra-body-without-n"),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "extra_body": {"n": 3}}},),
+            {},
+            {},
+            3,
+            id="mistral-deployment-extra-body-n",
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {"default_litellm_params": {"extra_body": {"n": 3}}},
+            {},
+            3,
+            id="mistral-router-defaults-extra-body-n",
+        ),
+        pytest.param((_MISTRAL,), {}, {"custom_llm_provider": "openai"}, 3, id="request-sets-the-provider"),
+        pytest.param(
+            (_MISTRAL,),
+            {"default_litellm_params": {"custom_llm_provider": "openai"}},
+            {},
+            3,
+            id="router-defaults-set-the-provider",
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {},
+            {"user_config": {"model_list": [{"model_name": "chat-group", **_OPENAI}]}},
+            3,
+            id="request-brings-its-own-router",
+        ),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "fallbacks": [{"model": "openai/gpt-5.5"}]}},),
+            {},
+            {},
+            3,
+            id="deployment-falls-back-on-its-own",
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {},
+            {"fallbacks": [{"model": "chat-group", "allowed_openai_params": ["n"]}]},
+            3,
+            id="request-fallback-with-its-own-params",
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {"fallbacks": [{"chat-group": [{"model": "chat-group", "allowed_openai_params": ["n"]}]}]},
+            {},
+            3,
+            id="router-fallback-with-its-own-params",
+        ),
+        pytest.param(
+            (_MISTRAL,), {}, {"fallbacks": [{"model": "chat-group"}]}, 1, id="request-fallback-without-params"
+        ),
     ],
 )
 async def test_chat_n_reserves_only_the_choices_its_deployments_return(
@@ -1235,6 +1303,116 @@ def test_a_signed_in_provider_group_is_judged_without_its_credentials(
     router: Final = Router(model_list=[{"model_name": "signed-in-group", "litellm_params": {"model": model}}])
 
     assert resolve_returned_outputs(router, "signed-in-group", {}, None, outputs) is returns_every_output
+
+
+_UNKNOWN_SCALEDOWN: Final = {"litellm_params": {"model": "scaledown/typo", "api_key": "k"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("primary", "fallback"),
+    [
+        pytest.param(_CLAUDE, _UNKNOWN_SCALEDOWN, id="fallback-lookup-fails"),
+        pytest.param(_UNKNOWN_SCALEDOWN, _CLAUDE, id="group-lookup-fails"),
+    ],
+)
+async def test_chat_n_keeps_every_choice_when_a_route_lookup_fails(
+    primary: Mapping[str, object], fallback: Mapping[str, object]
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "primary-group", **primary}, {"model_name": "fallback-group", **fallback}],
+        fallbacks=[{"primary-group": ["fallback-group"]}],
+    )
+
+    assert await _reserved_chat_choices(router, "primary-group") == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_list", "router_settings", "model"),
+    [
+        pytest.param(
+            [
+                {
+                    "model_name": "mistral-group",
+                    "litellm_params": {**_MISTRAL["litellm_params"], "allowed_openai_params": ["n"]},
+                }
+            ],
+            {},
+            "mistral/mistral-large-latest",
+            id="upstream-model-name",
+        ),
+        pytest.param(
+            [
+                {
+                    "model_name": "team-openai",
+                    **_OPENAI,
+                    "model_info": {
+                        "id": "team-openai-id",
+                        "team_id": "team-1",
+                        "team_public_model_name": "mistral/mistral-large-latest",
+                    },
+                }
+            ],
+            {},
+            "mistral/mistral-large-latest",
+            id="team-public-name",
+        ),
+        pytest.param(
+            [_ANTHROPIC_CATCH_ALL],
+            {"router_general_settings": RouterGeneralSettings(pass_through_all_models=True)},
+            "openai/gpt-5.5",
+            id="passed-through-past-a-catch-all",
+        ),
+    ],
+)
+async def test_chat_n_keeps_every_choice_for_a_name_the_proxy_serves_outside_its_groups(
+    model_list: Sequence[Mapping[str, object]], router_settings: Mapping[str, object], model: str
+) -> None:
+    assert await _reserved_chat_choices(Router(model_list=[*model_list], **router_settings), model) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_settings", "returned_choices"),
+    [
+        pytest.param(
+            {"on_sensitive_data": "route", "sensitive_data_route_to_model": "openai-group"}, 3, id="to-openai"
+        ),
+        pytest.param(
+            {"on_sensitive_data": "route", "sensitive_data_route_to_model": "claude-backup"}, 1, id="to-claude"
+        ),
+        pytest.param({}, 1, id="no-reroute"),
+    ],
+)
+async def test_chat_n_reserves_the_choices_a_sensitive_data_reroute_can_return(
+    monkeypatch: pytest.MonkeyPatch, guardrail_settings: Mapping[str, str], returned_choices: int
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude-group", **_CLAUDE},
+            {"model_name": "claude-backup", **_CLAUDE},
+            {"model_name": "openai-group", **_OPENAI},
+        ]
+    )
+    monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="sensitive-route", **guardrail_settings)])
+
+    assert await _reserved_chat_choices(router, "claude-group") == returned_choices
+
+
+@pytest.mark.usefixtures("genai_custom_providers")
+def test_a_custom_handler_swapped_while_running_is_judged_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "swap-group", "litellm_params": {"model": "genai_adapter_test/model"}}]
+    )
+
+    assert resolve_returned_outputs(router, "swap-group", {}, None, "candidates") is False
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "genai_adapter_test", "custom_handler": _NativeGenerateContentLLM()}],
+    )
+    assert resolve_returned_outputs(router, "swap-group", {}, None, "candidates") is True
 
 
 @pytest.mark.asyncio
