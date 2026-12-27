@@ -11,6 +11,7 @@ import respx
 import litellm
 from litellm import Router
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
+from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.tencent.videos.transformation import (
     TOKENHUB_VIDEO_TASKS_PATH,
@@ -98,9 +99,9 @@ def test_complete_url_normalization(monkeypatch: pytest.MonkeyPatch, api_base: s
     assert TencentVideoConfig().get_complete_url(WAND_LITE, api_base, {}) == expected
 
 
-def test_validate_environment_requires_api_key(monkeypatch: pytest.MonkeyPatch):
+def test_validate_environment_requires_api_key_and_ignores_global_litellm_key(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("TENCENT_API_KEY", raising=False)
-    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "api_key", "sk-openai-should-not-leak")
 
     with pytest.raises(AuthenticationError, match="TENCENT_API_KEY"):
         TencentVideoConfig().validate_environment(headers={}, model=WAND_LITE)
@@ -204,6 +205,20 @@ def test_tokenhub_content_blocks_and_options_passthrough():
     assert body["options"] == {"return_last_frame": True}
 
 
+def test_text_item_in_content_is_rejected_to_preserve_guardrails_unless_drop_params():
+    text_block = {"type": "text", "text": "unscanned prompt text"}
+    media_block = {"type": "image_url", "image_url": {"url": "https://cdn.example.com/last.png"}, "role": "last_frame"}
+
+    with pytest.raises(UnsupportedParamsError, match="put the text in prompt"):
+        _create_body({"content": [text_block, media_block]})
+
+    dropped = _create_body({"content": [text_block, media_block]}, drop_params=True)
+    assert dropped["content"] == [
+        {"type": "text", "text": "a cat walking across a bridge"},
+        media_block,
+    ]
+
+
 def test_invalid_seconds_or_unknown_params_raise_unless_drop_params():
     with pytest.raises(UnsupportedParamsError):
         _create_body({"seconds": "not-a-number"})
@@ -213,6 +228,9 @@ def test_invalid_seconds_or_unknown_params_raise_unless_drop_params():
 
     with pytest.raises(UnsupportedParamsError):
         _create_body({"unexpected_field": 123})
+
+    with pytest.raises(UnsupportedParamsError):
+        _create_body({"callback_url": "http://169.254.169.254/hook"})
 
     dropped = _create_body({"seconds": "not-a-number", "unexpected_field": 123}, drop_params=True)
     assert "duration" not in dropped
@@ -276,8 +294,33 @@ def test_status_retrieve_maps_states_and_errors(upstream_status: str, expected_s
         assert video.completed_at == 1700000060
 
 
+@pytest.mark.parametrize("url", ["http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8080/x.mp4"])
+def test_sync_content_download_refuses_internal_ssrf_urls(url: str):
+    with pytest.raises(SSRFError):
+        TencentVideoConfig().transform_video_content_response(
+            raw_response=_response({"id": TASK_ID, "status": "succeeded", "content": {"video_url": url}}),
+            logging_obj=None,  # pyright: ignore[reportArgumentType]  # unused by transform
+        )
+
+
 @pytest.mark.asyncio
-async def test_async_content_download_preserves_cos_signed_query_and_strips_auth():
+async def test_async_content_download_refuses_internal_ssrf_urls():
+    with pytest.raises(SSRFError):
+        await TencentVideoConfig().async_transform_video_content_response(
+            raw_response=_response(
+                {
+                    "id": TASK_ID,
+                    "status": "succeeded",
+                    "content": {"video_url": "http://169.254.169.254/latest/meta-data/"},
+                }
+            ),
+            logging_obj=None,  # pyright: ignore[reportArgumentType]  # unused by transform
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_content_download_preserves_cos_signed_query_and_strips_auth(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     seen_requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -319,7 +362,8 @@ async def test_async_content_download_preserves_cos_signed_query_and_strips_auth
     assert "authorization" not in cos_req.headers
 
 
-def test_sync_content_download_preserves_cos_signed_query_and_strips_auth():
+def test_sync_content_download_preserves_cos_signed_query_and_strips_auth(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     seen_requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -440,7 +484,8 @@ def _wand_router() -> Router:
 
 
 @respx.mock
-def test_sync_end_to_end_create_status_content_through_router():
+def test_sync_end_to_end_create_status_content_through_router(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     litellm.in_memory_llm_clients_cache.flush_cache()
     create_route = respx.post(TASKS_URL).mock(
         return_value=httpx.Response(201, json={"id": TASK_ID, "status": "queued"})
@@ -496,6 +541,7 @@ def test_sync_end_to_end_create_status_content_through_router():
 
 @pytest.mark.asyncio
 async def test_async_end_to_end_create_status_content_through_router(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     monkeypatch.setattr(AsyncHTTPHandler, "should_use_aiohttp_transport", staticmethod(lambda: False))
     litellm.in_memory_llm_clients_cache.flush_cache()
     with respx.mock(assert_all_called=True) as mock_router:

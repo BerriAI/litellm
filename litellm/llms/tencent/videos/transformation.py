@@ -3,7 +3,7 @@ import re
 from collections.abc import Mapping
 from math import log
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 import httpx
 from httpx._types import RequestFiles
@@ -12,7 +12,13 @@ from typing_extensions import override
 
 import litellm
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment, ensure_api_route, join_api_base
+from litellm.litellm_core_utils.url_utils import (
+    async_safe_get,
+    encode_url_path_segment,
+    ensure_api_route,
+    join_api_base,
+    safe_get,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import (
     input_reference_url,
@@ -85,6 +91,22 @@ class _Task(BaseModel):
     duration: int | float | None = None
 
 
+class _MediaUrl(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: str
+
+
+class _CallerMediaItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    type: Literal["image_url", "video_url", "audio_url"]
+    image_url: _MediaUrl | None = None
+    video_url: _MediaUrl | None = None
+    audio_url: _MediaUrl | None = None
+    role: Literal["first_frame", "last_frame", "reference_image", "reference_video", "reference_audio"] | None = None
+
+
 class _TaskCreateResponse(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
@@ -111,7 +133,8 @@ _SHORTEST_SIDE_BY_TIER: Final = MappingProxyType({"768p": 768, "1080p": 1080, "2
 _EMPTY_PARAMS: Final[dict[str, object]] = {}  # mutable-ok: BaseVideoConfig contract empty params
 _TASK_ADAPTER: Final = TypeAdapter(_Task)
 _TASK_CREATE_ADAPTER: Final = TypeAdapter(_TaskCreateResponse)
-_CONTENT_ITEMS_ADAPTER: Final = TypeAdapter(tuple[dict[str, object], ...])
+_CALLER_MEDIA_ITEM_ADAPTER: Final = TypeAdapter(_CallerMediaItem)
+_CONTENT_LIST_ADAPTER: Final = TypeAdapter(tuple[dict[str, object], ...])
 _OPTIONS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DROP_KEYS_ADAPTER: Final = TypeAdapter(frozenset[str])
 
@@ -137,7 +160,6 @@ _CREATE_PASSTHROUGH_KEYS: Final = (
     "seed",
     "watermark",
     "generate_audio",
-    "callback_url",
 )
 _REQUEST_METADATA: Final = frozenset({"model", "prompt", "user", "extra_headers", "extra_query", "extra_body"})
 _UNSUPPORTED_BY_TENCENT: Final = frozenset({"characters", "image"})
@@ -331,27 +353,47 @@ def _size_from_geometry(resolution: str | None, ratio: str | None) -> str | None
 
 
 def _supplied_content_items(supplied: object, model: str, drop_params: bool) -> tuple[dict[str, object], ...]:
+    """Validate caller-supplied TokenHub ``content`` items.
+
+    ``prompt`` is what LiteLLM input guardrails scan, so caller-supplied ``content`` may
+    only carry media blocks (``image_url``, ``video_url``, ``audio_url``) and never text
+    blocks that would bypass guardrails.
+    """
     try:
-        items: Final = _CONTENT_ITEMS_ADAPTER.validate_python(supplied)
+        raw_items: Final = _CONTENT_LIST_ADAPTER.validate_python(supplied)
     except ValidationError:
         if drop_params:
             return ()
-        raise _droppable(model, "content must be an array of TokenHub content items") from None
-    return items
+        raise _droppable(model, "content must be an array of TokenHub media items") from None
+
+    validated: list[dict[str, object]] = []
+    for raw_item in raw_items:
+        if raw_item.get("type") == "text":
+            if drop_params:
+                continue
+            raise _droppable(model, "content may only contain media items; put the text in prompt")
+        try:
+            media_item = _CALLER_MEDIA_ITEM_ADAPTER.validate_python(raw_item)
+        except ValidationError:
+            if drop_params:
+                continue
+            raise _droppable(
+                model,
+                "content items must be valid image_url, video_url, or audio_url objects; put the text in prompt",
+            ) from None
+        validated.append(media_item.model_dump(exclude_none=True))
+    return tuple(validated)
 
 
 def _sent_content(prompt: str, params: Mapping[str, object], model: str, drop_params: bool) -> list[dict[str, object]]:
-    """Build the TokenHub ``content`` list: lead with ``prompt`` as a text block, add
+    """Build the TokenHub ``content`` list: lead with ``prompt`` as the single text block, add
     ``input_reference`` as ``role="first_frame"`` unless already supplied, and pass through
-    additional TokenHub content items (e.g. ``last_frame``, ``reference_image``,
-    ``reference_video``, ``reference_audio``)."""
+    validated TokenHub media items (``last_frame``, ``reference_image``, ``reference_video``,
+    ``reference_audio``)."""
     supplied_raw: Final = params.get("content")
     supplied: Final = _supplied_content_items(supplied_raw, model, drop_params) if supplied_raw is not None else ()
     items: list[dict[str, object]] = []
-    has_identical_leading_text: Final = (
-        bool(supplied) and supplied[0].get("type") == "text" and supplied[0].get("text") == prompt
-    )
-    if prompt and not has_identical_leading_text:
+    if prompt:
         items.append({"type": "text", "text": prompt})
 
     reference: Final = params.get("input_reference")
@@ -365,7 +407,7 @@ def _sent_content(prompt: str, params: Mapping[str, object], model: str, drop_pa
         else:
             items.append({"type": "image_url", "image_url": {"url": url}, "role": "first_frame"})
 
-    items.extend(dict(item) for item in supplied)
+    items.extend(supplied)
     return items
 
 
@@ -450,7 +492,14 @@ def _video_url_from_task(task: _Task, raw_response: httpx.Response) -> str:
     raise _video_error(raw_response, 502, "Video URL not found in Tencent task response.")
 
 
-def _build_cos_download_request(client: httpx.Client | httpx.AsyncClient, video_url: str) -> httpx.Request:
+def _build_cos_download_request(
+    client: httpx.Client | httpx.AsyncClient,
+    video_url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | httpx.Timeout | None = None,
+    extensions: Mapping[str, object] | None = None,
+) -> httpx.Request:
     """Build a raw GET request for a Tencent Cloud COS pre-signed URL.
 
     Passing ``video_url`` directly to ``build_request`` without ``params=...`` keeps
@@ -458,9 +507,61 @@ def _build_cos_download_request(client: httpx.Client | httpx.AsyncClient, video_
     unmodified, and explicitly removes any ``Authorization`` header so TokenHub
     credentials are never sent to COS.
     """
-    request: Final = client.build_request("GET", video_url)
+    request: Final = client.build_request(
+        "GET",
+        video_url,
+        headers=headers,
+        timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+        extensions=extensions,
+    )
     request.headers.pop("authorization", None)
     return request
+
+
+class _RawCosFetcher:
+    """``safe_get``-compatible sync fetcher that preserves COS pre-signed query strings verbatim."""
+
+    def __init__(self, client: httpx.Client) -> None:
+        self.client: Final = client
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
+    ) -> httpx.Response:
+        del max_response_bytes
+        request: Final = _build_cos_download_request(
+            self.client, url, headers=headers, timeout=timeout, extensions=extensions
+        )
+        return self.client.send(request, follow_redirects=follow_redirects)
+
+
+class _AsyncRawCosFetcher:
+    """``async_safe_get``-compatible async fetcher that preserves COS pre-signed query strings verbatim."""
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self.client: Final = client
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
+    ) -> httpx.Response:
+        del max_response_bytes
+        request: Final = _build_cos_download_request(
+            self.client, url, headers=headers, timeout=timeout, extensions=extensions
+        )
+        return await self.client.send(request, follow_redirects=follow_redirects)
 
 
 class TencentVideoConfig(BaseVideoConfig):
@@ -534,7 +635,6 @@ class TencentVideoConfig(BaseVideoConfig):
             api_key
             or (litellm_params.api_key if litellm_params is not None and litellm_params.api_key else None)
             or get_secret_str("TENCENT_API_KEY")
-            or litellm.api_key
         )
         if not resolved_api_key:
             raise AuthenticationError(
@@ -711,8 +811,7 @@ class TencentVideoConfig(BaseVideoConfig):
     ) -> bytes:
         video_url: Final = _video_url_from_task(_parse(_TASK_ADAPTER, raw_response), raw_response)
         httpx_client: Final[HTTPHandler] = client if client is not None else _get_httpx_client()
-        request: Final = _build_cos_download_request(httpx_client.client, video_url)
-        video_response: Final = httpx_client.client.send(request)
+        video_response: Final = safe_get(_RawCosFetcher(httpx_client.client), video_url)
         video_response.raise_for_status()
         return video_response.content
 
@@ -727,8 +826,7 @@ class TencentVideoConfig(BaseVideoConfig):
         async_httpx_client: Final[AsyncHTTPHandler] = (
             client if client is not None else get_async_httpx_client(llm_provider=litellm.LlmProviders.TENCENT)
         )
-        request: Final = _build_cos_download_request(async_httpx_client.client, video_url)
-        video_response: Final = await async_httpx_client.client.send(request)
+        video_response: Final = await async_safe_get(_AsyncRawCosFetcher(async_httpx_client.client), video_url)
         video_response.raise_for_status()
         return video_response.content
 
