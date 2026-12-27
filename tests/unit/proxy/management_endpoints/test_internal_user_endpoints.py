@@ -2920,7 +2920,13 @@ async def test_user_update_saves_the_scim_marker_only_for_proxy_admins(
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
     prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
-    prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    writes: Final[list[Mapping[str, object]]] = []
+
+    async def update_data(*, data: Mapping[str, object], **_: object) -> Mapping[str, object]:
+        writes.append(data)
+        return {"user_id": saved_user.user_id, "data": saved_user}
+
+    prisma_client.update_data = update_data
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
     )  # test-quality-ok: substitute the database dependency
@@ -2930,7 +2936,7 @@ async def test_user_update_saves_the_scim_marker_only_for_proxy_admins(
         user_api_key_dict=UserAPIKeyAuth(user_id=saved_user.user_id, user_role=caller_role),
     )
 
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == saved_metadata
+    assert [write["metadata"] for write in writes] == [saved_metadata]
 
 
 @pytest.mark.parametrize(
