@@ -90,6 +90,7 @@ CALLBACK_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingProx
         "arize_success_sampling_rate": NotSecret("sampling rate"),
         "arize_error_sampling_rate": NotSecret("sampling rate"),
         "arize_otlp_protocol": NotSecret("transport protocol enum"),
+        "arize_project_name": NotSecret("project name"),
         "posthog_api_key": Unplanted(),
         "posthog_api_url": NotSecret("sink endpoint URL"),
         "wandb_api_key": Unplanted(),
@@ -102,6 +103,8 @@ CALLBACK_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingProx
         "newrelic_region": NotSecret("region name"),
         "signoz_ingestion_key": Unplanted(),
         "signoz_ingestion_endpoint": NotSecret("sink endpoint URL"),
+        "mixpanel_project_token": Unplanted(),
+        "mixpanel_region": NotSecret("region name"),
         "turn_off_message_logging": NotSecret("boolean logging switch"),
         "litellm_disabled_callbacks": NotSecret("list of callback names"),
     }
@@ -128,6 +131,7 @@ DEPLOYMENT_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingPr
         "litellm_credential_name": NotSecret("name of a credentials table entry, not a credential"),
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
+        "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),
         "valkey_password": Unplanted(),
         "anthropic_identity_token": Unplanted(),
         "anthropic_identity_token_file": Unplanted(),
@@ -138,6 +142,11 @@ DEPLOYMENT_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingPr
         "anthropic_keycloak_client_secret_ref": Unplanted(),
         "anthropic_keycloak_scope": NotSecret("OAuth scope string"),
         "openai_identity_token_file": Unplanted(),
+        "github_copilot_app_private_key": Unplanted(),
+        "github_copilot_app_private_key_ref": Unplanted(),
+        "oauth_client_credentials": NotSecret("boolean switch for the OAuth client credentials grant"),
+        "oauth_token_url": NotSecret("OAuth token endpoint URL"),
+        "oauth_client_secret": Unplanted(),
     }
 )
 
@@ -147,8 +156,6 @@ REQUEST_BODY_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = Mapping
         "aws_access_key_id": Unplanted(),
         "aws_secret_access_key": Unplanted(),
         "aws_session_token": Unplanted(),
-        "azure_password": Unplanted(),
-        "client_secret": Unplanted(),
         "s3_access_key_id": Unplanted(),
         "s3_secret_access_key": Unplanted(),
         "valkey_password": Unplanted(),
@@ -156,6 +163,7 @@ REQUEST_BODY_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = Mapping
         "litellm_credential_name": NotSecret("name of a credentials table entry, not a credential"),
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
+        "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),
     }
 )
 

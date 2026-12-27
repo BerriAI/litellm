@@ -6,8 +6,8 @@ This requires websockets, and is currently only supported on LiteLLM Proxy.
 
 import asyncio
 import ssl
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal, cast
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from pydantic import TypeAdapter
 
@@ -25,6 +25,7 @@ from ....litellm_core_utils.realtime_streaming import (
     RealtimeUsageMeter,
     client_sent_openai_beta_realtime_header,
 )
+from ....llms.base_llm.realtime.transformation import RealtimeBackend
 from ....llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
 from ..common_utils import is_openai_backed_api_base
 from ..openai import OpenAIChatCompletion
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from fastapi import WebSocket
     from openai.types.realtime import RealtimeError
     from websockets.asyncio.client import ClientConnection
+    from websockets.typing import Subprotocol
 
 _SERVER_EVENT_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _CREDENTIALS_ACCEPTED_FOR_A_NON_REALTIME_MODEL: Final = "invalid_model"
@@ -91,6 +93,8 @@ class OpenAIRealtime(OpenAIChatCompletion):
     - _get_ssl_config(): SSL configuration for WebSocket connection
     """
 
+    _PROVIDER_NAME: ClassVar[str] = "OpenAI"
+
     def _get_default_api_base(self) -> str:
         """
         Get the default API base URL for this provider.
@@ -141,7 +145,7 @@ class OpenAIRealtime(OpenAIChatCompletion):
 
         return ssl_config
 
-    def _construct_url(self, api_base: str, query_params: RealtimeQueryParams) -> str:
+    def _construct_url(self, api_base: str, query_params: RealtimeQueryParams, realtime_mode: str = "realtime") -> str:
         """
         Construct the backend websocket URL with the client's query parameters.
 
@@ -158,7 +162,8 @@ class OpenAIRealtime(OpenAIChatCompletion):
         api_base = api_base.replace("http://", "ws://")
         url = URL(api_base)
         # Set the correct path
-        url = url.copy_with(path="/v1/realtime")
+        path: Final = "/v1/realtime/translations" if realtime_mode == "translation" else "/v1/realtime"
+        url = url.copy_with(path=path)
         upstream_params: Final = tuple(
             (key, value) for key, value in query_params.items() if not (drops_model and key == "model")
         )
@@ -185,6 +190,12 @@ class OpenAIRealtime(OpenAIChatCompletion):
         """Return a per-session usage meter, or None when billing needs no metering."""
         return None
 
+    def _subprotocols(self) -> "Sequence[Subprotocol] | None":
+        return None
+
+    def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> "RealtimeBackend | ClientConnection":
+        return backend
+
     async def async_realtime(
         self,
         model: str,
@@ -196,27 +207,30 @@ class OpenAIRealtime(OpenAIChatCompletion):
         timeout: float | None = None,
         query_params: RealtimeQueryParams | None = None,
         user_api_key_dict: object | None = None,
-        litellm_metadata: dict | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
+        realtime_mode: str = "realtime",
+        drop_params: bool = False,
         **kwargs: object,
     ):
         import websockets
-        from websockets.asyncio.client import ClientConnection
 
         if api_base is None:
             api_base = self._get_default_api_base()
         if api_key is None:
-            raise ValueError("api_key is required for OpenAI realtime calls")
+            raise ValueError(f"api_key is required for {self._PROVIDER_NAME} realtime calls")
 
         # Use all query params if provided, else fallback to just model
         if query_params is None:
             query_params = {"model": model}
-        url: Final = self._construct_url(api_base, query_params)
+        url: Final = self._construct_url(api_base, query_params, realtime_mode=realtime_mode)
 
         try:
             # Get provider-specific SSL configuration
             ssl_config: Final = self._get_ssl_config(url)
 
-            openai_beta_realtime: Final = client_sent_openai_beta_realtime_header(websocket)
+            openai_beta_realtime: Final = realtime_mode != "translation" and client_sent_openai_beta_realtime_header(
+                websocket
+            )
             if not openai_beta_realtime:
                 verbose_logger.debug(
                     "OpenAI Realtime: connecting with GA protocol (no OpenAI-Beta header). "
@@ -240,10 +254,11 @@ class OpenAIRealtime(OpenAIChatCompletion):
                 additional_headers=headers,
                 max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
                 ssl=ssl_config,
+                subprotocols=self._subprotocols(),
             ) as backend_ws:
                 realtime_streaming: Final = RealTimeStreaming(
                     websocket,
-                    cast(ClientConnection, backend_ws),
+                    self._wrap_backend(backend_ws, drop_params=drop_params),
                     logging_obj,
                     model=model,
                     user_api_key_dict=user_api_key_dict,
@@ -253,6 +268,9 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     ),
                     event_normalizer=self._make_event_normalizer(),
                     usage_meter=self._make_usage_meter(),
+                    translation_session=realtime_mode == "translation",
+                    drop_params=drop_params,
+                    listens_only=bool((query_params or {}).get("call_id")),
                 )
                 await realtime_streaming.bidirectional_forward()
 

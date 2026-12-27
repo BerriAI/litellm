@@ -5,9 +5,12 @@ from typing import Any, Final
 import requests
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import decoded_json_object
+
 from .exceptions import NotFoundError, UnauthorizedError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class ModelsManagementClient:
@@ -31,7 +34,7 @@ class ModelsManagementClient:
         Returns:
             Dict[str, str]: Headers to use for API requests
         """
-        headers: Final = {}
+        headers: Final[dict[str, str]] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
@@ -195,9 +198,11 @@ class ModelsManagementClient:
 
         # Find the matching model
         for model in models:
-            if (model_id and model.get("model_info", {}).get("id") == model_id) or (
-                model_name and model.get("model_name") == model_name
-            ):
+            if (
+                model_id
+                and decoded_json_object(_DECODED_JSON.validate_python(model.get("model_info", {}))).get("id")
+                == model_id
+            ) or (model_name and model.get("model_name") == model_name):
                 return model
 
         # If we get here, no model was found
@@ -268,17 +273,20 @@ class ModelsManagementClient:
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
+            ValueError: If model_info carries an id other than model_id
             NotFoundError: If the model is not found
             requests.exceptions.RequestException: If the request fails with any other error
         """
+        info_id: Final = (model_info or {}).get("id")
+        if info_id is not None and str(info_id) != str(model_id):
+            raise ValueError(f"model_info id {info_id!r} does not match model_id {model_id!r}")
+
         url: Final = f"{self._base_url}/model/update"
 
         data: Final = {
-            "id": model_id,
             "litellm_params": model_params,
+            "model_info": {**(model_info or {}), "id": model_id},
         }
-        if model_info:
-            data["model_info"] = model_info
 
         request: Final = requests.Request("POST", url, headers=self._get_headers(), json=data)
 

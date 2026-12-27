@@ -1,22 +1,33 @@
 import asyncio
+import concurrent.futures
+import json
+import os
 import sys
-from collections.abc import Iterator
+import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from threading import Thread
+from threading import Event, Thread
 from typing import Final, Literal
 
 import pytest
 
 import litellm
 from litellm import Router
-from litellm import router as litellm_router_module
-from litellm import utils as litellm_utils_module
 from litellm.caching.caching import DualCache
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
+    model_cost_inputs,
+)
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.thread_pool_executor import executor as sync_logging_executor
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from tests.unit import conftest as unit_harness
 
 CANARY_MODEL = "conftest-isolation-canary-model"
+KNOWN_LOGGERS: Final = litellm._known_custom_logger_compatible_callbacks
+KNOWN_LOGGER_ENTRIES: Final = tuple(KNOWN_LOGGERS)
 
 
 @dataclass(slots=True)
@@ -26,6 +37,72 @@ class _LoggingOwner:
 
     async def deliver(self) -> None:
         self.delivered = (*self.delivered, self.current)
+
+
+class _SyncLoggingHeldUntilAwaited:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.delivered: Final = Event()
+        self._awaited: Final = Event()
+        self._submitted: Final = Event()
+        self._held: tuple[concurrent.futures.Future[None], ...] = ()
+        wait: Final = concurrent.futures.wait
+
+        def awaited_wait(fs: Iterable[concurrent.futures.Future[object]], timeout: float | None = None) -> object:
+            awaited: Final = tuple(fs)
+            if any(held in awaited for held in self._held):
+                self._awaited.set()
+            return wait(awaited, timeout=timeout)
+
+        monkeypatch.setattr(concurrent.futures, "wait", awaited_wait)
+
+    def submit(self) -> None:
+        self._held = (*self._held, sync_logging_executor.submit(self._deliver))
+        self._submitted.set()
+
+    def _deliver(self) -> None:
+        _ = self._submitted.wait()
+        _ = self._awaited.wait()
+        self.delivered.set()
+
+    def release(self) -> None:
+        self._awaited.set()
+
+
+def test_sync_logging_still_running_when_a_test_ends_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    logging.submit()
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with its sync success logging still queued"
+    finally:
+        logging.release()
+
+
+def test_sync_logging_submitted_by_queued_async_logging_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    loop: Final = asyncio.new_event_loop()
+
+    async def submit_sync_logging() -> None:
+        logging.submit()
+
+    async def enqueue() -> None:
+        GLOBAL_LOGGING_WORKER._ensure_queue()
+        GLOBAL_LOGGING_WORKER.enqueue(submit_sync_logging())
+
+    loop.run_until_complete(enqueue())
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with sync logging its queued async logging submitted"
+    finally:
+        logging.release()
+        loop.run_until_complete(GLOBAL_LOGGING_WORKER.stop())
+        loop.close()
 
 
 @pytest.mark.parametrize("loop_state", ("stopped", "running", "closed"))
@@ -81,11 +158,11 @@ class _CanaryRouterHolder:
 
 def test_register_model_ledger_entry_is_scoped_to_this_test():
     litellm.register_model({CANARY_MODEL: {"litellm_provider": "openai", "input_cost_per_token": 0.001}})
-    assert CANARY_MODEL in litellm_utils_module._runtime_registered_model_cost
+    assert CANARY_MODEL in model_cost_inputs.registered_keys()
 
 
 def test_register_model_ledger_entry_was_rolled_back():
-    assert CANARY_MODEL not in litellm_utils_module._runtime_registered_model_cost
+    assert CANARY_MODEL not in model_cost_inputs.registered_keys()
 
 
 def test_register_model_catalog_writes_are_scoped_to_this_test():
@@ -117,12 +194,23 @@ def test_live_router_membership_is_scoped_to_this_test():
             }
         ]
     )
-    assert _CanaryRouterHolder.router in litellm_router_module._live_routers
+    assert _CanaryRouterHolder.router._core._hosted in unit_harness.live_router_registries
 
 
 def test_live_router_membership_was_rolled_back():
     assert _CanaryRouterHolder.router is not None
-    assert _CanaryRouterHolder.router not in litellm_router_module._live_routers
+    assert _CanaryRouterHolder.router._core._hosted not in unit_harness.live_router_registries
+
+
+def test_known_logger_wipe_is_scoped_to_this_test():
+    litellm._known_custom_logger_compatible_callbacks.clear()
+    litellm._known_custom_logger_compatible_callbacks = []
+    assert not KNOWN_LOGGERS
+
+
+def test_known_logger_wipe_was_rolled_back():
+    assert litellm._known_custom_logger_compatible_callbacks is KNOWN_LOGGERS
+    assert tuple(KNOWN_LOGGERS) == KNOWN_LOGGER_ENTRIES
 
 
 def test_aws_cache_reset_sees_new_handlers_and_replaced_caches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,8 +247,8 @@ def test_aws_cache_reset_sees_a_replaced_module(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.fixture(scope="module", autouse=True)
 def registered_collection_models() -> Iterator[None]:
-    original_registrations: Final = dict(litellm_utils_module._runtime_registered_model_cost)
-    original_routers: Final = frozenset(litellm_router_module._live_routers)
+    original_inputs: Final = model_cost_inputs.snapshot()
+    original_routers: Final = frozenset(unit_harness.live_router_registries)
     litellm.register_model(
         {"collection-isolation-ledger": {"litellm_provider": "openai", "input_cost_per_token": 0.001}}
     )
@@ -173,17 +261,36 @@ def registered_collection_models() -> Iterator[None]:
         ]
     )
     yield
-    litellm_utils_module._runtime_registered_model_cost.clear()
-    litellm_utils_module._runtime_registered_model_cost.update(original_registrations)
-    litellm_router_module._live_routers.discard(collection_router)
-    litellm_router_module._live_routers.update(original_routers)
+    model_cost_inputs.restore(original_inputs)
+    unit_harness.live_router_registries.discard(collection_router._core._hosted)
+    unit_harness.live_router_registries.update(original_routers)
 
 
-def test_collection_model_metadata_is_not_replayed_into_a_test_catalog() -> None:
-    from litellm.litellm_core_utils.get_model_cost_map import adopt_model_cost_map
+@pytest.fixture
+def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
-    catalog: Final = {"unit-test-catalog-model": {"litellm_provider": "openai", "input_cost_per_token": 0.001}}
-    adopt_model_cost_map(catalog)
+
+def test_the_session_clock_reads_utc() -> None:
+    assert (os.environ.get("TZ"), time.timezone, time.localtime(0).tm_gmtoff) == ("UTC", 0, 0)
+
+
+def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc(los_angeles_host: None) -> None:
+    unit_harness.run_in_utc()
+    assert (time.timezone, time.localtime(0).tm_gmtoff) == (0, 0)
+
+
+def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    catalog: Final = {
+        **GetModelCostMap.load_local_model_cost_map(),
+        "unit-test-catalog-model": {"litellm_provider": "openai", "input_cost_per_token": 0.001},
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
     assert "collection-isolation-ledger" not in litellm.model_cost
     assert "collection-isolation-router" not in litellm.model_cost
     assert "unit-test-catalog-model" in litellm.model_cost

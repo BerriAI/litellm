@@ -13,10 +13,10 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
+    HEALTH_CHECKS_TARGET,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.health_check import perform_health_check
-from litellm.router_utils.health_state_cache import HEALTH_CHECKS_TARGET
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -64,16 +64,6 @@ class SharedHealthCheckManager:
     def get_health_check_cache_key() -> str:
         """Get the Redis key for health check results cache."""
         return "health_check_results"
-
-    @staticmethod
-    def get_model_health_check_lock_key(model_name: str) -> str:
-        """Get the Redis key for model-specific health check lock."""
-        return f"health_check_lock:{model_name}"
-
-    @staticmethod
-    def get_model_health_check_cache_key(model_name: str) -> str:
-        """Get the Redis key for model-specific health check results cache."""
-        return f"health_check_results:{model_name}"
 
     @with_service_target(HEALTH_CHECKS_TARGET)
     async def acquire_health_check_lock(self) -> bool:

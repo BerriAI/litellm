@@ -28,7 +28,7 @@ from litellm.llms.custom_httpx.http_handler import(
     HTTPHandler,
 )
 from litellm.types.utils import LlmProviders
-from litellm.utils import _invalidate_model_cost_lowercase_map
+from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.unit.caching._event_loop_reuse import runs_until_a_loop_address_repeats
 
@@ -408,7 +408,7 @@ def isolate_litellm_state():
     for attr, original_value in original_state.items():
         if hasattr(litellm, attr):
             setattr(litellm, attr, original_value)
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
 
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
@@ -516,11 +516,19 @@ def _select_transport(monkeypatch, disable_aiohttp_transport: bool) -> None:
 async def _read_frames(response: httpx.Response) -> int:
     """Count SSE frames, collecting garbage between chunks so a finalizer has every chance to fire.
 
+    Only stream reads spend the timeout budget. Full collections can stall the loop.
     The body is joined before counting: a chunk boundary can fall inside the
     marker, which a per-chunk count would miss.
     """
     chunks = []
-    async for chunk in response.aiter_bytes():
+    stream = response.aiter_bytes()
+    remaining = READ_TIMEOUT_SECONDS
+    while True:
+        started = time.monotonic()
+        chunk = await asyncio.wait_for(anext(stream, None), timeout=remaining)
+        if chunk is None:
+            break
+        remaining -= time.monotonic() - started
         chunks.append(chunk)
         gc.collect()
     return b"".join(chunks).count(b"data: frame-")
@@ -554,7 +562,7 @@ async def test_async_stream_survives_handler_collection(monkeypatch, disable_aio
         await asyncio.sleep(0)  # let any close the finalizer scheduled run
 
         assert ref() is not None, STILL_PINNED
-        assert await asyncio.wait_for(_read_frames(response), timeout=READ_TIMEOUT_SECONDS) == FRAME_COUNT
+        assert await _read_frames(response) == FRAME_COUNT
 
         del response
         gc.collect()
@@ -653,7 +661,7 @@ async def test_the_pool_is_released_once_the_stream_it_carried_ends(monkeypatch,
         gc.collect()
         assert not is_released(), "the pool was torn down while it was still carrying a body"
 
-        assert await asyncio.wait_for(_read_frames(response), timeout=READ_TIMEOUT_SECONDS) == FRAME_COUNT
+        assert await _read_frames(response) == FRAME_COUNT
         del response
         gc.collect()
 
@@ -706,7 +714,7 @@ async def test_cached_handler_eviction_does_not_abort_an_in_flight_stream(monkey
         gc.collect()
 
         assert ref() is not None, STILL_PINNED
-        assert await asyncio.wait_for(_read_frames(response), timeout=READ_TIMEOUT_SECONDS) == FRAME_COUNT
+        assert await _read_frames(response) == FRAME_COUNT
 
         del response
         gc.collect()

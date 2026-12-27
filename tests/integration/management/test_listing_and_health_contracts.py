@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Final
 
+import pytest
 from pydantic import JsonValue
 
 from litellm.litellm_core_utils.duration_parser import get_next_standardized_reset_time
@@ -55,6 +56,22 @@ def test_budget_duration_schedules_reset_at_the_next_standardized_boundary(gatew
         assert rows[0]["reset_at"] is not None, rows
         expected: Final = get_next_standardized_reset_time("1d", _utc(rows[0]["created_at"]), "UTC")
         assert abs((_utc(rows[0]["reset_at"]) - expected).total_seconds()) <= 3, (rows, expected)
+
+
+@pytest.mark.parametrize("budget_duration", ["12mo", "12months", "12mos"])
+def test_twelve_month_budget_resets_on_january_first_however_the_unit_is_spelled(
+    gateway: Gateway, budget_duration: str
+) -> None:
+    with gateway.scenario() as scenario:
+        budget_id: Final = scenario.budget(max_budget=1200.0, budget_duration=budget_duration)
+        rows: Final = read_rows(
+            'SELECT created_at::text AS created_at, budget_reset_at::text AS reset_at FROM "LiteLLM_BudgetTable" '
+            "WHERE budget_id = %s",
+            (budget_id,),
+        )
+        assert len(rows) == 1, rows
+        created_at: Final = _utc(rows[0]["created_at"])
+        assert _utc(rows[0]["reset_at"]) == datetime(created_at.year + 1, 1, 1, tzinfo=timezone.utc), rows
 
 
 def test_admin_health_counts_every_deployment_and_reports_a_live_one_healthy(gateway: Gateway) -> None:
@@ -123,6 +140,27 @@ def test_model_group_info_expands_a_wildcard_deployment_into_concrete_groups(gat
         }
         assert f"{prefix}/*" not in groups
         assert any(group.startswith(f"{prefix}/claude") for group in groups), sorted(groups)[:20]
+
+
+def test_model_group_info_scoped_to_a_team_lists_the_teams_own_models_to_its_member(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        granted: Final = scenario.model()
+        ungranted: Final = scenario.model()
+        team: Final = scenario.team(models=[granted])
+        team_model: Final = scenario.model(model_info={"team_id": team})
+        member_key: Final = scenario.key(user_id=scenario.member(team))
+        scoped: Final = {
+            entry["model_group"] for entry in _data(gateway, "/model_group/info", member_key, {"team_id": team})
+        }
+        assert {granted, team_model} <= scoped
+        assert ungranted not in scoped
+        outsider_key: Final = scenario.key(user_id=scenario.member(scenario.team()))
+        outsider: Final = gateway.request("GET", "/model_group/info", key=outsider_key, params={"team_id": team})
+        assert outsider.status_code == 403, outsider.text
+        missing: Final = gateway.request(
+            "GET", "/model_group/info", key=member_key, params={"team_id": f"integration-{uuid.uuid4().hex}"}
+        )
+        assert missing.status_code == 404, missing.text
 
 
 def test_azure_deployment_route_denies_a_model_outside_the_keys_list(gateway: Gateway) -> None:

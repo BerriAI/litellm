@@ -11,13 +11,14 @@ from __future__ import annotations
 import os
 import time
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import reduce
 from types import MappingProxyType
 from typing import Final, Literal
 
+import pytest
 from e2e_config import (
     CONTROL_PLANE_BASE_URL,
     ENV_STACK,
@@ -53,6 +54,7 @@ from models import (
     ConfigListParams,
     CostMap,
     CostMapEntry,
+    CostMapSource,
     CountTokensBody,
     CountTokensResponse,
     CredentialCreateBody,
@@ -70,6 +72,7 @@ from models import (
     KeyInfoParams,
     KeyInfoResponse,
     LiteLLMParamsBody,
+    LoadedCostMap,
     MemorySummaryResponse,
     ModelDeleteBody,
     ModelInfoBody,
@@ -105,11 +108,13 @@ from models import (
     ToolsetCreateBody,
     ToolsetRow,
     ToolsetUpdateBody,
+    Usage,
     UserDeleteBody,
     UserDeleteResponse,
+    has_cache_tokens,
 )
 from provider_cache_routing import route_cache_model
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from transport import HttpTransport, SplitTransport, Transport, is_control_plane_path
 
 RowsPredicate = Callable[[list[SpendLogRow]], bool]
@@ -153,6 +158,21 @@ class NotServableOn:
 
     replica: str
     last_result: Result[ModelsListResponse] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRegistered:
+    model_name: str
+    model_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelNotRegistered:
+    model_name: str
+    reason: str
+
+
+ModelRegistration = ModelRegistered | ModelNotRegistered
 
 
 def await_servable(
@@ -441,6 +461,167 @@ def converge_timeout_message(*, what: str, replica: str, timeout: float, last_re
 CredentialKind = Literal["master", "direct_jwt", "virtual_key", "dashboard_session"]
 
 
+COST_MAP_SOURCE_PATH: Final = "/model/cost_map/source"
+COST_MAP_PATH: Final = "/public/litellm_model_cost_map"
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedPrices:
+    """The rows a test prices against, as a billing replica holds them in memory, and its map's source revision."""
+
+    revision: str | None
+    rows: Mapping[str, CostMapEntry]
+
+
+@dataclass(frozen=True, slots=True)
+class PricesUnavailable:
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class PriceReadFailed:
+    reason: str
+
+
+type PriceObservation = LoadedPrices | PricesUnavailable | PriceReadFailed
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedChat:
+    """One chat call and the loaded prices read from every billing replica just before and just after it."""
+
+    key: str
+    response: Result[ChatResponse]
+    before: PriceObservation
+    after: PriceObservation
+
+
+def _price_read[R: BaseModel](replica: str, path: str, read: Result[R]) -> R | PricesUnavailable | PriceReadFailed:
+    match read:
+        case Success(data=data):
+            return data
+        case UnknownApiError(status_code=404):
+            return PricesUnavailable(f"billing replica {replica} does not serve {path}")
+        case _:
+            return PriceReadFailed(f"billing replica {replica} answered {path} with {read}")
+
+
+RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token", "output_cost_per_reasoning_token")
+
+
+def _is_rate(value: JsonValue) -> bool:
+    return value is None or (isinstance(value, int | float) and not isinstance(value, bool))
+
+
+def _loaded_row(raw: JsonValue) -> CostMapEntry | None:
+    """The token rates of one loaded row, or None when the row or one of its rate fields is not shaped like a price.
+    Only the rate fields are read, so other fields on the row never make it unreadable."""
+    if not isinstance(raw, dict) or not all(_is_rate(raw.get(field)) for field in RATE_FIELDS):
+        return None
+    return CostMapEntry.model_validate({field: raw.get(field) for field in RATE_FIELDS})
+
+
+def replica_prices(
+    replica: str, source: Result[CostMapSource], cost_map: Result[LoadedCostMap], relevant: Callable[[str], bool]
+) -> PriceObservation:
+    """One replica's loaded rows for the keys `relevant` accepts. A 404 means the replica cannot show its prices and
+    a relevant row with malformed rates cannot be priced from, which both leave the price unobservable; any other
+    non-success answer, a body that is not a JSON object of rows included, is a failure to read it."""
+    loaded_source: Final = _price_read(replica, COST_MAP_SOURCE_PATH, source)
+    loaded_map: Final = _price_read(replica, COST_MAP_PATH, cost_map)
+    if isinstance(loaded_source, PriceReadFailed):
+        return loaded_source
+    if isinstance(loaded_map, PriceReadFailed):
+        return loaded_map
+    if isinstance(loaded_source, PricesUnavailable):
+        return loaded_source
+    if isinstance(loaded_map, PricesUnavailable):
+        return loaded_map
+    rows: Final = MappingProxyType({key: _loaded_row(raw) for key, raw in loaded_map.root.items() if relevant(key)})
+    malformed: Final = tuple(key for key, row in rows.items() if row is None)
+    if malformed:
+        return PricesUnavailable(f"billing replica {replica} holds malformed rates for {malformed}")
+    return LoadedPrices(
+        revision=loaded_source.source_revision,
+        rows=MappingProxyType({key: row for key, row in rows.items() if row is not None}),
+    )
+
+
+def agreed_prices(reads: Mapping[str, PriceObservation]) -> PriceObservation:
+    """The prices every billing replica agrees on. A failed read wins, then an unavailable one, and replicas that
+    loaded different rows or revisions leave the price unobservable."""
+    failed: Final = next((read for read in reads.values() if isinstance(read, PriceReadFailed)), None)
+    if failed is not None:
+        return failed
+    unavailable: Final = next((read for read in reads.values() if isinstance(read, PricesUnavailable)), None)
+    if unavailable is not None:
+        return unavailable
+    loaded: Final = tuple(read for read in reads.values() if isinstance(read, LoadedPrices))
+    if not loaded:
+        return PricesUnavailable("no billing replica is configured")
+    if any(read != loaded[0] for read in loaded[1:]):
+        return PricesUnavailable(f"billing replicas hold different prices: {dict(reads)}")
+    return loaded[0]
+
+
+def stable_prices(before: PriceObservation, after: PriceObservation) -> PriceObservation:
+    """The prices held both before and after a call. A change across the call leaves the price it billed at
+    unobservable. Equal reads do not rule out a change and change back in between."""
+    if isinstance(before, PriceReadFailed):
+        return before
+    if isinstance(after, PriceReadFailed):
+        return after
+    if isinstance(before, PricesUnavailable):
+        return before
+    if isinstance(after, PricesUnavailable):
+        return after
+    if before != after:
+        return PricesUnavailable(f"the loaded prices changed across the call: {before} -> {after}")
+    return before
+
+
+def _has_token_rates(rates: CostMapEntry) -> bool:
+    return rates.input_cost_per_token is not None and rates.output_cost_per_token is not None
+
+
+def loaded_rows(prices: PriceObservation) -> Mapping[str, CostMapEntry]:
+    """The stable loaded rows that carry token rates, failing the test on a failed read and skipping it when the
+    price is unobservable, including when no row for the route has input and output rates."""
+    match prices:
+        case PriceReadFailed(reason=reason):
+            pytest.fail(f"could not read the loaded prices: {reason}")
+        case PricesUnavailable(reason=reason):
+            pytest.skip(f"the default price is unobservable: {reason}")
+        case LoadedPrices(rows=rows):
+            priced: Final = MappingProxyType({key: row for key, row in rows.items() if _has_token_rates(row)})
+            if not priced:
+                pytest.skip(f"the default price is unobservable: no loaded row for the route has token rates: {rows}")
+            return priced
+
+
+def selected_rates(rows: Mapping[str, CostMapEntry], selected: str | None) -> CostMapEntry:
+    """The loaded row the bill was priced from, skipping the test when no loaded row with token rates matches."""
+    rates: Final = rows.get(selected) if selected is not None else None
+    if rates is None or not _has_token_rates(rates):
+        pytest.skip(f"the default price is unobservable: no loaded token rates for {selected!r} in {dict(rows)}")
+    return rates
+
+
+def require_uncached_usage(usage: Usage | None) -> Usage:
+    """The returned usage the default price applies to. Missing usage fails; cache tokens skip, because their
+    loaded rates are not part of this check."""
+    assert usage is not None, "the response carried no usage to bill"
+    if has_cache_tokens(usage):
+        pytest.skip(f"the default price is unobservable: the response reports cache tokens: {usage}")
+    return usage
+
+
+def require_standard_tier(service_tier: str | None) -> None:
+    """Skip when the provider served the call on another tier, since the standard rows are then not its price."""
+    if service_tier is not None:
+        pytest.skip(f"the default price is unobservable: the provider served the call on tier {service_tier!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class Caller:
     credential: str = field(repr=False)
@@ -461,6 +642,7 @@ class ProxyClient:
     model_servable_db_sync_seconds: float = MODEL_SERVABLE_DB_SYNC_SECONDS
     model_servable_interval: float = MODEL_SERVABLE_INTERVAL
     model_servable_request_timeout: float = MODEL_SERVABLE_REQUEST_TIMEOUT
+    settle: Callable[[float], None] = settle_propagation
 
     def with_caller(self, caller: Caller) -> ProxyClient:
         return replace(self, caller=caller)
@@ -617,6 +799,46 @@ class ProxyClient:
             )
         ).root
 
+    @step("Read the loaded prices from every billing replica")
+    def observe_prices(self, relevant: Callable[[str], bool]) -> PriceObservation:
+        """Each configured data-plane replica's own /model/cost_map/source and in-memory cost map, so the rows are
+        what that replica bills from, whether it loaded the bundled or a downloaded map. Never raises: a failed read
+        is a value the pricing check reports after the call it brackets."""
+        return agreed_prices(
+            MappingProxyType(
+                {
+                    url: replica_prices(
+                        url,
+                        transport.get(
+                            COST_MAP_SOURCE_PATH,
+                            headers=self.management_headers(transport=transport),
+                            params=NoBody(),
+                            response_type=CostMapSource,
+                        ),
+                        transport.get(
+                            COST_MAP_PATH,
+                            headers=self.management_headers(transport=transport),
+                            params=NoBody(),
+                            response_type=LoadedCostMap,
+                        ),
+                        relevant,
+                    )
+                    for url, transport in self.replicas.items()
+                }
+            )
+        )
+
+    @step("Send one chat call between two reads of the loaded prices")
+    def observe_chat(
+        self, key: str, relevant: Callable[[str], bool], send: Callable[[], Result[ChatResponse]]
+    ) -> ObservedChat:
+        """Raises on a failed call, so a fixture sharing it fails at setup and pytest's rerun sends it again
+        instead of every test reusing one cached failure."""
+        before: Final = self.observe_prices(relevant)
+        response: Final = send()
+        _ = unwrap(response)
+        return ObservedChat(key=key, response=response, before=before, after=self.observe_prices(relevant))
+
     @step("List files from /v1/files")
     def list_files(self, key: str) -> Result[FileListResponse]:
         return self.transport.get(
@@ -694,31 +916,59 @@ class ProxyClient:
         balancer address is configured (every request opens a fresh connection, so
         the caller's next request re-rolls), so waiting out PROPAGATION_TIMEOUT is
         what makes the model safe to use anywhere."""
-        model_id = unwrap(
-            self.transport.post(
-                "/model/new",
-                headers=self.management_headers(),
-                json=body.model_copy(update={"litellm_params": route_cache_model(
-                    body.litellm_params, provider_edge_base,
-                    enabled=os.environ.get("E2E_PROVIDER_CACHE", "0") == "1" and not provider_live,
-                    mode=body.model_info.mode,
-                )}),
-                response_type=ModelNewResponse,
-            )
-        ).model_id
+        model_id = unwrap(self._post_model(body, provider_live=provider_live)).model_id
         written_at = time.monotonic()
         try:
             self._await_model_servable(body.model_name, listed_for)
         except BaseException:
             self.delete_model(model_id)
             raise
-        settle_propagation(written_at)
+        self.settle(written_at)
         return model_id
+
+    @step("Add a batch of deployments, then wait once for all of them to propagate")
+    def register_models(
+        self, bodies: Sequence[ModelNewBody], *, provider_live: bool = False
+    ) -> tuple[ModelRegistration, ...]:
+        posted: Final = tuple((body.model_name, self._post_model(body, provider_live=provider_live)) for body in bodies)
+        written_at: Final = time.monotonic()
+        registrations: Final = tuple(self._servable_registration(name, result) for name, result in posted)
+        self.settle(written_at)
+        return registrations
+
+    def _post_model(self, body: ModelNewBody, *, provider_live: bool) -> Result[ModelNewResponse]:
+        return self.transport.post(
+            "/model/new",
+            headers=self.management_headers(),
+            json=body.model_copy(update={"litellm_params": route_cache_model(
+                body.litellm_params, provider_edge_base,
+                enabled=os.environ.get("E2E_PROVIDER_CACHE", "0") == "1" and not provider_live,
+                mode=body.model_info.mode,
+            )}),
+            response_type=ModelNewResponse,
+        )
+
+    def _servable_registration(self, model_name: str, posted: Result[ModelNewResponse]) -> ModelRegistration:
+        if not isinstance(posted, Success):
+            return ModelNotRegistered(model_name=model_name, reason=f"/model/new failed: {posted!r}")
+        match self._servable_outcome(model_name, None):
+            case Servable():
+                return ModelRegistered(model_name=model_name, model_id=posted.data.model_id)
+            case NotServableOn() as missing:
+                self.delete_model(posted.data.model_id)
+                return ModelNotRegistered(model_name=model_name, reason=self._not_servable_message(model_name, missing))
 
     def _await_model_servable(self, model_name: str, listed_for: str | None = None) -> None:
         """Block until every replica lists `model_name`, or fail at model_servable_timeout."""
+        match self._servable_outcome(model_name, listed_for):
+            case Servable():
+                return
+            case NotServableOn() as missing:
+                raise AssertionError(self._not_servable_message(model_name, missing))
+
+    def _servable_outcome(self, model_name: str, listed_for: str | None) -> Servable | NotServableOn:
         headers: Final = self.management_headers(listed_for)
-        outcome: Final = await_servable_everywhere(
+        return await_servable_everywhere(
             {url: self._models_poller(transport, headers) for url, transport in self.replicas.items()},
             model_name=model_name,
             timeout=self.model_servable_timeout,
@@ -728,19 +978,15 @@ class ProxyClient:
             now=time.monotonic,
             sleep=time.sleep,
         )
-        match outcome:
-            case Servable():
-                return
-            case NotServableOn(replica=replica, last_result=last_result):
-                raise AssertionError(
-                    servable_timeout_message(
-                        model_name=model_name,
-                        replica=replica,
-                        timeout=self.model_servable_timeout,
-                        db_sync_seconds=self.model_servable_db_sync_seconds,
-                        last_result=last_result,
-                    )
-                )
+
+    def _not_servable_message(self, model_name: str, missing: NotServableOn) -> str:
+        return servable_timeout_message(
+            model_name=model_name,
+            replica=missing.replica,
+            timeout=self.model_servable_timeout,
+            db_sync_seconds=self.model_servable_db_sync_seconds,
+            last_result=missing.last_result,
+        )
 
     @staticmethod
     def _models_poller(transport: Transport, headers: AuthHeaders) -> ModelsPoller:
