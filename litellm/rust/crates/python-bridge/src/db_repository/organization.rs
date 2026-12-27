@@ -212,4 +212,69 @@ impl RustOrganizationRepository {
             })?,
         )
     }
+    #[pyo3(signature = (organization_id_in, *, use_writer=false))]
+    fn records_by_organization_id_in_with_budget<'py>(
+        &self,
+        py: Python<'py>,
+        organization_id_in: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_organization_id_in_with_budget(
+                        &organization_id_in,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (*, use_writer=false))]
+    fn records<'py>(&self, py: Python<'py>, use_writer: bool) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (organization_ids, alias, *, use_writer=false))]
+    fn organizations_with_members_and_teams<'py>(
+        &self,
+        py: Python<'py>,
+        organization_ids: Option<Vec<String>>,
+        alias: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .organizations_with_members_and_teams(
+                        organization_ids.as_deref(),
+                        alias.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

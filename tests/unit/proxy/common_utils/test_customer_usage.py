@@ -11,14 +11,13 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import PassThroughGenericEndpoint, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.customer_usage import (
     CustomerUsageAttribution,
-    CustomerUsageDatabase,
     CustomerUsageError,
     CustomerUsageFailure,
     ResolvedCustomerUsage,
@@ -26,6 +25,8 @@ from litellm.proxy.common_utils.customer_usage import (
 )
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +65,7 @@ class Database:
         return EmptyTable()
 
 
-def _prisma(database: CustomerUsageDatabase) -> SimpleNamespace:
+def _prisma(database: Database) -> SimpleNamespace:
     full_database: Final = prisma_with_empty_config().db
     full_database.litellm_customerorganizationtable = database.litellm_customerorganizationtable
     full_database.litellm_customerteamtable = database.litellm_customerteamtable
@@ -72,13 +73,10 @@ def _prisma(database: CustomerUsageDatabase) -> SimpleNamespace:
     return SimpleNamespace(db=full_database)
 
 
-DATABASE: Final = cast(  # cast-ok: the external Prisma fake implements the lookup subset used by attribution
-    CustomerUsageDatabase,
-    Database(
-        Table("customer_org_id", {"org-1": {}, "org-2": {}}),
-        Table("customer_team_id", {"team-1": {"parent_org_id": "org-1"}, "team-2": {"parent_org_id": "org-2"}}),
-        Table("customer_member_id", {"member-1": {"parent_team_ids": ["team-1"]}}),
-    ),
+DATABASE: Final = Database(
+    Table("customer_org_id", {"org-1": {}, "org-2": {}}),
+    Table("customer_team_id", {"team-1": {"parent_org_id": "org-1"}, "team-2": {"parent_org_id": "org-2"}}),
+    Table("customer_member_id", {"member-1": {"parent_team_ids": ["team-1"]}}),
 )
 
 
@@ -89,23 +87,20 @@ def _budget_database(
     template: tuple[str, ...] | None = None,
     override: tuple[str, ...] | None = None,
     expires_at: datetime | None = None,
-) -> CustomerUsageDatabase:
-    return cast(  # cast-ok: the fake implements the existing hierarchy lookup subset
-        CustomerUsageDatabase,
-        Database(
-            Table("customer_org_id", {"org-1": {"budget": {"allowed_models": organization}}}),
-            Table("customer_team_id", {"team-1": {"parent_org_id": "org-1", "budget": {"allowed_models": team}}}),
-            Table(
-                "customer_member_id",
-                {
-                    "member-1": {
-                        "parent_team_ids": ["team-1"],
-                        "budget": {"allowed_models": template},
-                        "budget_override": {"allowed_models": override},
-                        "budget_override_expires_at": expires_at,
-                    }
-                },
-            ),
+) -> Database:
+    return Database(
+        Table("customer_org_id", {"org-1": {"budget": {"allowed_models": organization}}}),
+        Table("customer_team_id", {"team-1": {"parent_org_id": "org-1", "budget": {"allowed_models": team}}}),
+        Table(
+            "customer_member_id",
+            {
+                "member-1": {
+                    "parent_team_ids": ["team-1"],
+                    "budget": {"allowed_models": template},
+                    "budget_override": {"allowed_models": override},
+                    "budget_override_expires_at": expires_at,
+                }
+            },
         ),
     )
 
@@ -552,7 +547,7 @@ def test_passthrough_rejects_customer_model_without_contacting_provider(
     customer_passthrough: CustomerPassthrough,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
-    database: CustomerUsageDatabase,
+    database: Database,
     prefix: str,
 ) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", _prisma(database))

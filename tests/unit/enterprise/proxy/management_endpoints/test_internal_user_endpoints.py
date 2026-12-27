@@ -1,9 +1,10 @@
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from litellm_enterprise.proxy.management_endpoints.internal_user_endpoints import router
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.fixture
@@ -18,9 +19,7 @@ def client():
 @pytest.fixture
 def mock_user_api_key_auth():
     """Mock the user_api_key_auth dependency"""
-    with patch(
-        "litellm_enterprise.proxy.management_endpoints.internal_user_endpoints.user_api_key_auth"
-    ) as mock_auth:
+    with patch("litellm_enterprise.proxy.management_endpoints.internal_user_endpoints.user_api_key_auth") as mock_auth:
         mock_auth.return_value = {"user_id": "test_user", "api_key": "test_key"}
         yield mock_auth
 
@@ -37,9 +36,7 @@ def _user_count(total, deactivated=0):
 
 class TestAvailableEnterpriseUsers:
     @pytest.mark.asyncio
-    async def test_available_users_with_max_users_set(
-        self, client, mock_user_api_key_auth
-    ):
+    async def test_available_users_with_max_users_set(self, client, mock_user_api_key_auth):
         """Test when max_users is set and user count is within limit"""
         with (
             patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
@@ -57,9 +54,7 @@ class TestAvailableEnterpriseUsers:
             mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=2)
 
             # Override the dependency
-            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {
-                "user_id": "test_user"
-            }
+            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {"user_id": "test_user"}
 
             response = client.get("/user/available_users")
 
@@ -76,9 +71,7 @@ class TestAvailableEnterpriseUsers:
             assert data["total_users_remaining"] >= 0
 
     @pytest.mark.asyncio
-    async def test_available_users_excludes_scim_deactivated(
-        self, client, mock_user_api_key_auth
-    ):
+    async def test_available_users_excludes_scim_deactivated(self, client, mock_user_api_key_auth):
         """SCIM-deactivated users must not consume a seat: with 5 rows of which
         2 are deactivated, the displayed usage is 3 and a seat is freed."""
         with (
@@ -92,9 +85,7 @@ class TestAvailableEnterpriseUsers:
             mock_prisma.db.litellm_usertable.count = _user_count(5, deactivated=2)
             mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=2)
 
-            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {
-                "user_id": "test_user"
-            }
+            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {"user_id": "test_user"}
 
             response = client.get("/user/available_users")
 
@@ -106,9 +97,7 @@ class TestAvailableEnterpriseUsers:
             assert data["total_users_remaining"] == 7
 
     @pytest.mark.asyncio
-    async def test_available_users_without_max_users_set(
-        self, client, mock_user_api_key_auth
-    ):
+    async def test_available_users_without_max_users_set(self, client, mock_user_api_key_auth):
         """Test when max_users is not set (premium_user_data is None or doesn't contain max_users)"""
         with (
             patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
@@ -126,9 +115,7 @@ class TestAvailableEnterpriseUsers:
             mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=1)
 
             # Override the dependency
-            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {
-                "user_id": "test_user"
-            }
+            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {"user_id": "test_user"}
 
             response = client.get("/user/available_users")
 
@@ -143,9 +130,7 @@ class TestAvailableEnterpriseUsers:
             assert data["total_teams_remaining"] is None
 
     @pytest.mark.asyncio
-    async def test_available_users_negative_remaining_bug(
-        self, client, mock_user_api_key_auth
-    ):
+    async def test_available_users_negative_remaining_bug(self, client, mock_user_api_key_auth):
         """Test the current bug where total_users_remaining can be negative"""
         with (
             patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
@@ -163,9 +148,7 @@ class TestAvailableEnterpriseUsers:
             mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=3)
 
             # Override the dependency
-            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {
-                "user_id": "test_user"
-            }
+            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {"user_id": "test_user"}
 
             response = client.get("/user/available_users")
 
@@ -186,9 +169,7 @@ class TestAvailableEnterpriseUsers:
             # assert data["total_users_remaining"] >= 0
 
     @pytest.mark.asyncio
-    async def test_available_users_no_database_connection(
-        self, client, mock_user_api_key_auth
-    ):
+    async def test_available_users_no_database_connection(self, client, mock_user_api_key_auth):
         """Test when prisma_client is None (no database connection)"""
         from litellm.proxy._types import CommonProxyErrors
 
@@ -203,14 +184,9 @@ class TestAvailableEnterpriseUsers:
             ),
         ):
             # Override the dependency
-            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {
-                "user_id": "test_user"
-            }
+            client.app.dependency_overrides[mock_user_api_key_auth] = lambda: {"user_id": "test_user"}
 
             response = client.get("/user/available_users")
 
             assert response.status_code == 500
-            assert (
-                CommonProxyErrors.db_not_connected_error.value
-                in response.json()["detail"]["error"]
-            )
+            assert CommonProxyErrors.db_not_connected_error.value in response.json()["detail"]["error"]

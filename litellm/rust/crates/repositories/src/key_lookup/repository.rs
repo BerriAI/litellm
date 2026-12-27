@@ -497,7 +497,7 @@ impl KeyLookupRepository {
     pub async fn records_by_team_id_with_budget_take(
         &self,
         team_id: &str,
-        take: i64,
+        take: Option<i64>,
         side: crate::Side,
     ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
         const READ: litellm_db::Call = litellm_db::Call {
@@ -717,6 +717,104 @@ impl KeyLookupRepository {
                     crate::database::DefaultSchema::SearchPath,
                     async |db| queries::key_default_tiers(db, budget_ids).await,
                 )
+            })
+            .await
+    }
+    pub async fn records_by_user_id_and_blocked(
+        &self,
+        user_id: &str,
+        blocked: bool,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_user_id_and_blocked(db, user_id, blocked).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_user_id_and_team_id(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_user_id_and_team_id(db, user_id, team_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn delete_rows_by_token_in(
+        &self,
+        tokens: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_token_in(db, tokens).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_rows_by_token(&self, token: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_token(db, token).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn unblocked_keys_by_user(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::unblocked_keys_by_user(db, user_id).await
+                    })
             })
             .await
     }

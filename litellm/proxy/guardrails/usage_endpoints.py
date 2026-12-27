@@ -126,7 +126,12 @@ async def _find_daily_guardrail_metrics(
 async def _has_daily_guardrail_metrics(prisma_client: "PrismaClient", guardrail_id: str) -> bool:
     where: Final[prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput] = {"guardrail_id": guardrail_id}
     try:
-        return await _daily_guardrail_metrics_table(prisma_client).find_first(where=where) is not None
+        return (
+            await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).first_record_by_guardrail_id(
+                guardrail_id
+            )
+            is not None
+        )
     except Exception as e:
         if not latency_columns_are_missing(e):
             raise

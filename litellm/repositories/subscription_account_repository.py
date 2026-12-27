@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from litellm.models.subscription_account import LiteLLM_SubscriptionAccountTable
+from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import BaseRepository, is_unique_violation
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -95,7 +96,10 @@ class SubscriptionAccountRepository(BaseRepository[LiteLLM_SubscriptionAccountTa
         return LiteLLM_SubscriptionAccountTable
 
     async def list_all(self) -> tuple[LiteLLM_SubscriptionAccountTable, ...]:
-        return tuple(await self.find_many(order={"created_at": "asc"}))
+        rows: Final = await database_rows.SubscriptionAccountRowsRepository(
+            self.prisma_client
+        ).records_by_created_at_asc()
+        return tuple(self._to_model_list(rows))
 
     async def find_by_id(
         self, id_value: str, id_field: str = "subscription_account_id"

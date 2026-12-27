@@ -70,3 +70,31 @@ class OrganizationRowsRepository:
 
         stored: Final = await self._repository.delete_by_organization_id(organization_id)
         return rust_database.decode(LiteLLM_OrganizationTable, stored)
+
+    async def records_by_organization_id_in_with_budget(
+        self, organization_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_OrganizationTable]":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.records_by_organization_id_in_with_budget(
+            list(organization_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_OrganizationTable.model_validate_json(row) for row in stored]
+
+    async def records(self, *, use_writer: bool = False) -> "Sequence[LiteLLM_OrganizationTable]":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
+        return [LiteLLM_OrganizationTable.model_validate_json(row) for row in stored]
+
+    async def organizations_with_members_and_teams(
+        self, organization_ids: Sequence[str] | None, alias: str | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_OrganizationTable]":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.organizations_with_members_and_teams(
+            list(organization_ids) if organization_ids is not None else None,
+            alias,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_OrganizationTable.model_validate_json(row) for row in stored]

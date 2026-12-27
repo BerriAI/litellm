@@ -79,7 +79,6 @@ from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp import MCPToolSearchSettings
@@ -1084,7 +1083,7 @@ async def _validate_default_teams_exist(teams: list[str] | list[NewUserRequestTe
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    existing_teams: Final = await TeamRepository(prisma_client).find_many(where={"team_id": {"in": list(team_ids)}})
+    existing_teams: Final = await database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(list(team_ids))
     existing_team_ids: Final = {team.team_id for team in existing_teams}
     missing_ids: Final = tuple(team_id for team_id in team_ids if team_id not in existing_team_ids)
     if missing_ids:

@@ -1,12 +1,14 @@
 pub(super) async fn records_by_api_key_and_date(
     executor: impl sqlx::PgExecutor<'_>,
     api_key: &str,
-    date: &str,
+    start: &str,
+    end: &str,
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/daily_team_spend/queries/records_by_api_key_and_date.sql",
         api_key,
-        date
+        start,
+        end
     )
     .fetch_all(executor)
     .await?)
@@ -38,12 +40,12 @@ mod record_reads {
         )
         .await?;
         projected_record(
-            super::records_by_api_key_and_date(&mut *tx, &key, &key).await?,
+            super::records_by_api_key_and_date(&mut *tx, &key, &key, &key).await?,
             "id",
             &id,
         )?;
         assert!(
-            super::records_by_api_key_and_date(&mut *tx, "missing", &key)
+            super::records_by_api_key_and_date(&mut *tx, "missing", &key, &key)
                 .await?
                 .is_empty()
         );

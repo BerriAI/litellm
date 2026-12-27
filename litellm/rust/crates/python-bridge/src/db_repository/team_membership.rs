@@ -130,7 +130,7 @@ impl RustTeamMembershipRepository {
         &self,
         py: Python<'py>,
         team_id: String,
-        budget_id_not: String,
+        budget_id_not: Option<String>,
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
@@ -141,7 +141,7 @@ impl RustTeamMembershipRepository {
                 let row = repository
                     .records_by_team_id_and_budget_id_not_with_budget(
                         &team_id,
-                        &budget_id_not,
+                        budget_id_not.as_deref(),
                         super::side(use_writer),
                     )
                     .await
@@ -215,6 +215,79 @@ impl RustTeamMembershipRepository {
                     .await
                     .map_err(map_error)?;
                 Ok(row)
+            })?,
+        )
+    }
+    #[pyo3(signature = (user_id, team_id, *, use_writer=false))]
+    fn record_by_user_id_and_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_user_id_and_team_id(&user_id, &team_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, team_id, *, use_writer=false))]
+    fn record_by_user_id_and_team_id_with_budget<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_user_id_and_team_id_with_budget(
+                        &user_id,
+                        &team_id,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_ids, user_ids, *, use_writer=false))]
+    fn memberships_by_team_and_users<'py>(
+        &self,
+        py: Python<'py>,
+        team_ids: Vec<String>,
+        user_ids: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .memberships_by_team_and_users(
+                        &team_ids,
+                        user_ids.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
             })?,
         )
     }

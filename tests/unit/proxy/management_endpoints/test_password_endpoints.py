@@ -19,6 +19,8 @@ from litellm.proxy.auth.login_utils import PASSWORD_SESSION_METADATA
 from litellm.proxy.management_endpoints.password_endpoints import change_password
 from litellm.proxy.utils import hash_password, verify_password
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 CURRENT_PASSWORD = "OldP@ssw0rd-2026"
 NEW_PASSWORD = "NewP@ssw0rd-2026"
 

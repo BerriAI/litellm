@@ -9,11 +9,6 @@ from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import fetch_in_chunks
-from litellm.repositories.table_repositories import (
-    AgentsRepository,
-    MCPServerRepository,
-)
-from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 
@@ -27,8 +22,7 @@ async def mcp_server_display_names(
     if not server_ids:
         return MappingProxyType({})
     wanted: Final = frozenset(server_ids)
-    where: Final = {"server_id": {"in": tuple(wanted)}}
-    rows: Final = await MCPServerRepository(prisma_client).table.find_many(where=where)
+    rows: Final = await database_rows.McpServerRowsRepository(prisma_client).records_by_server_id_in(tuple(wanted))
     from_config: Final = {
         server_id: server.alias or server.server_name or server.name
         for server_id, server in config_servers.items()
@@ -47,8 +41,7 @@ async def agent_display_names(
     if not agent_ids:
         return MappingProxyType({})
     wanted: Final = frozenset(agent_ids)
-    where: Final = {"agent_id": {"in": tuple(wanted)}}
-    rows: Final = await AgentsRepository(prisma_client).table.find_many(where=where)
+    rows: Final = await database_rows.AgentRowsRepository(prisma_client).records_by_agent_id_in(tuple(wanted))
     from_registry: Final = {
         alias_id: agent.agent_name
         for agent in registry.get_agent_list()
@@ -85,6 +78,7 @@ async def key_display_names(prisma_client: PrismaClient, tokens: Sequence[str]) 
     """token hash -> key_alias for the keys that have one."""
     if not tokens:
         return MappingProxyType({})
-    where: Final = {"token": {"in": tuple(frozenset(tokens))}}
-    rows: Final = await VerificationTokenRepository(prisma_client).table.find_many(where=where)
+    rows: Final = await database_rows.KeyLookupRowsRepository(prisma_client).records_by_token_in(
+        tuple(frozenset(tokens))
+    )
     return MappingProxyType({row.token: row.key_alias for row in rows if row.key_alias})

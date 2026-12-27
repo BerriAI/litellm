@@ -37,3 +37,33 @@ class PromptRowsRepository:
 
         rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_PromptTable.model_validate_json(row) for row in rows]
+
+    async def environment_version(
+        self, prompt_id: str, environment: str, version: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_PromptTable]":
+        from prisma.models import LiteLLM_PromptTable
+
+        stored: Final = await self._repository.environment_version(
+            prompt_id, environment, version, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_PromptTable.model_validate_json(row) for row in stored]
+
+    async def versions_for_environment(
+        self, prompt_id: str, environment: str | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_PromptTable]":
+        from prisma.models import LiteLLM_PromptTable
+
+        stored: Final = await self._repository.versions_for_environment(
+            prompt_id, environment, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_PromptTable.model_validate_json(row) for row in stored]
+
+    async def distinct_environments(
+        self, prompt_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_PromptTable]":
+        from prisma.models import LiteLLM_PromptTable
+
+        stored: Final = await self._repository.distinct_environments(
+            prompt_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_PromptTable.model_validate_json(row) for row in stored]

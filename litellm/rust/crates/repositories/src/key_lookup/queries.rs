@@ -324,7 +324,7 @@ pub(super) async fn records_by_user_id_with_budget(
 pub(super) async fn records_by_team_id_with_budget_take(
     executor: impl sqlx::PgExecutor<'_>,
     team_id: &str,
-    take: i64,
+    take: Option<i64>,
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/key_lookup/queries/records_by_team_id_with_budget_take.sql",
@@ -453,6 +453,69 @@ pub(super) async fn key_default_tiers(
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(
         sqlx::query_file_scalar!("src/key_lookup/queries/key_default_tiers.sql", budget_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_user_id_and_blocked(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    blocked: bool,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/records_by_user_id_and_blocked.sql",
+        user_id,
+        blocked
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_user_id_and_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/records_by_user_id_and_team_id.sql",
+        user_id,
+        team_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_token_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    tokens: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/key_lookup/queries/delete_rows_by_token_in.sql", tokens)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn delete_rows_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/key_lookup/queries/delete_rows_by_token.sql", token)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn unblocked_keys_by_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/unblocked_keys_by_user.sql", user_id)
             .fetch_all(executor)
             .await?,
     )
@@ -872,7 +935,7 @@ mod record_reads {
         )?;
         assert_eq!(row["litellm_budget_table"]["budget_id"], key);
         let row = projected_record(
-            super::records_by_team_id_with_budget_take(&mut *tx, &key, 100000).await?,
+            super::records_by_team_id_with_budget_take(&mut *tx, &key, None).await?,
             "key_id",
             &id,
         )?;

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_budget_table', (\n        SELECT to_jsonb(j0) || jsonb_build_object(\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'model_tpm_limit', j0.\"model_tpm_limit\"::text,\n            'model_rpm_limit', j0.\"model_rpm_limit\"::text,\n            'budget_limits', j0.\"budget_limits\"::text,\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_models', COALESCE(to_jsonb(j0.\"allowed_models\"), '[]'::jsonb),\n            'temp_budget_expiry', to_char(j0.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_BudgetTable\" AS j0\n        WHERE j0.\"budget_id\" = r.\"budget_id\"\n    ),\n    'members', (\n        SELECT COALESCE(jsonb_agg(to_jsonb(j1) || jsonb_build_object(\n            'created_at', to_char(j1.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j1.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )), '[]'::jsonb)\n        FROM \"LiteLLM_OrganizationMembership\" AS j1\n        WHERE j1.\"organization_id\" = r.\"organization_id\"\n    ),\n    'teams', (\n        SELECT COALESCE(jsonb_agg(to_jsonb(j2) || jsonb_build_object(\n            'admins', COALESCE(to_jsonb(j2.\"admins\"), '[]'::jsonb),\n            'members', COALESCE(to_jsonb(j2.\"members\"), '[]'::jsonb),\n            'members_with_roles', j2.\"members_with_roles\"::text,\n            'metadata', j2.\"metadata\"::text,\n            'models', COALESCE(to_jsonb(j2.\"models\"), '[]'::jsonb),\n            'budget_reset_at', to_char(j2.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j2.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j2.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'model_spend', j2.\"model_spend\"::text,\n            'model_max_budget', j2.\"model_max_budget\"::text,\n            'router_settings', j2.\"router_settings\"::text,\n            'team_member_permissions', COALESCE(to_jsonb(j2.\"team_member_permissions\"), '[]'::jsonb),\n            'access_group_ids', COALESCE(to_jsonb(j2.\"access_group_ids\"), '[]'::jsonb),\n            'policies', COALESCE(to_jsonb(j2.\"policies\"), '[]'::jsonb),\n            'default_team_member_models', COALESCE(to_jsonb(j2.\"default_team_member_models\"), '[]'::jsonb),\n            'budget_limits', j2.\"budget_limits\"::text\n        )), '[]'::jsonb)\n        FROM \"LiteLLM_TeamTable\" AS j2\n        WHERE j2.\"organization_id\" = r.\"organization_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_OrganizationTable\" AS r\nWHERE ($1::text[] IS NULL OR r.\"organization_id\" = ANY($1))\n  AND ($2::text IS NULL OR r.\"organization_alias\" ILIKE '%' || $2 || '%')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "25e416f3f074594b642e4a76ddc72897407a2b12f0b6d1dd4bc5e36496dae5c8"
+}

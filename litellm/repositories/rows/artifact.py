@@ -21,3 +21,13 @@ class ArtifactRowsRepository:
 
         stored: Final = await self._repository.delete_by_artifact_id(artifact_id)
         return rust_database.decode(LiteLLM_ArtifactTable, stored)
+
+    async def record_by_artifact_id(
+        self, artifact_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ArtifactTable | None":
+        from prisma.models import LiteLLM_ArtifactTable
+
+        stored: Final = await self._repository.record_by_artifact_id(
+            artifact_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ArtifactTable, stored)

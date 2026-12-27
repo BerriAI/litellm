@@ -31,6 +31,47 @@ pub(super) async fn records(
         .await?)
 }
 
+pub(super) async fn environment_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    prompt_id: &str,
+    environment: &str,
+    version: Option<i32>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/prompt/queries/environment_version.sql",
+        prompt_id,
+        environment,
+        version
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn versions_for_environment(
+    executor: impl sqlx::PgExecutor<'_>,
+    prompt_id: &str,
+    environment: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/prompt/queries/versions_for_environment.sql",
+        prompt_id,
+        environment
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn distinct_environments(
+    executor: impl sqlx::PgExecutor<'_>,
+    prompt_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/prompt/queries/distinct_environments.sql", prompt_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

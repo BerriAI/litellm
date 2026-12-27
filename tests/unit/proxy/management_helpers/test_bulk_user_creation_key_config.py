@@ -5,6 +5,8 @@ import pytest
 
 from tests.unit.proxy.management_helpers.test_bulk_user_creation import ADMIN, INTERNAL, _FakePrisma, _run
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_only_proxy_admin_sets_a_config_model_list_on_a_created_key() -> None:

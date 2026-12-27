@@ -4,6 +4,8 @@ from litellm.proxy.artifacts import limits
 from litellm.proxy.artifacts.limits import AUDIENCES, UNLIMITED, Limit, NoSuchTarget, Scope, StoredLimit
 from tests.unit.proxy.artifacts.fakes import delete_user, fake_prisma
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PAGE = Scope(user_id="owner", team_id="team-a", organization_id="org-1", artifact_id="page-1")
 
 

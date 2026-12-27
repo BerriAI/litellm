@@ -149,6 +149,42 @@ pub(super) async fn delete_by_organization_id(
     .await?)
 }
 
+pub(super) async fn records_by_organization_id_in_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/records_by_organization_id_in_with_budget.sql",
+        organization_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/organization/queries/records.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn organizations_with_members_and_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_ids: Option<&[String]>,
+    alias: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/organizations_with_members_and_teams.sql",
+        organization_ids,
+        alias
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

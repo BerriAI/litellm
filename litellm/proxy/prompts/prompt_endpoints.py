@@ -372,12 +372,8 @@ async def get_prompt_versions(
     # Query DB for versions
     versioned_prompts: Final[list[PromptSpec]] = []
     if prisma_client is not None:
-        where_clause: Final[dict[str, str]] = {"prompt_id": base_prompt_id}
-        if environment:
-            where_clause["environment"] = environment
-        db_prompts: Final = await _prompt_table(prisma_client).find_many(
-            where=where_clause,
-            order={"version": "desc"},
+        db_prompts: Final = await database_rows.PromptRowsRepository(prisma_client).versions_for_environment(
+            base_prompt_id, environment or None
         )
         for db_prompt in db_prompts:
             spec = create_versioned_prompt_spec(db_prompt=db_prompt)
@@ -531,9 +527,8 @@ async def get_prompt_info(
     # Query all environments this prompt exists in (lightweight: distinct on environment)
     all_environments: list[str] = []
     if prisma_client is not None:
-        all_prompt_rows: Final = await _prompt_table(prisma_client).find_many(
-            where={"prompt_id": base_prompt_id},
-            distinct=["environment"],
+        all_prompt_rows: Final = await database_rows.PromptRowsRepository(prisma_client).distinct_environments(
+            base_prompt_id
         )
         all_environments = sorted(set(row.environment for row in all_prompt_rows if row.environment))
 
@@ -543,16 +538,8 @@ async def get_prompt_info(
     prompt_spec = None
     requested_version: Final = get_version_number(prompt_id=prompt_id) if prompt_id != base_prompt_id else None
     if environment and prisma_client is not None:
-        where_clause: Final[dict[str, str | int]] = {
-            "prompt_id": base_prompt_id,
-            "environment": environment,
-        }
-        if requested_version is not None:
-            where_clause["version"] = requested_version
-        env_prompts: Final = await _prompt_table(prisma_client).find_many(
-            where=where_clause,
-            order={"version": "desc"},
-            take=1,
+        env_prompts: Final = await database_rows.PromptRowsRepository(prisma_client).environment_version(
+            base_prompt_id, environment, requested_version
         )
         if env_prompts:
             prompt_spec = create_versioned_prompt_spec(db_prompt=env_prompts[0])
@@ -942,18 +929,8 @@ async def patch_prompt(
         env: Final = prompt_environment_or_default(environment)
         requested_version: Final = get_version_number(prompt_id=prompt_id) if prompt_id != base_prompt_id else None
 
-        # Build query to find the exact row by composite unique key
-        find_where: Final[dict[str, str | int]] = {
-            "prompt_id": base_prompt_id,
-            "environment": env,
-        }
-        if requested_version is not None:
-            find_where["version"] = requested_version
-
-        db_rows: Final = await _prompt_table(prisma_client).find_many(
-            where=find_where,
-            order={"version": "desc"},
-            take=1,
+        db_rows: Final = await database_rows.PromptRowsRepository(prisma_client).environment_version(
+            base_prompt_id, env, requested_version
         )
         if not db_rows:
             raise HTTPException(

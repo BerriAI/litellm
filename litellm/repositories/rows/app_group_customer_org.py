@@ -50,3 +50,13 @@ class AppGroupCustomerOrgRowsRepository:
             app_group_id, skip, take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_AppGroupCustomerOrgTable.model_validate_json(row) for row in stored]
+
+    async def record_by_app_group_id_and_customer_org_id(
+        self, app_group_id: str, customer_org_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_AppGroupCustomerOrgTable | None":
+        from prisma.models import LiteLLM_AppGroupCustomerOrgTable
+
+        stored: Final = await self._repository.record_by_app_group_id_and_customer_org_id(
+            app_group_id, customer_org_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_AppGroupCustomerOrgTable, stored)

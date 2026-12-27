@@ -118,4 +118,23 @@ impl TagRepository {
             })
             .await
     }
+    pub async fn record_by_tag_name(
+        &self,
+        tag_name: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_TagTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_tag_name(db, tag_name).await
+                    })
+            })
+            .await
+    }
 }

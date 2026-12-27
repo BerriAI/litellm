@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_TeamMembership\" AS r\nWHERE r.\"user_id\" = $1\n  AND r.\"team_id\" = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c8348f4a0899cb064a887f0131672c5d51fbfd6dac144c8623b9088edcf3eb08"
+}

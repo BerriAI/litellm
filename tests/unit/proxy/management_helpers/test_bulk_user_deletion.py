@@ -8,8 +8,8 @@ from typing import Final, cast
 
 import pytest
 from fastapi import HTTPException
-from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
+from pytest_mock import MockerFixture
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
@@ -26,6 +26,8 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import Bul
 from litellm.types.proxy.management_endpoints.team_endpoints import BulkTeamMemberDeleteRequest, TeamMemberRef
 from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin")
 INTERNAL: Final = UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)

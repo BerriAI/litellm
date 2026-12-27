@@ -322,7 +322,7 @@ pub(super) async fn records_by_team_id(
 pub(super) async fn records_by_team_id_and_budget_id_not_with_budget(
     executor: impl sqlx::PgExecutor<'_>,
     team_id: &str,
-    budget_id_not: &str,
+    budget_id_not: Option<&str>,
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/team_membership/queries/records_by_team_id_and_budget_id_not_with_budget.sql",
@@ -377,6 +377,48 @@ pub(super) async fn reset_member_spend(
     .execute(executor)
     .await?
     .rows_affected())
+}
+
+pub(super) async fn record_by_user_id_and_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/record_by_user_id_and_team_id.sql",
+        user_id,
+        team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_user_id_and_team_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/record_by_user_id_and_team_id_with_budget.sql",
+        user_id,
+        team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn memberships_by_team_and_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+    user_ids: Option<&[String]>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/memberships_by_team_and_users.sql",
+        team_ids,
+        user_ids
+    )
+    .fetch_all(executor)
+    .await?)
 }
 
 #[cfg(test)]
@@ -1353,14 +1395,13 @@ mod record_reads {
                 .is_empty()
         );
         let row = projected_record(
-            super::records_by_team_id_and_budget_id_not_with_budget(&mut *tx, &key, "missing")
-                .await?,
+            super::records_by_team_id_and_budget_id_not_with_budget(&mut *tx, &key, None).await?,
             "user_id",
             &id,
         )?;
         assert_eq!(row["litellm_budget_table"]["budget_id"], key);
         assert!(
-            super::records_by_team_id_and_budget_id_not_with_budget(&mut *tx, "missing", "missing")
+            super::records_by_team_id_and_budget_id_not_with_budget(&mut *tx, &key, Some(&key))
                 .await?
                 .is_empty()
         );

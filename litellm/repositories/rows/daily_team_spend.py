@@ -13,11 +13,11 @@ class DailyTeamSpendRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustDailyTeamSpendRepository, client)
 
     async def records_by_api_key_and_date(
-        self, api_key: str, date: str, *, use_writer: bool = False
+        self, api_key: str, start: str, end: str, *, use_writer: bool = False
     ) -> Sequence["LiteLLM_DailyTeamSpend"]:
         from prisma.models import LiteLLM_DailyTeamSpend
 
         rows: Final = await self._repository.records_by_api_key_and_date(
-            api_key, date, use_writer=rust_database.read_from_writer(use_writer)
+            api_key, start, end, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_DailyTeamSpend.model_validate_json(row) for row in rows]

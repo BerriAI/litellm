@@ -1,0 +1,34 @@
+use super::queries;
+use crate::Database;
+
+pub struct HealthCheckRepository {
+    database: Database,
+}
+
+impl HealthCheckRepository {
+    pub fn new(database: Database) -> Self {
+        Self { database }
+    }
+    pub async fn health_history(
+        &self,
+        model_name: Option<&str>,
+        status: Option<&str>,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_HealthCheckTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::health_history(db, model_name, status, take, skip).await
+                    })
+            })
+            .await
+    }
+}

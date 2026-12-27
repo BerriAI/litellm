@@ -205,4 +205,65 @@ impl OrganizationRepository {
             })
             .await
     }
+    pub async fn records_by_organization_id_in_with_budget(
+        &self,
+        organization_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_organization_id_in_with_budget(db, organization_id_in)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn organizations_with_members_and_teams(
+        &self,
+        organization_ids: Option<&[String]>,
+        alias: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::organizations_with_members_and_teams(db, organization_ids, alias)
+                            .await
+                    })
+            })
+            .await
+    }
 }

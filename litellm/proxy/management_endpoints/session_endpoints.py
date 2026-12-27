@@ -14,7 +14,7 @@ ownership checks can reject low-privilege roles, and a self-revoke endpoint
 that takes no body cannot be aimed at other keys.
 """
 
-from typing import TYPE_CHECKING, Annotated, Final, cast
+from typing import Annotated, Final, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import TypeAdapter
@@ -34,12 +34,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     _persist_deleted_verification_tokens,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     persist_deleted_verification_tokens,
 )
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
-
-if TYPE_CHECKING:
-    from prisma import types as prisma_types
+from litellm.repositories import rows as database_rows
 
 router: Final = APIRouter()
 
@@ -74,13 +69,13 @@ async def revoke_ui_session_keys(
         return 0
 
     try:
-        where_user_sessions: Final[prisma_types.LiteLLM_VerificationTokenWhereInput] = {
-            "user_id": user_id,
-            "team_id": UI_SESSION_TOKEN_TEAM_ID,
-        }
         rows: Final = cast(  # cast-ok: find_many returns prisma rows shaped like the pydantic model
             "tuple[LiteLLM_VerificationToken, ...]",
-            tuple(await VerificationTokenRepository(prisma_client).table.find_many(where=where_user_sessions)),
+            tuple(
+                await database_rows.KeyLookupRowsRepository(prisma_client).records_by_user_id_and_team_id(
+                    user_id, UI_SESSION_TOKEN_TEAM_ID
+                )
+            ),
         )
         revoked_rows: Final = tuple(row for row in rows if row.token is not None and row.token != keep_hashed_token)
         if not revoked_rows:
@@ -93,8 +88,7 @@ async def revoke_ui_session_keys(
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
         )
-        where_revoked: Final[prisma_types.LiteLLM_VerificationTokenWhereInput] = {"token": {"in": revoked_tokens}}
-        await VerificationTokenRepository(prisma_client).table.delete_many(where=where_revoked)
+        await database_rows.KeyLookupRowsRepository(prisma_client).delete_rows_by_token_in(revoked_tokens)
         await delete_cache_key_objects(
             hashed_tokens=revoked_tokens,
             user_api_key_cache=user_api_key_cache,
@@ -147,8 +141,7 @@ async def session_logout(
     hashed_token: Final = user_api_key_dict.token
     revoked = False
     if hashed_token is not None:
-        where_token: Final[prisma_types.LiteLLM_VerificationTokenWhereUniqueInput] = {"token": hashed_token}
-        row: Final = await VerificationTokenRepository(prisma_client).table.find_unique(where=where_token)
+        row: Final = await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(hashed_token)
         # A missing row means the session is already revoked (or an
         # EXPERIMENTAL_UI_LOGIN blob token); logout is idempotent either way.
         if row is not None:
@@ -160,7 +153,7 @@ async def session_logout(
                 prisma_client=prisma_client,
                 user_api_key_dict=user_api_key_dict,
             )
-            await VerificationTokenRepository(prisma_client).table.delete_many(where=where_token)
+            await database_rows.KeyLookupRowsRepository(prisma_client).delete_rows_by_token(hashed_token)
             revoked = True
         await delete_cache_key_objects(
             hashed_tokens=(hashed_token,),

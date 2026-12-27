@@ -64,3 +64,13 @@ class UserProviderCredentialsRowsRepository:
             user_id, credential_name, provider, credential_b64, new_credential_b64
         )
         return LiteLLM_UserProviderCredentials.model_validate_json(stored)
+
+    async def record_by_user_id_and_credential_name(
+        self, user_id: str, credential_name: str, *, use_writer: bool = False
+    ) -> "LiteLLM_UserProviderCredentials | None":
+        from prisma.models import LiteLLM_UserProviderCredentials
+
+        stored: Final = await self._repository.record_by_user_id_and_credential_name(
+            user_id, credential_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_UserProviderCredentials, stored)

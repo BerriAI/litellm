@@ -79,3 +79,33 @@ class OrganizationMembershipRowsRepository:
             user_id, organization_id, budget_id
         )
         return rust_database.decode(LiteLLM_OrganizationMembership, stored)
+
+    async def record_by_user_id_and_organization_id(
+        self, user_id: str, organization_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_OrganizationMembership | None":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.record_by_user_id_and_organization_id(
+            user_id, organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_OrganizationMembership, stored)
+
+    async def records_by_organization_id_and_user_id_in(
+        self, organization_id: str, user_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_OrganizationMembership]":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.records_by_organization_id_and_user_id_in(
+            organization_id, list(user_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in stored]
+
+    async def record_by_user_id_and_organization_id_with_budget(
+        self, user_id: str, organization_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_OrganizationMembership | None":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.record_by_user_id_and_organization_id_with_budget(
+            user_id, organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_OrganizationMembership, stored)

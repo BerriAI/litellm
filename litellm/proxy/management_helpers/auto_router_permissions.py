@@ -2,11 +2,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn
+from typing import Final, Literal, NoReturn
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import assert_never
 
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
@@ -29,10 +29,10 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 )
 from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.repositories import rows as database_rows
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.project_repository import ProjectRepository
-from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.router import Router
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependencyFailure,
@@ -47,9 +47,6 @@ from litellm.router_strategy.complexity_router.config import (
 from litellm.router_strategy.complexity_router.request_models import RequestComplexityRouterConfig
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import Deployment, updateDeployment
-
-if TYPE_CHECKING:
-    from prisma import types as prisma_types
 
 
 def auto_router_environment_reference_error(
@@ -129,15 +126,6 @@ class _MemberComplexityRouterConfig(RequestComplexityRouterConfig):
 class _RouterConfigSource(LiteLLMBaseModel):
     model: str | None = None
     complexity_router_config: Mapping[str, object] | None = None
-
-
-class _MembershipKey(TypedDict):
-    user_id: ReadOnly[str]
-    team_id: ReadOnly[str]
-
-
-class _MembershipWhere(TypedDict):
-    user_id_team_id: ReadOnly[_MembershipKey]
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,13 +317,9 @@ async def _load_auto_router_dependency_objects(
 ) -> MemberAutoRouterDependencyObjects:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Cannot verify auto-router model access without a database")
-    membership_where: Final[_MembershipWhere] = {
-        "user_id_team_id": {"user_id": user_api_key_dict.user_id or "", "team_id": team.team_id}
-    }
-    membership_include: Final[prisma_types.LiteLLM_TeamMembershipInclude] = {"litellm_budget_table": True}
     membership_row: Final = (
-        await TeamMembershipRepository(prisma_client).table.find_unique(
-            where=membership_where, include=membership_include
+        await database_rows.TeamMembershipRowsRepository(prisma_client).record_by_user_id_and_team_id_with_budget(
+            user_api_key_dict.user_id or "", team.team_id
         )
         if enforce_member_access and user_api_key_dict.user_id
         else None

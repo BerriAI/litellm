@@ -146,6 +146,20 @@ pub(super) async fn update_credential_b64_by_user_id_and_server_id(
     .await?)
 }
 
+pub(super) async fn record_by_user_id_and_server_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_user_credentials/queries/record_by_user_id_and_server_id.sql",
+        user_id,
+        server_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -195,3 +195,15 @@ pub(super) async fn affected_by_budget(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn record_by_customer_team_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_team/queries/record_by_customer_team_id_with_budget.sql",
+        customer_team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}

@@ -2418,7 +2418,7 @@ class RustKeyLookupRepository:
     def records_by_created_at_desc_take(self, take: int, *, use_writer: bool = False) -> Future[list[str]]: ...
     def records_by_user_id_with_budget(self, user_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def records_by_team_id_with_budget_take(
-        self, team_id: str, take: int, *, use_writer: bool = False
+        self, team_id: str, take: int | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def records_by_key_alias(self, key_alias: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def delete_by_token(self, token: str) -> Future[str | None]: ...
@@ -2439,6 +2439,15 @@ class RustKeyLookupRepository:
     def app_resource_page(self, skip: int, take: int, *, use_writer: bool = False) -> Future[list[str]]: ...
     def assign_missing_key_id(self, token: str, key_id: str) -> Future[int]: ...
     def key_default_tiers(self, budget_ids: list[str]) -> Future[list[str]]: ...
+    def records_by_user_id_and_blocked(
+        self, user_id: str, blocked: bool, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def records_by_user_id_and_team_id(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def delete_rows_by_token_in(self, tokens: list[str]) -> Future[int]: ...
+    def delete_rows_by_token(self, token: str) -> Future[int]: ...
+    def unblocked_keys_by_user(self, user_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustKeyOwnersRepository:
@@ -2592,6 +2601,9 @@ class RustAgentRepository:
     def record_by_agent_id(self, agent_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
     def records_by_agent_id_in(self, agent_id_in: list[str], *, use_writer: bool = False) -> Future[list[str]]: ...
     def records(self, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def record_by_agent_name_with_object_permission_and_identity(
+        self, agent_name: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustAlertRepository:
@@ -2630,6 +2642,7 @@ class RustArtifactRepository:
     def __new__(cls, database: RustDatabase) -> RustArtifactRepository: ...
     def count_records_by_user_id(self, user_id: str, *, use_writer: bool = False) -> Future[int]: ...
     def delete_by_artifact_id(self, artifact_id: str) -> Future[str | None]: ...
+    def record_by_artifact_id(self, artifact_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
 class RustAutoRouterSessionRepository:
@@ -2818,7 +2831,7 @@ class RustCustomerOrganizationRepository:
 class RustDailyTeamSpendRepository:
     def __new__(cls, database: RustDatabase) -> RustDailyTeamSpendRepository: ...
     def records_by_api_key_and_date(
-        self, api_key: str, date: str, *, use_writer: bool = False
+        self, api_key: str, start: str, end: str, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
 
 @final
@@ -2859,6 +2872,9 @@ class RustGuardrailRepository:
     def update_rows_litellm_params_by_guardrail_id_and_updated_at(
         self, guardrail_id: str, updated_at: datetime, litellm_params: str
     ) -> Future[int]: ...
+    def first_record_by_guardrail_name_and_status(
+        self, guardrail_name: str, status: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustInvitationLinkRepository:
@@ -2933,6 +2949,9 @@ class RustMcpUserCredentialsRepository:
     def delete_rows_by_server_id_and_user_id_in(self, server_id: str, user_id_in: list[str]) -> Future[int]: ...
     def update_credential_b64_by_user_id_and_server_id(
         self, user_id: str, server_id: str, credential_b64: str
+    ) -> Future[str | None]: ...
+    def record_by_user_id_and_server_id(
+        self, user_id: str, server_id: str, *, use_writer: bool = False
     ) -> Future[str | None]: ...
 
 @final
@@ -3064,6 +3083,15 @@ class RustOrganizationMembershipRepository:
     def update_budget_id_by_user_id_and_organization_id(
         self, user_id: str, organization_id: str, budget_id: str | None
     ) -> Future[str | None]: ...
+    def record_by_user_id_and_organization_id(
+        self, user_id: str, organization_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def records_by_organization_id_and_user_id_in(
+        self, organization_id: str, user_id_in: list[str], *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def record_by_user_id_and_organization_id_with_budget(
+        self, user_id: str, organization_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustPolicyAttachmentRepository:
@@ -3125,6 +3153,13 @@ class RustPromptRepository:
     ) -> Future[list[str]]: ...
     def records_by_prompt_id(self, prompt_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def records(self, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def environment_version(
+        self, prompt_id: str, environment: str, version: int | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def versions_for_environment(
+        self, prompt_id: str, environment: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def distinct_environments(self, prompt_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustSsoConfigRepository:
@@ -3225,6 +3260,9 @@ class RustUserProviderCredentialsRepository:
     def upsert_user_credential(
         self, user_id: str, credential_name: str, provider: str, credential_b64: str, new_credential_b64: str
     ) -> Future[str]: ...
+    def record_by_user_id_and_credential_name(
+        self, user_id: str, credential_name: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustCustomerTeamRepository:
@@ -3255,6 +3293,9 @@ class RustCustomerTeamRepository:
     def change_values(self, customer_team_id: str, changes: str) -> Future[str | None]: ...
     def insert_default_team(self, values: str) -> Future[str | None]: ...
     def affected_by_budget(self, budget_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def record_by_customer_team_id_with_budget(
+        self, customer_team_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustAppCustomerOrgRepository:
@@ -3262,6 +3303,9 @@ class RustAppCustomerOrgRepository:
     def association(self, app_id: str, customer_org_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
     def save_association(self, insert_values: str, changes: str) -> Future[str]: ...
     def lock_association(self, app_id: str, customer_org_id: str) -> Future[None]: ...
+    def record_by_app_id_and_customer_org_id(
+        self, app_id: str, customer_org_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustAppCustomerMemberRepository:
@@ -3269,6 +3313,9 @@ class RustAppCustomerMemberRepository:
     def association(self, app_id: str, customer_member_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
     def save_association(self, insert_values: str, changes: str) -> Future[str]: ...
     def lock_association(self, app_id: str, customer_member_id: str) -> Future[None]: ...
+    def record_by_app_id_and_customer_member_id(
+        self, app_id: str, customer_member_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustAppGroupCustomerOrgRepository:
@@ -3279,6 +3326,9 @@ class RustAppGroupCustomerOrgRepository:
     def insert_association(self, values: str) -> Future[str | None]: ...
     def change_budget(self, app_group_id: str, customer_org_id: str, changes: str) -> Future[str | None]: ...
     def page(self, app_group_id: str, skip: int, take: int, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def record_by_app_group_id_and_customer_org_id(
+        self, app_group_id: str, customer_org_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustCustomerBudgetIncreaseRequestRepository:
@@ -3364,6 +3414,76 @@ class RustSkillSubmissionRepository:
 class RustSpendLogDeliveryRepository:
     def __new__(cls, database: RustDatabase) -> RustSpendLogDeliveryRepository: ...
     def has_delivery(self, delivery_id: str) -> Future[list[str]]: ...
+
+@final
+class RustRetiredAgentIdentityRepository:
+    def __new__(cls, database: RustDatabase) -> RustRetiredAgentIdentityRepository: ...
+    def record_by_provider_and_tenant_id_and_client_id(
+        self, provider: str, tenant_id: str, client_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+
+@final
+class RustRetiredAgentRepository:
+    def __new__(cls, database: RustDatabase) -> RustRetiredAgentRepository: ...
+    def record_by_original_agent_id(
+        self, original_agent_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+
+@final
+class RustVerifiedSubjectRepository:
+    def __new__(cls, database: RustDatabase) -> RustVerifiedSubjectRepository: ...
+    def record_by_issuer_and_tenant_id_and_oid(
+        self, issuer: str, tenant_id: str, oid: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def enroll_interactive_human(self, values: str) -> Future[str | None]: ...
+
+@final
+class RustDailyGuardrailMetricsRepository:
+    def __new__(cls, database: RustDatabase) -> RustDailyGuardrailMetricsRepository: ...
+    def first_record_by_guardrail_id(self, guardrail_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
+
+@final
+class RustModelAccessGroupBudgetRepository:
+    def __new__(cls, database: RustDatabase) -> RustModelAccessGroupBudgetRepository: ...
+    def record_by_access_group_name_with_budget(
+        self, access_group_name: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def records_with_budget(self, *, use_writer: bool = False) -> Future[list[str]]: ...
+
+@final
+class RustMcpUserEnvVarsRepository:
+    def __new__(cls, database: RustDatabase) -> RustMcpUserEnvVarsRepository: ...
+    def record_by_user_id_and_server_id(
+        self, user_id: str, server_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+
+@final
+class RustSubscriptionAccountRepository:
+    def __new__(cls, database: RustDatabase) -> RustSubscriptionAccountRepository: ...
+    def records_by_created_at_asc(self, *, use_writer: bool = False) -> Future[list[str]]: ...
+
+@final
+class RustHealthCheckRepository:
+    def __new__(cls, database: RustDatabase) -> RustHealthCheckRepository: ...
+    def health_history(
+        self, model_name: str | None, status: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+
+@final
+class RustSpendLogToolIndexRepository:
+    def __new__(cls, database: RustDatabase) -> RustSpendLogToolIndexRepository: ...
+    def count_tool_usage(
+        self, tool_name: str, start: datetime | None, end: datetime | None, *, use_writer: bool = False
+    ) -> Future[int]: ...
+    def tool_usage(
+        self,
+        tool_name: str,
+        start: datetime | None,
+        end: datetime | None,
+        page: tuple[int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
 
 @final
 class RustEndUserRepository:
@@ -3460,6 +3580,10 @@ class RustUserRepository:
     def gateway_user_page(
         self, cursor: str | None, page_size: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def scim_users(
+        self, field: str | None, value: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def count_scim_users(self, field: str | None, value: str | None, *, use_writer: bool = False) -> Future[int]: ...
 
 @final
 class RustTeamRepository:
@@ -3509,6 +3633,10 @@ class RustTeamRepository:
     def app_resource_page(self, skip: int, take: int, *, use_writer: bool = False) -> Future[list[str]]: ...
     def teams_with_member(self, member_filter: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def append_models(self, models: list[str], team_id: str) -> Future[int]: ...
+    def scim_teams(
+        self, team_alias: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def count_scim_teams(self, team_alias: str | None, *, use_writer: bool = False) -> Future[int]: ...
 
 @final
 class RustTeamMembershipRepository:
@@ -3524,13 +3652,22 @@ class RustTeamMembershipRepository:
     ) -> Future[tuple[Literal["added", "already_member", "team_missing", "user_missing"], str | None, str | None]]: ...
     def records_by_team_id(self, team_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def records_by_team_id_and_budget_id_not_with_budget(
-        self, team_id: str, budget_id_not: str, *, use_writer: bool = False
+        self, team_id: str, budget_id_not: str | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def records_by_team_id_in_and_user_id_with_budget(
         self, team_id_in: list[str], user_id: str, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def update_rows_budget_id_by_team_id(self, team_id: str, budget_id: str | None) -> Future[int]: ...
     def reset_member_spend(self, user_id: str, team_id: str, reset_to: float) -> Future[int]: ...
+    def record_by_user_id_and_team_id(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def record_by_user_id_and_team_id_with_budget(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def memberships_by_team_and_users(
+        self, team_ids: list[str], user_ids: list[str] | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
 
 @final
 class RustOrganizationRepository:
@@ -3554,6 +3691,13 @@ class RustOrganizationRepository:
         self, organization_id_in: list[str], *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def delete_by_organization_id(self, organization_id: str) -> Future[str | None]: ...
+    def records_by_organization_id_in_with_budget(
+        self, organization_id_in: list[str], *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def records(self, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def organizations_with_members_and_teams(
+        self, organization_ids: list[str] | None, alias: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
 
 @final
 class RustProjectRepository:
@@ -3620,6 +3764,7 @@ class RustTagRepository:
     ) -> Future[list[str]]: ...
     def records_by_tag_name_in(self, tag_name_in: list[str], *, use_writer: bool = False) -> Future[list[str]]: ...
     def delete_by_tag_name(self, tag_name: str) -> Future[str | None]: ...
+    def record_by_tag_name(self, tag_name: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
 class RustAuditLogRepository:
@@ -3636,6 +3781,12 @@ class RustAuditLogRepository:
 class RustAgentIdentityRepository:
     def __new__(cls, database: RustDatabase) -> RustAgentIdentityRepository: ...
     def record_authentication(self, agent_id: str, revision: str) -> Future[bool]: ...
+    def record_by_provider_and_tenant_id_and_client_id(
+        self, provider: str, tenant_id: str, client_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def record_by_provider_and_tenant_id_and_workload_principal_id(
+        self, provider: str, tenant_id: str, workload_principal_id: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
 
 @final
 class RustAccessGroupRepository:
@@ -4054,6 +4205,7 @@ __all__ = [
     "RustCustomerTeamRepository",
     "RustDailyEndUserSpendRepository",
     "RustDailyGatewayFailedRequestsRepository",
+    "RustDailyGuardrailMetricsRepository",
     "RustDailyRequestErrorsRepository",
     "RustDailyTeamSpendRepository",
     "RustDatabase",
@@ -4067,6 +4219,7 @@ __all__ = [
     "RustFetchFailed",
     "RustFetched",
     "RustGuardrailRepository",
+    "RustHealthCheckRepository",
     "RustIdentity",
     "RustInstalled",
     "RustInvitationLinkRepository",
@@ -4086,6 +4239,8 @@ __all__ = [
     "RustMcpServerRepository",
     "RustMcpToolsetRepository",
     "RustMcpUserCredentialsRepository",
+    "RustMcpUserEnvVarsRepository",
+    "RustModelAccessGroupBudgetRepository",
     "RustModelAccessGroupRepository",
     "RustModelRepository",
     "RustObjectPermissionRepository",
@@ -4107,6 +4262,8 @@ __all__ = [
     "RustReceipt",
     "RustRegistered",
     "RustRejected",
+    "RustRetiredAgentIdentityRepository",
+    "RustRetiredAgentRepository",
     "RustRouterCooldowns",
     "RustRouterUsage",
     "RustSearchToolsRepository",
@@ -4119,9 +4276,11 @@ __all__ = [
     "RustSpendLogDeliveryRepository",
     "RustSpendLogRepository",
     "RustSpendLogRowBuilder",
+    "RustSpendLogToolIndexRepository",
     "RustSpendLogWriter",
     "RustSsoConfigRepository",
     "RustSsoIdentityAssertionRepository",
+    "RustSubscriptionAccountRepository",
     "RustTableSwapped",
     "RustTagRepository",
     "RustTeamGrant",
@@ -4137,6 +4296,7 @@ __all__ = [
     "RustUserNotificationsRepository",
     "RustUserProviderCredentialsRepository",
     "RustUserRepository",
+    "RustVerifiedSubjectRepository",
     "RustWorkflowRepository",
     "S3Log",
     "SelectorKey",

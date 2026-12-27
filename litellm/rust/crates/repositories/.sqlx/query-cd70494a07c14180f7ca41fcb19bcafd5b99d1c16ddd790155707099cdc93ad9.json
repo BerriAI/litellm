@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_VerificationToken\" WHERE \"token\" = ANY($1::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd70494a07c14180f7ca41fcb19bcafd5b99d1c16ddd790155707099cdc93ad9"
+}

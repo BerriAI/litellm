@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'required_roles', COALESCE(to_jsonb(r.\"required_roles\"), '[]'::jsonb),\n    'required_scopes', COALESCE(to_jsonb(r.\"required_scopes\"), '[]'::jsonb),\n    'last_authenticated_at', to_char(r.\"last_authenticated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AgentIdentity\" AS r\nWHERE r.\"provider\" = $1\n  AND r.\"tenant_id\" = $2\n  AND r.\"workload_principal_id\" IS NOT DISTINCT FROM $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9950355ff61a7dbb2faaff21b14c5c6c824bc7109337e7f657f9656ad8a87f70"
+}

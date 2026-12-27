@@ -35,6 +35,7 @@ from litellm.proxy.management_endpoints.session_endpoints import revoke_ui_sessi
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import hash_password, run_off_loop_if_fips, verify_password
+from litellm.repositories import rows as database_rows
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.user_repository import UserRepository
 
@@ -120,7 +121,7 @@ async def change_password(
         )
 
     find_user: Final[prisma_types.LiteLLM_UserTableWhereInput] = {"user_id": user_id}
-    user_row: Final = await _user_table(prisma_client).find_first(where=find_user)
+    user_row: Final = await database_rows.UserRowsRepository(prisma_client).first_record_by_user_id(user_id)
     stored_password: Final = user_row.password if user_row is not None else None
     if stored_password is None:
         raise HTTPException(

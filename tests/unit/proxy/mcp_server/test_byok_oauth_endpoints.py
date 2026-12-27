@@ -17,7 +17,7 @@ import json
 import re
 import time
 import uuid
-from typing import Any, Final, Optional
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -30,6 +30,8 @@ from litellm.proxy.mcp_server.byok_oauth_endpoints import (
     _verify_pkce,
     router,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 # ---------------------------------------------------------------------------
 # _verify_pkce
@@ -78,9 +80,7 @@ _test_app.include_router(router)
 def client():
     """Test client with a fixed authenticated user (bypasses the session
     cookie check by overriding the dep)."""
-    _test_app.dependency_overrides[_byok_session_auth] = lambda: UserAPIKeyAuth(
-        api_key="hashed", user_id="user-123"
-    )
+    _test_app.dependency_overrides[_byok_session_auth] = lambda: UserAPIKeyAuth(api_key="hashed", user_id="user-123")
     try:
         yield TestClient(_test_app, raise_server_exceptions=False)
     finally:
@@ -134,7 +134,11 @@ def test_byok_challenge_discovers_api_key_flow(monkeypatch, byok_first):
     [
         ("", "", "/v1/mcp/oauth/protected-resource"),
         ("", "/proxy", "/proxy/v1/mcp/oauth/protected-resource"),
-        ("https://gateway.example.com/proxy", "/proxy", "https://gateway.example.com/proxy/v1/mcp/oauth/protected-resource"),
+        (
+            "https://gateway.example.com/proxy",
+            "/proxy",
+            "https://gateway.example.com/proxy/v1/mcp/oauth/protected-resource",
+        ),
     ],
 )
 def test_byok_challenge_preserves_external_base(monkeypatch, base_url, root_path, expected):
@@ -404,8 +408,6 @@ async def test_token_endpoint_success():
             "litellm.proxy.mcp_server.byok_oauth_endpoints.store_user_credential",
             mock_store,
         ):
-            import litellm.proxy.mcp_server.byok_oauth_endpoints as mod
-
             original_prisma = None
             original_master_key = None
 
@@ -614,8 +616,6 @@ async def test_check_byok_credential_missing_credential(monkeypatch):
     )
     user_auth = UserAPIKeyAuth(user_id="user-99", api_key="sk-test")
 
-    from litellm.proxy.mcp_server import server as server_module
-
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
     mcp_operations.byok_credential_cache.flush_cache()
@@ -650,7 +650,6 @@ async def test_execute_byok_tool_missing_credential_advertises_api_key_flow(monk
 
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.mcp_server import server as mcp_module
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example.com/proxy")
@@ -710,7 +709,6 @@ async def test_check_byok_credential_has_credential():
 async def test_invalidate_byok_cred_cache_evicts_locally_and_broadcasts_the_same_key():
     """A revoked credential must stop being served here and on every peer worker within the TTL."""
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.mcp_server import server as server_module
     from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache_key
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -1049,9 +1047,7 @@ def test_authorize_post_rejects_replayed_byok_session_token(unauthenticated_clie
             "real-master-key",
             algorithm="HS256",
         )
-        resp = _authorize_post_with_cookie(
-            unauthenticated_client, byok_session, api_key="k"
-        )
+        resp = _authorize_post_with_cookie(unauthenticated_client, byok_session, api_key="k")
     assert resp.status_code == 401
 
 
@@ -1122,9 +1118,7 @@ def test_authorize_post_rejects_cookie_missing_login_method(unauthenticated_clie
             "real-master-key",
             algorithm="HS256",
         )
-        resp = _authorize_post_with_cookie(
-            unauthenticated_client, malformed, api_key="k"
-        )
+        resp = _authorize_post_with_cookie(unauthenticated_client, malformed, api_key="k")
     assert resp.status_code == 401
 
 
@@ -1513,9 +1507,7 @@ def test_validate_trusted_redirect_uri_rejects_unlisted_native_callback(
     )
     req = _make_trusted_request("http://localhost:4000/")
     with pytest.raises(HTTPException) as exc:
-        validate_trusted_redirect_uri(
-            req, "cursor://anysphere.cursor-mcp/oauth/callback"
-        )
+        validate_trusted_redirect_uri(req, "cursor://anysphere.cursor-mcp/oauth/callback")
     assert exc.value.status_code == 400
 
 
@@ -1545,9 +1537,7 @@ def test_validate_trusted_redirect_uri_rejects_native_callback_with_fragment():
 
     req = _make_trusted_request("http://localhost:4000/")
     with pytest.raises(HTTPException) as exc:
-        validate_trusted_redirect_uri(
-            req, "cursor://anysphere.cursor-mcp/oauth/callback#frag"
-        )
+        validate_trusted_redirect_uri(req, "cursor://anysphere.cursor-mcp/oauth/callback#frag")
     assert exc.value.status_code == 400
 
 
@@ -1598,13 +1588,9 @@ def test_validate_trusted_redirect_uri_native_wildcard_respects_path_boundary(
         "cursor://anysphere.cursor-mcp/oauth/callback*",
     )
     req = _make_trusted_request("http://localhost:4000/")
-    validate_trusted_redirect_uri(
-        req, "cursor://anysphere.cursor-mcp/oauth/callback/extra"
-    )
+    validate_trusted_redirect_uri(req, "cursor://anysphere.cursor-mcp/oauth/callback/extra")
     with pytest.raises(HTTPException):
-        validate_trusted_redirect_uri(
-            req, "cursor://anysphere.cursor-mcp/oauth/callback-2"
-        )
+        validate_trusted_redirect_uri(req, "cursor://anysphere.cursor-mcp/oauth/callback-2")
 
 
 def test_validate_trusted_redirect_uri_native_wildcard_directory_prefix(
@@ -1672,18 +1658,14 @@ def test_validate_trusted_redirect_uri_rejects_userinfo(monkeypatch):
     monkeypatch.setenv("MCP_TRUSTED_REDIRECT_ORIGINS", "app.example.com")
     req = _make_trusted_request("https://llm.other-proxy.com/")
     with pytest.raises(HTTPException) as exc:
-        validate_trusted_redirect_uri(
-            req, "https://app.example.com@attacker.example/cb"
-        )
+        validate_trusted_redirect_uri(req, "https://app.example.com@attacker.example/cb")
     assert exc.value.status_code == 400
 
     # (3) Same-origin path — userinfo that mimics the proxy's host.
     monkeypatch.delenv("MCP_TRUSTED_REDIRECT_ORIGINS", raising=False)
     req = _make_trusted_request("https://llm.example.com/")
     with pytest.raises(HTTPException) as exc:
-        validate_trusted_redirect_uri(
-            req, "https://llm.example.com@attacker.example/cb"
-        )
+        validate_trusted_redirect_uri(req, "https://llm.example.com@attacker.example/cb")
     assert exc.value.status_code == 400
 
     # (4) Loopback path — userinfo that mimics 127.0.0.1.
@@ -1971,9 +1953,7 @@ def test_parse_trusted_redirect_origins_drops_bare_path_entries(monkeypatch):
         _parse_trusted_redirect_origins,
     )
 
-    monkeypatch.setenv(
-        "MCP_TRUSTED_REDIRECT_ORIGINS", "https:///, /foo, app.example.com"
-    )
+    monkeypatch.setenv("MCP_TRUSTED_REDIRECT_ORIGINS", "https:///, /foo, app.example.com")
     # The two malformed entries drop out; only the real host survives.
     assert _parse_trusted_redirect_origins() == ["app.example.com"]
 

@@ -70,4 +70,66 @@ impl PromptRepository {
             })
             .await
     }
+    pub async fn environment_version(
+        &self,
+        prompt_id: &str,
+        environment: &str,
+        version: Option<i32>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_PromptTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::environment_version(db, prompt_id, environment, version).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn versions_for_environment(
+        &self,
+        prompt_id: &str,
+        environment: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_PromptTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::versions_for_environment(db, prompt_id, environment).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn distinct_environments(
+        &self,
+        prompt_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_PromptTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::distinct_environments(db, prompt_id).await
+                    })
+            })
+            .await
+    }
 }

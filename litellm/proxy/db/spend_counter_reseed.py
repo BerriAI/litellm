@@ -35,17 +35,10 @@ from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_C
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
-from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
-from litellm.repositories.table_repositories import (
-    CustomerMemberRepository,
-    CustomerTeamRepository,
-)
-from litellm.repositories.team_membership_repository import TeamMembershipRepository
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetWindowSpend
-    from prisma.types import LiteLLM_EndUserTableWhereUniqueInput
 
     from litellm.models.budget_window_spend import BudgetWindowSpend
     from litellm.proxy.utils import PrismaClient
@@ -201,15 +194,14 @@ class SpendCounterReseed:
 
     @staticmethod
     async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:
-        from litellm.proxy.management_helpers.app_groups import AppGroupOrganizationRepository
         from litellm.proxy.management_helpers.apps import app_scope_identity
 
         if family == "app_group":
             return await database_rows.AppGroupRowsRepository(prisma_client).record_by_app_group_id(entity_id)
         group_id, customer_id = app_scope_identity(entity_id)
-        return await AppGroupOrganizationRepository(prisma_client).table.find_unique(
-            where={"app_group_id_customer_org_id": {"app_group_id": group_id, "customer_org_id": customer_id}}
-        )
+        return await database_rows.AppGroupCustomerOrgRowsRepository(
+            prisma_client
+        ).record_by_app_group_id_and_customer_org_id(group_id, customer_id)
 
     @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
@@ -221,8 +213,6 @@ class SpendCounterReseed:
                     return await SpendCounterReseed._group_counter_row(prisma_client, family, entity_id)
                 if family == "app" or family.startswith("app_"):
                     from litellm.proxy.management_helpers.apps import (
-                        AppCustomerMemberRepository,
-                        AppCustomerOrganizationRepository,
                         app_scope_identity,
                     )
 
@@ -230,34 +220,23 @@ class SpendCounterReseed:
                         return await database_rows.AppRowsRepository(prisma_client).record_by_app_id(entity_id)
                     app_id, customer_id = app_scope_identity(entity_id)
                     if family == "app_customer_org":
-                        return await AppCustomerOrganizationRepository(prisma_client).table.find_unique(
-                            where={
-                                "app_id_customer_org_id": {
-                                    "app_id": app_id,
-                                    "customer_org_id": customer_id,
-                                },
-                            }
-                        )
-                    return await AppCustomerMemberRepository(prisma_client).table.find_unique(
-                        where={
-                            "app_id_customer_member_id": {
-                                "app_id": app_id,
-                                "customer_member_id": customer_id,
-                            },
-                        }
-                    )
+                        return await database_rows.AppCustomerOrgRowsRepository(
+                            prisma_client
+                        ).record_by_app_id_and_customer_org_id(app_id, customer_id)
+                    return await database_rows.AppCustomerMemberRowsRepository(
+                        prisma_client
+                    ).record_by_app_id_and_customer_member_id(app_id, customer_id)
                 if family == "customer_org":
                     return await database_rows.CustomerOrganizationRowsRepository(
                         prisma_client
                     ).record_by_customer_org_id_with_budget(entity_id)
                 if family == "customer_team":
-                    return await CustomerTeamRepository(prisma_client).table.find_unique(
-                        where={"customer_team_id": entity_id},
-                        include=_CUSTOMER_OVERRIDE_INCLUDE,
-                    )
-                return await CustomerMemberRepository(prisma_client).table.find_unique(
-                    where={"customer_member_id": entity_id}, include=_CUSTOMER_OVERRIDE_INCLUDE
-                )
+                    return await database_rows.CustomerTeamRowsRepository(
+                        prisma_client
+                    ).record_by_customer_team_id_with_budget_and_budget_override(entity_id)
+                return await database_rows.CustomerMemberRowsRepository(
+                    prisma_client
+                ).record_by_customer_member_id_with_budget_and_budget_override(entity_id)
             if counter_key.startswith("spend:key:"):
                 token: Final = counter_key[len("spend:key:") :]
                 return await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(token)
@@ -266,8 +245,8 @@ class SpendCounterReseed:
                 if member is None:
                     return None
                 user_id, team_id = member
-                return await TeamMembershipRepository(prisma_client).table.find_unique(
-                    where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+                return await database_rows.TeamMembershipRowsRepository(prisma_client).record_by_user_id_and_team_id(
+                    user_id, team_id
                 )
             if counter_key.startswith("spend:team:"):
                 return await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(
@@ -291,10 +270,12 @@ class SpendCounterReseed:
     async def end_user_from_db(prisma_client: Optional["PrismaClient"], counter_key: str) -> float | None:
         if prisma_client is None or not counter_key.startswith(END_USER_COUNTER_PREFIX):
             return None
-        where: Final[LiteLLM_EndUserTableWhereUniqueInput] = {"user_id": counter_key[len(END_USER_COUNTER_PREFIX) :]}
         try:
             row: Final = await bounded_db_lookup(
-                EndUserRepository(prisma_client).table.find_unique(where=where), name="end_user_spend"
+                database_rows.EndUserRowsRepository(prisma_client).record_by_user_id(
+                    counter_key[len(END_USER_COUNTER_PREFIX) :]
+                ),
+                name="end_user_spend",
             )
         except Exception:  # noqa: BLE001  # a failed floor read falls back to the cached spend, like from_db
             verbose_proxy_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)

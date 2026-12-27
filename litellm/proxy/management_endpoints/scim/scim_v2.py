@@ -337,7 +337,7 @@ async def _check_team_exists(team_id: str) -> LiteLLM_TeamTable:
     """Check if team exists and return team, raise 404 if not found."""
     prisma_client: Final = await _get_prisma_client_or_raise_exception()
 
-    team: Final = await _table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id})
+    team: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
 
     if not team:
         raise _group_not_found(team_id)
@@ -493,7 +493,7 @@ async def _scim_groups_from_team_ids(prisma_client: PrismaClient, team_ids: list
     does on PUT (where SCIM groups carry display names natively).
     """
     teams: Final = [
-        await _table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id}) for team_id in team_ids
+        await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id) for team_id in team_ids
     ]
     return [
         SCIMUserGroup(
@@ -915,10 +915,6 @@ def _admitted_member_ids(classified: Iterable[_ClassifiedGroupMember], created_i
     )
 
 
-class _UserIdWhere(TypedDict):
-    user_id: ReadOnly[str]
-
-
 async def _ensure_group_member_user(
     user_id: str,
     created_via: str,
@@ -935,8 +931,7 @@ async def _ensure_group_member_user(
     created: Final = await _create_user_if_not_exists(user_id=user_id, created_via=created_via)
     if created is not None:
         return created
-    where: Final[_UserIdWhere] = {"user_id": user_id}
-    existing: Final = await _table(UserRepository(prisma_client)).find_unique(where=where)
+    existing: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(user_id)
     if existing is not None:
         return None
     detail: Final[ScimErrorDetail] = {
@@ -1262,16 +1257,11 @@ async def _set_user_keys_blocked(user_id: str, blocked: bool) -> int:
         # `blocked` is a nullable column with no default, so existing rows
         # typically hold NULL; treat NULL as "not blocked" since SQL equality
         # on NULL would otherwise silently skip them.
-        candidates = await _table(VerificationTokenRepository(prisma_client)).find_many(
-            where={
-                "user_id": user_id,
-                "OR": [{"blocked": False}, {"blocked": None}],
-            },
-        )
+        candidates = await database_rows.KeyLookupRowsRepository(prisma_client).unblocked_keys_by_user(user_id)
         affected_keys = candidates
     else:
-        candidates = await _table(VerificationTokenRepository(prisma_client)).find_many(
-            where={"user_id": user_id, "blocked": True},
+        candidates = await database_rows.KeyLookupRowsRepository(prisma_client).records_by_user_id_and_blocked(
+            user_id, True
         )
         affected_keys = [k for k in candidates if _key_was_scim_blocked(k.metadata)]
 
@@ -1783,16 +1773,16 @@ def _parse_scim_eq_filter(scim_filter: str) -> tuple[str, str] | None:
     return match.group(1).lower(), next(value for value in match.group(2, 3, 4) if value is not None)
 
 
-def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, object], str | None]:
+def _user_filter_conditions(scim_filter: str | None) -> tuple[str | None, str | None]:
     if scim_filter is None or not scim_filter.strip():
-        return {}, None
+        return None, None
     match _parse_scim_eq_filter(scim_filter):
         case ("username", value):
             if uses_user_id_as_username():
-                return {"user_id": value}, None
-            return {"OR": [{"user_email": value}, {"user_id": value}]}, value
+                return "id", value
+            return "username", value
         case ("emails.value", value):
-            return {"user_email": value}, None
+            return "email", value
         case _:
             raise ScimError(
                 status_code=HTTPStatus.BAD_REQUEST.value,
@@ -1823,20 +1813,18 @@ async def get_users(
         count,
         filter,
     )
-    where_conditions, matched_user_name = _user_filter_conditions(filter)
+    field, value = _user_filter_conditions(filter)
+    matched_user_name: Final = value if field == "username" else None
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
 
         # Get users from database
-        users: Final[Sequence[LiteLLM_UserTable]] = await _table(UserRepository(prisma_client)).find_many(
-            where=where_conditions,
-            skip=(startIndex - 1),
-            take=page_size,
-            order=({"created_at": "desc"}, {"user_id": "asc"}),
+        users: Final = await database_rows.UserRowsRepository(prisma_client).scim_users(
+            field, value, page_size, startIndex - 1
         )
 
         # Get total count for pagination
-        total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
+        total_count: Final = await database_rows.UserRowsRepository(prisma_client).count_scim_users(field, value)
         rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
 
         # Convert to SCIM format
@@ -2076,7 +2064,7 @@ async def delete_user(
         # Get teams user belongs to
         found_teams: Final = tuple(
             [
-                await _table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id})
+                await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
                 for team_id in existing_user.teams or []
             ]
         )
@@ -2920,12 +2908,6 @@ async def patch_user(
         raise handle_exception_on_proxy(e)
 
 
-class _TeamWhereConditions(TypedDict, total=False):
-    """The team columns SCIM GET /Groups can filter on, as Prisma where-conditions."""
-
-    team_alias: str
-
-
 # Group Endpoints
 @scim_router.get(
     "/Groups",
@@ -2950,24 +2932,15 @@ async def get_groups(
     )
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
-        # Parse filter if provided (basic support)
-        where_conditions: Final[_TeamWhereConditions] = {}
-        if filter:
-            # Very basic filter support - only handling displayName eq
-            if "displayName eq" in filter:
-                team_alias = filter.split("displayName eq ")[1].strip("\"'")
-                where_conditions["team_alias"] = team_alias
-
-        # Get teams from database
-        teams: Final = await _table(TeamRepository(prisma_client)).find_many(
-            where=where_conditions,
-            skip=(startIndex - 1),
-            take=page_size,
-            order=({"created_at": "desc"}, {"team_id": "asc"}),
+        requested_alias: Final = (
+            filter.split("displayName eq ")[1].strip("\"'") if filter and "displayName eq" in filter else None
+        )
+        teams: Final = await database_rows.TeamRowsRepository(prisma_client).scim_teams(
+            requested_alias, page_size, startIndex - 1
         )
 
         # Get total count for pagination
-        total_count: Final = await _table(TeamRepository(prisma_client)).count(where=where_conditions)
+        total_count: Final = await database_rows.TeamRowsRepository(prisma_client).count_scim_teams(requested_alias)
 
         # Convert to SCIM format
         scim_groups: Final[list[SCIMGroup]] = []
@@ -3066,7 +3039,7 @@ async def create_group(
         team_id: Final = group.id or group.externalId or str(uuid.uuid4())
 
         # Check if team already exists
-        existing_team: Final = await _table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id})
+        existing_team: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
 
         if existing_team:
             raise HTTPException(

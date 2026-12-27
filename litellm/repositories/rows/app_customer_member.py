@@ -39,3 +39,13 @@ class AppCustomerMemberRowsRepository:
 
     async def lock_association(self, app_id: str, customer_member_id: str) -> None:
         await self._repository.lock_association(app_id, customer_member_id)
+
+    async def record_by_app_id_and_customer_member_id(
+        self, app_id: str, customer_member_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_AppCustomerMemberTable | None":
+        from prisma.models import LiteLLM_AppCustomerMemberTable
+
+        stored: Final = await self._repository.record_by_app_id_and_customer_member_id(
+            app_id, customer_member_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_AppCustomerMemberTable, stored)

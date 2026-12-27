@@ -522,7 +522,7 @@ impl RustKeyLookupRepository {
         &self,
         py: Python<'py>,
         team_id: String,
-        take: i64,
+        take: Option<i64>,
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
@@ -717,6 +717,108 @@ impl RustKeyLookupRepository {
             crate::db::for_caller(py, async move {
                 let row = repository
                     .key_default_tiers(&budget_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+    #[pyo3(signature = (user_id, blocked, *, use_writer=false))]
+    fn records_by_user_id_and_blocked<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        blocked: bool,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_user_id_and_blocked(&user_id, blocked, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, team_id, *, use_writer=false))]
+    fn records_by_user_id_and_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_user_id_and_team_id(&user_id, &team_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn delete_rows_by_token_in<'py>(
+        &self,
+        py: Python<'py>,
+        tokens: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_token_in(&tokens)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_token<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_token(&token)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, *, use_writer=false))]
+    fn unblocked_keys_by_user<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .unblocked_keys_by_user(&user_id, super::side(use_writer))
                     .await
                     .map_err(map_error)?;
                 Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())

@@ -15,8 +15,6 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
-from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
-
 import httpx
 import pytest
 import respx
@@ -36,6 +34,9 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payloa
 from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.types.agents import AgentResponse
 from litellm.types.utils import ModelResponse
+from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio

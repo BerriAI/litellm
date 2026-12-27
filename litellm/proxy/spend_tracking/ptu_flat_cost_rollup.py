@@ -619,9 +619,8 @@ async def _existing_sentinel_keys(
     survives a rename. The team is left out on purpose: shares reassigned after a day was
     billed must not bill that day again to the team that holds the share now.
     """
-    date_range: Final = {"gte": start.isoformat(), "lte": end.isoformat()}
     rows: Final = await database_rows.DailyTeamSpendRowsRepository(prisma_client).records_by_api_key_and_date(
-        PTU_SENTINEL_API_KEY, date_range
+        PTU_SENTINEL_API_KEY, start.isoformat(), end.isoformat()
     )
     return frozenset(
         (

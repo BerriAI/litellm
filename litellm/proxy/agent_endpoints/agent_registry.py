@@ -39,14 +39,12 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     AgentsRepository,
     ObjectPermissionRepository,
-    RetiredAgentIdentityRepository,
 )
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig, identity_config_model
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-    from prisma.types import LiteLLM_RetiredAgentIdentityWhereUniqueInput
 
 
 class AgentObjectPermissionRecord(Protocol):
@@ -218,14 +216,11 @@ async def _managed_fields(
 async def _new_identity_history(
     entry: IdentityHistoryEntry, existing: AgentResponse | None, client: PrismaClient
 ) -> IdentityHistoryEntry | AgentIdentityFailure | None:
-    where: Final[LiteLLM_RetiredAgentIdentityWhereUniqueInput] = {
-        "provider_tenant_id_client_id": {
-            "provider": entry["provider"],
-            "tenant_id": entry["tenant_id"],
-            "client_id": entry["client_id"],
-        }
-    }
-    prior: Final = await RetiredAgentIdentityRepository(client, use_writer=True).table.find_unique(where=where)
+    prior: Final = await database_rows.RetiredAgentIdentityRowsRepository(
+        client
+    ).record_by_provider_and_tenant_id_and_client_id(
+        entry["provider"], entry["tenant_id"], entry["client_id"], use_writer=True
+    )
     if prior is None:
         return entry
     if existing is None or prior.agent_id != existing.agent_id:

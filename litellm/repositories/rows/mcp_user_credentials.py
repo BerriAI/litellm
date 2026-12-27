@@ -94,3 +94,13 @@ class McpUserCredentialsRowsRepository:
             user_id, server_id, credential_b64
         )
         return rust_database.decode(LiteLLM_MCPUserCredentials, stored)
+
+    async def record_by_user_id_and_server_id(
+        self, user_id: str, server_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_MCPUserCredentials | None":
+        from prisma.models import LiteLLM_MCPUserCredentials
+
+        stored: Final = await self._repository.record_by_user_id_and_server_id(
+            user_id, server_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_MCPUserCredentials, stored)

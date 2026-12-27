@@ -37,3 +37,11 @@ class TagRowsRepository:
 
         stored: Final = await self._repository.delete_by_tag_name(tag_name)
         return rust_database.decode(LiteLLM_TagTable, stored)
+
+    async def record_by_tag_name(self, tag_name: str, *, use_writer: bool = False) -> "LiteLLM_TagTable | None":
+        from prisma.models import LiteLLM_TagTable
+
+        stored: Final = await self._repository.record_by_tag_name(
+            tag_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_TagTable, stored)

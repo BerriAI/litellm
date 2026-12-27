@@ -93,6 +93,20 @@ pub(super) async fn upsert_user_credential(
     .await?)
 }
 
+pub(super) async fn record_by_user_id_and_credential_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    credential_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user_provider_credentials/queries/record_by_user_id_and_credential_name.sql",
+        user_id,
+        credential_name
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

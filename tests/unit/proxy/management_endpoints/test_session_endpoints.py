@@ -15,6 +15,8 @@ from litellm.proxy.management_endpoints.session_endpoints import (
     session_logout,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 HASHED_TOKEN = "hashed-session-token"
 USER_ID = "user-123"
 

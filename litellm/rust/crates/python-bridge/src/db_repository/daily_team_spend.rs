@@ -17,12 +17,13 @@ impl RustDailyTeamSpendRepository {
         ))))
     }
 
-    #[pyo3(signature = (api_key, date, *, use_writer=false))]
+    #[pyo3(signature = (api_key, start, end, *, use_writer=false))]
     fn records_by_api_key_and_date<'py>(
         &self,
         py: Python<'py>,
         api_key: String,
-        date: String,
+        start: String,
+        end: String,
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
@@ -31,7 +32,7 @@ impl RustDailyTeamSpendRepository {
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .records_by_api_key_and_date(&api_key, &date, super::side(use_writer))
+                    .records_by_api_key_and_date(&api_key, &start, &end, super::side(use_writer))
                     .await
                     .map_err(map_error)?;
                 Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())

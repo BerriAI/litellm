@@ -37,8 +37,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -54,16 +52,6 @@ class GithubCopilotUserConnectionPayload(BaseModel):
     access_token: str = Field(repr=False)
     github_login: str
     github_host: str = GITHUB_COPILOT_DEFAULT_HOST
-
-
-class _UserProviderCredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_UserProviderCredentials"]):
-    table_name = "litellm_userprovidercredentials"
-
-
-def _table(
-    prisma_client: "PrismaClient",
-) -> TableActions["prisma_models.LiteLLM_UserProviderCredentials"]:
-    return _UserProviderCredentialsRepository(prisma_client, use_writer=True).table
 
 
 def _cache_key(user_id: str, credential_name: str) -> str:
@@ -88,9 +76,9 @@ def decode_claude_code_identity(stored: str) -> ClaudeCodeIdentity | None:
 async def get_claude_code_identity(
     prisma_client: "PrismaClient", user_id: str, credential_name: str
 ) -> ClaudeCodeIdentity | None:
-    row: Final = await _table(prisma_client).find_unique(
-        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
-    )
+    row: Final = await database_rows.UserProviderCredentialsRowsRepository(
+        prisma_client
+    ).record_by_user_id_and_credential_name(user_id, credential_name, use_writer=True)
     if row is None or row.provider != "anthropic":
         return None
     return decode_claude_code_identity(row.credential_b64)
@@ -132,9 +120,9 @@ async def get_user_provider_credential(
     user_id: str,
     credential_name: str,
 ) -> GithubCopilotUserConnectionPayload | None:
-    row: Final = await _table(prisma_client).find_unique(
-        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
-    )
+    row: Final = await database_rows.UserProviderCredentialsRowsRepository(
+        prisma_client
+    ).record_by_user_id_and_credential_name(user_id, credential_name, use_writer=True)
     if row is None:
         return None
     return decode_user_provider_credential(row.credential_b64)

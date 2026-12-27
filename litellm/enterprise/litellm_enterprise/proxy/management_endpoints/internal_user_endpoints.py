@@ -2,11 +2,11 @@
 Enterprise internal user management endpoints
 """
 
-
 from fastapi import APIRouter, Depends, HTTPException
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.management_endpoints.internal_user_endpoints import user_api_key_auth
+from litellm.repositories import rows as database_rows
 
 router = APIRouter()
 
@@ -28,7 +28,6 @@ async def available_enterprise_users(
         premium_user_data,
         prisma_client,
     )
-    from litellm.repositories.team_repository import TeamRepository
     from litellm.repositories.user_repository import UserRepository
 
     if prisma_client is None:
@@ -47,13 +46,9 @@ async def available_enterprise_users(
             )
 
     user_count = await UserRepository(prisma_client).count_billable_users()
-    team_count = await TeamRepository(prisma_client).count()
+    team_count = await database_rows.TeamRowsRepository(prisma_client).count_records()
 
-    if (
-        not premium_user_data
-        or premium_user_data is not None
-        and "max_users" not in premium_user_data
-    ):
+    if not premium_user_data or premium_user_data is not None and "max_users" not in premium_user_data:
         max_users = None
     else:
         max_users = premium_user_data.get("max_users")

@@ -21,7 +21,7 @@ class TeamMembershipRowsRepository:
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in rows]
 
     async def records_by_team_id_and_budget_id_not_with_budget(
-        self, team_id: str, budget_id_not: str, *, use_writer: bool = False
+        self, team_id: str, budget_id_not: str | None, *, use_writer: bool = False
     ) -> Sequence["LiteLLM_TeamMembership"]:
         from prisma.models import LiteLLM_TeamMembership
 
@@ -45,3 +45,35 @@ class TeamMembershipRowsRepository:
 
     async def reset_member_spend(self, user_id: str, team_id: str, reset_to: float) -> int:
         return await self._repository.reset_member_spend(user_id, team_id, reset_to)
+
+    async def record_by_user_id_and_team_id(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_TeamMembership | None":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.record_by_user_id_and_team_id(
+            user_id, team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_TeamMembership, stored)
+
+    async def record_by_user_id_and_team_id_with_budget(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_TeamMembership | None":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.record_by_user_id_and_team_id_with_budget(
+            user_id, team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_TeamMembership, stored)
+
+    async def memberships_by_team_and_users(
+        self, team_ids: Sequence[str], user_ids: Sequence[str] | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamMembership]":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.memberships_by_team_and_users(
+            list(team_ids),
+            list(user_ids) if user_ids is not None else None,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_TeamMembership.model_validate_json(row) for row in stored]

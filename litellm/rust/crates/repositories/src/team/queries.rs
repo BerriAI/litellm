@@ -520,6 +520,30 @@ pub(super) async fn append_models(
     )
 }
 
+pub(super) async fn scim_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_alias: Option<&str>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/scim_teams.sql", team_alias, take, skip)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_scim_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_alias: Option<&str>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/count_scim_teams.sql", team_alias)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

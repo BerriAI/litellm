@@ -40,3 +40,17 @@ pub(super) async fn lock_association(
     .await?;
     Ok(())
 }
+
+pub(super) async fn record_by_app_id_and_customer_org_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_id: &str,
+    customer_org_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_customer_org/queries/record_by_app_id_and_customer_org_id.sql",
+        app_id,
+        customer_org_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}

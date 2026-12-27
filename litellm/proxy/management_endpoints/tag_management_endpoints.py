@@ -336,7 +336,7 @@ async def new_tag(
     validate_budget_duration(tag.budget_duration)
     try:
         # Check if tag already exists
-        existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": tag.name})
+        existing_tag: Final = await database_rows.TagRowsRepository(prisma_client).record_by_tag_name(tag.name)
         if existing_tag is not None:
             raise HTTPException(status_code=400, detail=f"Tag {tag.name} already exists")
 
@@ -516,7 +516,7 @@ async def update_tag(
 
     try:
         # Check if tag exists
-        existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": tag.name})
+        existing_tag: Final = await database_rows.TagRowsRepository(prisma_client).record_by_tag_name(tag.name)
         if existing_tag is None:
             raise HTTPException(status_code=404, detail=f"Tag {tag.name} not found")
 
@@ -597,9 +597,8 @@ async def info_tag(
 
     try:
         # Query tags from database with budget info
-        tag_records: Final = await _table(TagRepository(prisma_client)).find_many(
-            where={"tag_name": {"in": data.names}},
-            include={"litellm_budget_table": True},
+        tag_records: Final = await database_rows.TagRowsRepository(prisma_client).records_by_tag_name_in_with_budget(
+            data.names
         )
 
         # Check if any requested tags don't exist
@@ -799,7 +798,7 @@ async def delete_tag(
 
     try:
         # Check if tag exists
-        existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": data.name})
+        existing_tag: Final = await database_rows.TagRowsRepository(prisma_client).record_by_tag_name(data.name)
         if existing_tag is None:
             raise HTTPException(status_code=404, detail=f"Tag {data.name} not found")
 

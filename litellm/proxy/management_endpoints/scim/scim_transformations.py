@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import ValidationError
 
@@ -12,6 +12,9 @@ from litellm.proxy._types import (
 )
 from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.scim_v2 import *
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_UserTable as PrismaUser
 
 T = TypeVar("T")
 
@@ -34,7 +37,7 @@ class ScimTransformations:
 
     @staticmethod
     async def transform_litellm_user_to_scim_user(
-        user: LiteLLM_UserTable | NewUserResponse,
+        user: "LiteLLM_UserTable | NewUserResponse | PrismaUser",
     ) -> SCIMUser:
         from litellm.proxy.proxy_server import prisma_client
 

@@ -233,3 +233,89 @@ async def test_cancelling_the_owner_releases_its_uncommitted_key(writer: str) ->
             await task
         replacement: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "true"), 3)
         assert replacement and replacement.param_value is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_subject_enrollment_keeps_the_first_binding_and_accepts_only_its_replays(
+    writer: str, replica: str
+) -> None:
+    from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
+    from litellm.types.proxy.agent_identity import MicrosoftInteractiveSubject
+
+    users: Final = (uuid.uuid4().hex, uuid.uuid4().hex)
+    subject: Final = MicrosoftInteractiveSubject(issuer="issuer", tenant_id=uuid.uuid4().hex, oid=uuid.uuid4().hex)
+    write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s), (%s)', users, database_url=writer)
+    async with connected_proxy_database(writer, replica) as client:
+        store: Final = AgentIdentityStore.from_client(client)
+        results: Final = await asyncio.gather(*(store.enroll_interactive_human(subject, user) for user in users))
+        assert sum(result is None for result in results) == 1
+        winner: Final = users[results.index(None)]
+        loser: Final = next(result for result in results if result is not None)
+        assert loser.code == "identity_denied"
+        assert await store.enroll_interactive_human(subject, winner) is None
+    assert read_rows(
+        'SELECT user_id, kind, verified_via FROM "LiteLLM_VerifiedSubject" '
+        "WHERE issuer = %s AND tenant_id = %s AND oid = %s",
+        (subject.issuer, subject.tenant_id, subject.oid),
+        database_url=writer,
+    ) == [{"user_id": winner, "kind": "human", "verified_via": "sso_interactive"}]
+
+
+@pytest.mark.asyncio
+async def test_backfill_skips_only_sentinels_inside_the_inclusive_deployment_window(writer: str) -> None:
+    from datetime import date
+
+    from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import PTU_SENTINEL_API_KEY, _existing_sentinel_keys
+
+    deployment: Final = uuid.uuid4().hex
+    write_rows(
+        'INSERT INTO "LiteLLM_DailyTeamSpend" (id, date, api_key, model, updated_at) '
+        "SELECT gen_random_uuid()::text, day, %s, %s, now() FROM "
+        "(VALUES ('2026-02-28'), ('2026-03-01'), ('2026-03-02'), ('2026-03-03')) days(day) "
+        "UNION ALL SELECT gen_random_uuid()::text, '2026-03-01', %s, %s, now()",
+        (PTU_SENTINEL_API_KEY, deployment, uuid.uuid4().hex, uuid.uuid4().hex),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        priced: Final = await _existing_sentinel_keys(client, start=date(2026, 3, 1), end=date(2026, 3, 2))
+    assert priced == {(deployment, "2026-03-01"), (deployment, "2026-03-02")}
+
+
+@pytest.mark.asyncio
+async def test_org_search_never_widens_an_empty_or_excluded_membership(
+    writer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import list_organization
+
+    user, budget, allowed, excluded = (uuid.uuid4().hex for _ in range(4))
+    write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (user,), database_url=writer)
+    write_rows(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES (%s, %s, %s)',
+        (budget, user, user),
+        database_url=writer,
+    )
+    for org_id in (allowed, excluded):
+        write_rows(
+            'INSERT INTO "LiteLLM_OrganizationTable" '
+            "(organization_id, organization_alias, budget_id, created_by, updated_by, models) "
+            "VALUES (%s, %s, %s, %s, %s, ARRAY[]::text[])",
+            (org_id, f"Workspace {org_id}", budget, user, user),
+            database_url=writer,
+        )
+    caller: Final = UserAPIKeyAuth(user_id=user, user_role=LitellmUserRoles.INTERNAL_USER)
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        assert await list_organization(None, None, caller) == []
+        write_rows(
+            'INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id) VALUES (%s, %s)',
+            (user, allowed),
+            database_url=writer,
+        )
+        assert await list_organization(excluded, None, caller) == []
+        assert await list_organization(allowed, "outside", caller) == []
+        visible: Final = await list_organization(None, "WORKSPACE", caller)
+        assert [row.organization_id for row in visible] == [allowed]
+        assert [member.user_id for member in visible[0].members] == [user]
+        assert visible[0].litellm_budget_table.budget_id == budget

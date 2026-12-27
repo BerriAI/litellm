@@ -141,3 +141,18 @@ class UserRowsRepository:
             cursor, page_size, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def scim_users(
+        self, field: str | None, value: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.scim_users(
+            field, value, take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def count_scim_users(self, field: str | None, value: str | None, *, use_writer: bool = False) -> int:
+        return await self._repository.count_scim_users(
+            field, value, use_writer=rust_database.read_from_writer(use_writer)
+        )

@@ -307,9 +307,8 @@ async def _existing_user_conflicts(
     if not user_ids:
         return frozenset(), frozenset()
     table: Final = _user_table(prisma_client)
-    id_filter: Final = {"user_id": {"in": user_ids}}
     email_filter: Final = {"user_email": {"in": emails, "mode": "insensitive"}}
-    id_rows: Final = await table.find_many(where=id_filter)
+    id_rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(user_ids)
     email_rows: Final = await table.find_many(where=email_filter) if emails else ()
     return (
         frozenset(row.user_id for row in id_rows),
@@ -772,8 +771,7 @@ async def _write_audit_logs(
     if not created:
         return
     created_ids: Final = sorted(user.row.user_id for user in created)
-    created_filter: Final = {"user_id": {"in": created_ids}}
-    rows: Final = await _user_table(prisma_client).find_many(where=created_filter)
+    rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(created_ids)
     outcomes: Final = await _bounded(
         BULK_NEW_USER_CONCURRENCY,
         tuple(

@@ -79,4 +79,73 @@ impl RustPromptRepository {
             })?,
         )
     }
+    #[pyo3(signature = (prompt_id, environment, version, *, use_writer=false))]
+    fn environment_version<'py>(
+        &self,
+        py: Python<'py>,
+        prompt_id: String,
+        environment: String,
+        version: Option<i32>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .environment_version(&prompt_id, &environment, version, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (prompt_id, environment, *, use_writer=false))]
+    fn versions_for_environment<'py>(
+        &self,
+        py: Python<'py>,
+        prompt_id: String,
+        environment: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .versions_for_environment(
+                        &prompt_id,
+                        environment.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (prompt_id, *, use_writer=false))]
+    fn distinct_environments<'py>(
+        &self,
+        py: Python<'py>,
+        prompt_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .distinct_environments(&prompt_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

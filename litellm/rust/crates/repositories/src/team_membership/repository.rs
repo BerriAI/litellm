@@ -233,7 +233,7 @@ impl TeamMembershipRepository {
     pub async fn records_by_team_id_and_budget_id_not_with_budget(
         &self,
         team_id: &str,
-        budget_id_not: &str,
+        budget_id_not: Option<&str>,
         side: crate::Side,
     ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
         const READ: litellm_db::Call = litellm_db::Call {
@@ -320,6 +320,69 @@ impl TeamMembershipRepository {
                     crate::database::DefaultSchema::SearchPath,
                     async |db| queries::reset_member_spend(db, user_id, team_id, reset_to).await,
                 )
+            })
+            .await
+    }
+    pub async fn record_by_user_id_and_team_id(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_and_team_id(db, user_id, team_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_user_id_and_team_id_with_budget(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_and_team_id_with_budget(db, user_id, team_id)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn memberships_by_team_and_users(
+        &self,
+        team_ids: &[String],
+        user_ids: Option<&[String]>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::memberships_by_team_and_users(db, team_ids, user_ids).await
+                    })
             })
             .await
     }

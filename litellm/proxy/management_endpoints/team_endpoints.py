@@ -1153,22 +1153,10 @@ async def get_all_team_memberships(
     user_ids: Sequence[str] | None = None,
 ) -> list[LiteLLM_TeamMembership]:
     """Get all team memberships for a given user"""
-    ## GET ALL MEMBERSHIPS ##
-    where_obj: Final[dict[str, dict[str, list[str]]]] = {"team_id": {"in": team_ids}}
-    if user_id is not None:
-        where_obj["user_id"] = {"in": [user_id]}
-    elif user_ids is not None:
-        # bounded-ok: the only caller passes one members-list page, capped at 100 by TEAM_MEMBERS_LIST_SPEC
-        where_obj["user_id"] = {"in": list(user_ids)}
-    # if user_id is None:
-    #     where_obj = {"team_id": {"in": team_id}}
-    # else:
-    #     where_obj = {"user_id": str(user_id), "team_id": {"in": team_id}}
-
-    team_memberships: Final = await _team_membership_db(prisma_client).find_many(
-        where=where_obj,
-        include={"litellm_budget_table": True},
-    )
+    selected_ids: Final = (user_id,) if user_id is not None else user_ids
+    team_memberships: Final = await database_rows.TeamMembershipRowsRepository(
+        prisma_client
+    ).memberships_by_team_and_users(team_ids, selected_ids)
 
     returned_tm: Final[list[LiteLLM_TeamMembership]] = []
     for tm in team_memberships:
@@ -4882,11 +4870,9 @@ async def reset_team_member_spend_fn(
         team_access_denied()
     _check_not_resetting_own_spend(user_id=user_id, user_api_key_dict=user_api_key_dict)
 
-    membership_where: Final = {"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
-    _membership_row: Final = await _team_membership_db(prisma_client).find_unique(
-        where=membership_where,
-        include={"litellm_budget_table": True},
-    )
+    _membership_row: Final = await database_rows.TeamMembershipRowsRepository(
+        prisma_client
+    ).record_by_user_id_and_team_id_with_budget(user_id, team_id)
     if _membership_row is None:
         _raise_reset_spend_error(status.HTTP_404_NOT_FOUND, f"User {user_id} is not a member of team {team_id}.")
     membership: Final = LiteLLM_TeamMembership.model_validate(_membership_row.model_dump())
@@ -4978,7 +4964,9 @@ async def reset_team_member_budget_fn(
         team_access_denied()
 
     membership_where: Final = {"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
-    membership_row: Final = await _team_membership_db(prisma_client).find_unique(where=membership_where)
+    membership_row: Final = await database_rows.TeamMembershipRowsRepository(
+        prisma_client
+    ).record_by_user_id_and_team_id(user_id, team_id)
     if membership_row is None:
         _raise_reset_spend_error(status.HTTP_404_NOT_FOUND, f"User {user_id} is not a member of team {team_id}.")
 
@@ -6341,8 +6329,10 @@ async def list_available_teams(
         return []
 
     # filter out teams that the user is already a member of
-    user_info: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(
-        user_api_key_dict.user_id
+    user_info: Final = (
+        await database_rows.UserRowsRepository(prisma_client).record_by_user_id(user_api_key_dict.user_id)
+        if user_api_key_dict.user_id is not None
+        else None
     )
     if user_info is None:
         raise HTTPException(
@@ -7895,8 +7885,10 @@ async def resolve_team_daily_activity_scope(
         # If user does not have full team view, filter by their API keys
         if not has_full_team_view:
             # Get all API keys for this user
-            user_keys: Final = await database_rows.KeyLookupRowsRepository(prisma_client).records_by_user_id(
-                user_api_key_dict.user_id
+            user_keys: Final = (
+                await database_rows.KeyLookupRowsRepository(prisma_client).records_by_user_id(user_api_key_dict.user_id)
+                if user_api_key_dict.user_id is not None
+                else ()
             )
             user_api_keys = [key.token for key in user_keys if key.token]
             # If user has no API keys, return empty result

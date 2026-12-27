@@ -213,3 +213,18 @@ class TeamRowsRepository:
 
     async def append_models(self, models: Sequence[str], team_id: str) -> int:
         return await self._repository.append_models(list(models), team_id)
+
+    async def scim_teams(
+        self, team_alias: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.scim_teams(
+            team_alias, take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def count_scim_teams(self, team_alias: str | None, *, use_writer: bool = False) -> int:
+        return await self._repository.count_scim_teams(
+            team_alias, use_writer=rust_database.read_from_writer(use_writer)
+        )

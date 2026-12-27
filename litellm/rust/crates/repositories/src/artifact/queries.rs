@@ -21,6 +21,18 @@ pub(super) async fn delete_by_artifact_id(
     .await?)
 }
 
+pub(super) async fn record_by_artifact_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    artifact_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/artifact/queries/record_by_artifact_id.sql",
+        artifact_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, seed_record};

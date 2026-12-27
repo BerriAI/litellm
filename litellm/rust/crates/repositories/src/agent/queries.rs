@@ -73,6 +73,18 @@ pub(super) async fn records(
         .await?)
 }
 
+pub(super) async fn record_by_agent_name_with_object_permission_and_identity(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent/queries/record_by_agent_name_with_object_permission_and_identity.sql",
+        agent_name
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

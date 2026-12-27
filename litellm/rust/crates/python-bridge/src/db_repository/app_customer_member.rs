@@ -77,4 +77,29 @@ impl RustAppCustomerMemberRepository {
             })?,
         )
     }
+    #[pyo3(signature = (app_id, customer_member_id, *, use_writer=false))]
+    fn record_by_app_id_and_customer_member_id<'py>(
+        &self,
+        py: Python<'py>,
+        app_id: String,
+        customer_member_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_app_id_and_customer_member_id(
+                        &app_id,
+                        &customer_member_id,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

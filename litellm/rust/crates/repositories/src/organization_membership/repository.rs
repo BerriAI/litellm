@@ -182,4 +182,77 @@ impl OrganizationMembershipRepository {
             })
             .await
     }
+    pub async fn record_by_user_id_and_organization_id(
+        &self,
+        user_id: &str,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_and_organization_id(db, user_id, organization_id)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_organization_id_and_user_id_in(
+        &self,
+        organization_id: &str,
+        user_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_organization_id_and_user_id_in(
+                            db,
+                            organization_id,
+                            user_id_in,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_user_id_and_organization_id_with_budget(
+        &self,
+        user_id: &str,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_and_organization_id_with_budget(
+                            db,
+                            user_id,
+                            organization_id,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

@@ -165,4 +165,29 @@ impl RustGuardrailRepository {
             })?,
         )
     }
+    #[pyo3(signature = (guardrail_name, status, *, use_writer=false))]
+    fn first_record_by_guardrail_name_and_status<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_name: String,
+        status: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .first_record_by_guardrail_name_and_status(
+                        &guardrail_name,
+                        &status,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

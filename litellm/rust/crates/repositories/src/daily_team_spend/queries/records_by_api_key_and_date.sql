@@ -4,4 +4,4 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_DailyTeamSpend" AS r
 WHERE r."api_key" = $1
-  AND r."date" = $2
+  AND r."date" BETWEEN $2 AND $3

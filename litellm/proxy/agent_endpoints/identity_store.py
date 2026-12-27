@@ -7,6 +7,7 @@ from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, resolve_okta
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import (
     AgentIdentityRepository,
     AgentsRepository,
@@ -35,13 +36,7 @@ async def evict_cached_bindings(cache: UserApiKeyCache, keys: Iterable[tuple[str
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_VerifiedSubject
     from prisma.types import (
-        LiteLLM_AgentIdentityWhereUniqueInput,
-        LiteLLM_AgentsTableInclude,
-        LiteLLM_AgentsTableWhereUniqueInput,
-        LiteLLM_RetiredAgentWhereUniqueInput,
         LiteLLM_VerifiedSubjectCreateInput,
-        LiteLLM_VerifiedSubjectUpsertInput,
-        LiteLLM_VerifiedSubjectWhereUniqueInput,
     )
 
 
@@ -76,22 +71,21 @@ class AgentIdentityStore:
 
     async def agent(self, agent_id: str) -> AgentResponse | AgentIdentityFailure | None:
         try:
-            where: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id}
-            include: Final[LiteLLM_AgentsTableInclude] = {
-                "identity": True,
-                "object_permission": True,
-            }
-            row: Final = await self.agents.table.find_unique(where=where, include=include)
+            row: Final = await database_rows.AgentRowsRepository(
+                self.agents.prisma_client
+            ).record_by_agent_id_with_object_permission_and_identity(agent_id, use_writer=True)
             if row is None:
                 return None
             return AgentResponse.model_validate(row.model_dump())
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent policy could not be loaded")
 
-    async def unbound_client(self, where: "LiteLLM_AgentIdentityWhereUniqueInput") -> AgentIdentityFailure | None:
+    async def unbound_client(self, provider: str, tenant_id: str, client_id: str) -> AgentIdentityFailure | None:
         if self.retired is not None:
             try:
-                retired: Final = await self.retired.table.find_unique(where=where)
+                retired: Final = await database_rows.RetiredAgentIdentityRowsRepository(
+                    self.retired.prisma_client
+                ).record_by_provider_and_tenant_id_and_client_id(provider, tenant_id, client_id, use_writer=True)
             except Exception:
                 return AgentIdentityFailure(
                     code="policy_unavailable", message="Retired agent identity could not be checked"
@@ -105,21 +99,17 @@ class AgentIdentityStore:
         provider: str,
         tenant_id: str,
         client_id: str,
-        where: "LiteLLM_AgentIdentityWhereUniqueInput",
     ) -> str | None:
-        primary: Final = await self.identities.table.find_unique(where=where)
+        primary: Final = await database_rows.AgentIdentityRowsRepository(
+            self.identities.prisma_client
+        ).record_by_provider_and_tenant_id_and_client_id(provider, tenant_id, client_id, use_writer=True)
         if primary is not None:
             return primary.agent_id
         if provider != "okta" or not client_id.startswith("wlp"):
             return None
-        workload_where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
-            "provider_tenant_id_workload_principal_id": {
-                "provider": provider,
-                "tenant_id": tenant_id,
-                "workload_principal_id": client_id,
-            }
-        }
-        workload_row: Final = await self.identities.table.find_unique(where=workload_where)
+        workload_row: Final = await database_rows.AgentIdentityRowsRepository(
+            self.identities.prisma_client
+        ).record_by_provider_and_tenant_id_and_workload_principal_id(provider, tenant_id, client_id, use_writer=True)
         return workload_row.agent_id if workload_row is not None else None
 
     @with_service_target(_AGENT_IDENTITIES_TARGET)
@@ -136,22 +126,16 @@ class AgentIdentityStore:
         shares_entra_miss: Final = provider == "microsoft_entra" and self.cache is not None and self.cache.has_redis
         known_unbound: Final = shares_entra_miss and cached == _UNBOUND_CLIENT
         lease: Final = await self.cache.lease(cache_key) if self.cache is not None and not known_unbound else None
-        where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
-            "provider_tenant_id_client_id": {
-                "provider": provider,
-                "tenant_id": tenant_id,
-                "client_id": client_id,
-            }
-        }
+
         try:
-            agent_id: Final = await self._find_identity_agent_id(provider, tenant_id, client_id, where)
+            agent_id: Final = await self._find_identity_agent_id(provider, tenant_id, client_id)
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent identity could not be loaded")
         if agent_id is None:
             caches_miss: Final = shares_entra_miss or not check_retired
             if self.cache is not None and lease is not None and caches_miss:
                 _ = await self.cache.async_set_leased(lease, _UNBOUND_CLIENT, _UNBOUND_CLIENT_TTL_SECONDS)
-            return await self.unbound_client(where) if check_retired else None
+            return await self.unbound_client(provider, tenant_id, client_id) if check_retired else None
         if self.cache is not None and lease is not None:
             _ = await self.cache.async_set_leased(lease, agent_id, get_management_object_ttl(self.cache))
         return agent_id
@@ -228,10 +212,9 @@ class AgentIdentityStore:
         if not isinstance(oid, str):
             return None
         try:
-            where: Final[LiteLLM_VerifiedSubjectWhereUniqueInput] = {
-                "issuer_tenant_id_oid": {"issuer": issuer, "tenant_id": tenant_id, "oid": oid}
-            }
-            return await self.humans.table.find_unique(where=where)
+            return await database_rows.VerifiedSubjectRowsRepository(
+                self.humans.prisma_client
+            ).record_by_issuer_and_tenant_id_and_oid(issuer, tenant_id, oid, use_writer=True)
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Subject classification is unavailable")
 
@@ -239,8 +222,12 @@ class AgentIdentityStore:
         if self.retired_agents is None:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent history is unavailable")
         try:
-            where: Final[LiteLLM_RetiredAgentWhereUniqueInput] = {"original_agent_id": agent_id}
-            return await self.retired_agents.table.find_unique(where=where) is not None
+            return (
+                await database_rows.RetiredAgentRowsRepository(
+                    self.retired_agents.prisma_client
+                ).record_by_original_agent_id(agent_id, use_writer=True)
+                is not None
+            )
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent history is unavailable")
 
@@ -260,9 +247,6 @@ class AgentIdentityStore:
         user_id: str,
     ) -> AgentIdentityFailure | None:
         try:
-            where: Final[LiteLLM_VerifiedSubjectWhereUniqueInput] = {
-                "issuer_tenant_id_oid": {"issuer": subject.issuer, "tenant_id": subject.tenant_id, "oid": subject.oid}
-            }
             create_data: Final[LiteLLM_VerifiedSubjectCreateInput] = {
                 "issuer": subject.issuer,
                 "tenant_id": subject.tenant_id,
@@ -270,8 +254,23 @@ class AgentIdentityStore:
                 "user_id": user_id,
                 "verified_via": "sso_interactive",
             }
-            data: Final[LiteLLM_VerifiedSubjectUpsertInput] = {"create": create_data, "update": {}}
-            row: Final = await self.humans.table.upsert(where=where, data=data)
+
+            inserted: Final = await database_rows.VerifiedSubjectRowsRepository(
+                self.humans.prisma_client
+            ).enroll_interactive_human(create_data)
+            row: Final = (
+                inserted
+                if inserted is not None
+                else await database_rows.VerifiedSubjectRowsRepository(
+                    self.humans.prisma_client
+                ).record_by_issuer_and_tenant_id_and_oid(
+                    subject.issuer, subject.tenant_id, subject.oid, use_writer=True
+                )
+            )
+            if row is None:
+                return AgentIdentityFailure(
+                    code="policy_unavailable", message="Microsoft subject enrollment is unavailable"
+                )
             if row.kind != "human" or row.user_id != user_id or row.verified_via != "sso_interactive":
                 return AgentIdentityFailure(message="Microsoft subject is already bound to another local identity")
             return None

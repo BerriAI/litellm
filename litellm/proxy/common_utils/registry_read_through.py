@@ -28,13 +28,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma.types import (
-        LiteLLM_AgentsTableInclude,
-        LiteLLM_AgentsTableWhereUniqueInput,
-        LiteLLM_GuardrailsTableWhereInput,
         LiteLLM_ProxyModelTableWhereInput,
     )
 
@@ -308,17 +306,14 @@ async def _resync_guardrails(guardrail_name: str) -> bool:
         IN_MEMORY_GUARDRAIL_HANDLER,
         guardrail_from_db_row,
     )
-    from litellm.repositories.table_repositories import GuardrailsRepository
 
     if not _db_backed_registries_enabled("guardrails"):
         return False
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    active_row_filter: Final[LiteLLM_GuardrailsTableWhereInput] = {
-        "guardrail_name": guardrail_name,
-        "status": "active",
-    }
-    row: Final = await GuardrailsRepository(prisma_client).table.find_first(where=active_row_filter)
+    row: Final = await database_rows.GuardrailRowsRepository(prisma_client).first_record_by_guardrail_name_and_status(
+        guardrail_name, "active"
+    )
     if row is None:
         return False
     async with GUARDRAIL_RECONCILE_LOCK:
@@ -330,7 +325,6 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import (
         AGENT_RECONCILE_LOCK,
-        agents_table,
         global_agent_registry,
     )
 
@@ -340,19 +334,16 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
         return True
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    table: Final = agents_table(prisma_client)
-    id_filter: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id_or_name}
-    name_filter: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_name": agent_id_or_name}
-    include_permission: Final[LiteLLM_AgentsTableInclude] = {
-        "object_permission": True,
-        "identity": True,
-    }
     async with AGENT_RECONCILE_LOCK:
         if _agent_from_registry(agent_id_or_name) is not None:
             return True
-        row: Final = await table.find_unique(where=id_filter, include=include_permission) or await table.find_unique(
-            where=name_filter, include=include_permission
-        )
+        row: Final = await database_rows.AgentRowsRepository(
+            prisma_client
+        ).record_by_agent_id_with_object_permission_and_identity(
+            agent_id_or_name
+        ) or await database_rows.AgentRowsRepository(
+            prisma_client
+        ).record_by_agent_name_with_object_permission_and_identity(agent_id_or_name)
         if row is None:
             return False
         return global_agent_registry.register_agent_from_db(row.model_dump())

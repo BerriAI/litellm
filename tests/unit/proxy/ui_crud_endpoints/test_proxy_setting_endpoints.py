@@ -1911,7 +1911,6 @@ class TestProxySettingEndpoints:
         assert response.status_code == 500
         assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
 
-
     @pytest.mark.parametrize(
         "user_role",
         [
@@ -3336,6 +3335,7 @@ def mock_team_lookup(monkeypatch):
     Yields the set of team ids that exist; the test mutates it before the call.
     Also exposes the find_many mock so a test can assert the lookup was skipped.
     """
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     import litellm
@@ -3345,7 +3345,7 @@ def mock_team_lookup(monkeypatch):
 
     async def _find_many(where, **_):
         requested = where["team_id"]["in"]
-        return [{"team_id": team_id} for team_id in requested if team_id in existing_team_ids]
+        return [SimpleNamespace(team_id=team_id) for team_id in requested if team_id in existing_team_ids]
 
     find_many = AsyncMock(side_effect=_find_many)
     fake_prisma = MagicMock()

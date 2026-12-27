@@ -37,7 +37,6 @@ from litellm.proxy.a2a.agent_card import (
     point_agent_card_at_proxy,
 )
 from litellm.proxy.agent_endpoints.agent_registry import (
-    AgentIdWhere,
     AgentRegistry,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
@@ -551,9 +550,6 @@ async def get_agents(
 
 #### CRUD ENDPOINTS FOR AGENTS ####
 
-from litellm.proxy.agent_endpoints.agent_registry import (
-    agents_table,
-)
 from litellm.proxy.agent_endpoints.agent_registry import (
     global_agent_registry as AGENT_REGISTRY,
 )
@@ -1253,8 +1249,7 @@ async def _resolve_agent_kill_switch(agent_id: str) -> tuple[str, AgentKillSwitc
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is not None:
-        where: Final[AgentIdWhere] = {"agent_id": agent_id}
-        row: Final = await agents_table(prisma_client).find_unique(where=where)
+        row: Final = await database_rows.AgentRowsRepository(prisma_client).record_by_agent_id(agent_id)
         if row is not None:
             return row.agent_id, parse_agent_kill_switch(row.kill_switch)
 

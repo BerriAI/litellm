@@ -80,3 +80,13 @@ class GuardrailRowsRepository:
         result: Final = stored
         await publish_config_change_for_object_type("litellm_guardrailstable")
         return result
+
+    async def first_record_by_guardrail_name_and_status(
+        self, guardrail_name: str, status: str, *, use_writer: bool = False
+    ) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        stored: Final = await self._repository.first_record_by_guardrail_name_and_status(
+            guardrail_name, status, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_GuardrailsTable, stored)

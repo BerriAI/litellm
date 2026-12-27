@@ -63,6 +63,8 @@ class Write:
 
 WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
     {
+        ("litellm_verificationtoken", "delete_rows_by_token_in"): Write("delete_many", where=("token.in",)),
+        ("litellm_verificationtoken", "delete_rows_by_token"): Write("delete_many", where=("token",)),
         ("litellm_alert", "set_alert_status"): Write(
             "update", where=("id",), update=("status", "updated_by"), writer=True
         ),

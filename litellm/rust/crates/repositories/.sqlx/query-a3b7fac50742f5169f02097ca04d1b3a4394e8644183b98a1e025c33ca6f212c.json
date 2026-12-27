@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\nFROM \"LiteLLM_UserTable\" AS r\nWHERE ($1::text IS NULL\n    OR ($1 = 'id' AND r.\"user_id\" = $2)\n    OR ($1 = 'email' AND r.\"user_email\" = $2)\n    OR ($1 = 'username' AND (r.\"user_id\" = $2 OR r.\"user_email\" = $2)))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a3b7fac50742f5169f02097ca04d1b3a4394e8644183b98a1e025c33ca6f212c"
+}

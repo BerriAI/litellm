@@ -7,7 +7,6 @@ from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # untyped non_default_params dict is the only source of the unknown key type
     Final,
-    cast,  # noqa: TID251  # untyped non_default_params dict is the only source of the unknown key type
 )
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -16,9 +15,6 @@ from typing_extensions import TypedDict
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, remove_items_at_indices
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import (
-    ManagedVectorStoresRepository,
-)
 from litellm.types.vector_stores import (
     LiteLLM_ManagedVectorStore,
     LiteLLM_ManagedVectorStoreIndex,
@@ -358,11 +354,9 @@ class VectorStoreRegistry:
             if vector_store is not None and prisma_client is not None and not vector_store.get("is_config", False):
                 try:
                     # Check if it still exists in database
-                    db_vector_store = await ManagedVectorStoresRepository(prisma_client).table.find_unique(
-                        where=cast(  # cast-ok: every value is already an object, only the popped id is stub-untyped
-                            "Mapping[str, object]", {"vector_store_id": vector_store_id}
-                        )
-                    )
+                    db_vector_store = await database_rows.ManagedVectorStoresRowsRepository(
+                        prisma_client
+                    ).record_by_vector_store_id(vector_store_id)
                     if db_vector_store is None:
                         # Vector store was deleted from database, remove from cache
                         verbose_logger.debug(

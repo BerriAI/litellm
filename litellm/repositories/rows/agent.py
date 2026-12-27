@@ -75,3 +75,13 @@ class AgentRowsRepository:
 
         rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_AgentsTable.model_validate_json(row) for row in rows]
+
+    async def record_by_agent_name_with_object_permission_and_identity(
+        self, agent_name: str, *, use_writer: bool = False
+    ) -> "LiteLLM_AgentsTable | None":
+        from prisma.models import LiteLLM_AgentsTable
+
+        stored: Final = await self._repository.record_by_agent_name_with_object_permission_and_identity(
+            agent_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_AgentsTable, stored)

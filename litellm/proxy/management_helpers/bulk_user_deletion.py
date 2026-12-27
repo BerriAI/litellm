@@ -51,6 +51,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
 )
@@ -81,11 +82,6 @@ _GLOBAL_ADMIN_ROLES: Final = frozenset(
 )
 
 _UserKeys = Literal["delete", "keep"]
-
-
-class _OrgAdminFilter(TypedDict):
-    user_id: ReadOnly[str]
-    user_role: ReadOnly[str]
 
 
 class _RosterData(TypedDict):
@@ -415,11 +411,9 @@ async def bulk_remove_team_members(
 async def _caller_admin_org_ids(prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value or not user_api_key_dict.user_id:
         return frozenset()
-    where: Final[_OrgAdminFilter] = {
-        "user_id": user_api_key_dict.user_id,
-        "user_role": LitellmUserRoles.ORG_ADMIN.value,
-    }
-    memberships: Final = await OrganizationMembershipRepository(prisma_client).table.find_many(where=where)
+    memberships: Final = await database_rows.OrganizationMembershipRowsRepository(
+        prisma_client
+    ).records_by_user_id_and_user_role(user_api_key_dict.user_id, LitellmUserRoles.ORG_ADMIN.value)
     return frozenset(m.organization_id for m in memberships if m.organization_id)
 
 

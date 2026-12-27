@@ -10139,17 +10139,8 @@ class PrismaClient:
         Get health check history with optional filtering
         """
         try:
-            where_clause: Final[dict[str, str]] = {}
-            if model_name:
-                where_clause["model_name"] = model_name
-            if status_filter:
-                where_clause["status"] = status_filter
-
-            results: Final = await HealthCheckRepository(self).table.find_many(
-                where=where_clause,
-                order={"checked_at": "desc"},
-                take=limit,
-                skip=offset,
+            results: Final = await database_rows.HealthCheckRowsRepository(self).health_history(
+                model_name or None, status_filter or None, limit, offset
             )
             return results
         except Exception as e:

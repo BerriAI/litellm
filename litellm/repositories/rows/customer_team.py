@@ -149,3 +149,13 @@ class CustomerTeamRowsRepository:
             budget_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_CustomerTeamTable.model_validate_json(row) for row in stored]
+
+    async def record_by_customer_team_id_with_budget(
+        self, customer_team_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_CustomerTeamTable | None":
+        from prisma.models import LiteLLM_CustomerTeamTable
+
+        stored: Final = await self._repository.record_by_customer_team_id_with_budget(
+            customer_team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_CustomerTeamTable, stored)

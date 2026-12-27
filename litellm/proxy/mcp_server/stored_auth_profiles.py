@@ -219,7 +219,7 @@ async def read_stored_auth_profiles(
 ) -> Mapping[str, JsonValue]:
     """Each server's raw account column, from the writer. Fails on a row saved since ``seen``, its updated_at."""
     rows: Final = _STORED_COLUMNS.validate_python(
-        await database_rows.McpServerRowsRepository(client).stored_profiles(seen)
+        await database_rows.McpServerRowsRepository(client).stored_profiles(tuple(seen))
     )
     if any(_moved(seen[row["server_id"]], row["updated_at"]) for row in rows):
         raise _RowMoved

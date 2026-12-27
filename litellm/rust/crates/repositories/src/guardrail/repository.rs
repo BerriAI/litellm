@@ -164,4 +164,29 @@ impl GuardrailRepository {
             })
             .await
     }
+    pub async fn first_record_by_guardrail_name_and_status(
+        &self,
+        guardrail_name: &str,
+        status: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_guardrail_name_and_status(
+                            db,
+                            guardrail_name,
+                            status,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

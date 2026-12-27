@@ -1,6 +1,7 @@
 from .access_group import AccessGroupRowsRepository as AccessGroupRowsRepository
 from .adaptive_router_state import AdaptiveRouterStateRowsRepository as AdaptiveRouterStateRowsRepository
 from .agent import AgentRowsRepository as AgentRowsRepository
+from .agent_identity import AgentIdentityRowsRepository as AgentIdentityRowsRepository
 from .agent_revision import AgentRevisionRowsRepository as AgentRevisionRowsRepository
 from .alert import AlertRowsRepository as AlertRowsRepository
 from .app import AppRowsRepository as AppRowsRepository
@@ -31,6 +32,7 @@ from .daily_end_user_spend import DailyEndUserSpendRowsRepository as DailyEndUse
 from .daily_gateway_failed_requests import (
     DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
 )
+from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as DailyGuardrailMetricsRowsRepository
 from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
@@ -40,6 +42,7 @@ from .deprecated_verification_token import (
 )
 from .end_user import EndUserRowsRepository as EndUserRowsRepository
 from .guardrail import GuardrailRowsRepository as GuardrailRowsRepository
+from .health_check import HealthCheckRowsRepository as HealthCheckRowsRepository
 from .invitation_link import InvitationLinkRowsRepository as InvitationLinkRowsRepository
 from .jwt_key_mapping import JwtKeyMappingRowsRepository as JwtKeyMappingRowsRepository
 from .key_lookup import KeyLookupRowsRepository as KeyLookupRowsRepository
@@ -52,7 +55,9 @@ from .mcp_server import McpServerRowsRepository as McpServerRowsRepository
 from .mcp_server_oauth_client import McpServerOauthClientRowsRepository as McpServerOauthClientRowsRepository
 from .mcp_toolset import McpToolsetRowsRepository as McpToolsetRowsRepository
 from .mcp_user_credentials import McpUserCredentialsRowsRepository as McpUserCredentialsRowsRepository
+from .mcp_user_env_vars import McpUserEnvVarsRowsRepository as McpUserEnvVarsRowsRepository
 from .model import ModelRowsRepository as ModelRowsRepository
+from .model_access_group_budget import ModelAccessGroupBudgetRowsRepository as ModelAccessGroupBudgetRowsRepository
 from .object_permission import ObjectPermissionRowsRepository as ObjectPermissionRowsRepository
 from .organization import OrganizationRowsRepository as OrganizationRowsRepository
 from .organization_membership import OrganizationMembershipRowsRepository as OrganizationMembershipRowsRepository
@@ -65,6 +70,8 @@ from .provider_daily_billed_spend import (
 )
 from .proxy_model import ProxyModelRowsRepository as ProxyModelRowsRepository
 from .proxy_worker_heartbeat import ProxyWorkerHeartbeatRowsRepository as ProxyWorkerHeartbeatRowsRepository
+from .retired_agent import RetiredAgentRowsRepository as RetiredAgentRowsRepository
+from .retired_agent_identity import RetiredAgentIdentityRowsRepository as RetiredAgentIdentityRowsRepository
 from .search_tools import SearchToolsRowsRepository as SearchToolsRowsRepository
 from .shadow_eval_attempt import ShadowEvalAttemptRowsRepository as ShadowEvalAttemptRowsRepository
 from .shadow_eval_job import ShadowEvalJobRowsRepository as ShadowEvalJobRowsRepository
@@ -72,8 +79,10 @@ from .skill_submission import SkillSubmissionRowsRepository as SkillSubmissionRo
 from .skills import SkillsRowsRepository as SkillsRowsRepository
 from .spend_log import SpendLogRowsRepository as SpendLogRowsRepository
 from .spend_log_delivery import SpendLogDeliveryRowsRepository as SpendLogDeliveryRowsRepository
+from .spend_log_tool_index import SpendLogToolIndexRowsRepository as SpendLogToolIndexRowsRepository
 from .sso_config import SsoConfigRowsRepository as SsoConfigRowsRepository
 from .sso_identity_assertion import SsoIdentityAssertionRowsRepository as SsoIdentityAssertionRowsRepository
+from .subscription_account import SubscriptionAccountRowsRepository as SubscriptionAccountRowsRepository
 from .tag import TagRowsRepository as TagRowsRepository
 from .team import TeamRowsRepository as TeamRowsRepository
 from .team_membership import TeamMembershipRowsRepository as TeamMembershipRowsRepository
@@ -83,3 +92,4 @@ from .ui_settings import UiSettingsRowsRepository as UiSettingsRowsRepository
 from .user import UserRowsRepository as UserRowsRepository
 from .user_notifications import UserNotificationsRowsRepository as UserNotificationsRowsRepository
 from .user_provider_credentials import UserProviderCredentialsRowsRepository as UserProviderCredentialsRowsRepository
+from .verified_subject import VerifiedSubjectRowsRepository as VerifiedSubjectRowsRepository

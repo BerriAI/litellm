@@ -33,7 +33,6 @@ import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ConfigDict, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
@@ -204,10 +203,6 @@ class _VerificationTokenTableClient(Protocol):
     async def find_many(self, where: Mapping[str, object] | None = None) -> "Sequence[PrismaVerificationToken]": ...
 
     async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-class _OrganizationIdFilter(TypedDict):
-    organization_id: ReadOnly[str]
 
 
 class _ObjectPermissionTxClient(Protocol):
@@ -518,8 +513,8 @@ async def new_organization(
 
     if user_api_key_dict.user_id is not None:
         try:
-            user_object: Final = await _table(UserRepository(prisma_client)).find_unique(
-                where={"user_id": user_api_key_dict.user_id}
+            user_object: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(
+                user_api_key_dict.user_id
             )
             if user_object is not None:
                 user_object_correct_type = LiteLLM_UserTable.model_validate(user_object.model_dump())
@@ -676,10 +671,10 @@ async def resolve_organization_daily_activity_scope(
 ) -> _OrganizationDailyActivityScope:
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
     memberships: Final = (
-        await _table(OrganizationMembershipRepository(prisma_client)).find_many(
-            where={"user_id": user_api_key_dict.user_id}
+        await database_rows.OrganizationMembershipRowsRepository(prisma_client).records_by_user_id(
+            user_api_key_dict.user_id
         )
-        if not is_admin
+        if not is_admin and user_api_key_dict.user_id is not None
         else ()
     )
     admin_organization_ids: Final = tuple(
@@ -698,14 +693,13 @@ async def resolve_organization_daily_activity_scope(
         organization_ids if is_admin or organization_ids is not None else admin_organization_ids
     )
 
-    organization_table: Final = _table(OrganizationRepository(prisma_client))
     organization_rows: Final = await unless_database_fails(
         fetch_in_chunks(
             resolved_organization_ids,
             lambda chunk: database_rows.OrganizationRowsRepository(prisma_client).records_by_organization_id_in(chunk),
         )
         if resolved_organization_ids is not None
-        else organization_table.find_many(where={}),
+        else database_rows.OrganizationRowsRepository(prisma_client).records(),
         (),
         "its organization aliases",
     )
@@ -1023,9 +1017,9 @@ async def update_organization_v2(
         prisma_client=prisma_client,
     )
 
-    existing_organization_row: Final = await _table(OrganizationRepository(prisma_client)).find_unique(
-        where={"organization_id": organization_id},
-    )
+    existing_organization_row: Final = await database_rows.OrganizationRowsRepository(
+        prisma_client
+    ).record_by_organization_id(organization_id)
     if existing_organization_row is None:
         raise HTTPException(
             status_code=404,
@@ -1196,8 +1190,9 @@ async def _delete_organization_keys(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
 ) -> None:
-    key_filter: Final[_OrganizationIdFilter] = {"organization_id": organization_id}
-    keys_to_delete: Final = await _table(VerificationTokenRepository(prisma_client)).find_many(where=key_filter)
+    keys_to_delete: Final = await database_rows.KeyLookupRowsRepository(prisma_client).records_by_organization_id(
+        organization_id
+    )
     hashed_tokens_to_delete: Final = tuple(key.token for key in keys_to_delete)
     jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
         hashed_tokens=hashed_tokens_to_delete,
@@ -1254,70 +1249,22 @@ async def list_organization(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
-    if prisma_client is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": CommonProxyErrors.db_not_connected_error.value},
-        )
-
-    # Build where conditions based on provided filters
-    where_conditions: Final[dict[str, object]] = {}
-
-    if org_id:
-        where_conditions["organization_id"] = org_id
-
-    if org_alias:
-        where_conditions["organization_alias"] = {
-            "contains": org_alias,
-            "mode": "insensitive",  # Case-insensitive search
-        }
-
-    # if proxy admin or admin viewer - get all orgs (with optional filters)
+    requested: Final = (org_id,) if org_id else None
     if user_api_key_has_admin_view(user_api_key_dict):
-        response = await _table(OrganizationRepository(prisma_client)).find_many(
-            where=where_conditions if where_conditions else None,
-            include={"litellm_budget_table": True, "members": True, "teams": True},
+        return await database_rows.OrganizationRowsRepository(prisma_client).organizations_with_members_and_teams(
+            requested, org_alias or None
         )
-    # if internal user - get orgs they are a member of (with optional filters)
-    else:
-        org_memberships: Final = await _table(OrganizationMembershipRepository(prisma_client)).find_many(
-            where={"user_id": user_api_key_dict.user_id}
-        )
-        membership_org_ids: Final = [membership.organization_id for membership in org_memberships]
-
-        # Combine membership filter with provided filters
-        if membership_org_ids:
-            if org_id:
-                # If org_id is provided, ensure user is a member of that org
-                if org_id not in membership_org_ids:
-                    # User is not a member of the requested org, return empty list
-                    response = []
-                else:
-                    where_conditions["organization_id"] = org_id
-                    response = await _table(OrganizationRepository(prisma_client)).find_many(
-                        where=where_conditions,
-                        include={
-                            "litellm_budget_table": True,
-                            "members": True,
-                            "teams": True,
-                        },
-                    )
-            else:
-                # Filter by membership and any additional filters
-                where_conditions["organization_id"] = {"in": membership_org_ids}
-                response = await _table(OrganizationRepository(prisma_client)).find_many(
-                    where=where_conditions,
-                    include={
-                        "litellm_budget_table": True,
-                        "members": True,
-                        "teams": True,
-                    },
-                )
-        else:
-            # User is not a member of any orgs
-            response = []
-
-    return response
+    if user_api_key_dict.user_id is None:
+        return []
+    memberships: Final = await database_rows.OrganizationMembershipRowsRepository(prisma_client).records_by_user_id(
+        user_api_key_dict.user_id
+    )
+    allowed: Final = tuple(member.organization_id for member in memberships)
+    if not allowed or (org_id and org_id not in allowed):
+        return []
+    return await database_rows.OrganizationRowsRepository(prisma_client).organizations_with_members_and_teams(
+        requested or allowed, org_alias or None
+    )
 
 
 @router.get(
@@ -1398,10 +1345,9 @@ async def deprecated_info_organization(
             prisma_client=prisma_client,
         )
 
-    response: Final = await _table(OrganizationRepository(prisma_client)).find_many(
-        where={"organization_id": {"in": data.organizations}},
-        include={"litellm_budget_table": True},
-    )
+    response: Final = await database_rows.OrganizationRowsRepository(
+        prisma_client
+    ).records_by_organization_id_in_with_budget(data.organizations)
 
     return response
 
@@ -1475,9 +1421,9 @@ async def organization_member_add(
         )
 
         # Check if organization exists
-        existing_organization_row: Final = await _table(OrganizationRepository(prisma_client)).find_unique(
-            where={"organization_id": data.organization_id}
-        )
+        existing_organization_row: Final = await database_rows.OrganizationRowsRepository(
+            prisma_client
+        ).record_by_organization_id(data.organization_id)
         if existing_organization_row is None:
             raise HTTPException(
                 status_code=404,
@@ -1570,12 +1516,9 @@ async def find_member_if_email(user_email: str, organization_id: str, prisma_cli
     )
     users: Final = await _find_users_by_email(user_email, prisma_client)
     memberships: Final = (
-        await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
-            where={
-                "organization_id": organization_id,
-                "user_id": {"in": [user.user_id for user in users]},  # bounded-ok: accounts sharing one email
-            }
-        )
+        await database_rows.OrganizationMembershipRowsRepository(
+            prisma_client
+        ).records_by_organization_id_and_user_id_in(organization_id, [user.user_id for user in users], use_writer=True)
         if users
         else ()
     )
@@ -1620,9 +1563,9 @@ async def organization_member_update(
         )
 
         # Check if organization exists
-        existing_organization_row: Final = await _table(OrganizationRepository(prisma_client)).find_unique(
-            where={"organization_id": data.organization_id}
-        )
+        existing_organization_row: Final = await database_rows.OrganizationRowsRepository(
+            prisma_client
+        ).record_by_organization_id(data.organization_id)
         if existing_organization_row is None:
             raise HTTPException(
                 status_code=400,
@@ -1638,17 +1581,13 @@ async def organization_member_update(
             )
             data.user_id = existing_user_email_row.user_id
 
+        if data.user_id is None:
+            raise HTTPException(status_code=400, detail={"error": "Organization member not found"})
+
         try:
-            existing_organization_membership: Final = await _table(
-                OrganizationMembershipRepository(prisma_client)
-            ).find_unique(
-                where={
-                    "user_id_organization_id": {
-                        "user_id": data.user_id,
-                        "organization_id": data.organization_id,
-                    }
-                }
-            )
+            existing_organization_membership: Final = await database_rows.OrganizationMembershipRowsRepository(
+                prisma_client
+            ).record_by_user_id_and_organization_id(data.user_id, data.organization_id)
         except Exception as e:
             raise HTTPException(
                 status_code=400,
@@ -1666,7 +1605,7 @@ async def organization_member_update(
         # org-scoped operations. An org-admin of any org could otherwise
         # alter a PROXY_ADMIN user's per-org role, which has downstream
         # effects on admin UI filtering and scope derivation.
-        target_user_row = await _table(UserRepository(prisma_client)).find_unique(where={"user_id": data.user_id})
+        target_user_row = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(data.user_id)
         if target_user_row is not None and getattr(target_user_row, "user_role", None) in (
             LitellmUserRoles.PROXY_ADMIN.value,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
@@ -1703,15 +1642,9 @@ async def organization_member_update(
             await database_rows.OrganizationMembershipRowsRepository(
                 prisma_client
             ).update_budget_id_by_user_id_and_organization_id(data.user_id, data.organization_id, budget_id)
-        final_organization_membership = await _table(OrganizationMembershipRepository(prisma_client)).find_unique(
-            where={
-                "user_id_organization_id": {
-                    "user_id": data.user_id,
-                    "organization_id": data.organization_id,
-                }
-            },
-            include={"litellm_budget_table": True},
-        )
+        final_organization_membership = await database_rows.OrganizationMembershipRowsRepository(
+            prisma_client
+        ).record_by_user_id_and_organization_id_with_budget(data.user_id, data.organization_id)
 
         if final_organization_membership is None:
             raise HTTPException(
@@ -1795,7 +1728,7 @@ async def _remove_user_from_organization_teams(
     organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).rosters_of_organization(
         organization_id
     )
-    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    user: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(user_id, use_writer=True)
     user_team_ids: Final = frozenset(user.teams if user is not None else ())
     member_team_ids: Final = tuple(
         team.team_id
@@ -1846,8 +1779,8 @@ async def add_member_to_organization(
         ## Check if user exists in LiteLLM_UserTable - user exists - either the user_id or user_email is in LiteLLM_UserTable
         if member.user_id is not None:
             # The writer, like the email lookup, or a lagging replica makes one user look like two
-            existing_user_id_row = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
-                where={"user_id": member.user_id}
+            existing_user_id_row = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(
+                member.user_id, use_writer=True
             )
 
         users_with_email: Final = (
@@ -1874,12 +1807,9 @@ async def add_member_to_organization(
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
         if existing_user is not None and create_budget is not None:
-            memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
-            existing_membership: Final = await memberships.find_unique(
-                where={
-                    "user_id_organization_id": {"user_id": existing_user.user_id, "organization_id": organization_id}
-                }
-            )
+            existing_membership: Final = await database_rows.OrganizationMembershipRowsRepository(
+                prisma_client
+            ).record_by_user_id_and_organization_id(existing_user.user_id, organization_id, use_writer=True)
             if existing_membership is not None:
                 raise ValueError("User is already a member of this organization")
         budget_id: Final = await create_budget() if create_budget is not None else None

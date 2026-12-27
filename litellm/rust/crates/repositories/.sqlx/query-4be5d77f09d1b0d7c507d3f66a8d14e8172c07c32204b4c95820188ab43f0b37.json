@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_VerifiedSubject\" AS r (\"issuer\", \"tenant_id\", \"oid\", \"user_id\", \"verified_via\", \"subject_id\")\nSELECT v.\"issuer\",\n        v.\"tenant_id\",\n        v.\"oid\",\n        v.\"user_id\",\n        CASE WHEN $1::jsonb ? 'verified_via' THEN v.\"verified_via\" ELSE 'sso_interactive' END,\n        gen_random_uuid()::text\nFROM jsonb_populate_record(NULL::\"LiteLLM_VerifiedSubject\", $1::jsonb) AS v\nON CONFLICT (\"issuer\", \"tenant_id\", \"oid\") DO NOTHING\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'verified_at', to_char(r.\"verified_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4be5d77f09d1b0d7c507d3f66a8d14e8172c07c32204b4c95820188ab43f0b37"
+}

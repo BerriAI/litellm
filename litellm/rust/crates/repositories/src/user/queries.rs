@@ -555,6 +555,32 @@ pub(super) async fn gateway_user_page(
     )
 }
 
+pub(super) async fn scim_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    field: Option<&str>,
+    value: Option<&str>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/scim_users.sql", field, value, take, skip)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_scim_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    field: Option<&str>,
+    value: Option<&str>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/count_scim_users.sql", field, value)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

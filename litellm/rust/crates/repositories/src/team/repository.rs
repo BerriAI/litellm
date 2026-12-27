@@ -663,6 +663,47 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn scim_teams(
+        &self,
+        team_alias: Option<&str>,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::scim_teams(db, team_alias, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_scim_teams(
+        &self,
+        team_alias: Option<&str>,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_scim_teams(db, team_alias).await
+                    })
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

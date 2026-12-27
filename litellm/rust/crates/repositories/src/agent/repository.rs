@@ -151,4 +151,26 @@ impl AgentRepository {
             })
             .await
     }
+    pub async fn record_by_agent_name_with_object_permission_and_identity(
+        &self,
+        agent_name: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_AgentsTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_agent_name_with_object_permission_and_identity(
+                            db, agent_name,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

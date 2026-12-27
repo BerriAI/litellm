@@ -28,6 +28,8 @@ from litellm.types.proxy.agent_identity import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 TENANT: Final = "11111111-1111-4111-8111-111111111111"
 CLIENT: Final = "22222222-2222-4222-8222-222222222222"
 PRINCIPAL: Final = "33333333-3333-4333-8333-333333333333"

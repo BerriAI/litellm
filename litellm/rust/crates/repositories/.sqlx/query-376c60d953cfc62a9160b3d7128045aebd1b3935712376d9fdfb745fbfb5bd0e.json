@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_budget_table', (\n        SELECT to_jsonb(j0) || jsonb_build_object(\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'model_tpm_limit', j0.\"model_tpm_limit\"::text,\n            'model_rpm_limit', j0.\"model_rpm_limit\"::text,\n            'budget_limits', j0.\"budget_limits\"::text,\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_models', COALESCE(to_jsonb(j0.\"allowed_models\"), '[]'::jsonb),\n            'temp_budget_expiry', to_char(j0.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_BudgetTable\" AS j0\n        WHERE j0.\"budget_id\" = r.\"budget_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ModelAccessGroupBudgetTable\" AS r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "376c60d953cfc62a9160b3d7128045aebd1b3935712376d9fdfb745fbfb5bd0e"
+}

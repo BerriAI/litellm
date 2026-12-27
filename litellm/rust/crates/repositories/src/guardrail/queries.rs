@@ -87,6 +87,20 @@ pub(super) async fn update_rows_litellm_params_by_guardrail_id_and_updated_at(
     .rows_affected())
 }
 
+pub(super) async fn first_record_by_guardrail_name_and_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_name: &str,
+    status: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/first_record_by_guardrail_name_and_status.sql",
+        guardrail_name,
+        status
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

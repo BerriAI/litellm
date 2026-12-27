@@ -55,3 +55,17 @@ pub(super) async fn page(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn record_by_app_group_id_and_customer_org_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_group_id: &str,
+    customer_org_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_group_customer_org/queries/record_by_app_group_id_and_customer_org_id.sql",
+        app_group_id,
+        customer_org_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}

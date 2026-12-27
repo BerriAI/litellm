@@ -2,12 +2,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Final, Protocol, TypeAlias
+from typing import Annotated, Final, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.proxy.management_helpers.customer_hierarchy import effective_member_budget
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
 
 CustomerIdentifier: TypeAlias = Annotated[str, Field(strict=True, min_length=1, max_length=256)]
@@ -93,17 +93,6 @@ class _KeyMetadata(BaseModel):
     metadata: object = None
 
 
-class CustomerUsageDatabase(Protocol):
-    @property
-    def litellm_customerorganizationtable(self) -> TableActions[object]: ...
-
-    @property
-    def litellm_customerteamtable(self) -> TableActions[object]: ...
-
-    @property
-    def litellm_customermembertable(self) -> TableActions[object]: ...
-
-
 class CustomerUsageError(str, Enum):
     INVALID = "Customer usage metadata contains invalid identifiers."
     MISMATCH = "Customer usage identifiers must belong to the same organization and team."
@@ -163,7 +152,7 @@ async def resolve_customer_usage(
     metadata: Mapping[str, object],
     key_metadata: Mapping[str, object],
     administrator: bool,
-    database: CustomerUsageDatabase | None,
+    database: object | None,
 ) -> ResolvedCustomerUsage | CustomerUsageFailure | None:
     if not customer_usage_requested(metadata, key_metadata):
         return None
@@ -175,10 +164,9 @@ async def resolve_customer_usage(
     if database is None:
         return CustomerUsageFailure(CustomerUsageError.UNAVAILABLE)
     member: Final = (
-        await database.litellm_customermembertable.find_unique(
-            where={"customer_member_id": candidate.customer_member_id},
-            include={"budget": True, "budget_override": True},
-        )
+        await database_rows.CustomerMemberRowsRepository(
+            database
+        ).record_by_customer_member_id_with_budget_and_budget_override(candidate.customer_member_id)
         if candidate.customer_member_id is not None
         else None
     )
@@ -190,9 +178,7 @@ async def resolve_customer_usage(
         return _hierarchy_failure(CustomerUsageError.MISMATCH, administrator=administrator)
     team_id: Final = candidate.customer_team_id or (member_teams[0] if member_teams else None)
     team: Final = (
-        await database.litellm_customerteamtable.find_unique(
-            where={"customer_team_id": team_id}, include={"budget": True}
-        )
+        await database_rows.CustomerTeamRowsRepository(database).record_by_customer_team_id_with_budget(team_id)
         if team_id is not None
         else None
     )
@@ -205,9 +191,9 @@ async def resolve_customer_usage(
     organization_id: Final = candidate.customer_org_id or team_org
     if organization_id is None:
         return CustomerUsageFailure(CustomerUsageError.INVALID)
-    organization: Final = await database.litellm_customerorganizationtable.find_unique(
-        where={"customer_org_id": organization_id}, include={"budget": True}
-    )
+    organization: Final = await database_rows.CustomerOrganizationRowsRepository(
+        database
+    ).record_by_customer_org_id_with_budget(organization_id)
     if organization is None:
         return _hierarchy_failure(CustomerUsageError.NOT_FOUND, administrator=administrator)
     return ResolvedCustomerUsage(

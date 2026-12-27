@@ -428,10 +428,9 @@ async def get_tool_usage_logs(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
     try:
-        where: Final[dict[str, object]] = {"tool_name": tool_name}
+        start_time_filter: datetime | None = None
+        end_time_filter: datetime | None = None
         if start_date or end_date:
-            start_time_filter: datetime | None = None
-            end_time_filter: datetime | None = None
             if start_date:
                 try:
                     start_time_filter = datetime.strptime(start_date + "T00:00:00", "%Y-%m-%dT%H:%M:%S").replace(
@@ -446,27 +445,18 @@ async def get_tool_usage_logs(
                     )
                 except ValueError:
                     pass
-            if start_time_filter is not None or end_time_filter is not None:
-                where["start_time"] = {
-                    key: value
-                    for key, value in (("gte", start_time_filter), ("lte", end_time_filter))
-                    if value is not None
-                }
 
-        total: Final = await _typed_table(SpendLogToolIndexRepository(prisma_client)).count(where=where)
-        index_rows: Final = await _typed_table(SpendLogToolIndexRepository(prisma_client)).find_many(
-            where=where,
-            order={"start_time": "desc"},
-            skip=(page - 1) * page_size,
-            take=page_size,
+        total: Final = await database_rows.SpendLogToolIndexRowsRepository(prisma_client).count_tool_usage(
+            tool_name, start_time_filter, end_time_filter
+        )
+        index_rows: Final = await database_rows.SpendLogToolIndexRowsRepository(prisma_client).tool_usage(
+            tool_name, start_time_filter, end_time_filter, page_size, (page - 1) * page_size
         )
         request_ids: Final = [r.request_id for r in index_rows]
         if not request_ids:
             return ToolUsageLogsResponse(logs=[], total=total, page=page, page_size=page_size)
 
-        spend_logs = await _typed_table(SpendLogsRepository(prisma_client)).find_many(
-            where={"request_id": {"in": request_ids}}
-        )
+        spend_logs = await database_rows.SpendLogRowsRepository(prisma_client).records_by_request_id_in(request_ids)
         log_by_id: Final = {s.request_id: s for s in spend_logs}
 
         logs_out: Final[list[ToolUsageLogEntry]] = []
@@ -535,7 +525,7 @@ async def _resolve_key_hash_to_object_permission_id(
     hashed: Final = key_hash if "sk-" not in (key_hash or "") else hash_token(key_hash)
     if not hashed:
         return None
-    row = await _typed_table(VerificationTokenRepository(prisma_client)).find_unique(where={"token": hashed})
+    row = await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(hashed)
     if row is None:
         return None
     op_id: Final = row.object_permission_id
@@ -550,7 +540,7 @@ async def _resolve_key_hash_to_object_permission_id(
     ).update_rows_object_permission_id_by_token(hashed, new_id)
     if updated_count == 0:
         await database_rows.ObjectPermissionRowsRepository(prisma_client).delete_by_object_permission_id(new_id)
-        row = await _typed_table(VerificationTokenRepository(prisma_client)).find_unique(where={"token": hashed})
+        row = await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(hashed)
         return row.object_permission_id if row else None
     return new_id
 
@@ -563,7 +553,7 @@ async def _resolve_team_id_to_object_permission_id(
     if not team_id or not team_id.strip():
         return None
     team_id_clean: Final = team_id.strip()
-    row = await _typed_table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id_clean})
+    row = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id_clean)
     if row is None:
         return None
     op_id: Final = row.object_permission_id
@@ -578,7 +568,7 @@ async def _resolve_team_id_to_object_permission_id(
     ).update_rows_object_permission_id_by_team_id(team_id_clean, new_id)
     if updated_count == 0:
         await database_rows.ObjectPermissionRowsRepository(prisma_client).delete_by_object_permission_id(new_id)
-        row = await _typed_table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id_clean})
+        row = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id_clean)
         return row.object_permission_id if row else None
     return new_id
 

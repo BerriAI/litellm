@@ -201,7 +201,7 @@ class KeyLookupRowsRepository:
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in rows]
 
     async def records_by_team_id_with_budget_take(
-        self, team_id: str, take: int, *, use_writer: bool = False
+        self, team_id: str, take: int | None, *, use_writer: bool = False
     ) -> Sequence["LiteLLM_VerificationToken"]:
         from prisma.models import LiteLLM_VerificationToken
 
@@ -276,3 +276,39 @@ class KeyLookupRowsRepository:
     async def key_default_tiers(self, budget_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.key_default_tiers(list(budget_ids))
         return rust_database.raw_rows(stored)
+
+    async def records_by_user_id_and_blocked(
+        self, user_id: str, blocked: bool, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.records_by_user_id_and_blocked(
+            user_id, blocked, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def records_by_user_id_and_team_id(
+        self, user_id: str, team_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.records_by_user_id_and_team_id(
+            user_id, team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def delete_rows_by_token_in(self, tokens: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_token_in(list(tokens))
+
+    async def delete_rows_by_token(self, token: str) -> int:
+        return await self._repository.delete_rows_by_token(token)
+
+    async def unblocked_keys_by_user(
+        self, user_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.unblocked_keys_by_user(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]

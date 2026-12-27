@@ -223,11 +223,17 @@ def _target(client: object, route: str, use_writer: bool) -> object:
     if route == "primary":
         return writer_wrapper(client.db)
     if route == "writer" or read_from_writer(use_writer):
-        return getattr(client, "writer_db", client.db)
+        return client.writer_db if hasattr(client, "writer_db") else client.db
     return client.db
 
 
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+    if name == "enroll_interactive_human":
+        subject: Final = args[0]
+        key: Final = {k: subject[k] for k in ("issuer", "tenant_id", "oid")}
+        return await _target(client, "writer", True).litellm_verifiedsubject.upsert(
+            where={"issuer_tenant_id_oid": key}, data={"create": subject, "update": {}}
+        )
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

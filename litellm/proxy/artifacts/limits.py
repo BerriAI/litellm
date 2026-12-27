@@ -15,13 +15,12 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, get_args
 from pydantic import BaseModel, ConfigDict
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.repeatable_read_transaction import RepeatableReadTransaction
 from litellm.repositories.table_repositories import (
-    ArtifactRepository,
     OrganizationMembershipRepository,
-    PrismaTableRepository,
     TeamRepository,
 )
 from litellm.repositories.user_repository import UserRepository
@@ -296,29 +295,35 @@ async def organizations_of(
 
 
 async def organization_ids_of(prisma_client: "PrismaClient", user_id: str) -> frozenset[str]:
-    memberships: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
-        where={"user_id": user_id}
+    memberships: Final = await database_rows.OrganizationMembershipRowsRepository(prisma_client).records_by_user_id(
+        user_id, use_writer=True
     )
     return frozenset(membership.organization_id for membership in memberships)
-
-
-class _Organizations(PrismaTableRepository[object]):
-    table_name = "litellm_organizationtable"
 
 
 async def _exists(prisma_client: "PrismaClient", level: LimitLevel, target_id: str) -> bool:
     match level:
         case "organization":
-            organizations: Final = _Organizations(prisma_client, use_writer=True).table
-            return await organizations.find_unique(where={"organization_id": target_id}) is not None
+            return (
+                await database_rows.OrganizationRowsRepository(prisma_client).record_by_organization_id(
+                    target_id, use_writer=True
+                )
+                is not None
+            )
         case "team":
-            teams: Final = TeamRepository(prisma_client, use_writer=True).table
-            return await teams.find_unique(where={"team_id": target_id}) is not None
+            return (
+                await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(target_id, use_writer=True)
+                is not None
+            )
         case "user":
             return await UserRepository(prisma_client, use_writer=True).find_by_id(target_id) is not None
         case "artifact":
-            artifacts: Final = ArtifactRepository(prisma_client, use_writer=True).table
-            return await artifacts.find_unique(where={"artifact_id": target_id}) is not None
+            return (
+                await database_rows.ArtifactRowsRepository(prisma_client).record_by_artifact_id(
+                    target_id, use_writer=True
+                )
+                is not None
+            )
         case "gateway":
             return True
 

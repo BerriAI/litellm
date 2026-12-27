@@ -91,7 +91,6 @@ from litellm.models.user import LiteLLM_UserTable
 from litellm.models.verification_token import LiteLLM_DeletedVerificationToken
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.repositories import rows as database_rows
-from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import deployment_metadata
@@ -126,7 +125,6 @@ if TYPE_CHECKING:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from prisma import models as prisma_models
     from prisma.types import (
-        LiteLLM_BudgetTableWhereUniqueInput,
         LiteLLM_EndUserTableInclude,
         LiteLLM_EndUserTableOrderByInput,
     )
@@ -5525,9 +5523,8 @@ class PrometheusLogger(CustomLogger):
         default_budget_id: Final = litellm.max_end_user_budget_id
         if default_budget_id is None:
             return None
-        default_budget_key: Final[LiteLLM_BudgetTableWhereUniqueInput] = {"budget_id": default_budget_id}
         try:
-            return await BudgetRepository(prisma_client).table.find_unique(where=default_budget_key)
+            return await database_rows.BudgetRowsRepository(prisma_client).record_by_budget_id(default_budget_id)
         except Exception as e:
             verbose_logger.debug("[Non-Blocking] Prometheus: Error getting default customer budget: %s", e)
             return None

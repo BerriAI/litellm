@@ -614,4 +614,47 @@ impl RustTeamRepository {
             })?,
         )
     }
+    #[pyo3(signature = (team_alias, take, skip, *, use_writer=false))]
+    fn scim_teams<'py>(
+        &self,
+        py: Python<'py>,
+        team_alias: Option<String>,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .scim_teams(team_alias.as_deref(), take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_alias, *, use_writer=false))]
+    fn count_scim_teams<'py>(
+        &self,
+        py: Python<'py>,
+        team_alias: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_scim_teams(team_alias.as_deref(), super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

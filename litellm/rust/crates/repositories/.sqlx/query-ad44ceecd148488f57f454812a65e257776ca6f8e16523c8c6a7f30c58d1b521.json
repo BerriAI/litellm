@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_RetiredAgentIdentity\" AS r\nWHERE r.\"provider\" = $1\n  AND r.\"tenant_id\" = $2\n  AND r.\"client_id\" = $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ad44ceecd148488f57f454812a65e257776ca6f8e16523c8c6a7f30c58d1b521"
+}

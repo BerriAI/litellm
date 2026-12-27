@@ -91,6 +91,48 @@ pub(super) async fn update_budget_id_by_user_id_and_organization_id(
     .await?)
 }
 
+pub(super) async fn record_by_user_id_and_organization_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization_membership/queries/record_by_user_id_and_organization_id.sql",
+        user_id,
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_organization_id_and_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+    user_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization_membership/queries/records_by_organization_id_and_user_id_in.sql",
+        organization_id,
+        user_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_user_id_and_organization_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization_membership/queries/record_by_user_id_and_organization_id_with_budget.sql",
+        user_id,
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -268,9 +268,9 @@ async def _evict_model_access_group_cache_keys(access_group: str, auth_cache: Us
 async def _model_access_group_budget_row(
     access_group: str, prisma_client: PrismaClient
 ) -> _ModelAccessGroupBudgetRow | None:
-    where: Final[_ModelAccessGroupWhere] = {"access_group_name": access_group}
-    include: Final[_BudgetInclude] = {"litellm_budget_table": True}
-    return await _model_access_group_budget_table(prisma_client).find_unique(where=where, include=include)
+    return await database_rows.ModelAccessGroupBudgetRowsRepository(
+        prisma_client
+    ).record_by_access_group_name_with_budget(access_group)
 
 
 async def _model_access_group_budget_rows(
@@ -278,8 +278,7 @@ async def _model_access_group_budget_rows(
 ) -> Mapping[str, _ModelAccessGroupBudgetRow]:
     """Every group's budget row in one read, so listing groups does not fan out into one query
     per group."""
-    include: Final[_BudgetInclude] = {"litellm_budget_table": True}
-    rows: Final = await _model_access_group_budget_table(prisma_client).find_many(include=include)
+    rows: Final = await database_rows.ModelAccessGroupBudgetRowsRepository(prisma_client).records_with_budget()
     return MappingProxyType({row.access_group_name: row for row in rows})
 
 

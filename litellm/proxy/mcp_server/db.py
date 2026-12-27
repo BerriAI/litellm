@@ -920,8 +920,8 @@ def _user_env_var_actions(
 async def _db_find_user_credential_row(
     prisma_client: PrismaClient, user_id: str, server_id: str, *, use_writer: bool = False
 ) -> "prisma_db_models.LiteLLM_MCPUserCredentials | None":
-    return await _user_credential_actions(prisma_client, use_writer=use_writer).find_unique(
-        where={"user_id_server_id": {"user_id": user_id, "server_id": server_id}}
+    return await database_rows.McpUserCredentialsRowsRepository(prisma_client).record_by_user_id_and_server_id(
+        user_id, server_id, use_writer=use_writer
     )
 
 
@@ -1046,7 +1046,7 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
     """
     _mcp_servers: Final[
         Sequence[prisma_db_models.LiteLLM_MCPServerTable]
-    ] = await database_rows.McpServerRowsRepository(prisma_client).records_by_server_id_in(server_ids)
+    ] = await database_rows.McpServerRowsRepository(prisma_client).records_by_server_id_in(tuple(server_ids))
     return list(_readable_mcp_servers(_mcp_servers))
 
 
@@ -2979,8 +2979,8 @@ async def get_user_env_vars(
     server_id: str,
 ) -> dict[str, str]:
     """Return the calling user's env var dict for ``server_id`` (empty if none)."""
-    row: Final = await _user_env_var_actions(prisma_client).find_unique(
-        where={"user_id_server_id": {"user_id": user_id, "server_id": server_id}}
+    row: Final = await database_rows.McpUserEnvVarsRowsRepository(prisma_client).record_by_user_id_and_server_id(
+        user_id, server_id
     )
     if row is None:
         return {}

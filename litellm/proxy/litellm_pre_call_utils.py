@@ -144,13 +144,11 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.customer_usage import (
     CUSTOMER_USAGE_METADATA_KEY,
-    CustomerUsageDatabase,
     CustomerUsageFailure,
     ResolvedCustomerUsage,
     customer_usage_fields,
     customer_usage_http_status,
     customer_usage_key_fields,
-    customer_usage_requested,
     resolve_customer_usage,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -278,15 +276,7 @@ async def resolve_customer_request_usage(
         metadata=metadata,
         key_metadata=key_metadata,
         administrator=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-        database=require_attributes(
-            prisma_client.db,
-            CustomerUsageDatabase,
-            "litellm_customerorganizationtable",
-            "litellm_customerteamtable",
-            "litellm_customermembertable",
-        )
-        if prisma_client is not None and customer_usage_requested(metadata, key_metadata)
-        else None,
+        database=prisma_client,
     )
     if isinstance(usage, CustomerUsageFailure):
         raise HTTPException(status_code=customer_usage_http_status(usage.error), detail=usage.error.value)

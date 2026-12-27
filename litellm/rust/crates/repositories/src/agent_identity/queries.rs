@@ -21,6 +21,38 @@ pub(super) async fn record_authentication(
     Ok(done.rows_affected() == 1)
 }
 
+pub(super) async fn record_by_provider_and_tenant_id_and_client_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    provider: &str,
+    tenant_id: &str,
+    client_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent_identity/queries/record_by_provider_and_tenant_id_and_client_id.sql",
+        provider,
+        tenant_id,
+        client_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_provider_and_tenant_id_and_workload_principal_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    provider: &str,
+    tenant_id: &str,
+    workload_principal_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent_identity/queries/record_by_provider_and_tenant_id_and_workload_principal_id.sql",
+        provider,
+        tenant_id,
+        workload_principal_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

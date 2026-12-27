@@ -17,4 +17,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_TeamMembership" AS r
 WHERE r."team_id" = $1
-  AND r."budget_id" <> $2
+  AND r."budget_id" IS NOT NULL
+  AND ($2::text IS NULL OR r."budget_id" <> $2)
