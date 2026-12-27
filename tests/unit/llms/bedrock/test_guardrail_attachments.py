@@ -702,11 +702,10 @@ def test_systemone_documents_are_flagged_as_unscannable(call_type: str) -> None:
         "https://example.com/photo.png",
         "data:image/webp;base64,UklGRg==",
         "data:image/gif;base64,R0lGODlh",
-        f"data:image/png;base64,{PNG_B64}",
     ],
 )
 @pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
-def test_decisions_input_images_are_left_to_the_model_while_a_pdf_beside_them_is_flagged(
+def test_decisions_images_bedrock_cannot_scan_are_left_to_the_model_while_png_and_pdf_are_still_checked(
     call_type: str, image_url: str
 ) -> None:
     data = {
@@ -716,6 +715,7 @@ def test_decisions_input_images_are_left_to_the_model_while_a_pdf_beside_them_is
                 "content": [
                     {"type": "input_text", "text": "is this a receipt"},
                     {"type": "input_image", "image_url": image_url},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_B64}"},
                     {"type": "input_file", "file_url": "https://example.com/a.pdf"},
                 ],
             }
@@ -724,5 +724,5 @@ def test_decisions_input_images_are_left_to_the_model_while_a_pdf_beside_them_is
 
     attachments = find_request_attachments(data, call_type, False, False)
 
-    assert attachments.images == ()
+    assert [image["image"]["format"] for image in attachments.images] == ["png"]
     assert attachments.unscannable == ("input_file",)

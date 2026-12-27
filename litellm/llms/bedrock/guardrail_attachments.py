@@ -260,7 +260,10 @@ def _classify_nothing(block: Mapping[str, object]) -> _Classified:
 
 
 def _classify_decisions_block(block: Mapping[str, object]) -> _Classified:
-    return _Unscannable("input_file") if block.get("type") == "input_file" else None
+    classified: Final = _classify_openai_block(block)
+    if isinstance(classified, _Unscannable) and block.get("type") in _OPENAI_IMAGE_TYPES:
+        return None
+    return classified
 
 
 def _classify_openai_block(block: Mapping[str, object]) -> _Classified:
