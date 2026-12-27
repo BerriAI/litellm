@@ -23,7 +23,6 @@ import httpx
 import pytest
 
 import litellm
-from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -38,45 +37,14 @@ def _signature_naming(model: str) -> str:
     ).decode()
 
 
-def _profile_arn(profile_id: str) -> str:
-    return f"arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/{profile_id}"
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123def456"
 
 
-_UNRESOLVED_PROFILE_ARN: Final = _profile_arn("neverlookedup")
-
-
-def _side_by_side_blocks(signers: Sequence[str]) -> list[dict[str, str]]:
-    return [
-        {
-            "type": "thinking",
-            "thinking": "",
-            "signature": _signature_naming(signer)
-            if signer.startswith("claude-")
-            else base64.b64encode(b"\x08\x04" + signer.encode()).decode(),
-        }
-        for signer in signers
-    ]
-
-
-def _blocks_resent_before_text_and_a_client_tool_call(
-    model: str, custom_llm_provider: str, blocks: Sequence[object], request_kwargs: Mapping[str, object]
-) -> list[object]:
-    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-        model=model,
-        input=[
-            {"role": "user", "content": "Say what you will do, work it out, then record the result."},
-            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
-            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "It is 396."}]},
-            {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
-        ],
-        responses_api_request={
-            "tools": [{"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
-        },
-        custom_llm_provider=custom_llm_provider,
-        **request_kwargs,
-    )
-    return [message["thinking_blocks"] for message in request["messages"] if message["role"] == "assistant"]
+def _sealed_signature_of_kind(kind: str) -> str:
+    """The clear part of a signature Claude Opus 5.6 returned from Bedrock on 2026-12-26, with its sealed part cut."""
+    header: Final = b"\x08\x24\x10\x01\x18\x02\x38\x01\x42" + bytes([len(kind)]) + kind.encode()
+    sealed: Final = b"\x0a" + bytes([len(header)]) + header
+    return base64.b64encode(b"\x08\x04\x12" + bytes([len(sealed)]) + sealed + b"\x18\x01").decode()
 
 
 def _transform_item(item):
@@ -511,62 +479,38 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
         assert [len(message["tool_calls"]) for message in assistants] == [1]
 
-    @pytest.mark.parametrize(
-        ("signatures", "kept_blocks"),
-        [
-            pytest.param(("sealed-first", "sealed-second"), 2, id="blocks_whose_writer_is_sealed"),
-            pytest.param(("claude-opus-4-6", "claude-opus-4-6"), 1, id="blocks_an_older_model_wrote"),
-            pytest.param(("claude-opus-4-6", "sealed-second"), 2, id="one_block_whose_writer_is_sealed"),
-        ],
-    )
+    @pytest.mark.parametrize(("second_block_kind", "kept_blocks"), [("narration", 2), ("thinking", 1)])
     @pytest.mark.parametrize(
         ("model", "custom_llm_provider"),
         [
-            pytest.param(_UNRESOLVED_PROFILE_ARN, "bedrock", id="bedrock_profile_arn"),
-            pytest.param(f"converse/{_UNRESOLVED_PROFILE_ARN}", "bedrock", id="bedrock_converse_profile_arn"),
-            pytest.param("my-claude-deployment", "azure_ai", id="azure_deployment_name"),
+            pytest.param(_PROFILE_ARN, "bedrock", id="bedrock_profile_arn"),
+            pytest.param(f"converse/{_PROFILE_ARN}", "bedrock", id="bedrock_converse_profile_arn"),
+            pytest.param("team-claude", "azure_ai", id="azure_deployment_name"),
         ],
     )
-    def test_a_target_whose_name_hides_its_model_drops_a_side_by_side_block_only_when_an_older_model_wrote_it(
-        self, model: str, custom_llm_provider: str, signatures: Sequence[str], kept_blocks: int
+    def test_a_target_whose_name_hides_its_model_gets_back_a_thinking_block_and_the_narration_written_after_it(
+        self, model: str, custom_llm_provider: str, second_block_kind: str, kept_blocks: int
     ) -> None:
-        blocks: Final = _side_by_side_blocks(signatures)
-        assert _blocks_resent_before_text_and_a_client_tool_call(model, custom_llm_provider, blocks, {}) == [
-            blocks[-kept_blocks:]
+        blocks: Final = [
+            {"type": "thinking", "thinking": text, "signature": _sealed_signature_of_kind(kind)}
+            for text, kind in (("17 * 23 is 391.", "thinking"), ("The total is 396.", second_block_kind))
         ]
-
-    @pytest.mark.parametrize(
-        ("base_model", "kept_blocks"),
-        [
-            pytest.param("us.anthropic.claude-opus-5-6", 2, id="binds_blocks"),
-            pytest.param("bedrock/us.anthropic.claude-opus-5-6", 2, id="binds_blocks_with_provider_prefix"),
-            pytest.param("us.anthropic.claude-opus-5-5", 1, id="writes_blocks_apart"),
-        ],
-    )
-    def test_base_model_decides_which_blocks_an_inference_profile_gets_back(
-        self, base_model: str, kept_blocks: int
-    ) -> None:
-        blocks: Final = _side_by_side_blocks(("sealed-first", "sealed-second"))
-        assert _blocks_resent_before_text_and_a_client_tool_call(
-            f"converse/{_UNRESOLVED_PROFILE_ARN}", "bedrock", blocks, {"model_info": {"base_model": base_model}}
-        ) == [blocks[-kept_blocks:]]
-
-    @pytest.mark.parametrize(
-        ("profile_id", "foundation_model", "kept_blocks"),
-        [
-            pytest.param("bindsblocks01", "anthropic.claude-opus-5-6", 2, id="binds_blocks"),
-            pytest.param("writesapart01", "anthropic.claude-opus-5-5", 1, id="writes_blocks_apart"),
-        ],
-    )
-    def test_a_looked_up_inference_profile_gets_back_the_blocks_its_model_accepts(
-        self, profile_id: str, foundation_model: str, kept_blocks: int
-    ) -> None:
-        profile_arn: Final = _profile_arn(profile_id)
-        FOUND_PROFILE_MODELS.set_cache(profile_arn, FoundationModelFound(model_id=foundation_model), ttl=60)
-        blocks: Final = _side_by_side_blocks(("sealed-first", "sealed-second"))
-        assert _blocks_resent_before_text_and_a_client_tool_call(f"converse/{profile_arn}", "bedrock", blocks, {}) == [
-            blocks[-kept_blocks:]
-        ]
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=[
+                {"role": "user", "content": "Work it out, tell me, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "It is 396."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [{"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            custom_llm_provider=custom_llm_provider,
+        )
+        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
 
     @pytest.mark.parametrize(
         ("writer", "mcp_tools", "kept_blocks"),

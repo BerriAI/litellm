@@ -248,21 +248,37 @@ def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
 _SIGNED_MODEL_NAME_RE: Final = re.compile(rb"\x32([\x07-\x7f])(claude-[a-zA-Z0-9.@-]+)")
 
 
+def _decoded_signature(thinking_block: object) -> bytes | None:
+    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
+    if not isinstance(signature, str):
+        return None
+    try:
+        return base64.b64decode(signature)
+    except ValueError:
+        return None
+
+
 def thinking_block_writer(thinking_block: object) -> str | None:
     """
     Claude signs a thinking block with a protobuf message whose field 6 is the
     name of the model that wrote it, stored as a length byte then the name.
     Newer models encrypt that part, so their blocks give ``None``.
     """
-    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
-    if not isinstance(signature, str):
-        return None
-    try:
-        signed: Final = base64.b64decode(signature)
-    except ValueError:
-        return None
-    name: Final = _SIGNED_MODEL_NAME_RE.search(signed)
+    signed: Final = _decoded_signature(thinking_block)
+    name: Final = None if signed is None else _SIGNED_MODEL_NAME_RE.search(signed)
     return None if name is None else name[2][: name[1][0]].decode()
+
+
+_SIGNED_NARRATION_KIND: Final = b"\x42\x09narration"
+
+
+def is_narration_block(thinking_block: object) -> bool:
+    """
+    Field 8 of the signature is the kind of block. Claude 5.6 writes a
+    ``narration`` block straight after a ``thinking`` one, with no step between.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    return signed is not None and _SIGNED_NARRATION_KIND in signed
 
 
 _UNSIGNED_THINKING_DOMAINS: Final = (
@@ -1397,14 +1413,6 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         except Exception:
             pass
         return None
-
-    @staticmethod
-    def names_a_bundled_model(model: str) -> bool:
-        """Reads only the bundled map, since the router adds an entry to the runtime one for every deployment."""
-        from litellm.utils import get_bundled_model_cost_map
-
-        bundled: Final = get_bundled_model_cost_map()
-        return any(candidate in bundled for candidate in AnthropicModelInfo._model_map_lookup_candidates(model))
 
     @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:
