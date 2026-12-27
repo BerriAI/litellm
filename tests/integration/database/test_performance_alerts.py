@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -214,7 +215,7 @@ async def test_gateway_excludes_redirects_from_both_counts(fixture: Fixture, gat
     [(1000, 0), (1000, 750), (1001, 0), (1001, None)],
     ids=["unique", "same-rate", "late-write", "no-http"],
 )
-async def test_previous_gateway_alert_keeps_matching_usage_history(
+async def test_previous_gateway_alert_keeps_usage_history_on_replay(
     fixture: Fixture, gateway: Gateway, usage_requests: int, http_failures: int | None
 ) -> None:
     _seed("model", fixture.prefix, STEADY, Day(requests=usage_requests, failed=750))
@@ -225,20 +226,41 @@ async def test_previous_gateway_alert_keeps_matching_usage_history(
             (fixture.prefix, DAY.isoformat()),
         )
     end: Final = datetime(2026, 1, 9, tzinfo=timezone.utc)
-    saved: Final = await fixture.alerts.record(
-        AlertDetection(
-            type="reliability",
-            resource_type="gateway",
-            resource_id="gateway",
-            window_start=end - timedelta(days=1),
-            window_end=end,
-            evidence=MetricEvidence(value=0.75, baseline=0.01, unit="ratio", sample_size=1000),
-        )
+    detection: Final = AlertDetection(
+        type="reliability",
+        resource_type="gateway",
+        resource_id="gateway",
+        window_start=end - timedelta(days=1),
+        window_end=end,
+        evidence=MetricEvidence(value=0.75, baseline=0.01, unit="ratio", sample_size=1000),
     )
+    saved: Final = await fixture.alerts.record(detection)
+    # Restore the original on-disk key as if the alert predated HTTP detection.
+    legacy_key: Final = hashlib.sha256(json.dumps(saved.identity()).encode()).hexdigest()
+    write_rows('UPDATE "LiteLLM_Alert" SET detection_key=%s WHERE id=%s', (legacy_key, int(saved.id)))
+    assert await fixture.alerts.record(detection) == saved
+    await fixture.sweep()
     (alert,) = _gateway_reliability(gateway)
-    assert alert.evidence == saved.evidence
+    assert alert.id == saved.id and alert.evidence == saved.evidence
     assert alert.history is not None
     assert tuple(point.value for point in alert.history) == (0.01,) * 7 + (750 / usage_requests,)
+
+
+@pytest.mark.asyncio
+async def test_gateway_http_history_stays_on_http_after_late_errors(fixture: Fixture, gateway: Gateway) -> None:
+    _seed("model", fixture.prefix, Day(failed=0), Day(requests=500, failed=50))
+    _seed_http(fixture.prefix, successes=450, failures=50)
+    await fixture.sweep()
+    (saved,) = _gateway_reliability(gateway)
+    assert saved.evidence == MetricEvidence(value=0.1, baseline=0.01, unit="ratio", sample_size=500)
+    write_rows(
+        'UPDATE "LiteLLM_DailyGatewayRequests" SET failed_requests=failed_requests+30 WHERE route=%s AND date=%s',
+        (fixture.prefix, DAY.isoformat()),
+    )
+    (updated,) = _gateway_reliability(gateway)
+    assert updated.evidence == saved.evidence
+    assert updated.history is not None
+    assert tuple(point.value for point in updated.history) == (0.01,) * 4 + (80 / 530,)
 
 
 @pytest.mark.asyncio

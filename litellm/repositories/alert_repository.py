@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -30,7 +31,6 @@ from litellm.models.alert import (
     AlertSummary,
     AlertSummaryGroup,
     AlertView,
-    MetricEvidence,
 )
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
 
@@ -58,7 +58,6 @@ class _HistoryRow(BaseModel):
     failed: int
     response_ms: int
     timed: int
-    gateway_http: bool = False
 
     def point(self, kind: str) -> AlertHistoryPoint | None:
         if self.date is None or (kind == "latency" and not self.timed) or (kind == "reliability" and not self.requests):
@@ -129,7 +128,7 @@ GATEWAY_HTTP_COUNTS: Final = """(
 
 def _history_sql(scope: AlertResourceType) -> LiteralString:
     table, resource, requests, metadata, name = _HISTORY_SOURCES[scope]
-    usage: Final = f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date, FALSE AS gateway_http,
+    usage: Final = f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date,
         COALESCE(SUM(d.spend), 0)::float8 AS spend,
         COALESCE(SUM(d.{requests}), 0)::bigint AS requests,
         COALESCE(SUM(d.failed_requests), 0)::bigint AS failed,
@@ -138,17 +137,17 @@ def _history_sql(scope: AlertResourceType) -> LiteralString:
     FROM requested r
     LEFT JOIN {table} d ON {resource} = r.resource_id AND d.date BETWEEN r.start AND r.day
     {metadata}
-    WHERE r.resource_type = '{scope}'
+    WHERE r.resource_type = '{scope}' AND NOT r.gateway_http
     GROUP BY r.id, LEFT({name}, 1024), d.date"""
     if scope != "gateway":
         return usage
     return f"""{usage} UNION ALL
-    SELECT r.id, 'Gateway' AS resource_name, d.date, TRUE AS gateway_http, 0::float8 AS spend,
+    SELECT r.id, 'Gateway' AS resource_name, d.date, 0::float8 AS spend,
         COALESCE(SUM(d.successful_requests + d.failed_requests), 0)::bigint AS requests,
         COALESCE(SUM(d.failed_requests), 0)::bigint AS failed, 0::bigint AS response_ms, 0::bigint AS timed
     FROM requested r
     LEFT JOIN {GATEWAY_HTTP_COUNTS} d ON r.resource_id = 'gateway' AND d.date BETWEEN r.start AND r.day
-    WHERE r.resource_type = 'gateway' AND r.type = 'reliability'
+    WHERE r.gateway_http
     GROUP BY r.id, d.date"""
 
 
@@ -156,8 +155,21 @@ class AlertTransaction(Protocol):
     async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
-def _detection_key(detection: AlertDetection) -> str:
-    return hashlib.sha256(json.dumps(detection.identity()).encode()).hexdigest()
+# Keep the marker out of evidence, which older proxy workers validate strictly.
+# Base64 leaves room for the source and the full digest in the 64-character key.
+_HTTP_PREFIX: Final = "http:"
+
+
+def _detection_keys(detection: AlertDetection) -> tuple[str, str | None]:
+    digest: Final = hashlib.sha256(json.dumps(detection.identity()).encode())
+    if detection.resource_type == "gateway" and detection.type == "reliability":
+        return _HTTP_PREFIX + base64.urlsafe_b64encode(digest.digest()).decode("ascii"), digest.hexdigest()
+    return digest.hexdigest(), None
+
+
+def _detection_row(detection: AlertDetection) -> Mapping[str, object]:
+    key, previous = _detection_keys(detection)
+    return {**detection.model_dump(mode="json"), "detection_key": key, "previous_key": previous}
 
 
 async def record_alerts(
@@ -170,18 +182,13 @@ async def record_alerts(
             (detection_key, type, resource_type, resource_id, window_start, window_end, evidence, created_at, updated_at)
         SELECT detection_key, type, resource_type, resource_id, window_start, window_end, evidence,
             now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
-        FROM jsonb_to_recordset($1::jsonb) AS rows(detection_key text, type text, resource_type text,
+        FROM jsonb_to_recordset($1::jsonb) AS rows(detection_key text, previous_key text, type text, resource_type text,
             resource_id text, window_start timestamp, window_end timestamp, evidence jsonb)
-        WHERE NOT EXISTS (SELECT 1 FROM "LiteLLM_Alert" a WHERE a.detection_key = rows.detection_key)
+        WHERE NOT EXISTS (SELECT 1 FROM "LiteLLM_Alert" a WHERE a.detection_key IN (rows.detection_key, rows.previous_key))
         ORDER BY resource_type, resource_id, type
         LIMIT $2
         ON CONFLICT (detection_key) DO NOTHING""",
-        json.dumps(
-            tuple(
-                {**detection.model_dump(mode="json"), "detection_key": _detection_key(detection)}
-                for detection in detections
-            )
-        ),
+        json.dumps(tuple(_detection_row(detection) for detection in detections)),
         limit,
     )
 
@@ -248,7 +255,11 @@ class AlertRepository:
         from prisma import Json
         from prisma.errors import UniqueViolationError
 
-        key: Final = _detection_key(detection)
+        key, previous = _detection_keys(detection)
+        if previous is not None:
+            legacy: Final = await self._table.find_unique(where={"detection_key": previous})
+            if legacy is not None:
+                return _alert(legacy)
         try:
             row: Final = await self._table.create(
                 data={
@@ -328,7 +339,10 @@ class AlertRepository:
         )
         histories: Final = " UNION ALL ".join(_history_sql(scope) for scope in scopes)
         query: Final = f"""WITH requested AS (
-            SELECT * FROM jsonb_to_recordset($1::jsonb)
+            SELECT r.*, r.resource_type = 'gateway' AND r.type = 'reliability' AND EXISTS (
+                SELECT 1 FROM "LiteLLM_Alert" a WHERE a.id = r.id::bigint AND a.detection_key LIKE '{_HTTP_PREFIX}%'
+            ) AS gateway_http
+            FROM jsonb_to_recordset($1::jsonb)
             AS r(id text, resource_id text, resource_type text, type text, day text, start text)
         ) {histories} ORDER BY id, date"""
         try:
@@ -343,38 +357,8 @@ class AlertRepository:
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
 
 
-def _matches_evidence(rows: tuple[_HistoryRow, ...], day: Date, evidence: MetricEvidence) -> tuple[bool, bool]:
-    current: Final = any(
-        row.date == day
-        and row.requests == evidence.sample_size
-        and row.requests > 0
-        and min(1.0, row.failed / row.requests) == evidence.value
-        for row in rows
-    )
-    prior: Final = tuple(row for row in rows if row.date is not None and row.date < day)
-    requests: Final = sum(row.requests for row in prior)
-    baseline: Final = requests > 0 and min(1.0, sum(row.failed for row in prior) / requests) == evidence.baseline
-    return current, baseline
-
-
-def _history(alert: Alert, rows: tuple[_HistoryRow, ...]) -> tuple[_HistoryRow, ...]:
-    history: Final = tuple(row for row in rows if row.id == alert.id)
-    evidence: Final = alert.evidence
-    if alert.resource_type != "gateway" or alert.type != "reliability" or not isinstance(evidence, MetricEvidence):
-        return history
-
-    # Stored alerts have no source tag. Match the observed day first, then
-    # the weighted baseline if both days match or late writes changed them.
-    usage: Final = tuple(row for row in history if not row.gateway_http)
-    http: Final = tuple(row for row in history if row.gateway_http)
-    day: Final = alert.window_start.date()
-    if not any(row.requests for row in http):
-        return usage
-    return usage if _matches_evidence(usage, day, evidence) > _matches_evidence(http, day, evidence) else http
-
-
 def _view(alert: Alert, rows: tuple[_HistoryRow, ...]) -> AlertView:
-    history: Final = _history(alert, rows)
+    history: Final = tuple(row for row in rows if row.id == alert.id)
     points: Final = tuple(point for row in history if (point := row.point(alert.type)) is not None)
     return AlertView.model_validate(
         {
