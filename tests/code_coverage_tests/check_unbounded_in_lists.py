@@ -257,8 +257,8 @@ def _typed_dict_field_maps(tree: ast.AST) -> frozenset[int]:
 def _prisma_advice(key: str) -> str:
     if key == "in":
         return (
-            "Chunk it with `litellm.repositories.chunked_in` (find_many_in / count_in / update_many_in / "
-            "delete_many_in)"
+            "Bind one array parameter or use fetch_in_chunks or write_in_chunks "
+            "from litellm.repositories.chunked_in with a repository callback"
         )
     return "A negated list cannot be chunked: use `<> ALL($1::text[])` in raw SQL or a relation filter"
 

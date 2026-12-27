@@ -2834,6 +2834,7 @@ async def get_users(
         else ()
     )
     page_users: Final = await database_rows.UserRowsRepository(prisma_client).listed_users(
+        # bounded-ok: at most page_size IDs in one SQLx JSONB parameter
         {"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
         order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
         page_size,

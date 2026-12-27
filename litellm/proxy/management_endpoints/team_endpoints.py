@@ -6768,6 +6768,7 @@ async def list_team_v2(
         )
     else:
         teams = await database_rows.TeamRowsRepository(prisma_client).listed_teams(
+            # bounded-ok: at most page_size IDs in one SQLx JSONB parameter
             {"AND": (where_conditions, {"team_id": {"in": sorted_ids}})} if computed_sort else where_conditions,
             order_by,
             page_size,

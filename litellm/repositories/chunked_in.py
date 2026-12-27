@@ -1,21 +1,13 @@
-"""
-Prisma `{"in": [...]}` filters whose value list may outgrow Postgres's bind-parameter cap.
+"""Bound the size of positive membership queries and preserve the first occurrence of each value.
 
-A membership filter binds one parameter per value and Postgres caps a statement at 32,767,
-so each operation here splits the deduplicated values into chunks of `chunk_size` values
-(`IN_LIST_CHUNK_SIZE` by default, at most `MAX_IN_LIST_CHUNK_SIZE` so the rest of the filter
-keeps headroom under the cap), runs them one after another (a transaction handle works as
-`table`), and combines the results. An empty list returns without querying.
-
-`not_in` cannot be chunked: a row must be outside every chunk at once. Such sites need
-`<> ALL($1::text[])` in raw SQL or a relation filter instead.
+A negated filter must exclude all values in one statement. Use <> ALL with one array parameter.
 """
 
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from itertools import accumulate, chain, repeat, takewhile
 from typing import Final, Literal, TypeAlias, TypeVar
 
-from litellm.repositories.prisma_protocols import CountTable, DeleteManyTable, FindManyTable, UpdateManyTable
+from litellm.repositories.prisma_protocols import FindManyTable
 
 IN_LIST_CHUNK_SIZE: Final = 5_000
 MAX_IN_LIST_CHUNK_SIZE: Final = 30_000
@@ -25,17 +17,10 @@ RowT = TypeVar("RowT")
 ResultT = TypeVar("ResultT")
 
 Atomicity: TypeAlias = Literal["caller_transaction", "per_chunk_ok"]
-"""More than `chunk_size` values means more than one statement. `caller_transaction`
-states `table` is a transaction handle, so the chunks commit together; `per_chunk_ok` states
-the caller accepts earlier chunks staying applied when a later one fails."""
 
 
 class SameFieldFilterError(ValueError):
     pass
-
-
-class ChunkedFieldWriteError(ValueError):
-    """An update that writes the chunked field can move a row into a later chunk, which then updates it again."""
 
 
 def _as_clauses(value: object) -> tuple[object, ...]:
@@ -114,6 +99,7 @@ async def write_in_chunks(
     atomicity: Atomicity,
     chunk_size: int = IN_LIST_CHUNK_SIZE,
 ) -> int:
+    """The callback must use the existing transaction unless earlier chunks may remain committed."""
     return sum(await _run_chunks(values, write, chunk_size))
 
 
@@ -128,46 +114,3 @@ async def find_many_in(
     """Rows in chunk order. No take/skip/cursor/order/distinct: none of them survive a split."""
     pages: Final = await _each_chunk(field, values, where, lambda chunk: table.find_many(where=chunk), chunk_size)
     return tuple(chain.from_iterable(pages))
-
-
-async def count_in(
-    table: CountTable,
-    field: str,
-    values: Iterable[Hashable],
-    *,
-    where: Mapping[str, object] | None = None,
-    chunk_size: int = IN_LIST_CHUNK_SIZE,
-) -> int:
-    return sum(await _each_chunk(field, values, where, lambda chunk: table.count(where=chunk), chunk_size))
-
-
-async def update_many_in(
-    table: UpdateManyTable,
-    field: str,
-    values: Iterable[Hashable],
-    *,
-    data: Mapping[str, object],
-    atomicity: Atomicity,
-    where: Mapping[str, object] | None = None,
-    chunk_size: int = IN_LIST_CHUNK_SIZE,
-) -> int:
-    if field in data:
-        raise ChunkedFieldWriteError(
-            f"`data` writes `{field}`, the chunked field; a row it moves can match a later chunk"
-        )
-    payload: Final = dict(data)
-    return sum(
-        await _each_chunk(field, values, where, lambda chunk: table.update_many(data=payload, where=chunk), chunk_size)
-    )
-
-
-async def delete_many_in(
-    table: DeleteManyTable,
-    field: str,
-    values: Iterable[Hashable],
-    *,
-    atomicity: Atomicity,
-    where: Mapping[str, object] | None = None,
-    chunk_size: int = IN_LIST_CHUNK_SIZE,
-) -> int:
-    return sum(await _each_chunk(field, values, where, lambda chunk: table.delete_many(where=chunk), chunk_size))
