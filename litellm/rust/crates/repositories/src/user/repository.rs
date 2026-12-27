@@ -1896,6 +1896,66 @@ impl UserRepository {
             })
             .await
     }
+    pub async fn update_uncapped_user(
+        &self,
+        user_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_uncapped_user(db, user_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_user_rollover(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_user_rollover(db, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_user_window_settings(
+        &self,
+        row_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_user_window_settings(db, row_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

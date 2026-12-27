@@ -1107,6 +1107,110 @@ pub(super) async fn roster_under_advisory_lock(
     )
 }
 
+pub(super) async fn organization_allocations(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/organization_allocations.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn lock_org_team_allocation(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/lock_org_team_allocation.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn current_org_allocations(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/current_org_allocations.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn create_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/create_team.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn lock_team_access_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_team_access_groups.sql", team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn other_team_allocations(
+    executor: impl sqlx::PgExecutor<'_>,
+    field: &str,
+    owner_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/other_team_allocations.sql",
+        field,
+        owner_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn update_team_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    changes: &serde_json::value::RawValue,
+    guard_budget: bool,
+    expected_budget: Option<f64>,
+    expected_organization: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_team_settings.sql",
+        team_id,
+        sqlx::types::Json(changes) as _,
+        guard_budget,
+        expected_budget,
+        expected_organization
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn lock_team_window_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_team_window_settings.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

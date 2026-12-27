@@ -645,3 +645,149 @@ class TeamRowsRepository:
     async def roster_under_advisory_lock(self, team_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.roster_under_advisory_lock(team_id)
         return rust_database.raw_rows(stored)
+
+    async def organization_allocations(
+        self, organization_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.organization_allocations(
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def lock_org_team_allocation(self, organization_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_org_team_allocation(organization_id)
+        return rust_database.raw_rows(stored)
+
+    async def current_org_allocations(self, organization_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.current_org_allocations(organization_id)
+        return rust_database.raw_rows(stored)
+
+    async def create_team(self, values: Mapping[str, object]) -> "LiteLLM_TeamTable":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.create_team(
+            encode_fields(
+                values,
+                (
+                    "team_id",
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "created_at",
+                    "updated_at",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "default_team_member_models",
+                    "budget_limits",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                ),
+                (
+                    "members_with_roles",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "budget_limits",
+                ),
+            )
+        )
+        return LiteLLM_TeamTable.model_validate_json(stored)
+
+    async def lock_team_access_groups(self, team_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_team_access_groups(team_id)
+        return rust_database.raw_rows(stored)
+
+    async def other_team_allocations(
+        self, field: str, owner_id: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.other_team_allocations(
+            field, owner_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def update_team_settings(
+        self,
+        team_id: str,
+        changes: Mapping[str, object],
+        guard_budget: bool,
+        expected_budget: float | None,
+        expected_organization: str | None,
+    ) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_team_settings(
+            team_id,
+            encode_fields(
+                changes,
+                (
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "created_at",
+                    "updated_at",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "default_team_member_models",
+                    "budget_limits",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                ),
+                (
+                    "members_with_roles",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "budget_limits",
+                ),
+            ),
+            guard_budget,
+            expected_budget,
+            expected_organization,
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def lock_team_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_team_window_settings(row_id)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))

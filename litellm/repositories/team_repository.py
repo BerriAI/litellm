@@ -125,7 +125,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         self, tx: database_transactions.QueryTransaction, team_id: str
     ) -> list[Member] | None:
         """Return the team's members_with_roles. The caller must already hold
-        ``TEAM_ADVISORY_LOCK_SQL`` for this team_id on ``tx`` before calling this.
+        ``lock_team`` for this team_id on ``tx`` before calling this.
 
         ``None`` when the team row is gone, which is only possible under that lock if
         a delete committed before this read, as opposed to ``[]`` for a team that

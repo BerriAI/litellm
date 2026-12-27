@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\"\nSET key_alias = NULL, updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE key_alias = $1 AND team_id = $2 AND user_id = $3\n  AND (blocked IS TRUE OR expires <= ($4::timestamptz AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c461d759f268409baee3afcb00d4e554df0f4a75f517e3db07bc4d99356a4a5a"
+}

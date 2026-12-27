@@ -1,7 +1,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -14,23 +14,9 @@ BudgetLimitsTable: TypeAlias = Literal[
     "LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_UserTable", "LiteLLM_BudgetTable"
 ]
 
-_ID_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "LiteLLM_VerificationToken": "token",
-        "LiteLLM_TeamTable": "team_id",
-        "LiteLLM_UserTable": "user_id",
-        "LiteLLM_BudgetTable": "budget_id",
-    }
-)
 _WINDOWS: Final[TypeAdapter[tuple[Mapping[str, object], ...] | None]] = TypeAdapter(
     tuple[Mapping[str, object], ...] | None
 )
-
-
-class BudgetLimitsTransaction(Protocol):
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-    async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
 async def compare_and_swap_budget_limits(
@@ -72,12 +58,23 @@ async def compare_and_swap_budget_limits(
 
 
 async def lock_budget_limits(
-    transaction: BudgetLimitsTransaction, table: BudgetLimitsTable, row_id: str
+    transaction: database_transactions.QueryTransaction, table: BudgetLimitsTable, row_id: str
 ) -> tuple[Mapping[str, object], ...] | None:
-    rows: Final = await transaction.query_raw(
-        f'SELECT budget_limits FROM "{table}" WHERE "{_ID_COLUMNS[table]}" = $1::text FOR UPDATE', row_id
-    )
-    return decode_window_limits(rows)
+    return decode_window_limits(await _locked_window_settings(transaction, table, row_id))
+
+
+async def _locked_window_settings(
+    transaction: database_transactions.QueryTransaction, table: BudgetLimitsTable, row_id: str
+) -> Sequence[Mapping[str, object]]:
+    if table == "LiteLLM_VerificationToken":
+        return await database_rows.KeyLookupRowsRepository(transaction).lock_key_window_settings(row_id)
+    if table == "LiteLLM_TeamTable":
+        return await database_rows.TeamRowsRepository(transaction).lock_team_window_settings(row_id)
+    if table == "LiteLLM_UserTable":
+        return await database_rows.UserRowsRepository(transaction).lock_user_window_settings(row_id)
+    if table == "LiteLLM_BudgetTable":
+        return await database_rows.BudgetRowsRepository(transaction).lock_budget_window_settings(row_id)
+    raise ValueError(f"Unsupported budget table {table}")
 
 
 def decode_window_limits(rows: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...] | None:
@@ -116,17 +113,20 @@ def _rebase_window(
 
 
 async def rebase_budget_limits_update(
-    transaction: BudgetLimitsTransaction,
+    transaction: database_transactions.QueryTransaction,
     table: BudgetLimitsTable,
     row_id: str,
     original: Sequence[BudgetLimitEntry | Mapping[str, object]] | None,
     data: Mapping[str, object],
 ) -> Mapping[str, object]:
     """Lock and rebase the payload before the caller writes it in this same transaction."""
-    scheduled: Final = await _rebase_budget_duration_update(transaction, table, row_id, data)
+    if "budget_duration" not in data and "budget_limits" not in data:
+        return data
+    rows: Final = await _locked_window_settings(transaction, table, row_id)
+    scheduled: Final = _rebase_budget_duration_update(rows[0] if rows else {}, data)
     if "budget_limits" not in scheduled:
         return scheduled
-    current: Final = await lock_budget_limits(transaction, table, row_id)
+    current: Final = decode_window_limits(rows)
     raw: Final = scheduled["budget_limits"]
     requested: Final = _WINDOWS.validate_json(raw) if isinstance(raw, str) else _WINDOWS.validate_python(raw)
     if not requested or current is None:
@@ -152,19 +152,12 @@ async def rebase_budget_limits_update(
     return {**scheduled, "budget_limits": json.dumps(rebased)}
 
 
-async def _rebase_budget_duration_update(
-    transaction: BudgetLimitsTransaction,
-    table: BudgetLimitsTable,
-    row_id: str,
+def _rebase_budget_duration_update(
+    current: Mapping[str, object],
     data: Mapping[str, object],
 ) -> Mapping[str, object]:
     if "budget_duration" not in data:
         return data
-    rows: Final = await transaction.query_raw(
-        f'SELECT budget_duration, budget_reset_at FROM "{table}" WHERE "{_ID_COLUMNS[table]}" = $1::text FOR UPDATE',
-        row_id,
-    )
-    current: Final[Mapping[str, object]] = rows[0] if rows else {}
     duration: Final = data["budget_duration"]
     if (
         isinstance(duration, str)

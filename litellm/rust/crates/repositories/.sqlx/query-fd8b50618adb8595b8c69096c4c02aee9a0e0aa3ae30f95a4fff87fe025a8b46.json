@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT team_id, tpm_limit, rpm_limit,\n       jsonb_strip_nulls(jsonb_build_object(\n           'model_rpm_limit', metadata -> 'model_rpm_limit',\n           'model_tpm_limit', metadata -> 'model_tpm_limit'\n       )) AS metadata\nFROM \"LiteLLM_TeamTable\"\nWHERE organization_id = $1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fd8b50618adb8595b8c69096c4c02aee9a0e0aa3ae30f95a4fff87fe025a8b46"
+}

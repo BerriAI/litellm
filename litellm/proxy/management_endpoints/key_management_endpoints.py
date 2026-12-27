@@ -249,16 +249,14 @@ from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import BaseRepository, SupportsDict, SupportsModelDump, record_to_dict
 from litellm.repositories.budget_limits_repository import (
-    BudgetLimitsTransaction,
     lock_budget_limits,
     rebase_budget_limits_update,
 )
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
+from litellm.repositories.row_values import without_identity
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
 )
@@ -302,8 +300,6 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
-    import prisma
-    from prisma import Prisma
     from prisma import models as prisma_models
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
@@ -342,14 +338,6 @@ class _StoredKeyMetadata(LiteLLMBaseModel):
     metadata: object = None
 
 
-class _KeyRowWhere(TypedDict):
-    token: ReadOnly[str]
-
-
-class _BudgetRowWhere(TypedDict):
-    budget_id: ReadOnly[str]
-
-
 class _BudgetRowSoftBudgetUpdate(TypedDict):
     soft_budget: ReadOnly[float | None]
     updated_by: ReadOnly[str]
@@ -363,22 +351,6 @@ class _BudgetRowSoftBudgetCreate(TypedDict):
 
 class _KeyRowDumpable(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
-
-
-class _KeyUpdateTx(BudgetLimitsTransaction, Protocol):
-    @property
-    def litellm_verificationtoken(self) -> "TableActions[prisma_models.LiteLLM_VerificationToken]": ...
-
-    @property
-    def litellm_budgettable(self) -> "TableActions[prisma_models.LiteLLM_BudgetTable]": ...
-
-    @property
-    def litellm_objectpermissiontable(self) -> "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]": ...
-
-    @property
-    def litellm_deprecatedverificationtoken(
-        self,
-    ) -> "TableActions[prisma_models.LiteLLM_DeprecatedVerificationToken]": ...
 
 
 def _prisma_table(
@@ -1747,7 +1719,7 @@ async def _new_key_budget(
     if defer:
         budget_id: Final = str(uuid.uuid4())
         return budget_id, {**fields, "budget_id": budget_id}
-    created: Final = await BudgetRepository(client).table.create(data=fields)
+    created: Final = await database_rows.BudgetRowsRepository(client).insert_values(fields)
     return getattr(created, "budget_id", None), None
 
 
@@ -3232,7 +3204,7 @@ def _validate_soft_budget_value(soft_budget: float | None) -> None:
 
 
 async def _update_key_soft_budget(
-    db: _KeyUpdateTx,
+    db: database_transactions.QueryTransaction,
     existing_key_row: LiteLLM_VerificationToken,
     soft_budget: float | None,
     changed_by: str,
@@ -3240,8 +3212,7 @@ async def _update_key_soft_budget(
     existing_budget_id: Final = existing_key_row.budget_id
     if existing_budget_id is not None:
         budget_update: Final[_BudgetRowSoftBudgetUpdate] = {"soft_budget": soft_budget, "updated_by": changed_by}
-        budget_where: Final[_BudgetRowWhere] = {"budget_id": existing_budget_id}
-        await db.litellm_budgettable.update(where=budget_where, data=budget_update)
+        await database_rows.BudgetRowsRepository(db).change_values(existing_budget_id, budget_update)
         return existing_budget_id
     if soft_budget is None:
         return None
@@ -3250,14 +3221,14 @@ async def _update_key_soft_budget(
         "created_by": changed_by,
         "updated_by": changed_by,
     }
-    created_budget: Final = await db.litellm_budgettable.create(data=budget_create)
+    created_budget: Final = await database_rows.BudgetRowsRepository(db).insert_values(budget_create)
     return created_budget.budget_id
 
 
 async def _apply_soft_budget_update(
     data: UpdateKeyRequest,
     non_default_values: Mapping[str, object],
-    db: _KeyUpdateTx,
+    db: database_transactions.QueryTransaction,
     existing_key_row: LiteLLM_VerificationToken,
     changed_by: str,
 ) -> Mapping[str, object]:
@@ -3276,8 +3247,7 @@ async def _apply_soft_budget_update(
 async def _apply_object_permission_update(
     data_json: Mapping[str, object],
     existing_object_permission_id: str | None,
-    prisma_client: PrismaClient,
-    table: "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]",
+    tx: database_transactions.QueryTransaction,
 ) -> Mapping[str, object]:
     """Upsert the requested object permission row inside the caller's writer transaction."""
     new_object_permission: Final = data_json.get("object_permission")
@@ -3296,11 +3266,10 @@ async def _apply_object_permission_update(
     upsert: Final = await prepare_object_permission_upsert(
         new_object_permission=grants,
         existing_object_permission_id=existing_object_permission_id,
-        prisma_client=prisma_client,
+        prisma_client=tx,
     )
-    row: Final = await table.upsert(
-        where={"object_permission_id": upsert.object_permission_id},
-        data={"create": upsert.record, "update": upsert.record},
+    row: Final = await database_rows.ObjectPermissionRowsRepository(tx).upsert_permission(
+        upsert.record, without_identity(upsert.record, "object_permission_id", upsert.object_permission_id)
     )
     return MappingProxyType(
         {
@@ -3311,7 +3280,7 @@ async def _apply_object_permission_update(
 
 
 async def _write_guarded_project_assignment(
-    table: "TableActions[_KeyRowDumpable]",
+    tx: database_transactions.QueryTransaction,
     hashed_token: str,
     existing_key_row: LiteLLM_VerificationToken,
     data: Mapping[str, object],
@@ -3322,31 +3291,19 @@ async def _write_guarded_project_assignment(
         )
         or []
     )
-    models_guard: Final[Mapping[str, object]] = (
-        {"OR": [{"models": {"equals": list[str]()}}, {"models": {"equals": None}}]}
-        if not validated_models
-        else {"models": {"equals": validated_models}}
-    )
-    updated_count: Final = await table.update_many(
-        where={
-            "token": hashed_token,
-            "project_id": None,
-            "team_id": existing_key_row.team_id,
-            **models_guard,
-            "max_budget": existing_key_row.max_budget,
-            "object_permission_id": existing_key_row.object_permission_id,
-        },
-        data=data,
-    )
-    if updated_count == 0:
+    keys: Final = database_rows.KeyLookupRowsRepository(tx)
+    if not await keys.lock_unassigned_key(
+        hashed_token,
+        existing_key_row.team_id,
+        validated_models,
+        existing_key_row.max_budget,
+        existing_key_row.object_permission_id,
+    ):
         raise HTTPException(
             status_code=400,
             detail="Project assignment failed because the key was updated concurrently. Retry the request.",
         )
-    return await table.find_unique(
-        where={"token": hashed_token},
-        include={"object_permission": True},
-    )
+    return await keys.change_with_permission(hashed_token, without_identity(data, "token", hashed_token))
 
 
 async def _update_key_row_assigning_project(
@@ -3357,18 +3314,14 @@ async def _update_key_row_assigning_project(
 ) -> _KeyUpdateResult:
     """Assign a project in one writer transaction, guarded on the key's validated state."""
     hashed_token: Final = _hash_token_if_needed(key)
-    async with prisma_client.tx() as tx_ctx:
-        tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
-            "_KeyUpdateTx", tx_ctx
-        )
+    async with database_transactions.transaction(prisma_client) as tx:
         update_values: Final[Mapping[str, object]] = await _apply_object_permission_update(
             data_json=non_default_values,
             existing_object_permission_id=existing_key_row.object_permission_id,
-            prisma_client=prisma_client,
-            table=tx.litellm_objectpermissiontable,
+            tx=tx,
         )
         updated_row: Final = await _write_guarded_project_assignment(
-            table=tx.litellm_verificationtoken,
+            tx=tx,
             hashed_token=hashed_token,
             existing_key_row=existing_key_row,
             data=await rebase_budget_limits_update(
@@ -3398,17 +3351,12 @@ async def _update_key_row_with_soft_budget(
     expect_unassigned_project: bool = False,
 ) -> _KeyUpdateResult:
     hashed_token: Final = hash_token_if_needed(key)
-    key_where: Final[_KeyRowWhere] = {"token": hashed_token}
-    async with prisma_client.tx() as tx_ctx:
-        tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
-            "_KeyUpdateTx", tx_ctx
-        )
+    async with database_transactions.transaction(prisma_client) as tx:
         update_input: Final[Mapping[str, object]] = (
             await _apply_object_permission_update(
                 data_json=non_default_values,
                 existing_object_permission_id=existing_key_row.object_permission_id,
-                prisma_client=prisma_client,
-                table=tx.litellm_objectpermissiontable,
+                tx=tx,
             )
             if expect_unassigned_project
             else non_default_values
@@ -3420,7 +3368,6 @@ async def _update_key_row_with_soft_budget(
             existing_key_row=existing_key_row,
             changed_by=changed_by,
         )
-        include_object_permission: Final[prisma.types.LiteLLM_VerificationTokenInclude] = {"object_permission": True}
         update_payload: Final = await rebase_budget_limits_update(
             tx,
             "LiteLLM_VerificationToken",
@@ -3432,16 +3379,14 @@ async def _update_key_row_with_soft_budget(
         )
         updated_row: Final = (
             await _write_guarded_project_assignment(
-                table=tx.litellm_verificationtoken,
+                tx=tx,
                 hashed_token=hashed_token,
                 existing_key_row=existing_key_row,
                 data=update_payload,
             )
             if expect_unassigned_project
-            else await tx.litellm_verificationtoken.update(
-                where=key_where,
-                data=update_payload,
-                include=include_object_permission,
+            else await database_rows.KeyLookupRowsRepository(tx).change_with_permission(
+                hashed_token, without_identity(update_payload, "token", hashed_token)
             )
         )
     updated_data: Final[Mapping[str, object]] = (
@@ -3457,7 +3402,7 @@ class _SoftBudgetChange(NamedTuple):
 
 
 async def _key_row_after_soft_budget_write(
-    db: _KeyUpdateTx,
+    db: database_transactions.QueryTransaction,
     data: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
     change: _SoftBudgetChange,
@@ -3475,11 +3420,10 @@ async def _key_row_after_soft_budget_write(
 
 
 async def _write_key_update_in_tx(
-    tx: _KeyUpdateTx,
+    tx: database_transactions.QueryTransaction,
     hashed_token: str,
     data: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
-    include: Mapping[str, object] | None = None,
     soft_budget_change: _SoftBudgetChange | None = None,
 ) -> "prisma_models.LiteLLM_VerificationToken | None":
     key_row: Final = (
@@ -3490,7 +3434,19 @@ async def _write_key_update_in_tx(
     rebased: Final = await rebase_budget_limits_update(
         tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, key_row
     )
-    return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
+    return await _save_key_changes(tx, hashed_token, rebased)
+
+
+async def _save_key_changes(
+    client: PrismaClient | database_transactions.QueryTransaction,
+    hashed_token: str,
+    data: Mapping[str, object],
+) -> "prisma_models.LiteLLM_VerificationToken | None":
+    keys: Final = database_rows.KeyLookupRowsRepository(client)
+    replacement: Final = data.get("token", hashed_token)
+    if isinstance(replacement, str) and replacement != hashed_token:
+        return await keys.rotate_key(hashed_token, without_identity(data, "token", replacement), replacement)
+    return await keys.change_with_permission(hashed_token, without_identity(data, "token", hashed_token))
 
 
 async def _write_key_update(
@@ -3498,20 +3454,11 @@ async def _write_key_update(
     hashed_token: str,
     data: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
-    include: Mapping[str, object] | None = None,
 ) -> "prisma_models.LiteLLM_VerificationToken | None":
     if "budget_limits" not in data and "budget_duration" not in data:
-        return await VerificationTokenRepository(prisma_client).table.update(
-            where={"token": hashed_token}, data=data, include=include
-        )
-    async with prisma_client.tx() as tx_ctx:
-        return await _write_key_update_in_tx(
-            cast("_KeyUpdateTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
-            hashed_token,
-            data,
-            existing_key_row,
-            include,
-        )
+        return await _save_key_changes(prisma_client, hashed_token, data)
+    async with database_transactions.transaction(prisma_client) as tx:
+        return await _write_key_update_in_tx(tx, hashed_token, data, existing_key_row)
 
 
 async def _update_key_row(
@@ -3527,7 +3474,6 @@ async def _update_key_row(
             hashed_token,
             with_settings_updated_at(prisma_client.jsonify_object({**update_values, "token": hashed_token})),
             existing_key_row,
-            include={"object_permission": True},
         )
         return {"token": hashed_token, "data": updated.model_dump() if updated is not None else {}}
     key_update_data: Final = MappingProxyType({**update_values, "token": key})
@@ -3800,9 +3746,8 @@ async def _write_prepared_key_update_object_permission(
     if upsert is None:
         return data_json
 
-    await ObjectPermissionRepository(prisma_client).table.upsert(
-        where={"object_permission_id": upsert.object_permission_id},
-        data={"create": upsert.record, "update": upsert.record},
+    await database_rows.ObjectPermissionRowsRepository(prisma_client).upsert_permission(
+        upsert.record, without_identity(upsert.record, "object_permission_id", upsert.object_permission_id)
     )
     return _key_update_pointing_at_object_permission(data_json, upsert)
 
@@ -4966,9 +4911,8 @@ async def update_key_fn(
             managed_values: Final = {
                 field: value for field, value in update_values.items() if field in FleetKeyLimits.model_fields
             }
-            updated: Final = await _writer_verification_token_table(prisma_client).update_many(
-                where={"key_id": fleet_key_id, "token": key},
-                data=with_settings_updated_at(managed_values),
+            updated: Final = await database_rows.KeyLookupRowsRepository(prisma_client).change_fleet_limits(
+                key, with_settings_updated_at(managed_values), fleet_key_id
             )
             if updated != 1:
                 raise HTTPException(status_code=409, detail="Regional key changed during the update.")
@@ -5295,14 +5239,8 @@ async def _key_created_email_status(
 async def _release_alias_from_inactive_keys(
     prisma_client: PrismaClient, team_id: str, user_id: str, key_alias: str
 ) -> int:
-    return await _writer_verification_token_table(prisma_client).update_many(
-        where={
-            "key_alias": key_alias,
-            "team_id": team_id,
-            "user_id": user_id,
-            "OR": [{"blocked": True}, {"expires": {"lte": datetime.now(timezone.utc)}}],
-        },
-        data={"key_alias": None},
+    return await database_rows.KeyLookupRowsRepository(prisma_client).release_inactive_alias(
+        key_alias, team_id, user_id, datetime.now(timezone.utc)
     )
 
 
@@ -5485,17 +5423,11 @@ async def bulk_generate_team_keys(
     non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
 
     now: Final = datetime.now(timezone.utc)
-    active_keys: Final = await find_many_in(
-        _writer_verification_token_table(prisma_client),
-        "user_id",
+    active_keys: Final = await fetch_in_chunks(
         (user_id for user_id in requested_ids if user_id not in non_members),
-        where={
-            "team_id": data.team_id,
-            "AND": [
-                {"OR": [{"blocked": False}, {"blocked": None}]},
-                {"OR": [{"expires": None}, {"expires": {"gt": now}}]},
-            ],
-        },
+        lambda chunk: database_rows.KeyLookupRowsRepository(prisma_client).active_team_user_keys(
+            data.team_id, now, chunk, use_writer=True
+        ),
     )
     members_with_key: Final = frozenset(row.user_id for row in active_keys)
 
@@ -5602,16 +5534,8 @@ async def bulk_update_team_keys(
         # `blocked` is Boolean? with no default; `/key/generate` writes NULL. Prisma's `NOT`
         # excludes NULLs, so explicitly OR `false` with `null` to include them.
         now: Final = datetime.now(timezone.utc)
-        existing_keys = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-            where={
-                "team_id": data.team_id,
-                "AND": [
-                    {"OR": [{"blocked": False}, {"blocked": None}]},
-                    {"OR": [{"expires": None}, {"expires": {"gt": now}}]},
-                ],
-            },
-            order={"token": "asc"},
-            take=MAX_BATCH_SIZE + 1,
+        existing_keys = await database_rows.KeyLookupRowsRepository(prisma_client).active_team_keys(
+            data.team_id, now, MAX_BATCH_SIZE + 1
         )
         if len(existing_keys) > MAX_BATCH_SIZE:
             raise HTTPException(
@@ -5620,9 +5544,7 @@ async def bulk_update_team_keys(
                     "error": f"Team {data.team_id} has more than {MAX_BATCH_SIZE} keys. Use `key_ids` to update in batches of {MAX_BATCH_SIZE}."
                 },
             )
-        requested_tokens = cast(  # cast-ok: token is the table's primary key, so a row read back always carries one
-            "list[str]", [row.token for row in existing_keys]
-        )
+        requested_tokens = [row.token for row in existing_keys]
     else:
         if data.key_ids is None or len(data.key_ids) == 0:
             raise HTTPException(
@@ -6866,18 +6788,8 @@ def _transform_verification_tokens_to_deleted_records(
 async def _save_deleted_verification_token_records(
     records: Sequence[Mapping[str, object]],
     prisma_client: PrismaClient | database_transactions.QueryTransaction,
-    tx: "Prisma | None" = None,
 ) -> None:
-    """Save deleted verification token records to the database.
-
-    ``tx`` runs the write on that transaction's connection instead of a fresh
-    one, so a caller batching this with other writes gets one all-or-nothing
-    commit.
-    """
     if not records:
-        return
-    if tx is not None:
-        await tx.litellm_deletedverificationtoken.create_many(data=records)
         return
     await database_rows.DeletedVerificationTokenRowsRepository(prisma_client).archive_keys(records)
 
@@ -6887,7 +6799,6 @@ async def persist_deleted_verification_tokens(
     prisma_client: PrismaClient | database_transactions.QueryTransaction,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None = None,
-    tx: "Prisma | None" = None,
 ) -> None:
     """Persist deleted verification token records by transforming and saving them."""
     records: Final = _transform_verification_tokens_to_deleted_records(
@@ -6898,7 +6809,6 @@ async def persist_deleted_verification_tokens(
     await _save_deleted_verification_token_records(
         records=records,
         prisma_client=prisma_client,
-        tx=tx,
     )
 
 
@@ -7236,7 +7146,7 @@ def _grace_period_seconds(requested: str | None) -> int | _InvalidGracePeriod:
 
 
 async def _insert_deprecated_key(
-    tx: _KeyUpdateTx,
+    tx: database_transactions.QueryTransaction,
     old_token_hash: str,
     new_token_hash: str,
     grace_seconds: int,
@@ -7246,19 +7156,8 @@ async def _insert_deprecated_key(
         return
 
     revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
-    await tx.litellm_deprecatedverificationtoken.upsert(
-        where={"token": old_token_hash},
-        data={
-            "create": {
-                "token": old_token_hash,
-                "active_token_id": new_token_hash,
-                "revoke_at": revoke_at,
-            },
-            "update": {
-                "active_token_id": new_token_hash,
-                "revoke_at": revoke_at,
-            },
-        },
+    await database_rows.DeprecatedVerificationTokenRowsRepository(tx).save_grace_period(
+        old_token_hash, new_token_hash, revoke_at
     )
     verbose_proxy_logger.debug("Deprecated key retained until %s", revoke_at)
 
@@ -7442,15 +7341,18 @@ async def _execute_virtual_key_regeneration(
         prisma_client=prisma_client,
     )
 
-    async with prisma_client.tx() as tx:
-        key_tx: Final = cast("_KeyUpdateTx", tx)  # cast-ok: transaction exposes the same table actions
+    async with database_transactions.transaction(prisma_client) as tx:
         if object_permission_upsert is not None:
-            await key_tx.litellm_objectpermissiontable.upsert(
-                where={"object_permission_id": object_permission_upsert.object_permission_id},
-                data={"create": object_permission_upsert.record, "update": object_permission_upsert.record},
+            await database_rows.ObjectPermissionRowsRepository(tx).upsert_permission(
+                object_permission_upsert.record,
+                without_identity(
+                    object_permission_upsert.record,
+                    "object_permission_id",
+                    object_permission_upsert.object_permission_id,
+                ),
             )
         updated_token: Final = await _write_key_update_in_tx(
-            key_tx,
+            tx,
             hashed_api_key,
             with_settings_updated_at(jsonified_update_data),
             key_in_db,
@@ -7466,13 +7368,12 @@ async def _execute_virtual_key_regeneration(
             keys=[
                 key_in_db.model_copy(update={"key_id": aliasless_key_id}) if aliasless_key_id is not None else key_in_db
             ],
-            prisma_client=prisma_client,
+            prisma_client=tx,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
-            tx=tx,
         )
         await _insert_deprecated_key(
-            tx=key_tx,
+            tx=tx,
             old_token_hash=hashed_api_key,
             new_token_hash=new_token_hash,
             grace_seconds=grace_seconds,
@@ -7945,16 +7846,14 @@ async def _reset_key_budget_windows(
     """
     from litellm.proxy.proxy_server import set_spend_counter_with_floor_and_broadcast
 
-    async with prisma_client.tx() as tx_ctx:
-        tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+    async with database_transactions.transaction(prisma_client) as tx:
         windows: Final = await lock_budget_limits(tx, "LiteLLM_VerificationToken", hashed_api_key)
         if not windows:
             return
         now: Final = datetime.now(timezone.utc)
         reset_windows: Final = tuple(_advance_one_key_budget_window(w, now) for w in windows)
-        await tx.litellm_verificationtoken.update(
-            where={"token": hashed_api_key},
-            data={"budget_limits": json.dumps(reset_windows, default=str)},
+        await database_rows.KeyLookupRowsRepository(tx).change_key(
+            hashed_api_key, {"budget_limits": json.dumps(reset_windows, default=str)}
         )
 
     for window in reset_windows:
@@ -9152,9 +9051,8 @@ async def block_key(
             code=status.HTTP_404_NOT_FOUND,
         )
 
-    record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).update(
-        where={"token": hashed_token},
-        data=with_settings_updated_at({"blocked": True}),
+    record: Final = await database_rows.KeyLookupRowsRepository(prisma_client).change_key(
+        hashed_token, with_settings_updated_at({"blocked": True})
     )
 
     if is_audit_logging_enabled():
@@ -9267,9 +9165,8 @@ async def unblock_key(
             code=status.HTTP_404_NOT_FOUND,
         )
 
-    record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).update(
-        where={"token": hashed_token},
-        data=with_settings_updated_at({"blocked": False}),
+    record: Final = await database_rows.KeyLookupRowsRepository(prisma_client).change_key(
+        hashed_token, with_settings_updated_at({"blocked": False})
     )
 
     if is_audit_logging_enabled():

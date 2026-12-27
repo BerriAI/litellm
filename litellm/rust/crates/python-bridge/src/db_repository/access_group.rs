@@ -421,4 +421,83 @@ impl RustAccessGroupRepository {
             })?,
         )
     }
+
+    fn affected_team_groups<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        desired: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .affected_team_groups(&team_id, &desired)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_changed_groups<'py>(
+        &self,
+        py: Python<'py>,
+        group_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_changed_groups(&group_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn attach_team<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        group_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .attach_team(&team_id, &group_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn detach_group_team<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        group_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .detach_group_team(&team_id, &group_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

@@ -231,7 +231,7 @@ async def invalidate_cached_object_permissions(
 
 async def set_object_permission(
     data_json: dict[str, object],
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
     can_grant_apps: bool = False,
 ) -> dict[str, object]:
     """

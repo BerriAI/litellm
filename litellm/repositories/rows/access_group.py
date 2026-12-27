@@ -161,3 +161,17 @@ class AccessGroupRowsRepository:
     async def repoint_key(self, previous_token: str, new_token: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.repoint_key(previous_token, new_token)
         return rust_database.raw_rows(stored)
+
+    async def affected_team_groups(self, team_id: str, desired: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.affected_team_groups(team_id, list(desired))
+        return rust_database.raw_rows(stored)
+
+    async def lock_changed_groups(self, group_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_changed_groups(list(group_ids))
+        return rust_database.raw_rows(stored)
+
+    async def attach_team(self, team_id: str, group_ids: Sequence[str]) -> int:
+        return await self._repository.attach_team(team_id, list(group_ids))
+
+    async def detach_group_team(self, team_id: str, group_ids: Sequence[str]) -> int:
+        return await self._repository.detach_group_team(team_id, list(group_ids))

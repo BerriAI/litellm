@@ -24,6 +24,9 @@ from litellm.proxy.auth.auth_checks import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
+
 @pytest.mark.asyncio
 async def test_team_member_budget_check_exceeds_budget():
     """Test that common_checks raises BudgetExceededError when team member spend exceeds budget."""

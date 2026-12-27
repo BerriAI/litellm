@@ -1543,4 +1543,163 @@ impl RustTeamRepository {
             })?,
         )
     }
+    #[pyo3(signature = (organization_id, *, use_writer=false))]
+    fn organization_allocations<'py>(
+        &self,
+        py: Python<'py>,
+        organization_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .organization_allocations(&organization_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_org_team_allocation<'py>(
+        &self,
+        py: Python<'py>,
+        organization_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_org_team_allocation(&organization_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn current_org_allocations<'py>(
+        &self,
+        py: Python<'py>,
+        organization_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .current_org_allocations(&organization_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn create_team<'py>(&self, py: Python<'py>, values: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.create_team(&values).await.map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn lock_team_access_groups<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_team_access_groups(&team_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (field, owner_id, *, use_writer=false))]
+    fn other_team_allocations<'py>(
+        &self,
+        py: Python<'py>,
+        field: String,
+        owner_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .other_team_allocations(&field, &owner_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+    #[pyo3(signature = (team_id, changes, guard_budget, expected_budget, expected_organization))]
+    fn update_team_settings<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        changes: String,
+        guard_budget: bool,
+        expected_budget: Option<f64>,
+        expected_organization: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_team_settings(
+                        &team_id,
+                        &changes,
+                        guard_budget,
+                        expected_budget,
+                        expected_organization.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn lock_team_window_settings<'py>(
+        &self,
+        py: Python<'py>,
+        row_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_team_window_settings(&row_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

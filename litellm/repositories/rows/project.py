@@ -171,3 +171,11 @@ class ProjectRowsRepository:
 
     async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
         await self._repository.lock_reset_rows(list(budget_ids))
+
+    async def other_project_allocations(
+        self, field: str, owner_id: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.other_project_allocations(
+            field, owner_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

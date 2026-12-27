@@ -1359,3 +1359,60 @@ async def test_rotating_a_search_tool_checks_stored_json_and_preserves_a_simulta
         assert await tools.replace_stored_params(row.search_tool_id, json.dumps(original), "{}") == 0
         current: Final = await tools.record_by_search_tool_id(row.search_tool_id)
         assert current is not None and current.litellm_params == replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_batch_accounting_owner_controls_retirement_and_preserves_the_file_snapshot(legacy: bool) -> None:
+    import logging
+
+    from litellm.proxy.openai_files_endpoints.common_utils import update_batch_in_database
+    from litellm.types.utils import LiteLLMBatch
+
+    batch_id: Final = uuid.uuid4().hex
+    response: Final = LiteLLMBatch(
+        id=batch_id,
+        completion_window="24h",
+        created_at=1234567890,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
+    )
+    with migrated_database() as url:
+        if legacy:
+            write_rows(
+                'ALTER TABLE "LiteLLM_ManagedObjectTable" RENAME COLUMN batch_processed TO unused_flag',
+                (),
+                database_url=url,
+            )
+        write_rows(
+            'INSERT INTO "LiteLLM_ManagedObjectTable" '
+            "(id, model_object_id, unified_object_id, file_object, status, file_purpose, created_at, updated_at) "
+            "VALUES (%s, %s, %s, '{}', 'running', 'batch', now(), now())",
+            (uuid.uuid4().hex, uuid.uuid4().hex, batch_id),
+            database_url=url,
+        )
+        async with connected_proxy_database(url) as client:
+            for batch, poller, status in (
+                (response.model_copy(update={"status": "failed"}), True, "running"),
+                (response, True, "complete"),
+                (response, False, "complete"),
+            ):
+                await update_batch_in_database(
+                    batch_id=batch_id,
+                    unified_batch_id=batch_id,
+                    response=batch,
+                    managed_files_obj=object(),
+                    prisma_client=client,
+                    verbose_proxy_logger=logging.getLogger(__name__),
+                    poller_owns_accounting=poller,
+                )
+                (stored,) = read_rows(
+                    """SELECT status, file_object->>'id' AS snapshot, to_jsonb(m)->'batch_processed' AS retired
+                       FROM "LiteLLM_ManagedObjectTable" m WHERE unified_object_id = %s""",
+                    (batch_id,),
+                    database_url=url,
+                )
+                assert stored == {"status": status, "snapshot": batch_id, "retired": None if legacy else not poller}

@@ -14,8 +14,8 @@ module eagerly from `team_endpoints` would put it in `sys.modules` without its
 router ever being included, which drops its routes from the OpenAPI schema.
 """
 
-from collections.abc import Mapping, Sequence
-from typing import Final, Protocol
+from collections.abc import Sequence
+from typing import Final
 
 from pydantic import TypeAdapter
 
@@ -26,65 +26,10 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
 from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.types.llms.base import LiteLLMBaseModel
-
-# Team-side writers take this advisory lock before reconciling. Both assignment routes
-# lock team rows before group rows, in ID order within each set.
-TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
-
-# Every transaction that writes several user rows locks them through this first, so all of
-# them take user row locks in one shared order and none can wait on another in a cycle.
-USER_ROWS_LOCK_SQL: Final = (
-    'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR UPDATE'
-)
-
-# USER_ROWS_LOCK_SQL can only lock rows that already exist. A member add also creates the rows
-# that are missing, so it takes these per-user-id advisory locks first, in key order: a second
-# add naming the same new user then waits here until the first has committed the row, and its
-# row lock sees it. The class id keeps these keys apart from the team advisory locks.
-USER_IDS_ADVISORY_LOCK_SQL: Final = (
-    "SELECT pg_advisory_xact_lock(1970496882, key) IS NULL AS locked"
-    " FROM (SELECT DISTINCT hashtext(user_id) AS key FROM unnest($1::text[]) AS user_id ORDER BY key) AS keys"
-)
-
-DETACH_TEAM_FROM_USERS_SQL: Final = (
-    "UPDATE \"LiteLLM_UserTable\" SET teams = array_remove(teams, $1), updated_at = (NOW() AT TIME ZONE 'UTC')"
-    " WHERE user_id = ANY($2::text[])"
-)
-
-_READ_TEAM_SQL: Final = 'SELECT access_group_ids FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE'
-
-# The groups the team is on either side of the reconcile, so the cache step is driven by
-# desired state rather than by which rows this attempt happened to change. A retry after a
-# failed invalidation finds the same set even though its statements are already no-ops.
-_AFFECTED_SQL: Final = """
-SELECT access_group_id, ($1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))) IS TRUE AS attached
-FROM "LiteLLM_AccessGroupTable"
-WHERE access_group_id = ANY($2::TEXT[])
-   OR $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))
-"""
-
-_LOCK_GROUPS_SQL: Final = """
-SELECT access_group_id FROM "LiteLLM_AccessGroupTable"
-WHERE access_group_id = ANY($1::TEXT[])
-ORDER BY access_group_id COLLATE "C" FOR UPDATE
-"""
-
-_ATTACH_SQL: Final = """
-UPDATE "LiteLLM_AccessGroupTable"
-SET assigned_team_ids = array_append(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]), $1)
-WHERE access_group_id = ANY($2::TEXT[])
-  AND NOT ($1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[])))
-RETURNING access_group_id
-"""
-
-_DETACH_SQL: Final = """
-UPDATE "LiteLLM_AccessGroupTable"
-SET assigned_team_ids = array_remove(assigned_team_ids, $1)
-WHERE $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))
-  AND access_group_id = ANY($2::TEXT[])
-RETURNING access_group_id
-"""
 
 
 class _AffectedGroup(LiteLLMBaseModel):
@@ -100,25 +45,6 @@ _AffectedGroups: Final = TypeAdapter(tuple[_AffectedGroup, ...])
 _TeamRows: Final = TypeAdapter(tuple[_TeamGroups, ...])
 
 
-class AccessGroupSyncTx(Protocol):
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
-class _Transaction(Protocol):
-    async def __aenter__(self) -> AccessGroupSyncTx: ...
-
-    async def __aexit__(self, *exc_info: object) -> None: ...
-
-
-class _PrismaDb(Protocol):
-    def tx(self) -> _Transaction: ...
-
-
-class _PrismaClient(Protocol):
-    @property
-    def db(self) -> _PrismaDb: ...
-
-
 async def invalidate_access_group_caches(access_group_ids: Sequence[str]) -> None:
     """One pipelined broadcast, so a write touching many groups cannot pass the publisher's pending cap."""
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -131,7 +57,9 @@ async def invalidate_access_group_caches(access_group_ids: Sequence[str]) -> Non
     await broadcast_evictions(cache_keys=cache_keys)
 
 
-async def reconcile_team_access_group_membership(tx: AccessGroupSyncTx, team_id: str) -> tuple[str, ...]:
+async def reconcile_team_access_group_membership(
+    tx: database_transactions.QueryTransaction, team_id: str
+) -> tuple[str, ...]:
     """
     Reconcile every access group's `assigned_team_ids` against the team's own
     `access_group_ids`, and return the groups whose cache the caller has to drop once the
@@ -151,25 +79,32 @@ async def reconcile_team_access_group_membership(tx: AccessGroupSyncTx, team_id:
     concurrent write for a different team cannot be lost the way a read-modify-write of
     the whole array can, and the pair commits together or not at all.
     """
-    await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
-    team_rows: Final = _TeamRows.validate_python(await tx.query_raw(_READ_TEAM_SQL, team_id))
+    await database_rows.TeamMembershipRowsRepository(tx).lock_team(team_id)
+    team_rows: Final = _TeamRows.validate_python(
+        await database_rows.TeamRowsRepository(tx).lock_team_access_groups(team_id)
+    )
     desired: Final = (team_rows[0].access_group_ids or ()) if team_rows else ()
-    affected: Final = _AffectedGroups.validate_python(await tx.query_raw(_AFFECTED_SQL, team_id, desired))
+    affected: Final = _AffectedGroups.validate_python(
+        await database_rows.AccessGroupRowsRepository(tx).affected_team_groups(team_id, desired)
+    )
     wanted: Final = frozenset(desired)
     additions: Final = tuple(group.access_group_id for group in affected if not group.attached)
     removals: Final = tuple(group.access_group_id for group in affected if group.access_group_id not in wanted)
     if additions or removals:
-        await tx.query_raw(_LOCK_GROUPS_SQL, (*additions, *removals))
+        await database_rows.AccessGroupRowsRepository(tx).lock_changed_groups((*additions, *removals))
     if additions:
-        await tx.query_raw(_ATTACH_SQL, team_id, additions)
+        await database_rows.AccessGroupRowsRepository(tx).attach_team(team_id, additions)
     if removals:
-        await tx.query_raw(_DETACH_SQL, team_id, removals)
+        await database_rows.AccessGroupRowsRepository(tx).detach_group_team(team_id, removals)
     return tuple(group.access_group_id for group in affected)
 
 
-async def sync_team_access_group_membership(prisma_client: _PrismaClient, team_id: str) -> None:
+async def sync_team_access_group_membership(prisma_client: DatabaseClient, team_id: str) -> None:
     """Reconcile the mirror for an already committed team write, in its own transaction."""
-    async with db_span("sync_team_access_group_membership", "LiteLLM_AccessGroupTable"), prisma_client.db.tx() as tx:
+    async with (
+        db_span("sync_team_access_group_membership", "LiteLLM_AccessGroupTable"),
+        database_transactions.transaction(prisma_client.db) as tx,
+    ):
         affected: Final = await reconcile_team_access_group_membership(tx, team_id)
 
     await invalidate_access_group_caches(affected)

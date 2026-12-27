@@ -13,17 +13,17 @@ All /customer management endpoints
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Annotated, Final, NamedTuple
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, TypeAdapter
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_BudgetTable as PrismaBudgetRow
     from prisma.models import LiteLLM_EndUserTable as PrismaEndUserRow
 
     from litellm.proxy.utils import PrismaClient
@@ -47,9 +47,7 @@ from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import end_user_counter
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import update_many_in
-from litellm.repositories.end_user_repository import EndUserRepository
+from litellm.repositories.chunked_in import write_in_chunks
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -60,7 +58,6 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
     UnblockUsersResponse,
 )
 
-_RowT_co = TypeVar("_RowT_co", covariant=True)
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _CLEARABLE_LIST_FIELDS: Final = frozenset({"models"})
 _LISTED_ENTRIES: Final = TypeAdapter(list[object])
@@ -78,54 +75,6 @@ def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str
     if isinstance(value, (list, dict)) and not value:
         return False
     return value != 0
-
-
-if TYPE_CHECKING:
-
-    class _TableOps(Protocol[_RowT_co]):
-        async def find_first(
-            self,
-            where: Mapping[str, object] | None = None,
-            include: Mapping[str, bool] | None = None,
-        ) -> _RowT_co | None: ...
-
-        async def find_many(
-            self,
-            where: Mapping[str, object] | None = None,
-            include: Mapping[str, bool] | None = None,
-            take: int | None = None,
-            skip: int | None = None,
-            order: Mapping[str, str] | None = None,
-        ) -> Sequence[_RowT_co]: ...
-
-        async def create(
-            self,
-            data: Mapping[str, object],
-            include: Mapping[str, bool] | None = None,
-        ) -> _RowT_co: ...
-
-        async def update(
-            self,
-            where: Mapping[str, object],
-            data: Mapping[str, object],
-            include: Mapping[str, bool] | None = None,
-        ) -> _RowT_co | None: ...
-
-        async def upsert(
-            self,
-            where: Mapping[str, object],
-            data: Mapping[str, Mapping[str, object]],
-        ) -> _RowT_co: ...
-
-        async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-@overload
-def _typed_table(repo: EndUserRepository) -> "_TableOps[PrismaEndUserRow]": ...
-@overload
-def _typed_table(repo: BudgetRepository) -> "_TableOps[PrismaBudgetRow]": ...
-def _typed_table(repo: EndUserRepository | BudgetRepository) -> object:
-    return repo.table
 
 
 router: Final = APIRouter()
@@ -249,12 +198,8 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
         )
 
     if prisma_client is not None:
-        _ = await update_many_in(
-            EndUserRepository(prisma_client).table,
-            "user_id",
-            data.user_ids,
-            data={"blocked": False},
-            atomicity="per_chunk_ok",
+        _ = await write_in_chunks(
+            data.user_ids, database_rows.EndUserRowsRepository(prisma_client).unblock_users, atomicity="per_chunk_ok"
         )
         await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
     unblocked: Final = frozenset(data.user_ids)
@@ -461,8 +406,8 @@ async def new_end_user(
         if _new_budget is not None:
             budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
             try:
-                budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
-                    data={
+                budget_record: Final = await database_rows.BudgetRowsRepository(prisma_client).insert_values(
+                    {
                         **budget_fields,
                         **_json_text_columns(budget_fields),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
@@ -501,9 +446,8 @@ async def new_end_user(
             new_end_user_obj.pop("object_permission", None)
 
         ## WRITE TO DB ##
-        end_user_record: Final = await _typed_table(EndUserRepository(prisma_client)).create(
-            data=new_end_user_obj,
-            include={"litellm_budget_table": True, "object_permission": True},
+        end_user_record: Final = await database_rows.EndUserRowsRepository(prisma_client).create_end_user(
+            new_end_user_obj
         )
 
         await _evict_end_user_cache_keys(_end_user_cache_keys((data.user_id,)))
@@ -513,7 +457,11 @@ async def new_end_user(
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.customer_endpoints.new_end_user(): Exception occured - %s", e
         )
-        if "Unique constraint failed on the fields: (`user_id`)" in str(e):
+        if (
+            isinstance(e, database_transactions.QueryFailure)
+            and e.sqlstate == "23505"
+            and e.constraint == "LiteLLM_EndUserTable_pkey"
+        ):
             raise ProxyException(
                 message=f"Customer already exists, passed user_id={data.user_id}. Please pass a new user_id.",
                 type="bad_request",
@@ -729,7 +677,7 @@ async def update_end_user(
             elif k in LiteLLM_BudgetTable.model_fields:
                 budget_table_data[k] = v
 
-            elif k in LiteLLM_EndUserTable.model_fields:
+            elif k != "user_id" and k in LiteLLM_EndUserTable.model_fields:
                 update_end_user_table_data[k] = v
 
         ## Handle object permission updates (MCP servers, vector stores, etc.)
@@ -742,23 +690,20 @@ async def update_end_user(
 
         ## Check if we need to create a new budget (only if budget fields are provided, not just budget_id) ##
         if budget_table_data:
-            if end_user_budget_table is None:
-                ## Create new budget ##
-                budget_table_data_record = await _typed_table(BudgetRepository(prisma_client)).create(
-                    data={
+            if end_user_budget_table is None or end_user_budget_table.budget_id is None:
+                budget_table_data_record = await database_rows.BudgetRowsRepository(prisma_client).insert_values(
+                    {
                         **budget_table_data,
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                    },
-                    include={"end_users": True},
+                    }
                 )
 
                 update_end_user_table_data["budget_id"] = budget_table_data_record.budget_id
             else:
                 ## Update existing budget ##
-                budget_table_data_record = await _typed_table(BudgetRepository(prisma_client)).update(
-                    where={"budget_id": end_user_budget_table.budget_id},
-                    data=budget_table_data,
+                budget_table_data_record = await database_rows.BudgetRowsRepository(prisma_client).change_values(
+                    end_user_budget_table.budget_id, budget_table_data
                 )
 
         ## Update user table, with update params + new budget id (if set) ##
@@ -774,12 +719,9 @@ async def update_end_user(
             update_end_user_table_data.pop("object_permission", None)
 
         if data.user_id is not None and len(data.user_id) > 0:
-            update_end_user_table_data["user_id"] = data.user_id
             verbose_proxy_logger.debug("In update customer, user_id condition block.")
-            response: Final = await _typed_table(EndUserRepository(prisma_client)).update(
-                where={"user_id": data.user_id},
-                data=update_end_user_table_data,
-                include={"litellm_budget_table": True, "object_permission": True},
+            response: Final = await database_rows.EndUserRowsRepository(prisma_client).change_end_user(
+                data.user_id, update_end_user_table_data
             )
             if response is None:
                 raise ValueError(f"Failed updating customer data. User ID does not exist passed user_id={data.user_id}")
@@ -936,19 +878,8 @@ async def list_end_user(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
 
-        response: Final = await _typed_table(EndUserRepository(prisma_client)).find_many(
-            where={
-                "OR": (
-                    {"user_id": {"contains": search, "mode": "insensitive"}},
-                    {"alias": {"contains": search, "mode": "insensitive"}},
-                )
-            }
-            if search
-            else None,
-            include={"litellm_budget_table": True, "object_permission": True},
-            take=page_size,
-            skip=(page - 1) * page_size,
-            order={"user_id": "asc"},
+        response: Final = await database_rows.EndUserRowsRepository(prisma_client).end_user_page(
+            search or None, page_size, (page - 1) * page_size
         )
 
         return [_to_customer_response(item) for item in response]

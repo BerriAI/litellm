@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DeprecatedVerificationToken\" (id, token, active_token_id, revoke_at)\nVALUES (gen_random_uuid()::text, $1, $2, ($3::timestamptz AT TIME ZONE 'UTC'))\nON CONFLICT (token) DO UPDATE SET active_token_id = EXCLUDED.active_token_id, revoke_at = EXCLUDED.revoke_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0ee37b30f658c993d64877ec5c6c625b70c09436f22aee14741ac6323f82960"
+}

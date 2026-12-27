@@ -344,3 +344,7 @@ class BudgetRowsRepository:
         return await self._repository.create_member_budgets(
             encode_records(rows, ("budget_id", "allowed_models", "created_by", "updated_by"))
         )
+
+    async def lock_budget_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_budget_window_settings(row_id)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))

@@ -45,10 +45,8 @@ from litellm.repositories.chunked_in import (
 from litellm.types.proxy.management_endpoints.ui_sso import DefaultTeamSSOParams
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
-    from litellm.repositories.prisma_protocols import TableActions
 
 ROSTER_TX_TIMEOUT_MS: Final = 60_000
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
@@ -148,10 +146,6 @@ class _BudgetData(TypedDict):
 class _Removal:
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
-
-
-def user_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_UserTable]":
-    return tx.litellm_usertable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
 def _changes_nothing(plan: RosterPlan) -> bool:
@@ -363,7 +357,7 @@ async def sync_team_roster(
     means a user the plan adds has no row. Neither writes anything. A delta naming nobody
     changes nothing, so it reads the team from the writer without the lock or a transaction,
     and a plan already matching the roster writes nothing and leaves every cache entry in
-    place. Every user row the plan touches is locked through ``USER_ROWS_LOCK_SQL`` before
+    place. Every user row the plan touches is locked through ``lock_roster_users`` before
     the first write. A member the plan names who is already on the roster while their
     ``teams`` array lacks the team gets the team pushed back onto it.
     """

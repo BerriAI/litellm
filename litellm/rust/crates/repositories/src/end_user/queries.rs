@@ -240,6 +240,57 @@ pub(super) async fn upsert_end_user(
     .await?)
 }
 
+pub(super) async fn end_user_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    search: Option<&str>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/end_user/queries/end_user_page.sql", search, take, skip)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn create_end_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/create_end_user.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_end_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/change_end_user.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn unblock_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/end_user/queries/unblock_users.sql", user_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

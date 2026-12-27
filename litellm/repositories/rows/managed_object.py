@@ -401,3 +401,15 @@ class ManagedObjectRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in stored]
+
+    async def retire_completed_batch(
+        self, batch_id: str, status: str | None, file_object: str, updated_at: datetime
+    ) -> int:
+        return await self._repository.retire_completed_batch(
+            batch_id, status, file_object, rust_database.utc(updated_at)
+        )
+
+    async def save_batch_response(
+        self, batch_id: str, status: str | None, file_object: str, updated_at: datetime
+    ) -> int:
+        return await self._repository.save_batch_response(batch_id, status, file_object, rust_database.utc(updated_at))

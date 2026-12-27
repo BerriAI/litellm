@@ -444,7 +444,7 @@ async def _delete_users_tx(
     are skipped; the user row goes away regardless. Every team lock is taken before the first user
     row write: a SCIM group push holds its team's lock while it waits on its members' rows, so
     taking one team's lock after writing a member it shares would deadlock against that push. The
-    user rows are then locked through ``USER_ROWS_LOCK_SQL``, before the per-team rewrites touch them.
+    user rows are then locked through ``lock_roster_users``, before the per-team rewrites touch them.
     A push that committed while this waited on those rows can have added a user to a team ``teams_of``
     missed, so the teams are read again under the row locks and an unlocked one returns them for a retry.
     A caller below PROXY_ADMIN is refused, before any write, when a locked row now holds a global admin role."""

@@ -1310,6 +1310,42 @@ pub(super) async fn create_users(
     .rows_affected())
 }
 
+pub(super) async fn update_uncapped_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/update_uncapped_user.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn lock_user_rollover(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_user_rollover.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_user_window_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_user_window_settings.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

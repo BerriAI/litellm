@@ -952,4 +952,49 @@ impl RustManagedObjectRepository {
             })?,
         )
     }
+    #[pyo3(signature = (batch_id, status, file_object, updated_at))]
+    fn retire_completed_batch<'py>(
+        &self,
+        py: Python<'py>,
+        batch_id: String,
+        status: Option<String>,
+        file_object: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .retire_completed_batch(&batch_id, status.as_deref(), &file_object, updated_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (batch_id, status, file_object, updated_at))]
+    fn save_batch_response<'py>(
+        &self,
+        py: Python<'py>,
+        batch_id: String,
+        status: Option<String>,
+        file_object: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_batch_response(&batch_id, status.as_deref(), &file_object, updated_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

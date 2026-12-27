@@ -9,6 +9,9 @@ from fastapi import HTTPException
 from litellm.constants import MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_pools
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
+
 _POOLS: Final = MappingProxyType({"gpt-5.5": 1000})
 
 

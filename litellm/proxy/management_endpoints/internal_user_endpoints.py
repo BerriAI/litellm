@@ -104,7 +104,6 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     reject_clearing_app_grants,
     set_object_permission,
 )
-from litellm.proxy.management_helpers.team_roster_sync import user_tx_db
 from litellm.proxy.management_helpers.utils import (
     BUDGET_WINDOWS_ADAPTER,
     budget_windows_json,
@@ -119,11 +118,10 @@ from litellm.redis.stores.spend_counters import (
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
 from litellm.repositories.budget_limits_repository import (
-    BudgetLimitsTransaction,
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import fetch_in_chunks, write_in_chunks
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.row_values import without_identity
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
@@ -159,9 +157,6 @@ _USER_CACHE_INVALIDATION_BATCH_SIZE: Final = 50
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
-_LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
-
-
 @with_config(ConfigDict(extra="allow", strict=True))
 class _AdminTeamAndKeyRows(TypedDict):
     keys: ReadOnly[Sequence[object] | None]
@@ -179,13 +174,6 @@ _ADMIN_USER_ROW_ADAPTER: Final = TypeAdapter(dict[str, object], config=ConfigDic
 _ADMIN_BUDGET_LIMITS_ADAPTER: Final[TypeAdapter[Sequence[BudgetLimitEntry] | str | None]] = TypeAdapter(
     Sequence[BudgetLimitEntry] | str | None
 )
-
-
-def _user_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_UserTable]":
-    user_table: Final[TableActions[prisma_models.LiteLLM_UserTable]] = UserRepository(prisma_client).table
-    return user_table
 
 
 async def _hash_password_in_dict(
@@ -1722,26 +1710,26 @@ async def _write_user_update(
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
+    values: Final[Mapping[str, object]] = prisma_client.jsonify_object(data)
     if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
-        uncapped: Final = await _user_table(prisma_client).update(
-            where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+        uncapped: Final = await database_rows.UserRowsRepository(prisma_client).update_uncapped_user(
+            user_id, without_identity(values, "user_id", user_id)
         )
         if uncapped is not None:
             return {"user_id": user_id, "data": uncapped}
-    async with prisma_client.tx() as transaction:
-        lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
+    async with database_transactions.transaction(prisma_client) as transaction:
         if changes_rollover:
-            rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
+            rows: Final = await database_rows.UserRowsRepository(transaction).lock_user_rollover(user_id)
             validate_rollover_budget_patch(data, rows[0] if rows else {})
         rebased: Final = await rebase_budget_limits_update(
-            lock_tx,
+            transaction,
             "LiteLLM_UserTable",
             user_id,
             original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(data),
+            values,
         )
-        row: Final = await user_tx_db(transaction).upsert(
-            where={"user_id": user_id}, data={"create": rebased, "update": rebased}
+        row: Final = await database_rows.UserRowsRepository(transaction).upsert_user(
+            {**rebased, "user_id": user_id}, without_identity(rebased, "user_id", user_id)
         )
     return {"user_id": user_id, "data": row}
 

@@ -253,6 +253,20 @@ pub(super) async fn lock_reset_rows(
     Ok(())
 }
 
+pub(super) async fn other_project_allocations(
+    executor: impl sqlx::PgExecutor<'_>,
+    field: &str,
+    owner_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/other_project_allocations.sql",
+        field,
+        owner_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

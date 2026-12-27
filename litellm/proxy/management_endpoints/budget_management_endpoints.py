@@ -68,9 +68,7 @@ from litellm.repositories import transactions
 from litellm.repositories.budget_limits_repository import (
     decode_window_limits,
 )
-from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.prisma_protocols import TransactionDatabase
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -196,7 +194,7 @@ async def new_budget(
     budget_obj: BudgetNewRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     *,
-    transaction: TransactionDatabase | None = None,
+    transaction: transactions.QueryTransaction | None = None,
 ) -> "prisma_models.LiteLLM_BudgetTable":
     """
     Create a new budget object. Can apply this to teams, orgs, end-users, keys.
@@ -216,8 +214,6 @@ async def new_budget(
     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Example: {"gpt-4o": 200}
     - budget_reset_at: Optional[datetime] - Datetime when the initial budget is reset. Default is now.
     """
-    from prisma.errors import UniqueViolationError
-
     from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client
 
     if transaction is None and prisma_client is None:
@@ -276,16 +272,18 @@ async def new_budget(
         else {}
     )
     try:
-        response: Final = await BudgetRepository(prisma_client if transaction is None else transaction).table.create(
-            data={
+        response: Final = await database_rows.BudgetRowsRepository(
+            prisma_client if transaction is None else transaction
+        ).insert_values(
+            {
                 **budget_obj_jsonified,
                 **window_data,
                 "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                 "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
             }
         )
-    except Exception as e:
-        if not isinstance(e, UniqueViolationError):
+    except transactions.QueryFailure as e:
+        if e.sqlstate != "23505":
             raise
         raise HTTPException(
             status_code=400,

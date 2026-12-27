@@ -1158,6 +1158,122 @@ pub(super) async fn remove_keys_for_team_users(
     .await?)
 }
 
+pub(super) async fn lock_key_window_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/lock_key_window_settings.sql",
+        row_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn release_inactive_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_alias: &str,
+    team_id: &str,
+    user_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/release_inactive_alias.sql",
+        key_alias,
+        team_id,
+        user_id,
+        now
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn lock_unassigned_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    team_id: Option<&str>,
+    models: &[String],
+    max_budget: Option<f64>,
+    permission_id: Option<&str>,
+) -> Result<bool, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/lock_unassigned_key.sql",
+        token,
+        team_id,
+        models,
+        max_budget,
+        permission_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn rotate_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    changes: &serde_json::value::RawValue,
+    new_token: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/rotate_key.sql",
+        token,
+        sqlx::types::Json(changes) as _,
+        new_token
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn active_team_user_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/active_team_user_keys.sql",
+        team_id,
+        now,
+        user_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn active_team_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/active_team_keys.sql",
+        team_id,
+        now,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn change_fleet_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    changes: &serde_json::value::RawValue,
+    key_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/change_fleet_limits.sql",
+        token,
+        sqlx::types::Json(changes) as _,
+        key_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

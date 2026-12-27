@@ -457,6 +457,17 @@ pub(super) async fn create_member_budgets(
     .rows_affected())
 }
 
+pub(super) async fn lock_budget_window_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/lock_budget_window_settings.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -18,6 +18,9 @@ from litellm.types.utils import LiteLLMBatch
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
+
 def _build_batch_response(
     *,
     batch_id: str = "batch_managed_ids_test",

@@ -455,7 +455,7 @@ async def _write_scim_member_roles_tx(
 ) -> None:
     """
     Write each user's role resolved from the teams they are in, on ``tx``. The users'
-    rows are locked through ``USER_ROWS_LOCK_SQL`` before their teams are read, the
+    rows are locked through ``lock_roster_users`` before their teams are read, the
     same lock a roster write takes, so a concurrent group push cannot change a
     member's teams between the read and the role write.
     """

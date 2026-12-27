@@ -1608,6 +1608,180 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn organization_allocations(
+        &self,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::organization_allocations(db, organization_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn lock_org_team_allocation(
+        &self,
+        organization_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_org_team_allocation(db, organization_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn current_org_allocations(
+        &self,
+        organization_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::current_org_allocations(db, organization_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn create_team(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_team(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_team_access_groups(
+        &self,
+        team_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_team_access_groups(db, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn other_team_allocations(
+        &self,
+        field: &str,
+        owner_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::other_team_allocations(db, field, owner_id).await,
+                )
+            })
+            .await
+    }
+    pub async fn update_team_settings(
+        &self,
+        team_id: &str,
+        changes: &serde_json::value::RawValue,
+        guard_budget: bool,
+        expected_budget: Option<f64>,
+        expected_organization: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_team_settings(
+                            db,
+                            team_id,
+                            changes,
+                            guard_budget,
+                            expected_budget,
+                            expected_organization,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_team_window_settings(
+        &self,
+        row_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_team_window_settings(db, row_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

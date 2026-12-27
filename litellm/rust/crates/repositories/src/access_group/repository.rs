@@ -441,4 +441,86 @@ impl AccessGroupRepository {
             })
             .await
     }
+    pub async fn affected_team_groups(
+        &self,
+        team_id: &str,
+        desired: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::affected_team_groups(db, team_id, desired).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_changed_groups(
+        &self,
+        group_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_changed_groups(db, group_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn attach_team(
+        &self,
+        team_id: &str,
+        group_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::attach_team(db, team_id, group_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn detach_group_team(
+        &self,
+        team_id: &str,
+        group_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::detach_group_team(db, team_id, group_ids).await,
+                )
+            })
+            .await
+    }
 }

@@ -58,4 +58,25 @@ impl RustDeprecatedVerificationTokenRepository {
             })?,
         )
     }
+
+    fn save_grace_period<'py>(
+        &self,
+        py: Python<'py>,
+        old_token: String,
+        new_token: String,
+        revoke_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_grace_period(&old_token, &new_token, revoke_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

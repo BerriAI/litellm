@@ -1828,4 +1828,170 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn lock_key_window_settings(
+        &self,
+        row_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_key_window_settings(db, row_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn release_inactive_alias(
+        &self,
+        key_alias: &str,
+        team_id: &str,
+        user_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::release_inactive_alias(db, key_alias, team_id, user_id, now).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_unassigned_key(
+        &self,
+        token: &str,
+        team_id: Option<&str>,
+        models: &[String],
+        max_budget: Option<f64>,
+        permission_id: Option<&str>,
+    ) -> Result<bool, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::lock_unassigned_key(
+                            db,
+                            token,
+                            team_id,
+                            models,
+                            max_budget,
+                            permission_id,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn rotate_key(
+        &self,
+        token: &str,
+        changes: &serde_json::value::RawValue,
+        new_token: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::rotate_key(db, token, changes, new_token).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn active_team_user_keys(
+        &self,
+        team_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        user_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::active_team_user_keys(db, team_id, now, user_ids).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn active_team_keys(
+        &self,
+        team_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::active_team_keys(db, team_id, now, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn change_fleet_limits(
+        &self,
+        token: &str,
+        changes: &serde_json::value::RawValue,
+        key_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_fleet_limits(db, token, changes, key_id).await,
+                )
+            })
+            .await
+    }
 }

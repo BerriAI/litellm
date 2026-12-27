@@ -956,3 +956,123 @@ class KeyLookupRowsRepository:
     async def remove_keys_for_team_users(self, team_id: str, user_ids: Sequence[str]) -> tuple[RemovedKey, ...]:
         stored: Final = await self._repository.remove_keys_for_team_users(team_id, list(user_ids))
         return _removed_keys(stored)
+
+    async def lock_key_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_key_window_settings(row_id)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))
+
+    async def release_inactive_alias(self, key_alias: str, team_id: str, user_id: str, now: datetime) -> int:
+        return await self._repository.release_inactive_alias(key_alias, team_id, user_id, rust_database.utc(now))
+
+    async def lock_unassigned_key(
+        self,
+        token: str,
+        team_id: str | None,
+        models: Sequence[str],
+        max_budget: float | None,
+        permission_id: str | None,
+    ) -> bool:
+        return await self._repository.lock_unassigned_key(token, team_id, list(models), max_budget, permission_id)
+
+    async def rotate_key(
+        self, token: str, changes: Mapping[str, object], new_token: str
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.rotate_key(
+            token,
+            encode_fields(
+                changes,
+                (
+                    "key_id",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_limits",
+                ),
+            ),
+            new_token,
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def active_team_user_keys(
+        self, team_id: str, now: datetime, user_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.active_team_user_keys(
+            team_id, rust_database.utc(now), list(user_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def active_team_keys(
+        self, team_id: str, now: datetime, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.active_team_keys(
+            team_id, rust_database.utc(now), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def change_fleet_limits(self, token: str, changes: Mapping[str, object], key_id: str) -> int:
+        return await self._repository.change_fleet_limits(
+            token,
+            encode_fields(changes, ("tpm_limit", "rpm_limit", "models", "max_budget", "settings_updated_at")),
+            key_id,
+        )

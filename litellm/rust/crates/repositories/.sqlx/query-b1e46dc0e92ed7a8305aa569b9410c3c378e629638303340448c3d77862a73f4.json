@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT access_group_id, ($1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))) IS TRUE AS attached\nFROM \"LiteLLM_AccessGroupTable\"\nWHERE access_group_id = ANY($2::TEXT[])\n   OR $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b1e46dc0e92ed7a8305aa569b9410c3c378e629638303340448c3d77862a73f4"
+}

@@ -156,3 +156,60 @@ class EndUserRowsRepository:
             ),
         )
         return LiteLLM_EndUserTable.model_validate_json(stored)
+
+    async def end_user_page(
+        self, search: str | None, take: int, skip: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_EndUserTable]":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.end_user_page(
+            search, take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_EndUserTable.model_validate_json(row) for row in stored]
+
+    async def create_end_user(self, values: Mapping[str, object]) -> "LiteLLM_EndUserTable":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.create_end_user(
+            encode_fields(
+                values,
+                (
+                    "user_id",
+                    "alias",
+                    "spend",
+                    "spend_reset_window",
+                    "allowed_model_region",
+                    "default_model",
+                    "models",
+                    "budget_id",
+                    "object_permission_id",
+                    "blocked",
+                ),
+            )
+        )
+        return LiteLLM_EndUserTable.model_validate_json(stored)
+
+    async def change_end_user(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_EndUserTable | None":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.change_end_user(
+            user_id,
+            encode_fields(
+                changes,
+                (
+                    "alias",
+                    "spend",
+                    "spend_reset_window",
+                    "allowed_model_region",
+                    "default_model",
+                    "models",
+                    "budget_id",
+                    "object_permission_id",
+                    "blocked",
+                ),
+            ),
+        )
+        return rust_database.decode(LiteLLM_EndUserTable, stored)
+
+    async def unblock_users(self, user_ids: Sequence[str]) -> int:
+        return await self._repository.unblock_users(list(user_ids))

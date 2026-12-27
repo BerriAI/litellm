@@ -49,4 +49,27 @@ impl DeprecatedVerificationTokenRepository {
             })
             .await
     }
+    pub async fn save_grace_period(
+        &self,
+        old_token: &str,
+        new_token: &str,
+        revoke_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_DeprecatedVerificationToken"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::save_grace_period(db, old_token, new_token, revoke_at).await
+                    },
+                )
+            })
+            .await
+    }
 }

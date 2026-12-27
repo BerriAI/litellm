@@ -299,6 +299,62 @@ pub(super) async fn repoint_key(
     .await?)
 }
 
+pub(super) async fn affected_team_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    desired: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/affected_team_groups.sql",
+        team_id,
+        desired
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn lock_changed_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/lock_changed_groups.sql",
+        group_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attach_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    group_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/access_group/queries/attach_team.sql",
+        team_id,
+        group_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn detach_group_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    group_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/access_group/queries/detach_group_team.sql",
+        team_id,
+        group_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

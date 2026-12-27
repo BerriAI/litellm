@@ -356,3 +356,196 @@ async def test_concurrent_invites_keep_the_first_users_profile_when_the_update_i
         assert stored is not None and stored.user_alias in candidates
         assert stored.teams == [stored.user_alias]
         assert all((row.user_alias, row.teams) == (stored.user_alias, stored.teams) for row in records)
+
+
+@pytest.mark.asyncio
+async def test_failed_team_creation_rolls_back_aliases_permissions_budgets_and_access_groups(writer: str) -> None:
+    from litellm.proxy._types import BudgetNewRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.budget_management_endpoints import new_budget
+    from litellm.proxy.management_helpers.access_group_team_sync import reconcile_team_access_group_membership
+    from litellm.proxy.management_helpers.object_permission_utils import set_object_permission
+
+    group_id: Final = "creation-group"
+    team_id: Final = "creation-team"
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        groups: Final = rows.AccessGroupRowsRepository(client)
+        await groups.insert_group({"access_group_id": group_id, "access_group_name": group_id})
+
+        async def create_team_twice() -> None:
+            async with transactions.transaction(client) as tx:
+                alias: Final = await rows.ModelRowsRepository(tx).create_team_aliases(
+                    json.dumps({"local": "remote"}), "creation-author"
+                )
+                permission: Final = await set_object_permission(
+                    {"object_permission": {"agents": ["creation-agent"]}}, tx
+                )
+                budget: Final = await new_budget(
+                    BudgetNewRequest(budget_id="creation-budget", max_budget=11),
+                    UserAPIKeyAuth(user_id="creation-author"),
+                    transaction=tx,
+                )
+                teams: Final = rows.TeamRowsRepository(tx)
+                team: Final = await teams.create_team(
+                    {
+                        "team_id": team_id,
+                        "model_id": alias.id,
+                        "object_permission_id": permission["object_permission_id"],
+                        "access_group_ids": [group_id],
+                        "metadata": {"team_member_budget_id": budget.budget_id},
+                    }
+                )
+                assert team.litellm_model_table is not None
+                assert team.litellm_model_table.model_aliases == alias.model_aliases
+                assert await reconcile_team_access_group_membership(tx, team_id) == (group_id,)
+                assert await reconcile_team_access_group_membership(tx, team_id) == (group_id,)
+                mirrored: Final = await rows.AccessGroupRowsRepository(tx).record_by_access_group_id(group_id)
+                assert mirrored is not None and mirrored.assigned_team_ids == [team_id]
+                await teams.create_team({"team_id": team_id})
+
+        with pytest.raises(transactions.QueryFailure) as duplicate:
+            await create_team_twice()
+        assert duplicate.value.sqlstate == "23505"
+        original: Final = await groups.record_by_access_group_id(group_id)
+        assert original is not None and original.assigned_team_ids == []
+        assert not read_rows(
+            """SELECT 1 FROM "LiteLLM_ModelTable" WHERE created_by = %s
+               UNION ALL SELECT 1 FROM "LiteLLM_BudgetTable" WHERE budget_id = %s
+               UNION ALL SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE %s = ANY(agents)
+               UNION ALL SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id = %s""",
+            ("creation-author", "creation-budget", "creation-agent", team_id),
+            database_url=writer,
+        )
+
+
+@pytest.mark.asyncio
+async def test_guarded_team_edits_match_nullable_cap_and_organization_and_return_the_written_row(writer: str) -> None:
+    async with connected_proxy_database(writer) as client:
+        teams: Final = rows.TeamRowsRepository(client)
+        team: Final = await teams.create_team({"team_id": "cas-team"})
+        assert await teams.update_team_settings(team.team_id, {"max_budget": 5}, True, 0, None) is None
+        assert await teams.update_team_settings(team.team_id, {"max_budget": 6}, True, None, "org") is None
+        first: Final = await teams.update_team_settings(team.team_id, {"max_budget": 7}, True, None, None)
+        assert first is not None and first.max_budget == 7
+        assert await teams.update_team_settings(team.team_id, {"max_budget": 9}, True, None, None) is None
+        second: Final = await teams.update_team_settings(team.team_id, {"team_alias": "new"}, False, None, None)
+        assert second is not None and (second.team_alias, second.max_budget) == ("new", 7)
+
+
+@pytest.mark.asyncio
+async def test_project_assignment_rejects_stale_fields_and_normalizes_null_models(writer: str) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LiteLLM_VerificationToken
+    from litellm.proxy.management_endpoints.key_management_endpoints import _write_guarded_project_assignment
+
+    write_rows(
+        """INSERT INTO "LiteLLM_ProjectTable" (project_id,created_by,updated_by)
+           VALUES ('guarded-project','creator','creator')""",
+        (),
+        database_url=writer,
+    )
+    token: Final = "guarded-assignment"
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        keys: Final = rows.KeyLookupRowsRepository(client)
+        await keys.insert_with_budget({"token": token})
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET models=NULL WHERE token=%s',
+            (token,),
+            database_url=writer,
+        )
+        snapshot: Final = LiteLLM_VerificationToken(token=token, models=[])
+        data: Final = {"project_id": "guarded-project", "token": token}
+        for changed in (
+            {"models": ["other"]},
+            {"max_budget": 0},
+            {"team_id": "other"},
+            {"object_permission_id": "other"},
+        ):
+            with pytest.raises(HTTPException, match="updated concurrently") as conflict:
+                async with transactions.transaction(client) as tx:
+                    await _write_guarded_project_assignment(tx, token, snapshot.model_copy(update=changed), data)
+            assert conflict.value.status_code == 400
+        async with transactions.transaction(client) as tx:
+            assert await _write_guarded_project_assignment(tx, token, snapshot, data) is not None
+        with pytest.raises(HTTPException, match="updated concurrently"):
+            async with transactions.transaction(client) as tx:
+                await _write_guarded_project_assignment(tx, token, snapshot, data)
+        stored: Final = await keys.record_by_token(token)
+        assert stored is not None and stored.project_id == "guarded-project"
+
+
+@pytest.mark.asyncio
+async def test_key_rotation_cascades_claims_and_preserves_the_grace_row_across_retries(writer: str) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _insert_deprecated_key
+
+    old: Final = "rotation-original"
+    new: Final = "rotation-renewed"
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        keys: Final = rows.KeyLookupRowsRepository(client)
+        grace: Final = rows.DeprecatedVerificationTokenRowsRepository(client)
+        await keys.insert_with_budget({"token": old, "key_alias": "initial"})
+        await keys.insert_with_budget({"token": "occupied"})
+        write_rows(
+            """INSERT INTO "LiteLLM_JWTKeyMapping" (id,token,jwt_claim_name,jwt_claim_value)
+               VALUES ('rotation-claim',%s,'sub','rotation-subject')""",
+            (old,),
+            database_url=writer,
+        )
+
+        async def rotate_to_occupied_token() -> None:
+            async with transactions.transaction(client) as tx:
+                await _insert_deprecated_key(tx, old, "occupied", 60)
+                await rows.KeyLookupRowsRepository(tx).rotate_key(old, {"key_alias": "lost"}, "occupied")
+
+        with pytest.raises(transactions.QueryFailure) as duplicate:
+            await rotate_to_occupied_token()
+        assert duplicate.value.sqlstate == "23505"
+        assert await grace.record_by_token(old) is None
+        unchanged: Final = await keys.record_by_token(old)
+        assert unchanged is not None and unchanged.key_alias == "initial"
+        async with transactions.transaction(client) as tx:
+            rotated: Final = await rows.KeyLookupRowsRepository(tx).rotate_key(old, {"key_alias": "next"}, new)
+            assert rotated is not None and (rotated.token, rotated.key_alias) == (new, "next")
+            await _insert_deprecated_key(tx, old, new, 60)
+        assert await keys.record_by_token(old) is None
+        assert read_rows(
+            'SELECT token FROM "LiteLLM_JWTKeyMapping" WHERE id=%s', ("rotation-claim",), database_url=writer
+        ) == [{"token": new}]
+        first: Final = await grace.record_by_token(old)
+        assert first is not None and first.active_token_id == new
+        async with transactions.transaction(client) as tx:
+            await _insert_deprecated_key(tx, old, new, 120)
+        extended: Final = await grace.record_by_token(old)
+        assert extended is not None and (extended.id, extended.created_at) == (first.id, first.created_at)
+        assert extended.revoke_at > first.revoke_at
+
+
+@pytest.mark.asyncio
+async def test_customer_writes_include_relations_and_identify_the_conflicting_customer(writer: str) -> None:
+    async with connected_proxy_database(writer) as client:
+        permissions: Final = await rows.ObjectPermissionRowsRepository(client).insert_permission({"agents": ["agent"]})
+        budget: Final = await rows.BudgetRowsRepository(client).insert_values(
+            {"budget_id": "linked-customer", "created_by": "creator", "updated_by": "creator", "max_budget": 23}
+        )
+        customers: Final = rows.EndUserRowsRepository(client)
+        customer: Final = await customers.create_end_user(
+            {
+                "user_id": "linked-customer",
+                "alias": "Customer Label",
+                "budget_id": budget.budget_id,
+                "object_permission_id": permissions.object_permission_id,
+                "blocked": True,
+            }
+        )
+        assert customer.litellm_budget_table is not None and customer.litellm_budget_table.max_budget == 23
+        assert customer.object_permission is not None and customer.object_permission.agents == ["agent"]
+        with pytest.raises(transactions.QueryFailure) as duplicate:
+            await customers.create_end_user({"user_id": customer.user_id})
+        assert (duplicate.value.sqlstate, duplicate.value.constraint) == ("23505", "LiteLLM_EndUserTable_pkey")
+        (by_alias,) = await customers.end_user_page("oMer lab", 2, 0)
+        assert by_alias.user_id == customer.user_id and by_alias.blocked
+        assert await customers.unblock_users([customer.user_id, customer.user_id, "absent"]) == 1
+        edited: Final = await customers.change_end_user(customer.user_id, {"alias": None, "budget_id": None})
+        assert edited is not None and edited.litellm_budget_table is None and not edited.blocked
+        assert edited.object_permission is not None and edited.object_permission.agents == ["agent"]
+        assert not await customers.end_user_page("oMer lab", 2, 0)

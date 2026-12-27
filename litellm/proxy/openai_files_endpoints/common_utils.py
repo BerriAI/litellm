@@ -46,10 +46,7 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.repositories import rows as database_rows
-from litellm.repositories.managed_file_repository import ManagedFileRepository
-from litellm.repositories.table_repositories import (
-    ManagedObjectRepository,
-)
+from litellm.repositories import transactions as database_transactions
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, SpecialEnums
@@ -1786,8 +1783,8 @@ async def map_raw_file_ids_to_unified(
 ) -> Mapping[str, str]:
     if not raw_file_ids or not prisma_client:
         return MappingProxyType({})
-    managed_files: Final = await ManagedFileRepository(prisma_client).table.find_many(
-        where={"flat_model_file_ids": {"hasSome": sorted(raw_file_ids)}}
+    managed_files: Final = await database_rows.ManagedFileRowsRepository(prisma_client).provider_files(
+        sorted(raw_file_ids)
     )
     return MappingProxyType(
         {
@@ -2177,34 +2174,19 @@ async def update_batch_in_database(
         poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
         keep_stored_status: Final = poller_owns and db_status in UNPOLLED_BATCH_STATUSES
 
-        update_data: Final[dict[str, object]] = {
-            **({} if keep_stored_status else {"status": db_status}),
-            "file_object": response.model_dump_json(),
-            "updated_at": litellm.utils.get_utc_datetime(),
-        }
-
+        status: Final = None if keep_stored_status else db_status
+        file_object: Final = response.model_dump_json()
+        updated_at: Final = litellm.utils.get_utc_datetime()
+        objects: Final = database_rows.ManagedObjectRowsRepository(prisma_client)
         if db_status == "complete" and not poller_owns and _completed_batch_safe_to_retire(response):
-            update_data["batch_processed"] = True
-
-        try:
-            await ManagedObjectRepository(prisma_client).table.update(
-                where={"unified_object_id": batch_id},
-                data=update_data,
-            )
-        except Exception as col_err:
-            # If the batch_processed column doesn't exist (old schema),
-            # retry without it so the status update still succeeds.
-            err_str: Final = str(col_err).lower()
-            if "batch_processed" in err_str and update_data.get("batch_processed") is not None:
-                verbose_proxy_logger.warning(
-                    "batch_processed column not found, retrying update without it: %s", col_err
-                )
-                update_data.pop("batch_processed", None)
-                await ManagedObjectRepository(prisma_client).table.update(
-                    where={"unified_object_id": batch_id},
-                    data=update_data,
-                )
+            try:
+                await objects.retire_completed_batch(batch_id, status, file_object, updated_at)
+            except database_transactions.QueryFailure as error:
+                if error.sqlstate != "42703":
+                    raise
+                verbose_proxy_logger.warning("Retrying batch update without batch_processed")
             else:
-                raise
+                return
+        await objects.save_batch_response(batch_id, status, file_object, updated_at)
     except Exception as e:
         verbose_proxy_logger.error("Failed to update batch status in ManagedObjectTable: %s", e)

@@ -81,7 +81,7 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
                 await reader.execute_raw(f"SET LOCAL statement_timeout = {options['statement_timeout_ms']}")
                 yield DirectClient(reader)
         return
-    if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
+    if options.get("timeout_ms") == 30000 and getattr_static(getattr(client, "db", None), "batch_", None) is not None:
         batch: Final = client.db.batch_()
         if not isinstance(batch, Mock) and getattr_static(batch, "__aenter__", None) is not None:
             async with batch as queued:
@@ -176,6 +176,9 @@ _DOMAINS: Final = MappingProxyType(
 )
 _WITH_RELATIONS: Final = MappingProxyType(
     {
+        "create_end_user": ("litellm_budget_table", "object_permission"),
+        "change_end_user": ("litellm_budget_table", "object_permission"),
+        "create_team": ("litellm_model_table",),
         "insert_project": ("litellm_budget_table",),
         "change_project": ("litellm_budget_table", "object_permission"),
         "insert_organization": ("litellm_budget_table",),
@@ -185,6 +188,9 @@ _WITH_RELATIONS: Final = MappingProxyType(
 )
 _CHANGES: Final = MappingProxyType(
     {
+        "create_end_user": ("create", (), None),
+        "change_end_user": ("update", ("user_id",), None),
+        "create_team": ("create", (), None),
         "insert_guardrail": ("create", (), None),
         "save_version": ("update", ("guardrail_id",), None),
         "insert_attachment": ("create", (), None),
@@ -225,6 +231,20 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "lock_org_team_allocation": ("team", "client", False),
+        "current_org_allocations": ("team", "client", False),
+        "lock_team_access_groups": ("team", "client", False),
+        "other_team_allocations": ("team", "client", False),
+        "lock_team_window_settings": ("team", "client", False),
+        "lock_user_rollover": ("user", "client", False),
+        "lock_user_window_settings": ("user", "client", False),
+        "lock_key_window_settings": ("key_lookup", "client", False),
+        "lock_budget_window_settings": ("budget", "client", False),
+        "other_project_allocations": ("project", "client", False),
+        "affected_team_groups": ("access_group", "client", False),
+        "lock_changed_groups": ("access_group", "client", False),
+        "attach_team": ("access_group", "client", False),
+        "detach_group_team": ("access_group", "client", False),
         "daily_active_users": ("daily_tag_spend", "routed", False),
         "distinct_user_agent_tags": ("daily_tag_spend", "routed", False),
         "monthly_active_users": ("daily_tag_spend", "routed", False),
@@ -1214,10 +1234,31 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await client.db.litellm_shadowevalfunnel.create_many(
             data=[{"job_id": identity} for identity in args[0]], skip_duplicates=True
         )
+    if name == "lock_unassigned_key":
+        token, team, models, maximum, permission = args
+        match_models: Final = (
+            {"models": {"equals": models}}
+            if models
+            else {"OR": [{"models": {"equals": []}}, {"models": {"equals": None}}]}
+        )
+        selected: Final = await _target(client, "client", True).litellm_verificationtoken.find_first(
+            where={
+                "token": token,
+                "team_id": team,
+                "project_id": None,
+                "max_budget": maximum,
+                "object_permission_id": permission,
+                **match_models,
+            }
+        )
+        return selected is not None
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
     routed: Final = name in {
+        "create_end_user",
+        "change_end_user",
+        "create_team",
         "insert_guardrail",
         "save_version",
         "insert_attachment",
@@ -1242,7 +1283,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         "change_tag",
         "change_parameters",
     }
-    db: Final = _target(client, "writer" if name in _CHANGES and not routed else "routed", use_writer)
+    writer_op: Final = name in ("change_fleet_limits", "release_inactive_alias") or (name in _CHANGES and not routed)
+    db: Final = _target(client, "writer" if writer_op else "routed", use_writer)
     if (
         name.startswith("lock_")
         and name != "lock_app_definition"
@@ -1307,6 +1349,68 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         )
     if name in ("archive_teams", "archive_keys"):
         return await rows.create_many(data=args[0])
+    if name == "organization_allocations":
+        return await rows.find_many(where={"organization_id": args[0]})
+    if name == "update_team_settings":
+        by_id: Final = {"team_id": args[0]}
+        include_team: Final = {"litellm_model_table": True, "object_permission": True}
+        if not args[2]:
+            return await rows.update(where=by_id, data=args[1], include=include_team)
+        match_budget: Final = {**by_id, "max_budget": args[3], "organization_id": args[4]}
+        if not await rows.update_many(where=match_budget, data=args[1]):
+            return None
+        return await rows.find_unique(where=by_id, include=include_team)
+    if name == "update_uncapped_user":
+        return await rows.update(where={"user_id": args[0], "rollover_max_budget": None}, data=args[1])
+    if name == "unblock_users":
+        return await rows.update_many(where={"user_id": {"in": list(args[0])}}, data={"blocked": False})
+    if name == "end_user_page":
+        pattern: Final = {"contains": args[0], "mode": "insensitive"}
+        return await rows.find_many(
+            where={"OR": ({"user_id": pattern}, {"alias": pattern})} if args[0] else None,
+            include={"litellm_budget_table": True, "object_permission": True},
+            take=args[1],
+            skip=args[2],
+            order={"user_id": "asc"},
+        )
+    if name in ("save_batch_response", "retire_completed_batch"):
+        update: Final = {
+            "file_object": args[2],
+            "updated_at": args[3],
+            **({"status": args[1]} if args[1] is not None else {}),
+            **({"batch_processed": True} if name == "retire_completed_batch" else {}),
+        }
+        return await rows.update(where={"unified_object_id": args[0]}, data=update)
+    if name == "rotate_key":
+        return await rows.update(where={"token": args[0]}, data={**args[1], "token": args[2]})
+    if name == "save_grace_period":
+        grace: Final = {"active_token_id": args[1], "revoke_at": args[2]}
+        return await rows.upsert(
+            where={"token": args[0]}, data={"create": {"token": args[0], **grace}, "update": grace}
+        )
+    if name == "change_fleet_limits":
+        return await rows.update_many(where={"key_id": args[2], "token": args[0]}, data=args[1])
+    if name == "release_inactive_alias":
+        return await rows.update_many(
+            where={
+                "key_alias": args[0],
+                "team_id": args[1],
+                "user_id": args[2],
+                "OR": [{"blocked": True}, {"expires": {"lte": args[3]}}],
+            },
+            data={"key_alias": None},
+        )
+    if name in ("active_team_keys", "active_team_user_keys"):
+        active_where: Final = {
+            "team_id": args[0],
+            "AND": [
+                {"OR": [{"blocked": False}, {"blocked": None}]},
+                {"OR": [{"expires": None}, {"expires": {"gt": args[1]}}]},
+            ],
+        }
+        if name == "active_team_keys":
+            return await rows.find_many(where=active_where, order={"token": "asc"}, take=args[2])
+        return await rows.find_many(where={**active_where, "user_id": {"in": list(args[2])}})
     if name == "replace_roster":
         return await rows.update(where={"team_id": args[0]}, data={"members_with_roles": args[1]})
     if name in ("missing_team", "append_team_if_missing"):

@@ -813,3 +813,54 @@ class UserRowsRepository:
                 ("metadata", "model_max_budget"),
             )
         )
+
+    async def update_uncapped_user(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.update_uncapped_user(
+            user_id,
+            encode_fields(
+                changes,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def lock_user_rollover(self, user_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_user_rollover(user_id)
+        return rust_database.raw_rows(stored)
+
+    async def lock_user_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_user_window_settings(row_id)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))

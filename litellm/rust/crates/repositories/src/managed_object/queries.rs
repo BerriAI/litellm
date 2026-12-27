@@ -617,6 +617,44 @@ pub(super) async fn passthrough_page(
     .await?)
 }
 
+pub(super) async fn retire_completed_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    batch_id: &str,
+    status: Option<&str>,
+    file_object: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/retire_completed_batch.sql",
+        batch_id,
+        status,
+        file_object,
+        updated_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn save_batch_response(
+    executor: impl sqlx::PgExecutor<'_>,
+    batch_id: &str,
+    status: Option<&str>,
+    file_object: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/save_batch_response.sql",
+        batch_id,
+        status,
+        file_object,
+        updated_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

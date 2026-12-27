@@ -189,6 +189,7 @@ from tests.unit.proxy.rust_auth_stores import (
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel, Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+from tests.unit.row_transactions import DirectClient
 
 client = TestClient(app)
 
@@ -1315,7 +1316,7 @@ async def test_key_update_prepares_existing_object_permission_without_writing():
     assert result == {"user_id": "user123", "object_permission_id": "existing_perm_id_123"}
     permission_upsert.assert_awaited_once_with(
         where={"object_permission_id": "existing_perm_id_123"},
-        data={"create": upsert.record, "update": upsert.record},
+        data={"create": upsert.record, "update": {k: v for k, v in upsert.record.items() if k != "object_permission_id"}},
     )
 
 
@@ -1359,7 +1360,7 @@ async def test_key_update_prepares_json_object_permission_and_upserts_new_row():
     assert result["object_permission_id"] == upsert.object_permission_id
     permission_upsert.assert_awaited_once_with(
         where={"object_permission_id": upsert.object_permission_id},
-        data={"create": upsert.record, "update": upsert.record},
+        data={"create": upsert.record, "update": {k: v for k, v in upsert.record.items() if k != "object_permission_id"}},
     )
 
 
@@ -1402,7 +1403,7 @@ async def test_key_update_recreates_missing_object_permission_with_existing_id()
     )
     permission_upsert.assert_awaited_once_with(
         where={"object_permission_id": "missing_perm_id_789"},
-        data={"create": upsert.record, "update": upsert.record},
+        data={"create": upsert.record, "update": {k: v for k, v in upsert.record.items() if k != "object_permission_id"}},
     )
 
 
@@ -2864,7 +2865,7 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
         "window_start": (datetime.fromisoformat(current_reset) - timedelta(days=1)).isoformat(),
     }, *siblings]}])
     tx.litellm_verificationtoken.update = AsyncMock(return_value=existing)
-    tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+    tx.litellm_verificationtoken.find_first = AsyncMock(return_value=object())
     tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="window-budget"))
     payload: Final = {"budget_limits": json.dumps(proposed)}
@@ -2880,7 +2881,7 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
     else:
         await _write_key_update(database, existing.token, {**payload, "token": "rotated"}, existing)
 
-    write: Final = tx.litellm_verificationtoken.update_many if writer == "project" else tx.litellm_verificationtoken.update
+    write: Final = tx.litellm_verificationtoken.update
     assert json.loads(write.call_args.kwargs["data"]["budget_limits"]) == [
         {
             **proposed[0], "reset_at": expected_reset,
@@ -22508,7 +22509,7 @@ async def test_update_key_soft_budget_updates_existing_budget_row():
     mock_db.litellm_budgettable.create = AsyncMock()
 
     result = await _update_key_soft_budget(
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         soft_budget=25.0,
         changed_by="user-1",
@@ -22533,7 +22534,7 @@ async def test_update_key_soft_budget_clears_existing_budget_row():
     mock_db.litellm_budgettable.create = AsyncMock()
 
     result = await _update_key_soft_budget(
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         soft_budget=None,
         changed_by="user-1",
@@ -22560,7 +22561,7 @@ async def test_update_key_soft_budget_creates_budget_row_when_key_has_none():
     mock_db.litellm_budgettable.update = AsyncMock()
 
     result = await _update_key_soft_budget(
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         soft_budget=10.5,
         changed_by="user-1",
@@ -22584,7 +22585,7 @@ async def test_update_key_soft_budget_noop_when_clearing_without_budget_row():
     mock_db.litellm_budgettable.update = AsyncMock()
 
     result = await _update_key_soft_budget(
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         soft_budget=None,
         changed_by="user-1",
@@ -22639,7 +22640,7 @@ async def test_apply_soft_budget_update_adds_budget_id_for_new_budget_row():
     result = await _apply_soft_budget_update(
         data=UpdateKeyRequest(key="sk-test", soft_budget=25.0),
         non_default_values={"soft_budget": 25.0},
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         changed_by="user-1",
     )
@@ -22661,7 +22662,7 @@ async def test_apply_soft_budget_update_keeps_existing_budget_id_out_of_token_up
     result = await _apply_soft_budget_update(
         data=UpdateKeyRequest(key="sk-test", soft_budget=40.0),
         non_default_values={"soft_budget": 40.0, "max_budget": 100.0},
-        db=mock_db,
+        db=DirectClient(mock_db),
         existing_key_row=existing_key,
         changed_by="user-1",
     )
@@ -22920,15 +22921,18 @@ def _project_assignment_prisma(stored_row: Mapping[str, object] | None = None) -
                 return False
         return True
 
-    async def _update_many(*, where, data):
-        if "object_permission" in data:
-            raise AssertionError("object_permission must not reach update_many")
-        return 1 if _where_matches(where, stored_row) else 0
+    async def _matching(*, where: Mapping[str, object]) -> Mapping[str, object] | None:
+        return stored_row if _where_matches(where, stored_row) else None
 
-    tx.litellm_verificationtoken.update_many = AsyncMock(side_effect=_update_many)
-    written = MagicMock()
-    written.model_dump = MagicMock(return_value={**stored_row, "project_id": "project-orbit"})
-    tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=written)
+    async def _write(*, where: Mapping[str, object], data: Mapping[str, object], include: Mapping[str, object]) -> MagicMock:
+        if "object_permission" in data:
+            raise AssertionError("A key write cannot contain a nested permission")
+        written: Final = MagicMock()
+        written.model_dump = MagicMock(return_value={**stored_row, **data})
+        return written
+
+    tx.litellm_verificationtoken.find_first = AsyncMock(side_effect=_matching)
+    tx.litellm_verificationtoken.update = AsyncMock(side_effect=_write)
     return database
 
 
@@ -23084,10 +23088,10 @@ async def test_project_assignment_write_requires_row_still_unassigned():
     database = MagicMock()
     database.jsonify_object = lambda data: dict(data)
     tx: Final = database.tx.return_value.__aenter__.return_value
-    tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+    tx.litellm_verificationtoken.find_first = AsyncMock(return_value=object())
     row = MagicMock()
     row.model_dump = MagicMock(return_value={"project_id": "project-orbit"})
-    tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=row)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value=row)
     existing: Final = LiteLLM_VerificationToken(
         token="project-assign-token", project_id=None, team_id="team-lit-5823", models=["model-orbit"]
     )
@@ -23099,7 +23103,7 @@ async def test_project_assignment_write_requires_row_still_unassigned():
         existing_key_row=existing,
     )
 
-    update_where: Final = tx.litellm_verificationtoken.update_many.await_args.kwargs["where"]
+    update_where: Final = tx.litellm_verificationtoken.find_first.await_args.kwargs["where"]
     assert update_where["token"] == result["token"]
     assert result["data"] == {"project_id": "project-orbit"}
 
@@ -23109,7 +23113,7 @@ async def test_project_assignment_write_rejects_when_row_gained_project():
     database = MagicMock()
     database.jsonify_object = lambda data: dict(data)
     tx: Final = database.tx.return_value.__aenter__.return_value
-    tx.litellm_verificationtoken.update_many = AsyncMock(return_value=0)
+    tx.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     existing: Final = LiteLLM_VerificationToken(
         token="project-assign-token", project_id=None, team_id="team-lit-5823", models=["model-orbit"]
     )
@@ -23124,22 +23128,22 @@ async def test_project_assignment_write_rejects_when_row_gained_project():
 
     assert exc.value.status_code == 400
     assert "concurrently" in str(exc.value.detail)
-    tx.litellm_verificationtoken.find_unique.assert_not_called()
+    tx.litellm_verificationtoken.update.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_project_assignment_write_upserts_object_permission_in_same_tx():
     database = MagicMock()
     database.jsonify_object = lambda data: dict(data)
-    database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
     tx: Final = database.tx.return_value.__aenter__.return_value
-    tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+    tx.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.find_first = AsyncMock(return_value=object())
     permission_row = MagicMock()
     permission_row.object_permission_id = "perm-lit-01"
     tx.litellm_objectpermissiontable.upsert = AsyncMock(return_value=permission_row)
     row = MagicMock()
     row.model_dump = MagicMock(return_value={"project_id": "project-orbit"})
-    tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=row)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value=row)
     existing: Final = LiteLLM_VerificationToken(
         token="project-assign-token", project_id=None, team_id="team-lit-5823"
     )
@@ -23152,7 +23156,7 @@ async def test_project_assignment_write_upserts_object_permission_in_same_tx():
     )
 
     tx.litellm_objectpermissiontable.upsert.assert_awaited_once()
-    update_data: Final = tx.litellm_verificationtoken.update_many.await_args.kwargs["data"]
+    update_data: Final = tx.litellm_verificationtoken.update.await_args.kwargs["data"]
     assert update_data["object_permission_id"] == "perm-lit-01"
     assert "object_permission" not in update_data
     assert result["data"] == {"project_id": "project-orbit"}
@@ -23350,10 +23354,9 @@ async def test_update_key_fn_assigns_project_through_guarded_write(
     )
 
     tx: Final = database.tx.return_value.__aenter__.return_value
-    tx.litellm_verificationtoken.update_many.assert_awaited_once()
-    update_where: Final = tx.litellm_verificationtoken.update_many.await_args.kwargs["where"]
+    tx.litellm_verificationtoken.update.assert_awaited_once()
+    update_where: Final = tx.litellm_verificationtoken.find_first.await_args.kwargs["where"]
     assert update_where["project_id"] is None
-    tx.litellm_verificationtoken.update.assert_not_called()
     assert result["project_id"] == "project-orbit"
 
 
@@ -23389,10 +23392,9 @@ async def test_update_key_fn_soft_budget_runs_guarded_assignment(
     )
 
     tx.litellm_budgettable.create.assert_awaited_once()
-    tx.litellm_verificationtoken.update_many.assert_awaited_once()
-    update_where: Final = tx.litellm_verificationtoken.update_many.await_args.kwargs["where"]
+    tx.litellm_verificationtoken.update.assert_awaited_once()
+    update_where: Final = tx.litellm_verificationtoken.find_first.await_args.kwargs["where"]
     assert update_where["project_id"] is None
-    tx.litellm_verificationtoken.update.assert_not_called()
     assert result["project_id"] == "project-orbit"
 
 
@@ -26466,7 +26468,7 @@ async def test_key_duration_edits_use_the_writers_current_schedule(
     tx: Final = database.tx.return_value.__aenter__.return_value
     tx.query_raw = AsyncMock(return_value=[stored])
     tx.litellm_verificationtoken.update = AsyncMock(return_value=stale)
-    tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+    tx.litellm_verificationtoken.find_first = AsyncMock(return_value=object())
     tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=stale)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="scalar-budget"))
     request: Final = UpdateKeyRequest(key=stale.token, budget_duration="45m", max_budget=50)
@@ -26480,7 +26482,7 @@ async def test_key_duration_edits_use_the_writers_current_schedule(
             await _update_key_row_with_soft_budget(database, stale.token, request, payload, stale, "admin")
         else:
             await _write_key_update(database, stale.token, {**payload, "token": "rotated"}, stale)
-    write: Final = tx.litellm_verificationtoken.update_many if writer == "project" else tx.litellm_verificationtoken.update
+    write: Final = tx.litellm_verificationtoken.update
     persisted: Final = {**stored, **write.call_args.kwargs["data"]}
     assert persisted["budget_duration"] == "45m"
     assert persisted["budget_reset_at"] == datetime.fromisoformat(expected)

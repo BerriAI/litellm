@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT (metadata -> $1::text)::text AS allocations FROM \"LiteLLM_ProjectTable\"\n    WHERE metadata -> $1::text IS NOT NULL AND project_id <> $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a29332f13587b144d2d3728711fada23e9d21b309fdb57a3478aa5a91d573bfc"
+}

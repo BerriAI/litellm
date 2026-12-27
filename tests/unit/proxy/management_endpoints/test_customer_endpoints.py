@@ -24,6 +24,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import check_end_user_budget
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.management_endpoints.customer_endpoints import _should_update_field, router, unblock_user
+from litellm.repositories.transactions import QueryFailure
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -36,6 +37,13 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 pytestmark = pytest.mark.usefixtures("row_stores")
+
+def _duplicate_customer() -> QueryFailure:
+    failure: Final = QueryFailure("Duplicate customer")
+    failure.sqlstate = "23505"
+    failure.constraint = "LiteLLM_EndUserTable_pkey"
+    return failure
+
 
 app = FastAPI()
 
@@ -475,7 +483,7 @@ def test_error_schema_consistency(mock_prisma_client, mock_user_api_key_auth):
 
     # Test /customer/new - duplicate user error
     mock_prisma_client.db.litellm_endusertable.create = AsyncMock(
-        side_effect=Exception("Unique constraint failed on the fields: (`user_id`)")
+        side_effect=_duplicate_customer()
     )
     response = client.post(
         "/customer/new",
@@ -527,7 +535,7 @@ def test_customer_endpoints_error_schema_consistency(mock_prisma_client, mock_us
     # Scenario 2: POST /end_user/new with existing user
     # Should return 400 with proper error schema
     mock_prisma_client.db.litellm_endusertable.create = AsyncMock(
-        side_effect=Exception("Unique constraint failed on the fields: (`user_id`)")
+        side_effect=_duplicate_customer()
     )
 
     response2 = client.post(

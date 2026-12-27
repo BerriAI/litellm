@@ -884,6 +884,63 @@ impl ManagedObjectRepository {
             })
             .await
     }
+    pub async fn retire_completed_batch(
+        &self,
+        batch_id: &str,
+        status: Option<&str>,
+        file_object: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::retire_completed_batch(
+                            db,
+                            batch_id,
+                            status,
+                            file_object,
+                            updated_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn save_batch_response(
+        &self,
+        batch_id: &str,
+        status: Option<&str>,
+        file_object: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::save_batch_response(db, batch_id, status, file_object, updated_at)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

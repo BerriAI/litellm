@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AccessGroupTable\"\nSET assigned_team_ids = array_remove(assigned_team_ids, $1)\nWHERE $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))\n  AND access_group_id = ANY($2::TEXT[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7678558026e85bb037e7cab5293158dca8ffac1eecf9e48c79ad80bf31a25164"
+}

@@ -23,6 +23,23 @@ pub(super) async fn delete_rows_by_revoke_at_lt(
     .rows_affected())
 }
 
+pub(super) async fn save_grace_period(
+    executor: impl sqlx::PgExecutor<'_>,
+    old_token: &str,
+    new_token: &str,
+    revoke_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/deprecated_verification_token/queries/save_grace_period.sql",
+        old_token,
+        new_token,
+        revoke_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

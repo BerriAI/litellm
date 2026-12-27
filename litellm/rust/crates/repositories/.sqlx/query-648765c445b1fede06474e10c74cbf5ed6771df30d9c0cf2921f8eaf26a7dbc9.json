@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM \"LiteLLM_VerificationToken\"\n    WHERE token = $1 AND project_id IS NULL AND team_id IS NOT DISTINCT FROM $2::text\n      AND COALESCE(models, ARRAY[]::text[]) = $3::text[]\n      AND max_budget IS NOT DISTINCT FROM $4::float8\n      AND object_permission_id IS NOT DISTINCT FROM $5::text\n    FOR UPDATE\n) AS \"matches!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matches!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Float8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "648765c445b1fede06474e10c74cbf5ed6771df30d9c0cf2921f8eaf26a7dbc9"
+}

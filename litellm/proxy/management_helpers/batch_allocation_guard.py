@@ -1,8 +1,7 @@
 """Refuses team or project per-model batch allocations that would add up past a model group's shared pool."""
 
-from collections.abc import Callable, Mapping, Sequence
-from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeAlias
+from collections.abc import Callable, Mapping
+from typing import Final, Literal, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Json, TypeAdapter
@@ -24,12 +23,9 @@ from litellm.proxy.hooks.batch_rate_limiter import (
     batch_pool_group_via_proxy_router,
     model_batch_enqueued_token_pools_via_proxy_router,
 )
+from litellm.repositories import rows as database_rows
 
 AllocationOwner: TypeAlias = Literal["team", "project"]
-
-
-class RawQueryDatabase(Protocol):
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
 
 class _AllocationRow(BaseModel):
@@ -39,26 +35,18 @@ class _AllocationRow(BaseModel):
 
 
 _ALLOCATION_ROWS: Final = TypeAdapter(tuple[_AllocationRow, ...])
-_OTHER_ALLOCATIONS_SQL: Final[Mapping[AllocationOwner, str]] = MappingProxyType(
-    {
-        "team": (
-            'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_TeamTable" '
-            "WHERE metadata -> $1::text IS NOT NULL AND team_id <> $2"
-        ),
-        "project": (
-            'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_ProjectTable" '
-            "WHERE metadata -> $1::text IS NOT NULL AND project_id <> $2"
-        ),
-    }
-)
 
 
-async def _other_allocations(
-    db: RawQueryDatabase, owner: AllocationOwner, owner_id: str | None
-) -> tuple[Mapping[str, int], ...]:
-    rows: Final = _ALLOCATION_ROWS.validate_python(
-        await db.query_raw(_OTHER_ALLOCATIONS_SQL[owner], MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY, owner_id or "")
+async def _other_allocations(db: object, owner: AllocationOwner, owner_id: str | None) -> tuple[Mapping[str, int], ...]:
+    field: Final = MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY
+    values: Final = (
+        await database_rows.TeamRowsRepository(db).other_team_allocations(field, owner_id or "", use_writer=True)
+        if owner == "team"
+        else await database_rows.ProjectRowsRepository(db).other_project_allocations(
+            field, owner_id or "", use_writer=True
+        )
     )
+    rows: Final = _ALLOCATION_ROWS.validate_python(values)
     return tuple(parse_model_batch_enqueued_token_limits(row.allocations) for row in rows)
 
 
@@ -67,7 +55,7 @@ async def reject_batch_allocations_over_pools(
     stored_metadata: Mapping[str, object] | None,
     owner: AllocationOwner,
     owner_id: str | None,
-    db: RawQueryDatabase,
+    db: object,
     pools: Mapping[str, int],
     model_group_of: Callable[[str], str],
     pool_group_of: Callable[[str], str],
@@ -112,7 +100,7 @@ async def reject_batch_allocations_over_proxy_pools(
     stored_metadata: Mapping[str, object] | None,
     owner: AllocationOwner,
     owner_id: str | None,
-    db: RawQueryDatabase,
+    db: object,
 ) -> None:
     await reject_batch_allocations_over_pools(
         requested_metadata,

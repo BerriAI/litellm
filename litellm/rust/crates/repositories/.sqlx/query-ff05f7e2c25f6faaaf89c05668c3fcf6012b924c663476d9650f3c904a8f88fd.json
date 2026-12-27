@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\"\nSET status = COALESCE($2::text, status), file_object = $3::text::jsonb,\n    updated_at = ($4::timestamptz AT TIME ZONE 'UTC'), batch_processed = true\nWHERE unified_object_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff05f7e2c25f6faaaf89c05668c3fcf6012b924c663476d9650f3c904a8f88fd"
+}

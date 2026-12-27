@@ -12,7 +12,6 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from types import SimpleNamespace
 from typing import Final
 from uuid import uuid4
 
@@ -30,6 +29,8 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     sync_team_access_group_membership,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.access_group import AccessGroupCreateRequest, AccessGroupUpdateRequest
 from tests.integration._support.client import Gateway, Scenario, eventually, string_value
 from tests.integration._support.database import read_rows
@@ -98,13 +99,13 @@ async def _set_team_groups(db, team_id, access_group_ids):
     )
 
 
-async def _sync(db, team_id, access_group_ids) -> frozenset[str]:
+async def _sync(db, client, team_id, access_group_ids) -> frozenset[str]:
     from litellm.proxy.proxy_server import user_api_key_cache
 
     await _set_team_groups(db, team_id, access_group_ids)
     for group in GROUPS:
         user_api_key_cache.set_cache(key=AuthObject.access_group(group), value={"access_group_id": group})
-    await sync_team_access_group_membership(prisma_client=SimpleNamespace(db=db), team_id=team_id)
+    await sync_team_access_group_membership(prisma_client=client, team_id=team_id)
     return frozenset(
         group for group in GROUPS if user_api_key_cache.get_cache(key=AuthObject.access_group(group)) is None
     )
@@ -114,10 +115,10 @@ async def _sync(db, team_id, access_group_ids) -> frozenset[str]:
 async def test_reconcile_attaches_and_detaches_without_touching_other_teams():
     """The detach must be scoped to groups the team dropped. Losing that scope would
     strip the team from the very groups it just kept, silently revoking live grants."""
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [TEAM, OTHER_TEAM], GROUPS[1]: [TEAM], GROUPS[2]: [OTHER_TEAM]})
 
-        invalidated = await _sync(db, TEAM, [GROUPS[1], GROUPS[2]])
+        invalidated = await _sync(db, client, TEAM, [GROUPS[1], GROUPS[2]])
 
         assert await _read(db) == {
             GROUPS[0]: [OTHER_TEAM],
@@ -133,11 +134,11 @@ async def test_reconcile_is_idempotent_so_a_retry_heals_rather_than_duplicates()
     the team's groups for the cache step, so a retry after a failed cache drop reaches them.
     A delta-based mirror would instead go quiet once the rows match, leaving the caches
     serving a grant the admin already revoked."""
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [], GROUPS[1]: [TEAM], GROUPS[2]: []})
-        first = await _sync(db, TEAM, [GROUPS[0], GROUPS[1]])
+        first = await _sync(db, client, TEAM, [GROUPS[0], GROUPS[1]])
         after_first = await _read(db)
-        second = await _sync(db, TEAM, [GROUPS[0], GROUPS[1]])
+        second = await _sync(db, client, TEAM, [GROUPS[0], GROUPS[1]])
 
         assert after_first == {GROUPS[0]: [TEAM], GROUPS[1]: [TEAM], GROUPS[2]: []}
         assert await _read(db) == after_first
@@ -149,14 +150,14 @@ async def test_reconcile_is_idempotent_so_a_retry_heals_rather_than_duplicates()
 async def test_reconcile_handles_a_null_array_column():
     """`assigned_team_ids` is nullable in Postgres. Without COALESCE both statements
     evaluate their guard to NULL, skip the row, and the grant silently never syncs."""
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [], GROUPS[1]: []})
         await db.execute_raw(
             'UPDATE "LiteLLM_AccessGroupTable" SET assigned_team_ids = NULL WHERE access_group_id = $1',
             GROUPS[0],
         )
 
-        await _sync(db, TEAM, [GROUPS[0]])
+        await _sync(db, client, TEAM, [GROUPS[0]])
 
         assert await _read(db) == {GROUPS[0]: [TEAM], GROUPS[1]: []}
 
@@ -165,10 +166,10 @@ async def test_reconcile_handles_a_null_array_column():
 async def test_passing_none_detaches_the_team_from_every_group():
     """Team deletion. A group the deleted row never listed must still let the team go,
     otherwise the id dangles under Attached Teams and grants again if it is reused."""
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [TEAM, OTHER_TEAM], GROUPS[1]: [TEAM], GROUPS[2]: [OTHER_TEAM]})
 
-        invalidated = await _sync(db, TEAM, None)
+        invalidated = await _sync(db, client, TEAM, None)
 
         assert await _read(db) == {GROUPS[0]: [OTHER_TEAM], GROUPS[1]: [], GROUPS[2]: [OTHER_TEAM]}
         assert invalidated == {GROUPS[0], GROUPS[1]}
@@ -179,16 +180,18 @@ async def test_a_failed_mirror_takes_the_new_team_row_with_it():
     """`/team/new` inserts the team and mirrors it in one transaction. Mirroring in a
     transaction of its own instead leaves a committed team whose groups never learned about
     it, and the retry with that same team id comes back as a duplicate."""
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [], GROUPS[1]: [OTHER_TEAM]})
 
         async def _blow_up_after_reconcile():
-            async with db.tx() as tx:
-                await tx.litellm_teamtable.create(data={"team_id": TEAM, "access_group_ids": [GROUPS[0]]})
+            async with transactions.transaction(client) as tx:
+                await database_rows.TeamRowsRepository(tx).create_team(
+                    {"team_id": TEAM, "access_group_ids": [GROUPS[0]]}
+                )
                 await reconcile_team_access_group_membership(tx, TEAM)
                 raise RuntimeError("the cache handoff blew up")
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="cache handoff"):
             await _blow_up_after_reconcile()
 
         assert await _read(db) == {GROUPS[0]: [], GROUPS[1]: [OTHER_TEAM]}
@@ -209,9 +212,9 @@ async def test_a_concurrent_writer_cannot_replay_a_stale_team_row_over_a_newer_o
     """
     from prisma import Prisma
 
-    async with _clean_db() as db:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await _seed(db, {GROUPS[0]: [], GROUPS[1]: []})
-        await _sync(db, TEAM, [GROUPS[0]])
+        await _sync(db, client, TEAM, [GROUPS[0]])
         assert await _read(db) == {GROUPS[0]: [TEAM], GROUPS[1]: []}
 
         blocker = Prisma()
@@ -220,7 +223,7 @@ async def test_a_concurrent_writer_cannot_replay_a_stale_team_row_over_a_newer_o
 
         async def competing_sync():
             sync_started.set()
-            await sync_team_access_group_membership(prisma_client=SimpleNamespace(db=db), team_id=TEAM)
+            await sync_team_access_group_membership(prisma_client=client, team_id=TEAM)
 
         try:
             async with blocker.tx(timeout=timedelta(seconds=30)) as held:
@@ -412,7 +415,7 @@ async def test_group_writer_and_team_sync_on_the_same_groups_both_commit(writer:
                 seconds=5,
             )
             team_sync: Final = asyncio.create_task(
-                sync_team_access_group_membership(prisma_client=SimpleNamespace(db=db), team_id=TEAM)
+                sync_team_access_group_membership(prisma_client=client, team_id=TEAM)
             )
             await asyncio.to_thread(
                 eventually,
