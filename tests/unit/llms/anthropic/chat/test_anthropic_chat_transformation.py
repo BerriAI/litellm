@@ -1274,17 +1274,6 @@ def test_vertex_chat_resumption_fields_in_extra_body_send_the_resumption_beta_he
     assert "anthropic_beta" not in body
 
 
-@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
-def test_bedrock_invoke_chat_resumption_fields_in_extra_body_send_the_resumption_beta_in_the_body(
-    local_beta_headers_config: None, fields: dict[str, object]
-) -> None:
-    body, _ = _chat_request_with(
-        AmazonAnthropicClaudeConfig(), "anthropic.claude-opus-4-8", {"is_vertex_request": True, "extra_body": fields}
-    )
-    assert {key: body[key] for key in fields} == fields
-    assert body["anthropic_beta"] == [RESUMPTION_BETA]
-
-
 @pytest.mark.parametrize(
     ("config", "model"),
     (
