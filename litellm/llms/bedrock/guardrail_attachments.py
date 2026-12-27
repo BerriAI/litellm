@@ -261,9 +261,20 @@ def _classify_nothing(block: Mapping[str, object]) -> _Classified:
 
 def _classify_decisions_block(block: Mapping[str, object]) -> _Classified:
     classified: Final = _classify_openai_block(block)
-    if isinstance(classified, _Unscannable) and block.get("type") in _OPENAI_IMAGE_TYPES:
+    if isinstance(classified, _Unscannable) and _is_image_in_a_form_bedrock_never_scans(block):
         return None
     return classified
+
+
+def _is_image_in_a_form_bedrock_never_scans(block: Mapping[str, object]) -> bool:
+    if block.get("type") not in _OPENAI_IMAGE_TYPES:
+        return False
+    image_url: Final = block.get("image_url")
+    url: Final = image_url.get("url") if _is_mapping(image_url) else image_url
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return True
+    mime: Final = url.partition(",")[0].removeprefix("data:").lower().split(";")[0]
+    return mime not in _IMAGE_FORMAT_BY_MIME
 
 
 def _classify_openai_block(block: Mapping[str, object]) -> _Classified:

@@ -726,3 +726,22 @@ def test_decisions_images_bedrock_cannot_scan_are_left_to_the_model_while_png_an
 
     assert [image["image"]["format"] for image in attachments.images] == ["png"]
     assert attachments.unscannable == ("input_file",)
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        f"data:image/png;base64,{OVERSIZE_PNG_B64}",
+        "data:image/jpeg;base64,not base64!",
+        f"data:image/png,{PNG_B64}",
+        "data:image/png;base64,R0lGODlh",
+    ],
+)
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+def test_decisions_png_and_jpeg_bedrock_cannot_scan_are_still_flagged(call_type: str, image_url: str) -> None:
+    data = {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": image_url}]}]}
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.images == ()
+    assert len(attachments.unscannable) == 1
