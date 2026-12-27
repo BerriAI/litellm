@@ -16,6 +16,7 @@ from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
 from litellm.exceptions import ContentPolicyViolationError, InternalServerError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.litellm_core_utils.bug_report import ISSUE_URL_BASE
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -6786,6 +6787,146 @@ async def test_a_reply_parked_when_a_during_call_guardrail_fails_is_billed_once_
     assert failure_row_response_cost(request_data) == pytest.approx(reply_cost)
     assert _failure_payload_cost(logging_obj) == pytest.approx(reply_cost)
     assert not logging_obj.async_success_log_enqueued, "a reply billed on the failure row must not also log a success"
+
+
+_LOOP_PROMPT: Final = ({"role": "user", "content": "what is 6*7?"},)
+_LOOP_PATCHED: Final = (
+    *_LOOP_PROMPT,
+    {
+        "role": "assistant",
+        "tool_calls": [{"id": "call_abc", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+    },
+    {"role": "tool", "tool_call_id": "call_abc", "content": "42"},
+)
+
+
+class _ToolCallThenRateLimitLoop(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.plans_built: int = 0
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        calls: Final = (response.choices[0].message.tool_calls or []) if isinstance(response, ModelResponse) else []
+        return bool(calls), {"tool_calls": [{"id": call.id} for call in calls]}
+
+    async def async_build_agentic_loop_plan(
+        self,
+        tools: dict[str, object],
+        model: str,
+        messages: list[dict[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict[str, object],
+    ) -> AgenticLoopPlan:
+        from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message
+
+        follow_up: Final[object] = (
+            ModelResponse(
+                choices=[
+                    Choices(
+                        finish_reason="tool_calls",
+                        message=Message(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                ChatCompletionMessageToolCall(
+                                    id="call_next", type="function", function=Function(name="lookup", arguments="{}")
+                                )
+                            ],
+                        ),
+                    )
+                ],
+                usage=Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15),
+            )
+            if self.plans_built == 0
+            else "litellm.RateLimitError"
+        )
+        self.plans_built += 1
+        return AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(messages=list(_LOOP_PATCHED), kwargs={"mock_response": follow_up}),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_agentic_loop_that_fails_late_keeps_billing_every_reply_it_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ToolCallThenRateLimitLoop()])
+    logging_obj, _ = function_setup(
+        original_function="acompletion",
+        rules_obj=Rules(),
+        start_time=PARKED_START,
+        model="openai/responses/gpt-4o-mini",
+        messages=list(_LOOP_PROMPT),
+        litellm_call_id="bridged-loop",
+    )
+    logging_obj.defer_async_logging = True
+    first_reply: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_abc",
+                "name": "lookup",
+                "arguments": "{}",
+                "status": "completed",
+            }
+        ],
+        "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "loop",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-4o-mini",
+                    "api_key": "test-key",
+                    "api_base": "https://loop.invalid/v1",
+                    "input_cost_per_token": PARKED_INPUT_COST_PER_TOKEN,
+                    "output_cost_per_token": PARKED_OUTPUT_COST_PER_TOKEN,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://loop.invalid/v1/responses").respond(200, json=first_reply)
+        with pytest.raises(litellm.RateLimitError) as failed:
+            await router.acompletion(
+                model="loop",
+                messages=list(_LOOP_PROMPT),
+                litellm_logging_obj=logging_obj,
+                litellm_call_id=logging_obj.litellm_call_id,
+            )
+    billed_by_the_loop: Final = logging_obj.model_call_details["combined_usage_object"]
+
+    request_data: Final = await _fail(logging_obj, failed.value)
+
+    assert isinstance(billed_by_the_loop, Usage)
+    assert _billed_tokens(request_data) == (billed_by_the_loop.prompt_tokens, billed_by_the_loop.completion_tokens)
+    assert _billed_tokens(request_data) == (5 + 11, 3 + 4)
 
 
 @pytest.mark.asyncio

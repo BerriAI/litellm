@@ -4410,6 +4410,8 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         if self.async_success_log_enqueued or self.success_logged_by_inner_completion:
             return
+        if self.model_call_details.get("combined_usage_object") is not None:
+            return
         served: Final = self.served_round(parked[0])
         if served is None:
             return
