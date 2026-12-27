@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'router_names', COALESCE(to_jsonb(r.\"router_names\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'ends_at', to_char(r.\"ends_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'stopped_at', to_char(r.\"stopped_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ShadowEvalJob\" AS r\nWHERE r.stopped_at IS NULL AND r.direction = $1\n  AND ((r.target_type = 'key' AND r.target_id = ANY($2::text[]))\n    OR (r.target_type = 'team' AND r.target_id = ANY($3::text[]))\n    OR (r.target_type = 'user' AND r.target_id = ANY($4::text[])))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "13878b2fb018cbc229bf5723c9e5fbdf41163af056c291023d5f28dec0b2c4a0"
+}

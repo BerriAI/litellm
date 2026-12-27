@@ -161,6 +161,7 @@ pub use artifact_comment::ArtifactCommentRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use auto_router_baseline_observation::AutoRouterBaselineObservationRepository;
 pub use auto_router_session::AutoRouterSessionRepository;
+pub use auto_router_session::BenchmarksParams;
 pub use auto_router_session::RecordTurnParams;
 pub use auto_router_session::RecordUserTurnParams;
 pub use background_interaction_settlement::BackgroundInteractionSettlementRepository;

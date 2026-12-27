@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ShadowEvalFunnel\" (job_id)\nSELECT unnest($1::text[])\nON CONFLICT (job_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "819d9414237631784cd29321243d5351262efa6c47ef302e000e253e4b2894dc"
+}

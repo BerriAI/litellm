@@ -24,13 +24,13 @@ from prisma import Prisma
 from typing_extensions import ReadOnly
 
 from litellm.proxy.db.autorouter_session_rollup import (
-    AUTOROUTER_BENCHMARKS_SQL,
     AutoRouterTurnTransaction,
     flush_autorouter_turn_transactions,
     write_autorouter_turn,
 )
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import SpendLogCleanup
 from litellm.repositories import transactions
+from litellm.repositories.rows import AutoRouterSessionRowsRepository
 from tests.integration._support.prisma_clients import connected_prisma, connected_proxy_database
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -131,15 +131,10 @@ async def _turn(
 async def _benchmark_rows(
     db, start: datetime, end: datetime, key: str | None = None, user_id: str | None = None
 ) -> list[dict]:
-    return await db.query_raw(
-        AUTOROUTER_BENCHMARKS_SQL,
-        start.isoformat(),
-        end.isoformat(),
-        key,
-        user_id,
-        start.date().isoformat(),
-        (end - timedelta(days=1)).date().isoformat(),
+    data: Final = await AutoRouterSessionRowsRepository(db).benchmarks(
+        start, end, key, user_id, start.date().isoformat(), (end - timedelta(days=1)).date().isoformat()
     )
+    return [dict(row) for row in data]
 
 
 async def _days(db, key: str | None = None, user_id: str | None = None, router: str | None = None) -> list[dict]:

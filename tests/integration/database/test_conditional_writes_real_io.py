@@ -1164,3 +1164,131 @@ async def test_mcp_simultaneous_alias_and_name_claims_have_one_winner(writer: st
         (name, name),
         database_url=writer,
     ) == [{"server_id": winner.server_id}]
+
+
+@pytest.mark.asyncio
+async def test_shadow_slots_keep_type_and_direction_and_a_failed_batch_claims_nothing(writer: str) -> None:
+    from litellm.repositories.rows import ShadowEvalJobRowsRepository
+
+    target, free, group, leg = (uuid.uuid4().hex for _ in range(4))
+    now: Final = datetime.now(timezone.utc)
+    request: Final = {
+        "group_id": group,
+        "id": leg,
+        "target_type": "key",
+        "target_id": target,
+        "direction": "forward",
+        "router_name": "router",
+        "router_names": ["router"],
+        "models": [],
+        "judge_model": "judge",
+        "shadow_percentage": 0.3,
+        "max_turns": 8,
+        "skip_same_model": False,
+        "created_at": now,
+        "ends_at": now + timedelta(days=1),
+    }
+    async with connected_proxy_database(writer) as client:
+        jobs: Final = ShadowEvalJobRowsRepository(client)
+        assert await jobs.claim_legs([request]) == 1
+        with pytest.raises(transactions.QueryFailure) as conflict:
+            await jobs.claim_legs(
+                [{**request, "id": uuid.uuid4().hex, "target_id": free}, {**request, "id": uuid.uuid4().hex}]
+            )
+        assert conflict.value.sqlstate == "23505"
+        assert not await jobs.active_claims("forward", [free], [target], [target])
+        other, reverse = uuid.uuid4().hex, uuid.uuid4().hex
+        assert (
+            await jobs.claim_legs(
+                [
+                    {**request, "target_type": "team", "id": other},
+                    {**request, "direction": "reverse", "group_id": reverse, "id": uuid.uuid4().hex},
+                ]
+            )
+            == 2
+        )
+        assert {row.id for row in await jobs.active_claims("forward", [target], [target], [])} == {leg, other}
+        listed: Final = await jobs.jobs_by_target(1, "team", target)
+        assert {row["id"] for row in listed} == {leg, other}
+        assert await jobs.seed_funnel([leg, other]) == 2
+        assert await jobs.seed_funnel([leg, other]) == 0
+        assert (await jobs.funnel_totals([leg, other]))[0]["legs_with_rows"] == 2
+        early: Final = now - timedelta(seconds=10)
+        write_rows(
+            'UPDATE "LiteLLM_ShadowEvalJob" SET stopped_at = %s WHERE id = %s',
+            (early.replace(tzinfo=None), leg),
+            database_url=writer,
+        )
+        assert await jobs.stop_job(group, "operator", now) == 2
+        stopped: Final = {row.id: row.stopped_at for row in await jobs.records_by_group_id(group)}
+        assert abs(stopped[leg] - early) < timedelta(milliseconds=1)
+        assert abs(stopped[other] - now) < timedelta(milliseconds=1)
+        assert await jobs.stop_job(group, "different-operator", now) == 0
+        assert not await jobs.active_claims("forward", [target], [target], [])
+        assert [row.group_id for row in await jobs.active_claims("reverse", [target], [], [])] == [reverse]
+
+
+@pytest.mark.asyncio
+async def test_shadow_sweep_releases_only_elapsed_or_exhausted_slots_and_reports_per_arm(writer: str) -> None:
+    from litellm.repositories.rows import ShadowEvalAttemptRowsRepository, ShadowEvalJobRowsRepository
+
+    group, expired, capped, spent, running = (uuid.uuid4().hex for _ in range(5))
+    now: Final = datetime.now(timezone.utc)
+
+    def entry(target: str, **limits: object) -> dict[str, object]:
+        return {
+            "id": target,
+            "target_type": "key",
+            "target_id": target,
+            "direction": "forward",
+            "group_id": group,
+            "router_name": "router",
+            "router_names": ["router"],
+            "models": [],
+            "judge_model": "judge",
+            "shadow_percentage": 1.0,
+            "max_turns": 3,
+            "created_at": now - timedelta(days=1),
+            "ends_at": now + timedelta(days=1),
+            "skip_same_model": False,
+            **limits,
+        }
+
+    async with connected_proxy_database(writer) as client:
+        jobs: Final = ShadowEvalJobRowsRepository(client)
+        attempts: Final = ShadowEvalAttemptRowsRepository(client)
+        assert (
+            await jobs.claim_legs(
+                [
+                    entry(expired, ends_at=now - timedelta(minutes=1)),
+                    entry(capped, max_turns=1),
+                    entry(spent, max_budget=1.5),
+                    entry(running),
+                ]
+            )
+            == 4
+        )
+        for target in (capped, spent, running):
+            await attempts.record_attempt(
+                {
+                    "job_id": target,
+                    "request_id": target,
+                    "outcome": "shadow",
+                    "judge_cost": 0.25,
+                    "shadow_cost": 1.0,
+                    "shadow_classifier_cost": 0.25,
+                    "real_grade": 1,
+                    "shadow_grade": 2,
+                }
+            )
+        ids: Final = (expired, capped, spent, running)
+        assert await jobs.release_expired_claims(ids, "team") == 0
+        assert await jobs.release_expired_claims(ids, "key") == 3
+        assert [job.id for job in await jobs.active_claims("forward", ids, [], [])] == [running]
+        assert [row["spend"] for row in await attempts.attempt_counts(ids)] == [1.5] * 3
+        assert (await attempts.attempt_totals(ids))[0]["judged_count"] == 3
+        assert (await attempts.rubric_grade_counts(ids))[0]["turn_count"] == 3
+        assert (await attempts.attempts_by_router(ids))[0]["grp"] == "router"
+        assert {row["grp"] for row in await attempts.attempts_by_leg(ids)} == {capped, spent, running}
+        assert (await attempts.attempts_by_model(ids))[0]["shadow_wins"] == 3
+        assert (await attempts.attempts_by_tier(ids))[0]["shadow_wins"] == 3

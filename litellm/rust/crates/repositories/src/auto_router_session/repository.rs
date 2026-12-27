@@ -69,6 +69,26 @@ impl AutoRouterSessionRepository {
             })
             .await
     }
+    pub async fn benchmarks(
+        &self,
+        input: BenchmarksParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::benchmarks(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -119,4 +139,14 @@ pub struct RecordUserTurnParams<'a> {
     pub savings_estimated_saved_spend: f64,
     pub user_id: &'a str,
     pub token_counts_recorded: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct BenchmarksParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub api_key: Option<&'a str>,
+    pub user_id: Option<&'a str>,
+    pub first_day: &'a str,
+    pub last_day: &'a str,
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COALESCE(SUM(autorouter_savings_spend), 0)::float8 AS saved\nFROM \"LiteLLM_DailyUserSpend\"\nWHERE date >= $1 AND date <= $2\n  AND ($3::text IS NULL OR api_key = $3)\n  AND ($4::text IS NULL OR user_id = $4)\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "284f46c9d890c3e22680d142c4dc651e340e5012eff7826c5666e6d2d9272466"
+}

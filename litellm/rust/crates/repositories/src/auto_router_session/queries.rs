@@ -118,6 +118,31 @@ pub(super) async fn record_user_turn(
     .rows_affected())
 }
 
+pub(super) async fn benchmarks(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::BenchmarksParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::BenchmarksParams {
+        start,
+        end,
+        api_key,
+        user_id,
+        first_day,
+        last_day,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/auto_router_session/queries/benchmarks.sql",
+        start,
+        end,
+        api_key,
+        user_id,
+        first_day,
+        last_day
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -214,6 +214,20 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "release_expired_claims": ("shadow_eval_job", "routed", True),
+        "funnel_totals": ("shadow_eval_job", "routed", False),
+        "attempt_counts": ("shadow_eval_attempt", "routed", False),
+        "recorded_router_savings": ("daily_user_spend", "routed", False),
+        "attempts_by_tier": ("shadow_eval_attempt", "routed", False),
+        "attempts_by_model": ("shadow_eval_attempt", "routed", False),
+        "attempts_by_leg": ("shadow_eval_attempt", "routed", False),
+        "attempts_by_router": ("shadow_eval_attempt", "routed", False),
+        "benchmarks": ("auto_router_session", "routed", False),
+        "attempt_totals": ("shadow_eval_attempt", "routed", False),
+        "rubric_grade_counts": ("shadow_eval_attempt", "routed", False),
+        "jobs_by_target": ("shadow_eval_job", "routed", False),
+        "latest_jobs": ("shadow_eval_job", "routed", False),
+        "stop_job": ("shadow_eval_job", "routed", True),
         "keys_due_for_alert": ("key_lookup", "routed", False),
         "check_group_membership": ("team", "client", False),
         "conflicting_group_name": ("access_group", "client", False),
@@ -952,6 +966,21 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         and getattr_static(client.db, "apply_membership", None) is not None
     ):
         return await client.db.apply_membership(name, *args)
+    if name == "active_claims":
+        requests: Final = tuple(zip(("key", "team", "user"), args[1:]))
+        return await client.db.litellm_shadowevaljob.find_many(
+            where={
+                "OR": [{"target_type": kind, "target_id": {"in": list(ids)}} for kind, ids in requests if ids],
+                "direction": args[0],
+                "stopped_at": None,
+            }
+        )
+    if name == "claim_legs":
+        return await client.db.litellm_shadowevaljob.create_many(data=args[0])
+    if name == "seed_funnel":
+        return await client.db.litellm_shadowevalfunnel.create_many(
+            data=[{"job_id": identity} for identity in args[0]], skip_duplicates=True
+        )
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

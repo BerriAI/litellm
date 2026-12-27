@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COALESCE(a.router_name, j.router_name) AS grp,\n    COUNT(*)::int AS turn_count,\n    COUNT(*) FILTER (WHERE outcome = 'real')::int AS real_wins,\n    COUNT(*) FILTER (WHERE outcome = 'shadow')::int AS shadow_wins,\n    COUNT(*) FILTER (WHERE outcome = 'tie')::int AS ties,\n    AVG(confidence)::float AS avg_confidence,\n    COALESCE(SUM(real_cost + real_classifier_cost) FILTER (WHERE real_cost IS NOT NULL AND NOT real_cache_hit), 0)::float AS real_spend,\n    COALESCE(SUM(shadow_cost + shadow_classifier_cost) FILTER (WHERE real_cost IS NOT NULL AND NOT real_cache_hit), 0)::float AS shadow_spend,\n    COUNT(*) FILTER (WHERE real_cache_hit)::int AS cache_hit_turns\n\nFROM \"LiteLLM_ShadowEvalAttempt\" a\nJOIN \"LiteLLM_ShadowEvalJob\" j ON j.id = a.job_id\nWHERE a.job_id = ANY($1::text[]) AND a.outcome != 'error'\nGROUP BY 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b6fe2740baf4b8540c90123bc730453771cf59076319c459cbcd59cf3b5bd380"
+}

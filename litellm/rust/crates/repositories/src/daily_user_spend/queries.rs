@@ -126,3 +126,21 @@ pub(super) async fn focus_usage(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn recorded_router_savings(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: &str,
+    end_day: &str,
+    api_key: Option<&str>,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/recorded_router_savings.sql",
+        start,
+        end_day,
+        api_key,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}

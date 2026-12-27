@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ShadowEvalJob\" j SET stopped_at = (NOW() AT TIME ZONE 'utc')\nWHERE j.target_type = $2 AND j.target_id = ANY($1::text[]) AND j.stopped_at IS NULL\n  AND (\n    j.ends_at <= (NOW() AT TIME ZONE 'utc')\n    OR (SELECT COUNT(*) FROM \"LiteLLM_ShadowEvalAttempt\" a WHERE a.job_id = j.id) >= j.max_turns\n    OR (\n      j.max_budget IS NOT NULL\n      AND (SELECT COALESCE(SUM(a.judge_cost + a.shadow_cost + a.shadow_classifier_cost), 0) FROM \"LiteLLM_ShadowEvalAttempt\" a WHERE a.job_id = j.id) >= j.max_budget\n    )\n  )\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf92a694cb8357fedb9da3926bce1eccf78c1ef2206f0e32d979aa14518cac50"
+}

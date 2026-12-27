@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    COUNT(*) FILTER (WHERE outcome != 'error')::int AS judged_count,\n    COUNT(*) FILTER (WHERE outcome = 'error')::int AS error_count,\n    COALESCE(SUM(judge_cost), 0)::float AS judge_spend\nFROM \"LiteLLM_ShadowEvalAttempt\"\nWHERE job_id = ANY($1::text[])\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "41032e675b70c6085261767dc2c20b1149f366a1778b68ae827690ff2e83a04d"
+}

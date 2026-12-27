@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COUNT(*)::int AS legs_with_rows,\n    COALESCE(SUM(not_sampled), 0)::int AS not_sampled,\n    COALESCE(SUM(same_model), 0)::int AS same_model,\n    COALESCE(SUM(unjudgeable), 0)::int AS unjudgeable,\n    COALESCE(SUM(shed), 0)::int AS shed,\n    COALESCE(SUM(withheld), 0)::int AS withheld\nFROM \"LiteLLM_ShadowEvalFunnel\"\nWHERE job_id = ANY($1::text[])\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "08a34b4654aa71f92aa497afce0d22b7f1018ef02a0ac4d1d59bac7202494e1e"
+}

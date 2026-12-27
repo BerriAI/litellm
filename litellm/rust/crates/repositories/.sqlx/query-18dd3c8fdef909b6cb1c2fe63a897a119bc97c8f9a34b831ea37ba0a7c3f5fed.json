@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'ends_at', to_char(result.\"ends_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'stopped_at', to_char(result.\"stopped_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT * FROM \"LiteLLM_ShadowEvalJob\"\nWHERE group_id IN (\n    SELECT group_id FROM \"LiteLLM_ShadowEvalJob\" WHERE target_type = $2 AND target_id = $3\n    GROUP BY group_id ORDER BY MAX(created_at) DESC LIMIT $1::int\n)\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "18dd3c8fdef909b6cb1c2fe63a897a119bc97c8f9a34b831ea37ba0a7c3f5fed"
+}

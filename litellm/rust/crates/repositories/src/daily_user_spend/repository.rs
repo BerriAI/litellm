@@ -183,6 +183,31 @@ impl DailyUserSpendRepository {
             })
             .await
     }
+    pub async fn recorded_router_savings(
+        &self,
+        start: &str,
+        end_day: &str,
+        api_key: Option<&str>,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::recorded_router_savings(db, start, end_day, api_key, user_id).await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

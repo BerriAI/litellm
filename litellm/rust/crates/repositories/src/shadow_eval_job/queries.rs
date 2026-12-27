@@ -22,6 +22,119 @@ pub(super) async fn records_by_group_id(
     .await?)
 }
 
+pub(super) async fn release_expired_claims(
+    executor: impl sqlx::PgExecutor<'_>,
+    target_ids: &[String],
+    target_type: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/shadow_eval_job/queries/release_expired_claims.sql",
+        target_ids,
+        target_type
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn active_claims(
+    executor: impl sqlx::PgExecutor<'_>,
+    direction: &str,
+    keys: &[String],
+    teams: &[String],
+    users: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_job/queries/active_claims.sql",
+        direction,
+        keys,
+        teams,
+        users
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn claim_legs(
+    executor: impl sqlx::PgExecutor<'_>,
+    legs: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/shadow_eval_job/queries/claim_legs.sql",
+        sqlx::types::Json(legs) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn seed_funnel(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/shadow_eval_job/queries/seed_funnel.sql", job_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn funnel_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/shadow_eval_job/queries/funnel_totals.sql", job_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn jobs_by_target(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i32,
+    target_type: &str,
+    target_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_job/queries/jobs_by_target.sql",
+        take,
+        target_type,
+        target_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn latest_jobs(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i32,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/shadow_eval_job/queries/latest_jobs.sql", take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn stop_job(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_id: &str,
+    operator: &str,
+    stopped_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/shadow_eval_job/queries/stop_job.sql",
+        job_id,
+        operator,
+        stopped_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

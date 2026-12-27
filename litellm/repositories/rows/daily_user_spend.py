@@ -70,3 +70,11 @@ class DailyUserSpendRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored, timestamp_columns=("created_at", "updated_at"), float_columns=("spend",))
+
+    async def recorded_router_savings(
+        self, start: str, end_day: str, api_key: str | None, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.recorded_router_savings(
+            start, end_day, api_key, user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("saved",))

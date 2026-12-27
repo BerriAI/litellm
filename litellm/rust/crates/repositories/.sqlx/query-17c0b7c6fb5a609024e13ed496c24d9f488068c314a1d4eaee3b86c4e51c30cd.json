@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COALESCE(a.router_name, j.router_name) AS grp, a.real_grade, a.shadow_grade, COUNT(*)::int AS turn_count\nFROM \"LiteLLM_ShadowEvalAttempt\" a\nJOIN \"LiteLLM_ShadowEvalJob\" j ON j.id = a.job_id\nWHERE a.job_id = ANY($1::text[]) AND a.outcome != 'error'\nGROUP BY 1, 2, 3\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "17c0b7c6fb5a609024e13ed496c24d9f488068c314a1d4eaee3b86c4e51c30cd"
+}

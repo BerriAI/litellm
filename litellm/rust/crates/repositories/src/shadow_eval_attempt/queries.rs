@@ -30,6 +30,90 @@ pub(super) async fn record_attempt(
     .await?)
 }
 
+pub(super) async fn attempt_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempt_counts.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attempts_by_tier(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempts_by_tier.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attempts_by_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempts_by_model.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attempts_by_leg(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempts_by_leg.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attempts_by_router(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempts_by_router.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn attempt_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/attempt_totals.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn rubric_grade_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    job_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/rubric_grade_counts.sql",
+        job_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

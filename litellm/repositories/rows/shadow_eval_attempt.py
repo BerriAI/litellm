@@ -57,3 +57,59 @@ class ShadowEvalAttemptRowsRepository:
             )
         )
         return LiteLLM_ShadowEvalAttempt.model_validate_json(stored)
+
+    async def attempt_counts(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempt_counts(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def attempts_by_tier(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempts_by_tier(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("avg_confidence", "real_spend", "shadow_spend"))
+
+    async def attempts_by_model(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempts_by_model(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("avg_confidence", "real_spend", "shadow_spend"))
+
+    async def attempts_by_leg(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempts_by_leg(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("avg_confidence", "real_spend", "shadow_spend"))
+
+    async def attempts_by_router(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempts_by_router(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("avg_confidence", "real_spend", "shadow_spend"))
+
+    async def attempt_totals(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempt_totals(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("judge_spend",))
+
+    async def rubric_grade_counts(
+        self, job_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.rubric_grade_counts(
+            list(job_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

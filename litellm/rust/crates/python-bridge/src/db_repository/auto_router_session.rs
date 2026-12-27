@@ -155,4 +155,39 @@ impl RustAutoRouterSessionRepository {
             })?,
         )
     }
+    #[pyo3(signature = (interval, scope, dates, *, use_writer=false))]
+    fn benchmarks<'py>(
+        &self,
+        py: Python<'py>,
+        interval: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        scope: (Option<String>, Option<String>),
+        dates: (String, String),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = interval;
+        let (api_key, user_id) = scope;
+        let (first_day, last_day) = dates;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .benchmarks(
+                        litellm_repositories::BenchmarksParams {
+                            start,
+                            end,
+                            api_key: api_key.as_deref(),
+                            user_id: user_id.as_deref(),
+                            first_day: &first_day,
+                            last_day: &last_day,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

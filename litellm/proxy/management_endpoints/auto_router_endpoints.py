@@ -37,17 +37,14 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.autorouter_session_rollup import (
-    AUTOROUTER_BENCHMARKS_SQL,
     bounded_session_id,
 )
-from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.prisma_query_span import sql_relation
+from litellm.proxy.db.db_span import db_spanned
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     refresh_proxy_server_request_body_snapshot,
 )
 from litellm.proxy.management.teams.authz import is_team_admin
-from litellm.proxy.management_endpoints.common_daily_activity import daily_activity_scope
 from litellm.proxy.management_helpers.auto_router_permissions import (
     authorize_member_auto_router_dependencies,
     authorize_member_auto_router_team,
@@ -58,8 +55,7 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
 from litellm.repositories.autorouter_session_repository import AutoRouterSessionRepository
-from litellm.repositories.daily_activity_sql import build_where_clause
-from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependencyRole,
@@ -143,60 +139,6 @@ class _UserRow(Protocol):
 
     @property
     def user_email(self) -> str | None: ...
-
-
-class _ShadowEvalJobRow(Protocol):
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def group_id(self) -> str: ...
-
-    @property
-    def target_type(self) -> str: ...
-
-    @property
-    def target_id(self) -> str: ...
-
-
-class _ShadowEvalJobTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_ShadowEvalJobRow]: ...
-
-    async def create_many(self, data: Sequence[Mapping[str, object]]) -> int: ...
-
-
-class _ShadowEvalFunnelTable(Protocol):
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int: ...
-
-
-class _ShadowEvalJobRepository(PrismaTableRepository[_ShadowEvalJobRow]):
-    table_name = "litellm_shadowevaljob"
-
-
-class _ShadowEvalFunnelRepository(PrismaTableRepository[object]):
-    table_name = "litellm_shadowevalfunnel"
-
-
-def _shadow_eval_jobs(prisma_client: "PrismaClient") -> _ShadowEvalJobTable:
-    return _ShadowEvalJobRepository(prisma_client).table
-
-
-def _shadow_eval_funnel(prisma_client: "PrismaClient") -> _ShadowEvalFunnelTable:
-    return _ShadowEvalFunnelRepository(prisma_client).table
-
-
-_RAW_ROWS: Final = TypeAdapter(Sequence[dict[str, object]], config=ConfigDict(strict=True))
-
-
-async def _query_raw(prisma_client: "PrismaClient", query: str, *args: object) -> Sequence[Mapping[str, object]]:
-    from litellm.proxy.utils import query_raw_rows
-
-    async with db_span("auto_router_report_query", sql_relation(query)):
-        return _RAW_ROWS.validate_python(await query_raw_rows(prisma_client.db, query, *args))
-
-
-async def _execute_raw(prisma_client: "PrismaClient", query: str, *args: object) -> int:
-    return await prisma_client.db.execute_raw(query, *args)
 
 
 async def _authorize_router_dry_run(user_api_key_dict: UserAPIKeyAuth, team_id: str | None) -> LiteLLM_TeamTable | None:
@@ -860,23 +802,12 @@ async def _recorded_autorouter_savings(
     prisma_client: "PrismaClient", start_day: str, end_day: str, api_key: str | None, user_id: str | None
 ) -> float:
     """The selected days' auto-router savings exactly as the Overall view sums them: same table, same filters."""
-    where, params = build_where_clause(
-        daily_activity_scope(
-            table="litellm_dailyuserspend",
-            entity_id_field="user_id",
-            entity_id=user_id,
-            exclude_entity_ids=None,
-            api_key=(api_key,) if api_key is not None else None,
-            start_date=start_day,
-            end_date=end_day,
-            model=None,
-            timezone_offset_minutes=None,
-        )
-    )
-    rows: Final = await _query_raw(
-        prisma_client,
-        f'SELECT COALESCE(SUM(autorouter_savings_spend), 0)::float8 AS saved FROM "LiteLLM_DailyUserSpend" WHERE {where}',
-        *params,
+    rows: Final = await db_spanned(
+        "auto_router_report_query",
+        "LiteLLM_DailyUserSpend",
+        lambda: database_rows.DailyUserSpendRowsRepository(prisma_client).recorded_router_savings(
+            start_day, end_day, api_key, user_id
+        ),
     )
     return float(rows[0]["saved"]) if rows else 0.0
 
@@ -999,15 +930,12 @@ async def get_auto_router_benchmarks(
     first_day: Final = start_day.strftime("%Y-%m-%d")
     last_day: Final = end_day.strftime("%Y-%m-%d")
     raw_rows, recorded = await asyncio.gather(
-        _query_raw(
-            prisma_client,
-            AUTOROUTER_BENCHMARKS_SQL,
-            start_day.isoformat(),
-            (end_day + timedelta(days=1)).isoformat(),
-            api_key,
-            user_id,
-            first_day,
-            last_day,
+        db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_AutoRouterSession",
+            lambda: database_rows.AutoRouterSessionRowsRepository(prisma_client).benchmarks(
+                start_day, end_day + timedelta(days=1), api_key, user_id, first_day, last_day
+            ),
         ),
         _recorded_autorouter_savings(prisma_client, first_day, last_day, api_key, user_id),
     )
@@ -1293,19 +1221,6 @@ def _validate_judge_is_not_a_candidate(
     )
 
 
-def _is_unique_violation(error: Exception) -> bool:
-    """Whether a Prisma create failed on a unique index. One active job per target and
-    direction lives in a partial unique index (raw SQL in the migration; schema.prisma
-    cannot express partial indexes), so the read-then-create check above it is advisory:
-    two concurrent starts pass the read, and the loser must surface as the same 409
-    rather than a 500."""
-    try:
-        from prisma.errors import UniqueViolationError
-    except ImportError:
-        return "unique constraint" in str(error).lower() or "P2002" in str(error)
-    return isinstance(error, UniqueViolationError)
-
-
 class _AttemptAggRow(LiteLLMBaseModel):
     grp: str
     turn_count: int
@@ -1319,104 +1234,6 @@ class _AttemptAggRow(LiteLLMBaseModel):
 
 
 _ATTEMPT_AGG_ROWS: Final = TypeAdapter(list[_AttemptAggRow])
-
-_ATTEMPT_AGG_COLUMNS: Final = """
-    COUNT(*)::int AS turn_count,
-    COUNT(*) FILTER (WHERE outcome = 'real')::int AS real_wins,
-    COUNT(*) FILTER (WHERE outcome = 'shadow')::int AS shadow_wins,
-    COUNT(*) FILTER (WHERE outcome = 'tie')::int AS ties,
-    AVG(confidence)::float AS avg_confidence,
-    COALESCE(SUM(real_cost + real_classifier_cost) FILTER (WHERE real_cost IS NOT NULL AND NOT real_cache_hit), 0)::float AS real_spend,
-    COALESCE(SUM(shadow_cost + shadow_classifier_cost) FILTER (WHERE real_cost IS NOT NULL AND NOT real_cache_hit), 0)::float AS shadow_spend,
-    COUNT(*) FILTER (WHERE real_cache_hit)::int AS cache_hit_turns
-"""
-
-_ATTEMPT_AGG_SELECT: Final = (
-    _ATTEMPT_AGG_COLUMNS
-    + """
-FROM "LiteLLM_ShadowEvalAttempt"
-WHERE job_id = ANY($1::text[]) AND outcome != 'error'
-GROUP BY 1
-"""
-)
-
-_ATTEMPT_AGG_BY_TIER_SQL: Final = "SELECT COALESCE(tier, 'UNCLASSIFIED') AS grp," + _ATTEMPT_AGG_SELECT
-_ATTEMPT_AGG_BY_MODEL_SQL: Final = "SELECT COALESCE(real_model, 'unknown') AS grp," + _ATTEMPT_AGG_SELECT
-_ATTEMPT_AGG_BY_LEG_SQL: Final = "SELECT job_id AS grp," + _ATTEMPT_AGG_SELECT
-
-# Attempt rows from before arm stamping carry no router_name; they belong to the job's
-# own router, which the join reads off the leg.
-_ATTEMPT_AGG_BY_ROUTER_SQL: Final = (
-    "SELECT COALESCE(a.router_name, j.router_name) AS grp,"
-    + _ATTEMPT_AGG_COLUMNS
-    + """
-FROM "LiteLLM_ShadowEvalAttempt" a
-JOIN "LiteLLM_ShadowEvalJob" j ON j.id = a.job_id
-WHERE a.job_id = ANY($1::text[]) AND a.outcome != 'error'
-GROUP BY 1
-"""
-)
-
-# These guards derive spend from attempt rows, the cross-pod authority; the sampler also
-# reads the live counter, so admission can stop before a row-based guard would fire (safe
-# direction, and mid-deploy rows from old pods price as judge-only until the deploy ends).
-_SWEEP_FINISHED_JOBS_SQL: Final = """
-UPDATE "LiteLLM_ShadowEvalJob" j SET stopped_at = (NOW() AT TIME ZONE 'utc')
-WHERE j.target_type = $2 AND j.target_id = ANY($1::text[]) AND j.stopped_at IS NULL
-  AND (
-    j.ends_at <= (NOW() AT TIME ZONE 'utc')
-    OR (SELECT COUNT(*) FROM "LiteLLM_ShadowEvalAttempt" a WHERE a.job_id = j.id) >= j.max_turns
-    OR (
-      j.max_budget IS NOT NULL
-      AND (SELECT COALESCE(SUM(a.judge_cost + a.shadow_cost + a.shadow_classifier_cost), 0) FROM "LiteLLM_ShadowEvalAttempt" a WHERE a.job_id = j.id) >= j.max_budget
-    )
-  )
-"""
-
-_ATTEMPT_TOTALS_SQL: Final = """
-SELECT
-    COUNT(*) FILTER (WHERE outcome != 'error')::int AS judged_count,
-    COUNT(*) FILTER (WHERE outcome = 'error')::int AS error_count,
-    COALESCE(SUM(judge_cost), 0)::float AS judge_spend
-FROM "LiteLLM_ShadowEvalAttempt"
-WHERE job_id = ANY($1::text[])
-"""
-
-_ATTEMPT_COUNTS_SQL: Final = """
-SELECT a.job_id, COUNT(*)::int AS attempt_count, COALESCE(SUM(a.judge_cost + a.shadow_cost + a.shadow_classifier_cost), 0)::float AS spend
-FROM "LiteLLM_ShadowEvalAttempt" a
-JOIN "LiteLLM_ShadowEvalJob" j ON j.id = a.job_id
-WHERE a.job_id = ANY($1::text[]) AND (j.stopped_at IS NULL OR a.created_at <= j.stopped_at)
-GROUP BY a.job_id
-"""
-
-_FUNNEL_TOTALS_SQL: Final = """
-SELECT COUNT(*)::int AS legs_with_rows,
-    COALESCE(SUM(not_sampled), 0)::int AS not_sampled,
-    COALESCE(SUM(same_model), 0)::int AS same_model,
-    COALESCE(SUM(unjudgeable), 0)::int AS unjudgeable,
-    COALESCE(SUM(shed), 0)::int AS shed,
-    COALESCE(SUM(withheld), 0)::int AS withheld
-FROM "LiteLLM_ShadowEvalFunnel"
-WHERE job_id = ANY($1::text[])
-"""
-
-
-_STOP_JOB_SQL: Final = """
-UPDATE "LiteLLM_ShadowEvalJob"
-SET stopped_by = $2, stopped_at = COALESCE(stopped_at, $3::timestamp)
-WHERE group_id = $1 AND stopped_by IS NULL
-  AND ends_at > (NOW() AT TIME ZONE 'utc')
-  AND EXISTS (
-    SELECT 1 FROM "LiteLLM_ShadowEvalJob" k
-    WHERE k.group_id = $1 AND k.stopped_at IS NULL
-      AND (SELECT COUNT(*) FROM "LiteLLM_ShadowEvalAttempt" a WHERE a.job_id = k.id) < k.max_turns
-      AND (
-        k.max_budget IS NULL
-        OR (SELECT COALESCE(SUM(a.judge_cost + a.shadow_cost + a.shadow_classifier_cost), 0) FROM "LiteLLM_ShadowEvalAttempt" a WHERE a.job_id = k.id) < k.max_budget
-      )
-  )
-"""
 
 
 class _FunnelTotalsRow(LiteLLMBaseModel):
@@ -1437,23 +1254,6 @@ class _AttemptCountRow(LiteLLMBaseModel):
 _ATTEMPT_COUNT_ROWS: Final = TypeAdapter(list[_AttemptCountRow])
 
 
-_LIST_LEGS_SQL: Final = """
-SELECT * FROM "LiteLLM_ShadowEvalJob"
-WHERE group_id IN (
-    SELECT group_id FROM "LiteLLM_ShadowEvalJob"
-    GROUP BY group_id ORDER BY MAX(created_at) DESC LIMIT $1::int
-)
-"""
-
-_LIST_LEGS_BY_TARGET_SQL: Final = """
-SELECT * FROM "LiteLLM_ShadowEvalJob"
-WHERE group_id IN (
-    SELECT group_id FROM "LiteLLM_ShadowEvalJob" WHERE target_type = $2 AND target_id = $3
-    GROUP BY group_id ORDER BY MAX(created_at) DESC LIMIT $1::int
-)
-"""
-
-
 class _AttemptTotalsRow(LiteLLMBaseModel):
     judged_count: int
     error_count: int
@@ -1461,16 +1261,6 @@ class _AttemptTotalsRow(LiteLLMBaseModel):
 
 
 _ATTEMPT_TOTALS_ROWS: Final = TypeAdapter(list[_AttemptTotalsRow])
-
-# Grades are counted per arm on the same rows the preference results read (errors
-# excluded); a verdict row without grades is counted as ungraded, never as a grade.
-_RUBRIC_GRADE_COUNTS_SQL: Final = """
-SELECT COALESCE(a.router_name, j.router_name) AS grp, a.real_grade, a.shadow_grade, COUNT(*)::int AS turn_count
-FROM "LiteLLM_ShadowEvalAttempt" a
-JOIN "LiteLLM_ShadowEvalJob" j ON j.id = a.job_id
-WHERE a.job_id = ANY($1::text[]) AND a.outcome != 'error'
-GROUP BY 1, 2, 3
-"""
 
 
 class _GradeCountRow(LiteLLMBaseModel):
@@ -1592,7 +1382,14 @@ async def _leg_attempt_counts(prisma_client: "PrismaClient", legs: Sequence[_Leg
     if not legs:
         return MappingProxyType({})
     rows: Final = _ATTEMPT_COUNT_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_COUNTS_SQL, [leg.id for leg in legs]) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempt_counts(
+                [leg.id for leg in legs]
+            ),
+        )
+        or ()
     )
     return MappingProxyType({row.job_id: row for row in rows})
 
@@ -1709,7 +1506,11 @@ async def _with_target_labels(
 async def _job_funnel(prisma_client: "PrismaClient", leg_ids: Sequence[str]) -> _FunnelTotalsRow | None:
     """Job-level coverage counts, or None unless EVERY leg has a funnel row: a partial seed
     (one leg's insert failed) must read as unknown, not as counts missing a leg's traffic."""
-    funnel_rows: Final = await _query_raw(prisma_client, _FUNNEL_TOTALS_SQL, list(leg_ids))
+    funnel_rows: Final = await db_spanned(
+        "auto_router_report_query",
+        "LiteLLM_ShadowEvalFunnel",
+        lambda: database_rows.ShadowEvalJobRowsRepository(prisma_client).funnel_totals(list(leg_ids)),
+    )
     counted: Final = _FunnelTotalsRow.model_validate(funnel_rows[0]) if funnel_rows else None
     return counted if counted is not None and counted.legs_with_rows == len(leg_ids) else None
 
@@ -1727,16 +1528,31 @@ async def _shadow_eval_results(
     the job's own attempts (<= the sum of its targets' max_turns) via the job_id index."""
     leg_ids: Final = [leg.id for leg in legs]
     by_tier: Final = _ATTEMPT_AGG_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_AGG_BY_TIER_SQL, leg_ids) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempts_by_tier(leg_ids),
+        )
+        or ()
     )
     if not by_tier:
         return None, MappingProxyType({})
     by_model: Final = _ATTEMPT_AGG_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_AGG_BY_MODEL_SQL, leg_ids) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempts_by_model(leg_ids),
+        )
+        or ()
     )
     target_by_leg: Final = MappingProxyType({leg.id: (leg.target_type, leg.target_id) for leg in legs})
     by_leg: Final = _ATTEMPT_AGG_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_AGG_BY_LEG_SQL, leg_ids) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempts_by_leg(leg_ids),
+        )
+        or ()
     )
     verdicts_by_target: Final[Mapping[tuple[str, str], ShadowEvalSlice]] = MappingProxyType(
         {
@@ -1745,7 +1561,12 @@ async def _shadow_eval_results(
         }
     )
     by_router: Final = _ATTEMPT_AGG_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_AGG_BY_ROUTER_SQL, leg_ids) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempts_by_router(leg_ids),
+        )
+        or ()
     )
     total_turns: Final = sum(r.turn_count for r in by_tier)
     result: Final = ShadowEvalResult(
@@ -1895,15 +1716,9 @@ async def _create_shadow_eval_job(
     # deliberate. Sweep and claim filter on exact (target_type, id) pairs so a team id
     # that happens to equal a key hash never matches the other kind's slot.
     for target_type, ids in requested_by_type:
-        await _execute_raw(prisma_client, _SWEEP_FINISHED_JOBS_SQL, list(ids), target_type)
-    claimed: Final = await _shadow_eval_jobs(prisma_client).find_many(
-        where={
-            "OR": [
-                {"target_type": target_type, "target_id": {"in": list(ids)}} for target_type, ids in requested_by_type
-            ],
-            "direction": data.direction,
-            "stopped_at": None,
-        },
+        await database_rows.ShadowEvalJobRowsRepository(prisma_client).release_expired_claims(list(ids), target_type)
+    claimed: Final = await database_rows.ShadowEvalJobRowsRepository(prisma_client).active_claims(
+        data.direction, data.api_key_ids, data.team_ids, data.user_ids
     )
     if claimed:
         raise HTTPException(
@@ -1940,19 +1755,14 @@ async def _create_shadow_eval_job(
         # writes from the same values with no read-back, which a lagging read replica
         # (DATABASE_URL_READ_REPLICA) could otherwise return empty.
         leg_ids: Final = tuple(str(uuid4()) for _ in requested_targets)
-        await _shadow_eval_jobs(prisma_client).create_many(
-            data=[
-                {
-                    **shared_config,
-                    "id": leg_id,
-                    "target_type": target_type,
-                    "target_id": target_id,
-                }
+        await database_rows.ShadowEvalJobRowsRepository(prisma_client).claim_legs(
+            [
+                {**shared_config, "id": leg_id, "target_type": target_type, "target_id": target_id}
                 for leg_id, (target_type, target_id) in zip(leg_ids, requested_targets)
             ]
         )
     except Exception as e:
-        if not _is_unique_violation(e):
+        if not is_unique_violation(e):
             raise
         raise HTTPException(
             status_code=409,
@@ -1965,10 +1775,7 @@ async def _create_shadow_eval_job(
     # waiting for the first skip would leave it indistinguishable from a pre-funnel job
     # (null coverage). A failed seed degrades this job to exactly that, nothing worse.
     try:
-        await _shadow_eval_funnel(prisma_client).create_many(
-            data=[{"job_id": leg_id} for leg_id in leg_ids],
-            skip_duplicates=True,
-        )
+        await database_rows.ShadowEvalJobRowsRepository(prisma_client).seed_funnel(leg_ids)
     except Exception as seed_err:  # noqa: BLE001  # coverage is advisory; the job must still start
         verbose_proxy_logger.error("shadow_eval: funnel seed failed for job %s: %s", group_id, seed_err)
     labels: Final = _target_labels(token_rows or (), team_rows or (), user_rows or ())
@@ -2078,7 +1885,14 @@ async def get_shadow_eval_rubric_results(
     if first is None or first.rubric is None or first.rubric_version is None:
         raise HTTPException(status_code=404, detail=f"No rubric shadow eval job {job_id}")
     rows: Final = _GRADE_COUNT_ROWS.validate_python(
-        await _query_raw(prisma_client, _RUBRIC_GRADE_COUNTS_SQL, [leg.id for leg in legs]) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).rubric_grade_counts(
+                [leg.id for leg in legs]
+            ),
+        )
+        or ()
     )
     routers: Final = sorted(frozenset((*first.arm_router_names, *(row.grp for row in rows))))
     return ShadowEvalRubricResultResponse(
@@ -2119,9 +1933,19 @@ async def list_shadow_eval_jobs(
         raise HTTPException(status_code=400, detail="target_type and target_id filter together; pass both or neither")
     legs: Final = _LEG_ROWS.validate_python(
         (
-            await _query_raw(prisma_client, _LIST_LEGS_BY_TARGET_SQL, limit, filter_type, filter_id)
+            await db_spanned(
+                "auto_router_report_query",
+                "LiteLLM_ShadowEvalJob",
+                lambda: database_rows.ShadowEvalJobRowsRepository(prisma_client).jobs_by_target(
+                    limit, filter_type, filter_id
+                ),
+            )
             if filter_type and filter_id
-            else await _query_raw(prisma_client, _LIST_LEGS_SQL, limit)
+            else await db_spanned(
+                "auto_router_report_query",
+                "LiteLLM_ShadowEvalJob",
+                lambda: database_rows.ShadowEvalJobRowsRepository(prisma_client).latest_jobs(limit),
+            )
         )
         or ()
     )
@@ -2160,7 +1984,12 @@ async def get_shadow_eval_job(
         raise HTTPException(status_code=404, detail=f"No shadow eval job {job_id}")
     leg_ids: Final = [leg.id for leg in legs]
     totals: Final = _ATTEMPT_TOTALS_ROWS.validate_python(
-        await _query_raw(prisma_client, _ATTEMPT_TOTALS_SQL, leg_ids) or ()
+        await db_spanned(
+            "auto_router_report_query",
+            "LiteLLM_ShadowEvalAttempt",
+            lambda: database_rows.ShadowEvalAttemptRowsRepository(prisma_client).attempt_totals(leg_ids),
+        )
+        or ()
     )
     latest_error: Final = await database_rows.ShadowEvalAttemptRowsRepository(
         prisma_client
@@ -2209,9 +2038,7 @@ async def stop_shadow_eval_job(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
     stamp: Final = datetime.now(timezone.utc)
     operator: Final = user_api_key_dict.user_id or "operator"
-    claimed: Final = await _execute_raw(
-        prisma_client, _STOP_JOB_SQL, job_id, operator, stamp.replace(tzinfo=None).isoformat()
-    )
+    claimed: Final = await database_rows.ShadowEvalJobRowsRepository(prisma_client).stop_job(job_id, operator, stamp)
     legs: Final = _LEG_ROWS.validate_python(
         await database_rows.ShadowEvalJobRowsRepository(prisma_client).records_by_group_id(job_id) or ()
     )
