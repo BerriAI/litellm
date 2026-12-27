@@ -166,6 +166,14 @@ def _without_tool_results(content: object) -> object:
     return [part for part in parts if (as_str_mapping(part) or {}).get("type") != "tool_result"]
 
 
+def _holds_user_request(content: object) -> bool:
+    rest: Final = _without_tool_results(content)
+    parts: Final = as_object_list(rest)
+    if parts is None:
+        return bool(_content_to_text(rest).strip())
+    return any((as_str_mapping(part) or {}).get("type") != "text" or _content_to_text([part]).strip() for part in parts)
+
+
 def _last_user_text(messages: Sequence[Mapping[str, object]]) -> str:
     user_texts: Final = (
         _content_to_text(_without_tool_results(msg.get("content")))
@@ -309,7 +317,7 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
     user_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")
     request_indices: Final = tuple(
-        index for index in user_indices if _without_tool_results(messages[index].get("content"))
+        index for index in user_indices if _holds_user_request(messages[index].get("content"))
     )
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(

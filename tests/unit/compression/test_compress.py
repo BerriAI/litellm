@@ -35,6 +35,7 @@ def _stub_key(tool_result_stub: object) -> str:
     assert match is not None, tool_result_stub
     return match.group(1)
 
+
 def test_protects_system_last_user_and_last_assistant():
     messages = [
         {"role": "system", "content": "sys"},
@@ -237,6 +238,19 @@ def test_the_users_request_stays_protected_while_the_agent_calls_tools(request_c
     assert sorted(get_protected_indices(messages)) == [2, 5, 6]
 
 
+@pytest.mark.parametrize("blank", ["", " \n"], ids=["empty", "whitespace"])
+def test_blank_text_beside_a_tool_result_is_not_the_users_request(blank: str) -> None:
+    messages: Final = (
+        {"role": "user", "content": "live instruction"},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, {"type": "text", "text": blank}]},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    assert sorted(get_protected_indices(messages)) == [0, 3, 4]
+
+
 def _document(topic: str) -> str:
     return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(400))
 
@@ -376,7 +390,11 @@ def test_a_tool_exchange_left_out_of_the_budget_keeps_its_calls_with_retrievable
             "role": "user",
             "content": [
                 {"type": "tool_result", "tool_use_id": "toolu_weather", "content": weather_report},
-                {"type": "tool_result", "tool_use_id": "toolu_time", "content": [{"type": "text", "text": time_report}]},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_time",
+                    "content": [{"type": "text", "text": time_report}],
+                },
                 reminder,
             ],
         },
@@ -441,16 +459,17 @@ def _tool_exchange(call_id: str, name: str, result: object) -> tuple[dict[str, o
 
 def _compress_anthropic(messages: Sequence[Mapping[str, object]], trigger: int, target: int) -> CompressedResult:
     return compress(
-        messages, model="gpt-4o", call_type=CallTypes.anthropic_messages, compression_trigger=trigger, compression_target=target
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=trigger,
+        compression_target=target,
     )
 
 
 def test_compression_that_would_send_more_tokens_sends_the_session_unchanged() -> None:
     messages: Final = [
-        *(
-            {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."}
-            for turn in range(60)
-        ),
+        *({"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."} for turn in range(60)),
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
@@ -1162,7 +1181,10 @@ def test_bound_thinking_past_the_trigger_is_dropped_even_when_nothing_is_left_to
 
     result: Final = compress(
         [
-            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use]},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use],
+            },
             tool_result,
         ],
         model="gpt-4o",
@@ -1349,7 +1371,9 @@ class _DeviceFlowStarted(BaseException):
 
 
 @pytest.mark.parametrize("model", ["github_copilot/claude-opus-5.6", "chatgpt/gpt-5.5"])
-def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+def test_binding_check_never_starts_an_interactive_provider_sign_in(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
     def _device_flow_tripwire(model: str, *args: object, **kwargs: object) -> None:
         raise _DeviceFlowStarted(f"get_llm_provider would run the OAuth device flow for {model}")
 
@@ -1400,9 +1424,11 @@ def test_a_route_compressed_as_before_drops_a_left_out_tool_exchange_whole_and_o
     assert result.get("compression_skipped_reason") is None
 
 
-
 def test_tool_calls_that_fill_the_target_leave_the_opening_request_whole() -> None:
-    opening: Final = {"role": "user", "content": "Migrate every billing table. Standing rule: end each reply with ZEBRA."}
+    opening: Final = {
+        "role": "user",
+        "content": "Migrate every billing table. Standing rule: end each reply with ZEBRA.",
+    }
     exchanges: Final = [
         message
         for call in range(40)
