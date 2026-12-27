@@ -647,6 +647,90 @@ async def test_message_history_skips_the_silent_model_copy_logged_under_the_same
 
 
 @pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_that_answer():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_it_once_without_the_answer_it_mirrored():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    call_id: Final = "098baea2-2faa-4f26-8185-73059ee887cc"
+    earlier_turn: Final = {**_spend_log("resp_0000", session_id, "Hello", "Hi"), "metadata": {}}
+    answered_turn: Final = {**_spend_log("resp_1111", session_id, "Pick a number", "5287403"), "metadata": {}}
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    for turn in (answered_turn, silent_copy):
+        turn["proxy_server_request"] = {**turn["proxy_server_request"], "litellm_call_id": call_id}
+    cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": "ca235665:2e5540de",
+    }
+    silent_copy["cache_key"] = cache_hit["cache_key"]
+    fake_prisma_client: Final = _FakePrismaClient(results=[[earlier_turn, answered_turn, silent_copy, cache_hit]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Hello"),
+        ("assistant", "Hi"),
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_later_turns_keep_the_cached_silent_model_answer_the_conversation_continued():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    follow_up_request_id: Final = "resp_3333"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True, PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+    }
+    follow_up: Final = {
+        **_spend_log(follow_up_request_id, session_id, "Double it", "11877482"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: [silent_request_id]},
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, follow_up]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            follow_up_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Double it"),
+        ("assistant", "11877482"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_lookup_stops_retrying_once_the_budget_is_spent(
     instant_session_lookup_retries: None,
 ):
