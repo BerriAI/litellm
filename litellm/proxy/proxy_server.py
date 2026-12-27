@@ -6366,6 +6366,20 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
+def _general_settings_of(config: object) -> Mapping[str, object]:
+    return as_str_mapping((as_str_mapping(config) or {}).get("general_settings")) or {}
+
+
+def _root_general_settings(config_file_path: str) -> Mapping[str, object] | None:
+    try:
+        with open(config_file_path) as config_file:
+            root: Final = as_str_mapping(yaml.safe_load(config_file))
+    except (OSError, yaml.YAMLError) as root_read_error:
+        verbose_proxy_logger.warning("Rewriting %s without reading it first: %s", config_file_path, root_read_error)
+        return None
+    return _general_settings_of(root)
+
+
 def _with_only_file_pass_through_endpoints(
     config: Mapping[str, object], file_general_settings: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -6852,17 +6866,29 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        file_general_settings: Final = (
-            as_str_mapping((await self.read_config_file(user_config_file_path)).get("general_settings")) or {}
+        file_general_settings: Final[Mapping[str, object] | None] = (
+            await self._config_file_general_settings(user_config_file_path)
             if user_config_file_path is not None and os.path.isfile(user_config_file_path)
             else {}
         )
+        written_config: Final = (
+            new_config
+            if file_general_settings is None
+            else _with_only_file_pass_through_endpoints(new_config, file_general_settings)
+        )
         with open(f"{user_config_file_path}", "w") as config_file:
-            yaml.dump(
-                dict(_with_only_file_pass_through_endpoints(new_config, file_general_settings)),
-                config_file,
-                default_flow_style=False,
+            yaml.dump(dict(written_config), config_file, default_flow_style=False)
+
+    async def _config_file_general_settings(self, config_file_path: str) -> Mapping[str, object] | None:
+        try:
+            return _general_settings_of(await self.read_config_file(config_file_path))
+        except Exception as merged_read_error:  # noqa: BLE001  # _load_yaml_file raises a bare Exception for any unreadable file
+            verbose_proxy_logger.warning(
+                "Rewriting %s with only its own pass_through_endpoints, since its includes cannot be read: %s",
+                config_file_path,
+                merged_read_error,
             )
+        return _root_general_settings(config_file_path)
 
     async def _save_changed_config_section(
         self,

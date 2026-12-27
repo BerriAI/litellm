@@ -5300,6 +5300,49 @@ async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back
 
 
 @pytest.mark.asyncio
+async def test_an_admin_save_still_rewrites_config_yaml_after_a_file_it_includes_is_removed(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    own_pass_throughs = [{"path": "/config-route/decide", "target": "https://config-route.example/decide"}]
+    included = Path(config_file).with_name("included.yaml")
+    included.write_text(yaml.safe_dump({"litellm_settings": {"drop_params": True}}))
+    Path(config_file).write_text(
+        yaml.safe_dump({"include": ["included.yaml"], "general_settings": {"pass_through_endpoints": own_pass_throughs}})
+    )
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    included.unlink()
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    written = yaml.safe_load(Path(config_file).read_text())
+    assert (written["litellm_settings"], written["general_settings"]["pass_through_endpoints"]) == (
+        {"drop_params": False},
+        own_pass_throughs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_still_rewrites_config_yaml_that_no_longer_parses(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    Path(config_file).write_text("general_settings: [unclosed")
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert yaml.safe_load(Path(config_file).read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
 async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_settings_write_replaced(
     worker_serving_a_saved_open_pass_through,
 ):
