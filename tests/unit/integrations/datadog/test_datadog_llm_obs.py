@@ -1584,6 +1584,8 @@ class _LoopThatCollectsGarbageWhenRunningCodeCreatesATask(asyncio.SelectorEventL
     ) -> asyncio.Task[_TaskResult]:
         if self.is_running():
             _ = gc.collect()
+        if context is None:
+            return super().create_task(coro, name=name)
         return super().create_task(coro, name=name, context=context)
 
 
