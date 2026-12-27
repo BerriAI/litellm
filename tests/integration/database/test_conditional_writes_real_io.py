@@ -26,6 +26,7 @@ from litellm.repositories.rows import ConfigRowsRepository, McpServerOauthClient
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.database_relay import held_statement_relay, plaintext_database_url
 from tests.integration._support.prisma_clients import connected_proxy_database
 
 
@@ -1016,6 +1017,42 @@ async def test_only_one_sso_claim_takes_the_last_seat_and_existing_users_can_sig
             unchanged: Final = await users.find_by_id(active)
             assert unchanged is not None and unchanged.user_alias == "first"
             assert await users.count_billable_users() == 5
+
+
+@pytest.mark.asyncio
+async def test_adding_an_inactive_user_during_sign_in_does_not_free_a_seat() -> None:
+    from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
+
+    with migrated_database() as isolated:
+        write_rows(
+            'INSERT INTO "LiteLLM_UserTable" (user_id) SELECT id::text FROM generate_series(1, 5) AS id',
+            (),
+            database_url=isolated,
+        )
+        with held_statement_relay(plaintext_database_url(isolated), b"scim_active", armed=False) as (relay, url):
+            async with connected_proxy_database(url) as client:
+                users: Final = UserRepository(client, use_writer=True)
+                identity: Final = uuid.uuid4().hex
+
+                async def admit() -> bool:
+                    with free_sso_user_creation(identity):
+                        return await users.upsert_user({"user_id": identity}) is not None
+
+                relay.arm()
+                claim: Final = asyncio.create_task(admit())
+                try:
+                    assert await asyncio.to_thread(relay.held.wait, 10)
+                    write_rows(
+                        'INSERT INTO "LiteLLM_UserTable" (user_id, metadata) VALUES (%s, %s::jsonb)',
+                        (uuid.uuid4().hex, json.dumps({"scim_active": False})),
+                        database_url=isolated,
+                    )
+                finally:
+                    relay.release()
+                    admitted: Final = await claim
+                assert not admitted
+                assert await users.find_by_id(identity) is None
+                assert await users.count_billable_users() == 5
 
 
 @pytest.mark.asyncio
