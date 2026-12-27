@@ -17,7 +17,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open, patch
@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy._types import (
     AwsErrorTypeProxyException,
+    LiteLLM_TeamTable,
     LitellmUserRoles,
     ModelAccessDeniedProxyException,
     ProxyErrorTypes,
@@ -2773,14 +2774,12 @@ async def test_get_all_team_models():
         # Verify find_many was called without where clause for "*"
         mock_litellm_teamtable.find_many.assert_called_with()
 
-        # Verify router.get_model_list was called for each model
-        expected_calls = [
-            mock.call(model_name="gpt-4", team_id="team1"),
-            mock.call(model_name="gpt-3.5-turbo", team_id="team1"),
-            mock.call(model_name="claude-3", team_id="team2"),
-            mock.call(model_name="gpt-4", team_id="team2"),
-        ]
-        mock_router.get_model_list.assert_has_calls(expected_calls, any_order=True)
+        assert {model_id: set(team_ids) for model_id, team_ids in result.items()} == {
+            "gpt-4-model-1": {"team1", "team2"},
+            "gpt-4-model-2": {"team1", "team2"},
+            "gpt-3.5-turbo-model-1": {"team1"},
+            "claude-3-model-1": {"team2"},
+        }
 
     # Test Case 2: user_teams = specific list
     mock_litellm_teamtable.reset_mock()
@@ -3044,6 +3043,191 @@ def test_add_team_models_to_all_models_excludes_other_teams_byok_with_shared_nam
 
     result = _add_team_models_to_all_models(team_db_objects_typed=[team], llm_router=llm_router)
     assert result == {"model-a-id": {"team-a"}}
+
+
+class _CountsLookups:
+    """A router whose registry counts the deployment lookups made through it."""
+
+    def __init__(self, router: litellm.Router) -> None:
+        self._registry = router.registry()
+        self.lookups = 0
+
+    def registry(self) -> "_CountsLookups":
+        return self
+
+    def deployments(self, model_name: str | None = None, *, team_id: str | None = None) -> object:
+        self.lookups += 1
+        return self._registry.deployments(model_name=model_name, team_id=team_id)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._registry, name)
+
+
+def _deployment(deployment_id: str, model_name: str, **model_info: object) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-4o", "api_key": "none"},
+        "model_info": {"id": deployment_id, **model_info},
+    }
+
+
+async def _teams_by_deployment(
+    router: object,
+    teams: Sequence[LiteLLM_TeamTable],
+    access_groups: Mapping[str, Sequence[str]] = MappingProxyType({}),
+) -> dict[str, set[str]]:
+    from litellm.proxy.proxy_server import get_all_team_models
+
+    access_group_rows = [
+        SimpleNamespace(access_group_id=group_id, access_model_names=list(names))
+        for group_id, names in access_groups.items()
+    ]
+    db = SimpleNamespace(
+        litellm_teamtable=SimpleNamespace(find_many=AsyncMock(return_value=list(teams))),
+        litellm_accessgrouptable=SimpleNamespace(find_many=AsyncMock(return_value=access_group_rows)),
+    )
+    result = await get_all_team_models(
+        user_teams="*", prisma_client=SimpleNamespace(db=db, writer_db=db), llm_router=router
+    )
+    assert all(len(team_ids) == len(set(team_ids)) for team_ids in result.values()), result
+    return {deployment_id: set(team_ids) for deployment_id, team_ids in result.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant_through", ["team models", "access group"])
+@pytest.mark.parametrize("each_team_owns_a_deployment", [False, True])
+async def test_get_all_team_models_lookups_do_not_multiply_by_the_number_of_teams(
+    each_team_owns_a_deployment: bool, grant_through: str
+) -> None:
+    """Every extra team used to repeat a lookup for every model it is granted, which froze the event
+    loop for seconds on a proxy with thousands of teams (#61135). An extra team may only cost a lookup
+    for the deployment it owns itself."""
+    shared_names = [f"model-{index}" for index in range(20)]
+
+    async def lookups_with(team_count: int) -> int:
+        team_ids = [f"team-{index}" for index in range(team_count)]
+        owned = [
+            _deployment(f"{team_id}-own", f"internal-{team_id}", team_id=team_id, team_public_model_name="own-model")
+            for team_id in team_ids
+            if each_team_owns_a_deployment
+        ]
+        router = _CountsLookups(
+            litellm.Router(
+                model_list=[
+                    *(_deployment(f"{name}-id", name, access_groups=["shared"]) for name in shared_names),
+                    *owned,
+                ]
+            )
+        )
+        by_access_group = grant_through == "access group"
+        result = await _teams_by_deployment(
+            router,
+            [
+                LiteLLM_TeamTable(
+                    team_id=team_id,
+                    models=["not-deployed"] if by_access_group else ["shared", "own-model"],
+                    access_group_ids=["everything"] if by_access_group else None,
+                )
+                for team_id in team_ids
+            ],
+            {"everything": [*shared_names, "own-model"]},
+        )
+        assert result == {
+            **{f"{name}-id": set(team_ids) for name in shared_names},
+            **{f"{team_id}-own": {team_id} for team_id in team_ids if each_team_owns_a_deployment},
+        }
+        return router.lookups
+
+    extra_lookups = await lookups_with(team_count=30) - await lookups_with(team_count=5)
+    assert extra_lookups <= (25 if each_team_owns_a_deployment else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant_through", ["team models", "access group"])
+@pytest.mark.parametrize("team_order", [("owner", "other-1", "other-2"), ("other-1", "other-2", "owner")])
+@pytest.mark.parametrize(
+    ("owned", "granted_name", "owner_reaches", "others_reach"),
+    [
+        pytest.param(
+            _deployment("owned-id", "shared", team_id="owner"),
+            "shared",
+            {"shared-id", "owned-id"},
+            {"shared-id"},
+            id="owned-under-the-shared-name",
+        ),
+        pytest.param(
+            _deployment("owned-id", "internal", team_id="owner", team_public_model_name="shared"),
+            "shared",
+            {"owned-id"},
+            {"shared-id"},
+            id="owned-public-name-shadows-the-shared-one",
+        ),
+        pytest.param(
+            _deployment("owned-id", "internal", team_id="owner", team_public_model_name="shared"),
+            "nickname",
+            {"owned-id"},
+            {"shared-id"},
+            id="owned-public-name-behind-an-alias",
+        ),
+        pytest.param(
+            _deployment("owned-id", "internal", team_id="owner", team_public_model_name="openai/*"),
+            "openai/gpt-4o",
+            {"owned-id"},
+            set(),
+            id="owned-wildcard",
+        ),
+    ],
+)
+async def test_get_all_team_models_attributes_a_team_owned_deployment_to_its_owner_only(
+    owned: dict[str, object],
+    granted_name: str,
+    owner_reaches: set[str],
+    others_reach: set[str],
+    team_order: tuple[str, ...],
+    grant_through: str,
+) -> None:
+    by_access_group = grant_through == "access group"
+    router = litellm.Router(
+        model_list=[_deployment("shared-id", "shared"), owned], model_group_alias={"nickname": "shared"}
+    )
+
+    result = await _teams_by_deployment(
+        router,
+        [
+            LiteLLM_TeamTable(
+                team_id=team_id,
+                models=["not-deployed"] if by_access_group else [granted_name],
+                access_group_ids=["granted"] if by_access_group else None,
+            )
+            for team_id in team_order
+        ],
+        {"granted": [granted_name]},
+    )
+
+    reached = {
+        team_id: {deployment_id for deployment_id, team_ids in result.items() if team_id in team_ids}
+        for team_id in team_order
+    }
+    assert reached == {"owner": owner_reaches, "other-1": others_reach, "other-2": others_reach}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unrestricted_grant", [[], ["all-proxy-models"]])
+async def test_get_all_team_models_gives_an_unrestricted_team_the_shared_deployments_and_its_own(
+    unrestricted_grant: list[str],
+) -> None:
+    router = litellm.Router(
+        model_list=[
+            _deployment("shared-id", "shared"),
+            _deployment("owned-id", "internal", team_id="owner", team_public_model_name="own-model"),
+        ]
+    )
+
+    result = await _teams_by_deployment(
+        router, [LiteLLM_TeamTable(team_id=team_id, models=unrestricted_grant) for team_id in ("owner", "other")]
+    )
+
+    assert result == {"shared-id": {"owner", "other"}, "owned-id": {"owner"}}
 
 
 @pytest.mark.asyncio

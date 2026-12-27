@@ -18749,6 +18749,45 @@ def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterato
             yield model_id, owning_team if isinstance(owning_team, str) else None
 
 
+def _teams_and_their_own_model_names(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str]]:
+    for deployment in deployments:
+        model_info = _model_info_mapping(deployment.get("model_info", {}))
+        owning_team = model_info.get("team_id")
+        if not isinstance(owning_team, str):
+            continue
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name")):
+            if isinstance(name, str):
+                yield owning_team, name
+
+
+def _teams_reaching_each_deployment(
+    team_grants: Iterable[tuple[str, Iterable[str]]], llm_router: Router
+) -> Iterator[tuple[str, Sequence[str]]]:
+    """
+    Deployment ids with the teams that reach them, given the model names each team is granted.
+
+    A name resolves the same way for every team except where a team owns a deployment the name could
+    reach (directly, through an alias, or through a wildcard), so all other teams share one lookup.
+    """
+    registry: Final = llm_router.registry()
+    own_model_names: Final = frozenset(_teams_and_their_own_model_names(registry.all()))
+    owning_teams: Final = frozenset(team_id for team_id, _ in own_model_names)
+    wildcard_owning_teams: Final = frozenset(team_id for team_id, name in own_model_names if "*" in name)
+    aliases: Final = registry.aliases()
+
+    teams_by_lookup: Final[defaultdict[tuple[str, str | None], list[str]]] = defaultdict(list)
+    for team_id, model_names in team_grants:
+        for name in model_names:
+            needs_own_lookup = team_id in owning_teams and (
+                team_id in wildcard_owning_teams or name in aliases or (team_id, name) in own_model_names
+            )
+            teams_by_lookup[name, team_id if needs_own_lookup else None].append(team_id)
+
+    for (name, _), team_ids in teams_by_lookup.items():
+        for model_id, _ in _ids_and_owning_teams(registry.deployments(model_name=name, team_id=team_ids[0]) or ()):
+            yield model_id, team_ids
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18761,35 +18800,35 @@ def _add_team_models_to_all_models(
     proxy_model_list: Final = registry.names()
     deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
-    any_team_reaches_every_model: Final = any(
-        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
-    )
-    deployment_ids_and_owning_teams: Final = tuple(
-        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
-    )
 
-    for team_object in team_db_objects_typed:
-        if (
-            not team_object.models  # None or empty list = all model access
-            or SpecialModelNames.all_proxy_models.value in team_object.models
-        ):
-            for model_id, team_model_id in deployment_ids_and_owning_teams:
-                if team_model_id is None or team_model_id in team_object.team_id:
-                    team_models.setdefault(model_id, set()).add(team_object.team_id)
-        else:
-            resolved_model_names = get_team_models(
-                team_models=team_object.models,
-                proxy_model_list=proxy_model_list,
-                model_access_groups=model_access_groups,
-                deployed_model_names=deployed_model_names,
-            )
-            for model_name in resolved_model_names:
-                _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)
-                if _models is not None:
-                    for model in _models:
-                        model_id = model.get("model_info", {}).get("id", None)
-                        if model_id is not None:
-                            team_models.setdefault(model_id, set()).add(team_object.team_id)
+    @lru_cache(maxsize=None)
+    def granted_model_names(models: tuple[str, ...]) -> Sequence[str]:
+        return get_team_models(
+            team_models=list(models),
+            proxy_model_list=proxy_model_list,
+            model_access_groups=model_access_groups,
+            deployed_model_names=deployed_model_names,
+        )
+
+    named_grants: Final = (
+        (team.team_id, granted_model_names(tuple(team.models)))
+        for team in team_db_objects_typed
+        if team.models and SpecialModelNames.all_proxy_models.value not in team.models
+    )
+    for model_id, team_ids in _teams_reaching_each_deployment(named_grants, llm_router):
+        team_models.setdefault(model_id, set()).update(team_ids)
+
+    unrestricted_teams: Final = tuple(
+        team.team_id
+        for team in team_db_objects_typed
+        if not team.models or SpecialModelNames.all_proxy_models.value in team.models
+    )
+    for model_id, owning_team in _ids_and_owning_teams((registry.deployments() or ()) if unrestricted_teams else ()):
+        reaching_teams = tuple(
+            team_id for team_id in unrestricted_teams if owning_team is None or owning_team in team_id
+        )
+        if reaching_teams:
+            team_models.setdefault(model_id, set()).update(reaching_teams)
     return team_models
 
 
@@ -18808,46 +18847,35 @@ async def _add_access_group_models_to_team_models(
     This ensures models associated with a team only through access groups
     (not directly in team.models) are included in the UI model listing.
     """
-    # First pass: identify eligible teams and collect all distinct access group IDs
-    eligible_teams: Final[list[LiteLLM_TeamTable]] = []
-    all_access_group_ids: Final[set[str]] = set()
-
-    for team_object in team_db_objects_typed:
-        if not team_object.access_group_ids:
-            continue
-
-        # Skip teams with empty models list — they already have access to everything
-        # (handled by _add_team_models_to_all_models)
-        if not team_object.models or SpecialModelNames.all_proxy_models.value in team_object.models:
-            continue
-
-        eligible_teams.append(team_object)
-        all_access_group_ids.update(team_object.access_group_ids)
-
+    # Teams with an empty models list already have access to everything
+    # (handled by _add_team_models_to_all_models)
+    eligible_teams: Final = tuple(
+        team
+        for team in team_db_objects_typed
+        if team.access_group_ids and team.models and SpecialModelNames.all_proxy_models.value not in team.models
+    )
     if not eligible_teams:
         return team_models
+
+    all_access_group_ids: Final = frozenset(chain.from_iterable(team.access_group_ids or () for team in eligible_teams))
 
     # Single batch fetch for all access groups
     access_group_rows: Final = await AccessGroupRepository(prisma_client).table.find_many(
         where={"access_group_id": {"in": list(all_access_group_ids)}}
     )
-    ag_model_map: Final[dict[str, list[str]]] = {
+    ag_model_map: Final[Mapping[str, Sequence[str]]] = {
         row.access_group_id: row.access_model_names or [] for row in access_group_rows
     }
 
-    # Second pass: resolve deployments for each eligible team
-    for team_object in eligible_teams:
-        model_names: set[str] = set()
-        for ag_id in team_object.access_group_ids or []:
-            model_names.update(ag_model_map.get(ag_id, []))
-
-        for model_name in model_names:
-            deployments = llm_router.registry().deployments(model_name=model_name, team_id=team_object.team_id)
-            if deployments is not None:
-                for deployment in deployments:
-                    model_id = deployment.get("model_info", {}).get("id", None)
-                    if model_id is not None:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+    access_group_grants: Final = (
+        (
+            team.team_id,
+            frozenset(chain.from_iterable(ag_model_map.get(ag_id, ()) for ag_id in team.access_group_ids or ())),
+        )
+        for team in eligible_teams
+    )
+    for model_id, team_ids in _teams_reaching_each_deployment(access_group_grants, llm_router):
+        team_models.setdefault(model_id, set()).update(team_ids)
 
     return team_models
 
