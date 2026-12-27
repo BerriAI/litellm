@@ -4518,6 +4518,61 @@ def test_every_earlier_timed_out_attempt_is_billed_at_its_own_deployment_rate(mo
     assert all(a.usage is usage for a in attempts)
 
 
+@pytest.mark.parametrize(
+    ("cause", "expected_attempts"),
+    (
+        pytest.param(httpx.ConnectTimeout("connection timed out"), 0, id="connect-timeout"),
+        pytest.param(httpx.ReadTimeout("read timed out"), 1, id="read-timeout"),
+    ),
+)
+def test_an_earlier_connect_timeout_is_not_billed_while_a_read_timeout_is(
+    monkeypatch, cause: Exception, expected_attempts: int
+) -> None:
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    deployment_id: Final = "dep-timeout-billing"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        deployment_id,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    try:
+        try:
+            raise cause
+        except Exception as inner:
+            raise litellm.Timeout("Request timed out.", model=FAILURE_USAGE_MODEL, llm_provider="openai") from inner
+    except litellm.Timeout as timeout:
+        timed_out: Final = timeout
+    retry_kwargs: dict[str, object] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0},
+    }
+    log_retry_into(retry_kwargs, timed_out, lambda _model_id: None)
+    metadata = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": "openai"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "model_info": {"id": "dep-final"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-final",
+    )
+
+    assert len(attempts) == expected_attempts
+    if expected_attempts:
+        assert attempts[0].attempted_retries == 0
+        assert attempts[0].response_cost == pytest.approx(24 * 0.25)
+
+
 def _failed_fallback_metadata() -> dict[str, object]:  # mutable-ok: the router's metadata dict
     """What the router leaves when group ``lit45-primary`` timed out twice and its fallback
     ``lit45-fallback`` then timed out twice: the client gets the primary's last error, which the

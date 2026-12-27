@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import partial
 from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
@@ -227,6 +227,7 @@ from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     attribute_or_none,
     coerce_token_limit,
+    exception_chain,
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
@@ -1725,13 +1726,21 @@ def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | N
 def _timed_out_earlier_records(
     litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider call."""
+    """The provider-billed ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider
+    call. A connect timeout never reached the provider and is skipped; a record written before the cause was
+    stored keeps the historical billed treatment."""
     by_identity: Final = {
         _attempt_identity(record): record
         for record in _retry_attempt_records(litellm_params)
-        if record.get("exception_type") == litellm.Timeout.__name__
+        if _record_is_billed_timeout(record)
     }
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
+
+
+def _record_is_billed_timeout(record: Mapping[str, object]) -> bool:
+    if record.get("exception_type") != litellm.Timeout.__name__:
+        return False
+    return record.get("exception_cause_type", httpx.ReadTimeout.__name__) == httpx.ReadTimeout.__name__
 
 
 def _record_pricing(
@@ -1824,8 +1833,8 @@ def _billed_earlier_attempts(
     cannot tell the groups apart). Another attempt that ended in a ``Timeout`` had the same prompt
     accepted by its deployment, so it is billed like the failure row's attempt, at that deployment's
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
-    fallback hop can make a different model). Only the exception class survives on the record, so a
-    connect timeout is billed too; any other failure class is not."""
+    fallback hop can make a different model). Only a read timeout reached the provider; a connect
+    timeout never opened the connection and is not billed, like any other failure class."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
@@ -2381,27 +2390,11 @@ def _log_rejected_caller_input(
     return None
 
 
-_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
-
-
-def _extended_exception_chain(chain: tuple[BaseException, ...], iteration: int) -> tuple[BaseException, ...]:
-    if len(chain) != iteration + 1:
-        return chain
-    following: Final = chain[-1].__cause__ or chain[-1].__context__
-    if following is None or following in chain:
-        return chain
-    return (*chain, following)
-
-
-def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
-    return reduce(_extended_exception_chain, range(_EXCEPTION_CHAIN_MAX_DEPTH), (exception,))
-
-
 def _timed_out_reading_from_provider(exception: Exception) -> bool:
     """A read timeout means the request was sent and the provider was working on it; a connect
     timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed."""
     return isinstance(exception, litellm.Timeout) and any(
-        isinstance(cause, httpx.ReadTimeout) for cause in _exception_chain(exception)
+        isinstance(cause, httpx.ReadTimeout) for cause in exception_chain(exception)
     )
 
 
@@ -2413,7 +2406,7 @@ def _client_disconnected(exception: Exception) -> bool:
 
 def _ran_out_of_total_timeout(exception: Exception) -> bool:
     """The request's ``total_timeout`` ran out while the provider was working on it, like a disconnect."""
-    return any(isinstance(cause, TotalTimeoutExpired) for cause in _exception_chain(exception))
+    return any(isinstance(cause, TotalTimeoutExpired) for cause in exception_chain(exception))
 
 
 def _provider_billed_the_failure(exception: Exception) -> bool:
