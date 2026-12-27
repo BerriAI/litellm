@@ -1506,6 +1506,44 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
 
 
 @pytest.mark.asyncio
+async def test_a_saved_pass_through_wins_over_a_config_file_copy_with_its_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    import respx
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    file_copy: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a-copied.example/decide"}
+    saved: Final = {**file_copy, "target": "https://team-a-edited.example/decide"}
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(
+        return_value=types.SimpleNamespace(
+            param_name="general_settings", param_value={"pass_through_endpoints": [saved]}
+        )
+    )
+    worker_config: Final = proxy_server_module.ProxyConfig()
+    worker_app: Final = FastAPI()
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "app", worker_app)
+    monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", [file_copy])
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
+            upstream.post(file_copy["target"]).respond(200, json={"from": "copy"})
+            upstream.post(saved["target"]).respond(200, json={"from": "saved"})
+            await worker_config.reload_pass_through_endpoints_from_db()
+            answer: Final = client.post("/team-a/decide", json={}).json()
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+    assert answer == {"from": "saved"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("admin_write", ["save team b", "delete the field", "require a key on team a"])
 async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_saved_list_served(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, admin_write: str

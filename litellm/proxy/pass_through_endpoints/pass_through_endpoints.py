@@ -5202,7 +5202,13 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    return pass_through_endpoints + config_pass_through_endpoints
+    saved_ids: Final = frozenset(
+        endpoint.get("id") if isinstance(endpoint, dict) else getattr(endpoint, "id", None)
+        for endpoint in pass_through_endpoints
+    ) - {None}
+    return pass_through_endpoints + [
+        endpoint for endpoint in config_pass_through_endpoints if endpoint.get("id") not in saved_ids
+    ]
 
 
 async def _register_pass_through_endpoint(
