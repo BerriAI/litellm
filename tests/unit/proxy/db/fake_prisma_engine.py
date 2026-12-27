@@ -21,7 +21,7 @@ def engine_call(return_value: _T | None = None) -> AsyncMock:
 
 
 class RecordingReadTransaction:
-    """The transaction ``query_raw_within_statement_timeout`` opens on ``read_db``, keeping its ``SET LOCAL`` statements."""
+    """The transaction ``read_spend_rows`` opens on ``read_db``, keeping its ``SET LOCAL`` statements."""
 
     def __init__(self, query_raw: AsyncMock) -> None:
         self.statements: tuple[str, ...] = ()

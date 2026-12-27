@@ -1262,6 +1262,15 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             }
         )
         return selected is not None
+    if name in {
+        "filtered_logs",
+        "filtered_log_sessions",
+        "session_representatives",
+        "scan_log_sessions",
+        "count_filtered_logs",
+    }:
+        page_result: Final = await _statement(_target(client, "routed", use_writer), "spend_log", name, args, False)
+        return int(page_result[0]["total_count"]) if name == "count_filtered_logs" else page_result
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

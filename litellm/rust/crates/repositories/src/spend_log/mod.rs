@@ -44,3 +44,13 @@ pub use repository::RecentIdentitiesParams;
 pub use repository::LatencyPerTokenParams;
 
 pub use repository::SlowModelResponsesParams;
+
+pub use repository::CountFilteredLogsParams;
+
+pub use repository::FilteredLogsParams;
+
+pub use repository::SpendLogFilters;
+
+pub use repository::SessionRepresentativesParams;
+
+pub use repository::ScanLogSessionsParams;

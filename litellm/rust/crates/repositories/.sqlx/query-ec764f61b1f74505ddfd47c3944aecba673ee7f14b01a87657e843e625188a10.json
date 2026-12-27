@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    WITH scanned AS (\n        SELECT COALESCE(NULLIF(session_id, ''), request_id) AS session_key, api_key, \"startTime\", status, call_type, \"endTime\", request_id\n        FROM \"LiteLLM_SpendLogs\"\n        WHERE ($4::text[] IS NULL OR organization_id = ANY($4))\n          AND (($1::jsonb ->> 'unrestricted')::boolean OR \"user\" = ($1 ->> 'owner') OR team_id = ANY($6::text[]))\n          AND ($5::text[] IS NULL OR api_key = ANY($5))\n          AND api_key <> ALL($7::text[])\n          AND (\n            (  ($2::timestamptz IS NULL OR \"startTime\" >= ($2 AT TIME ZONE 'UTC'))\n               AND ($3::timestamptz IS NULL OR \"startTime\" <= ($3 AT TIME ZONE 'UTC'))\n               AND (($1 ->> 'search') IS NULL OR ($1 ->> 'search') IN\n                    (request_id, litellm_call_id, api_key, team_id, \"user\", end_user, session_id, model_id)))\n            OR (($1 ->> 'search_all_dates')::boolean AND request_id = ($1 ->> 'search'))\n        )\n          AND (($1 ->> 'request_id') IS NULL OR request_id = ($1 ->> 'request_id') OR litellm_call_id = ($1 ->> 'request_id'))\n          AND (($1 ->> 'api_key') IS NULL OR api_key = ($1 ->> 'api_key'))\n          AND (($1 ->> 'user') IS NULL OR \"user\" = ($1 ->> 'user'))\n          AND (($1 ->> 'team_id') IS NULL OR team_id = ($1 ->> 'team_id'))\n          AND (($1 ->> 'model') IS NULL OR model = ($1 ->> 'model'))\n          AND (($1 ->> 'model_id') IS NULL OR model_id = ($1 ->> 'model_id'))\n          AND (($1 ->> 'model_group') IS NULL OR model_group = ($1 ->> 'model_group'))\n          AND (($1 ->> 'end_user') IS NULL OR end_user = ($1 ->> 'end_user'))\n          AND (($1 ->> 'session_pattern') IS NULL OR session_id LIKE ($1 ->> 'session_pattern'))\n          AND (($1 ->> 'row_status') IS NULL OR COALESCE(status, 'success') = ($1 ->> 'row_status'))\n          AND (($1 ->> 'cache_hit') IS NULL OR COALESCE(LOWER(cache_hit) = 'true', FALSE) = ($1 ->> 'cache_hit')::boolean)\n          AND (($1 ->> 'span_type') IS NULL OR CASE\n            WHEN call_type IN ('call_mcp_tool', 'list_mcp_tools') THEN 'mcp'\n            WHEN call_type = 'asend_message' THEN 'agent'\n            WHEN call_type IN ('acreate_batch', 'create_batch', 'aretrieve_batch', 'retrieve_batch') THEN 'batch'\n            ELSE 'llm'\n        END = ($1 ->> 'span_type'))\n          AND (($1 ->> 'min_spend') IS NULL OR spend >= ($1 ->> 'min_spend')::float8)\n          AND (($1 ->> 'max_spend') IS NULL OR spend <= ($1 ->> 'max_spend')::float8)\n          AND (($1 ->> 'key_alias') IS NULL OR api_key = ($1 ->> 'key_alias') OR api_key IN (\n            SELECT token FROM \"LiteLLM_VerificationToken\" WHERE key_alias = ($1 ->> 'key_alias')\n            UNION ALL SELECT token FROM \"LiteLLM_DeletedVerificationToken\" WHERE key_alias = ($1 ->> 'key_alias')\n        ))\n          AND (($1 ->> 'project_id') IS NULL OR api_key IN (\n            SELECT token FROM \"LiteLLM_VerificationToken\" WHERE project_id = ($1 ->> 'project_id')\n            UNION ALL SELECT token FROM \"LiteLLM_DeletedVerificationToken\" WHERE project_id = ($1 ->> 'project_id')\n        ))\n          AND (($1 ->> 'error_code') IS NULL OR metadata -> 'error_information' ->> 'error_code' = ($1 ->> 'error_code'))\n          AND (($1 ->> 'error_pattern') IS NULL OR metadata -> 'error_information' ->> 'error_message' LIKE ($1 ->> 'error_pattern'))\n          AND (($1 ->> 'used_client_oauth_token') IS NULL OR metadata ->> 'used_client_oauth_token' = ($1 ->> 'used_client_oauth_token'))\n        ORDER BY CASE WHEN $8::bigint IS NOT NULL THEN \"startTime\" END DESC LIMIT $8\n    ), sessions AS (\n        SELECT session_key, api_key, MAX(\"startTime\") AS last_activity FROM scanned\n        WHERE ($1 ->> 'session_status') IS NULL\n        GROUP BY session_key, api_key\n        UNION ALL\n        SELECT session_key, api_key, last_activity FROM (\n            SELECT DISTINCT ON (session_key, api_key) session_key, api_key, status,\n                   MAX(\"startTime\") OVER (PARTITION BY session_key, api_key) AS last_activity\n            FROM scanned\n            WHERE ($1 ->> 'session_status') IS NOT NULL\n            ORDER BY session_key, api_key, (call_type = 'asend_message') DESC,\n             CASE WHEN call_type = 'asend_message' THEN \"endTime\" END DESC NULLS LAST,\n             call_type IN ('call_mcp_tool', 'list_mcp_tools'), \"startTime\" DESC, request_id\n        ) AS outcomes WHERE (($1 ->> 'session_status') IS NULL OR COALESCE(status, 'success') = ($1 ->> 'session_status'))\n    ), summary AS (\n        SELECT COUNT(*) AS rows_read, MIN(\"startTime\") AS oldest,\n               (SELECT COUNT(*) FROM sessions) AS session_count\n        FROM scanned\n    )\n    SELECT page.session_key, page.api_key, page.last_activity::text AS last_activity,\n           page.last_activity > summary.oldest AS settled, summary.rows_read, summary.session_count\n    FROM summary LEFT JOIN LATERAL (\n        SELECT session_key, api_key, last_activity\n        FROM sessions\n        WHERE $9::text IS NULL\n           OR ($12::boolean AND (last_activity, session_key, api_key) < ($9::timestamp, $10::text, $11::text))\n           OR (NOT $12 AND (last_activity, session_key, api_key) > ($9::timestamp, $10, $11))\n        ORDER BY CASE WHEN $12 THEN last_activity END DESC,\n                 CASE WHEN $12 THEN session_key END DESC,\n                 CASE WHEN $12 THEN api_key END DESC,\n                 last_activity, session_key, api_key\n        LIMIT $13 OFFSET $14\n    ) AS page ON TRUE\n    ORDER BY CASE WHEN $12 THEN page.last_activity END DESC,\n             CASE WHEN $12 THEN page.session_key END DESC,\n             CASE WHEN $12 THEN page.api_key END DESC,\n             page.last_activity, page.session_key, page.api_key\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ec764f61b1f74505ddfd47c3944aecba673ee7f14b01a87657e843e625188a10"
+}

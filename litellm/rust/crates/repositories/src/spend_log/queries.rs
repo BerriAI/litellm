@@ -1396,6 +1396,199 @@ pub(super) async fn daily_first_token_time(
     .await?)
 }
 
+pub(super) async fn count_filtered_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CountFilteredLogsParams<'_>,
+) -> Result<i64, litellm_db::Error> {
+    let super::CountFilteredLogsParams {
+        filters:
+            super::SpendLogFilters {
+                criteria,
+                start,
+                end,
+                organizations,
+                scope_keys,
+                teams,
+                excluded_keys,
+            },
+        by_session,
+        limit,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/count_filtered_logs.sql",
+        sqlx::types::Json(criteria) as _,
+        start,
+        end,
+        organizations,
+        scope_keys,
+        teams,
+        excluded_keys,
+        by_session,
+        limit
+    )
+    .persistent(false)
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn filtered_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::FilteredLogsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::FilteredLogsParams {
+        filters:
+            super::SpendLogFilters {
+                criteria,
+                start,
+                end,
+                organizations,
+                scope_keys,
+                teams,
+                excluded_keys,
+            },
+        order_by,
+        descending,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/filtered_logs.sql",
+        sqlx::types::Json(criteria) as _,
+        start,
+        end,
+        organizations,
+        scope_keys,
+        teams,
+        excluded_keys,
+        order_by,
+        descending,
+        take,
+        skip
+    )
+    .persistent(false)
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn filtered_log_sessions(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::FilteredLogsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::FilteredLogsParams {
+        filters:
+            super::SpendLogFilters {
+                criteria,
+                start,
+                end,
+                organizations,
+                scope_keys,
+                teams,
+                excluded_keys,
+            },
+        order_by,
+        descending,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/filtered_log_sessions.sql",
+        sqlx::types::Json(criteria) as _,
+        start,
+        end,
+        organizations,
+        scope_keys,
+        teams,
+        excluded_keys,
+        order_by,
+        descending,
+        take,
+        skip
+    )
+    .persistent(false)
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn session_representatives(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SessionRepresentativesParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SessionRepresentativesParams {
+        filters:
+            super::SpendLogFilters {
+                criteria,
+                start,
+                end,
+                organizations,
+                scope_keys,
+                teams,
+                excluded_keys,
+            },
+        sessions,
+        keys,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/session_representatives.sql",
+        sqlx::types::Json(criteria) as _,
+        start,
+        end,
+        organizations,
+        scope_keys,
+        teams,
+        excluded_keys,
+        sessions,
+        keys
+    )
+    .persistent(false)
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn scan_log_sessions(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::ScanLogSessionsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::ScanLogSessionsParams {
+        filters:
+            super::SpendLogFilters {
+                criteria,
+                start,
+                end,
+                organizations,
+                scope_keys,
+                teams,
+                excluded_keys,
+            },
+        scan_limit,
+        last_activity,
+        session_key,
+        api_key,
+        descending,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/scan_log_sessions.sql",
+        sqlx::types::Json(criteria) as _,
+        start,
+        end,
+        organizations,
+        scope_keys,
+        teams,
+        excluded_keys,
+        scan_limit,
+        last_activity,
+        session_key,
+        api_key,
+        descending,
+        take,
+        skip
+    )
+    .persistent(false)
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

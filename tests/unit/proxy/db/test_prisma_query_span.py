@@ -7,8 +7,8 @@ from typing import Final
 
 import pytest
 
-from litellm.integrations.otel.model.payloads import ServiceSpanData
 from litellm.integrations.otel.model import spans as spans_mod
+from litellm.integrations.otel.model.payloads import ServiceSpanData
 from litellm.integrations.otel.model.spans import (
     _POSTGRES_OPERATION_BY_CALL_TYPE,
     PRISMA_RELATIONS,
@@ -19,7 +19,6 @@ from litellm.proxy.db.prisma_query_span import UNKNOWN_PRISMA_QUERY, parse_prism
 _REPO: Final = Path(__file__).resolve().parents[4]
 _SOURCE_ROOTS: Final = ("litellm", "enterprise", "litellm-proxy-extras")
 _RAW_METHODS: Final = frozenset({"query_first", "query_raw", "execute_raw"})
-_CROSS_MODULE_FORWARDERS: Final = frozenset({"query_raw_within_statement_timeout"})
 _MODEL_METHODS: Final = frozenset(
     {
         "find_unique",
@@ -315,7 +314,7 @@ def _parameter_site(
     """A statement that arrives as a parameter: a ``query_raw`` forwarder adds no round trip of its
     own, any other helper is named by what its callers in the module hand it."""
     function: Final = next(p for p in parents if isinstance(p, (ast.AsyncFunctionDef, ast.FunctionDef)))
-    if function.name in _RAW_METHODS or function.name in _CROSS_MODULE_FORWARDERS:
+    if function.name in _RAW_METHODS:
         return _PrismaCallSite(location, method, "forwarder", f"(callers of {function.name})")
     callers: Final = tuple(
         node
@@ -466,13 +465,33 @@ def prisma_call_sites() -> tuple[_PrismaCallSite, ...]:
     return tuple(site for module in _modules() for site in _call_sites(module))  # comprehension-ok: flatten
 
 
+def test_the_span_scan_finds_model_and_raw_reads_and_flags_unresolved_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source: Final = tmp_path / "litellm" / "read.py"
+    source.parent.mkdir()
+    source.write_text(
+        """async def read(db):
+    await db.litellm_usertable.find_many()
+    await db.query_raw('SELECT * FROM "LiteLLM_TeamTable"')
+    await db.execute_raw("unrecognized")
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(f"{__name__}._REPO", tmp_path)
+    assert tuple((site.method, site.rendered) for site in prisma_call_sites()) == (
+        ("find_many", "postgres.select LiteLLM_UserTable"),
+        ("query_raw", "postgres.select LiteLLM_TeamTable"),
+        ("execute_raw", None),
+    )
+
+
 def test_every_prisma_call_site_in_the_proxy_renders_a_bounded_postgres_span_name() -> None:
     """A raw ``query_raw``/``execute_raw``/``query_first`` or a direct model call that no producer
     wraps is named by the engine from its payload; this scan replays that naming (and the wrappers')
     statically so a new statement that would ship as a bare ``postgres.select`` or an unnamed
     ``postgres query_raw`` fails here rather than in a trace."""
     sites = prisma_call_sites()
-    assert len(sites) >= 120, f"the scan lost the Prisma call sites: {len(sites)}"
     unresolved = [site for site in sites if site.rendered is None]
     assert unresolved == [], f"Prisma call sites whose span name cannot be resolved: {unresolved}"
     half_named = [

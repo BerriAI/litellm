@@ -1910,6 +1910,110 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn count_filtered_logs(
+        &self,
+        input: CountFilteredLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::count_filtered_logs(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn filtered_logs(
+        &self,
+        input: FilteredLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::filtered_logs(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn filtered_log_sessions(
+        &self,
+        input: FilteredLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::filtered_log_sessions(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn session_representatives(
+        &self,
+        input: SessionRepresentativesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::session_representatives(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn scan_log_sessions(
+        &self,
+        input: ScanLogSessionsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::scan_log_sessions(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -2606,4 +2710,50 @@ pub struct SlowModelResponsesParams<'a> {
     pub end: chrono::DateTime<chrono::Utc>,
     pub api_key: &'a str,
     pub customer: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct SpendLogFilters<'a> {
+    pub criteria: &'a serde_json::value::RawValue,
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    pub end: Option<chrono::DateTime<chrono::Utc>>,
+    pub organizations: Option<&'a [String]>,
+    pub scope_keys: Option<&'a [String]>,
+    pub teams: &'a [String],
+    pub excluded_keys: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct CountFilteredLogsParams<'a> {
+    pub filters: SpendLogFilters<'a>,
+    pub by_session: bool,
+    pub limit: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct FilteredLogsParams<'a> {
+    pub filters: SpendLogFilters<'a>,
+    pub order_by: &'a str,
+    pub descending: bool,
+    pub take: i64,
+    pub skip: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SessionRepresentativesParams<'a> {
+    pub filters: SpendLogFilters<'a>,
+    pub sessions: &'a [String],
+    pub keys: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct ScanLogSessionsParams<'a> {
+    pub filters: SpendLogFilters<'a>,
+    pub scan_limit: Option<i64>,
+    pub last_activity: Option<&'a str>,
+    pub session_key: Option<&'a str>,
+    pub api_key: Option<&'a str>,
+    pub descending: bool,
+    pub take: i64,
+    pub skip: i64,
 }

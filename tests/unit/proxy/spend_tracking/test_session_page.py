@@ -1,6 +1,5 @@
 import itertools
 import random
-import re
 from collections.abc import Sequence
 from typing import Final, TypeAlias
 
@@ -10,10 +9,8 @@ from litellm.proxy.spend_tracking.session_page import (
     Session,
     _parse_session_cursor,
     _Read,
-    _ReadRow,
     _Request,
     _session_page,
-    read_session_page,
 )
 
 _Row: TypeAlias = tuple[int, str, str]  # (startTime, session key, api_key)
@@ -189,139 +186,20 @@ def test_parse_session_cursor() -> None:
     )
 
 
-def _bound(sql: str, args: tuple[object, ...], pattern: str) -> tuple[object, ...]:
-    """The values bound to the ``$N`` placeholders that ``pattern``'s groups capture in ``sql``."""
-    found: Final = re.search(pattern, sql)
-    assert found, f"{pattern!r} not found in:\n{sql}"
-    assert all(1 <= int(index) <= len(args) for index in found.groups()), f"{found.groups()} outside $1..${len(args)}"
-    return tuple(args[int(index) - 1] for index in found.groups())
-
-
-class _TableDb:
-    """A table of ``rows`` matching rows in ``sessions`` sessions, whose reads return no page row."""
-
-    def __init__(self, rows: int, sessions: int) -> None:
-        self.rows: Final = rows
-        self.sessions: Final = sessions
-        self.calls: tuple[tuple[str, tuple[object, ...]], ...] = ()
-
-    async def query_raw(self, query: str, *args: object) -> tuple[_ReadRow, ...]:
-        self.calls = (*self.calls, (query, args))
-        budget: Final = re.search(r"DESC LIMIT (\d+)", query)
-        rows_read: Final = min(int(budget.group(1)), self.rows) if budget else self.rows
-        return (
-            _ReadRow(
-                session_key=None,
-                api_key=None,
-                last_activity=None,
-                settled=None,
-                rows_read=rows_read,
-                session_count=self.sessions,
-            ),
-        )
-
-
-def _page_bounds(sql: str) -> tuple[int, int]:
-    """The LIMIT and OFFSET of the read's sessions."""
-    found: Final = re.search(r"LIMIT (\d+)(?: OFFSET (\d+))?\s*\) AS page", sql)
-    assert found, sql
-    return int(found.group(1)), int(found.group(2) or 0)
-
-
-def _read_size(sql: str) -> int | None:
-    found: Final = re.search(r"DESC LIMIT (\d+)", sql)
-    return int(found.group(1)) if found else None
-
-
 @pytest.mark.asyncio
 async def test_a_read_that_fills_its_size_is_not_taken_for_every_row() -> None:
-    """A read that took every row it asked for may have stopped short, so its 50 sessions are no total: the reads
-    grow until one takes fewer rows than it asked for."""
-    db: Final = _TableDb(rows=9_000, sessions=50)
-    page: Final = await read_session_page(
-        db,
-        where_clause="TRUE",
-        params=(),
-        page=1,
-        page_size=10,
-        status=None,
-        sort_desc=True,
-        session_cursor=None,
-        cap=100,
-    )
-    assert tuple(_read_size(sql) for sql, _ in db.calls) == (102, 258, 652, 1647, 4159, 10502)
+    request: Final = _Request(None, 0, 10, True, None, 100)
+    reads: Final = _Reads(tuple((index, str(index % 50), "same") for index in range(9000)), request)
+    page: Final = await _session_page(reads, request)
+    assert reads.budgets == (102, 258, 652, 1647, 4159, 10502)
     assert (page.total, page.total_is_capped) == (50, False)
 
 
 @pytest.mark.parametrize("page_number", [pytest.param(5, id="at-the-cap"), pytest.param(6, id="past-the-cap")])
 @pytest.mark.asyncio
 async def test_a_page_starting_at_or_past_the_cap_reads_once_and_shows_no_session(page_number: int) -> None:
-    db: Final = _TableDb(rows=1_000, sessions=150)
-    page: Final = await read_session_page(
-        db,
-        where_clause="TRUE",
-        params=(),
-        page=page_number,
-        page_size=25,
-        status=None,
-        sort_desc=True,
-        session_cursor=None,
-        cap=100,
-    )
-    assert len(db.calls) == 1, "the first read already holds more sessions than the cap"
-    assert _page_bounds(db.calls[0][0])[0] == 0
-    assert (page.total, page.total_is_capped) == (100, True)
-
-
-@pytest.mark.asyncio
-async def test_the_read_binds_the_filters_and_the_cursor_to_their_placeholders() -> None:
-    db: Final = _TableDb(rows=50, sessions=40)
-    where, params = "model = $1 AND api_key = $2", ("gpt-4o", "key-a")
-    for page, page_size, session_cursor in ((1, 3, "2026-10-28 09:00:00|key-a|sess|9"), (3, 1, None)):
-        await read_session_page(
-            db,
-            where_clause=where,
-            params=params,
-            page=page,
-            page_size=page_size,
-            status=None,
-            sort_desc=True,
-            session_cursor=session_cursor,
-            cap=100,
-        )
-    (cursor_sql, cursor_args), (offset_sql, _) = db.calls
-    for sql, args in db.calls:
-        assert {int(index) for index in re.findall(r"\$(\d+)", sql)} == set(range(1, len(args) + 1)), (
-            "every argument needs a placeholder and every placeholder an argument"
-        )
-        assert _bound(sql, args, r"model = \$(\d+) AND api_key = \$(\d+)") == params
-    assert _bound(
-        cursor_sql, cursor_args, r"\(last_activity, session_key, api_key\) < \(\$(\d+)::timestamp, \$(\d+), \$(\d+)\)"
-    ) == ("2026-10-28 09:00:00", "sess|9", "key-a")
-    assert _page_bounds(cursor_sql) == (4, 0)
-    assert _page_bounds(offset_sql) == (2, 2)
-
-
-@pytest.mark.asyncio
-async def test_a_status_filtered_read_binds_the_status_between_the_filters_and_the_cursor() -> None:
-    db: Final = _TableDb(rows=50, sessions=40)
-    await read_session_page(
-        db,
-        where_clause="model = $1",
-        params=("gpt-4o",),
-        status="failure",
-        page=1,
-        page_size=3,
-        sort_desc=True,
-        session_cursor="2026-10-28 09:00:00|key-a|sess-9",
-        cap=100,
-    )
-    ((sql, args),) = db.calls
-    assert {int(index) for index in re.findall(r"\$(\d+)", sql)} == set(range(1, len(args) + 1))
-    assert _bound(sql, args, r"model = \$(\d+)") == ("gpt-4o",)
-    assert _bound(sql, args, r"COALESCE\(status, 'success'\) = \$(\d+)") == ("failure",)
-    assert _bound(sql, args, r"\(last_activity, session_key, api_key\) < \(\$(\d+)::timestamp, \$(\d+), \$(\d+)\)") == (
-        "2026-10-28 09:00:00",
-        "sess-9",
-        "key-a",
-    )
+    request: Final = _Request(None, (page_number - 1) * 25, 0, True, None, 100)
+    reads: Final = _Reads(tuple((index, str(index), "same") for index in range(150)), request)
+    page: Final = await _session_page(reads, request)
+    assert len(reads.budgets) == 1
+    assert (page.sessions, page.total, page.total_is_capped) == ((), 100, True)

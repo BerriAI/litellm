@@ -1,24 +1,25 @@
 import itertools
 import json
-import os
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from pathlib import Path
+from typing import Final, Literal
 
-import psycopg
 import pytest
-from prisma import Prisma
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field
 
 from litellm.proxy.spend_tracking.session_page import read_session_page
 from litellm.proxy.spend_tracking.spend_management_endpoints import _fetch_session_representatives
+from litellm.proxy.utils import PrismaClient
+from litellm.repositories.rows import SpendLogRowsRepository
+from litellm.repositories.spend_log_filters import SpendLogFilters
 from tests.integration._support.client import Gateway
-from tests.integration._support.database import write_rows
+from tests.integration._support.database import private_spend_schema, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _URL: Final = "/spend/logs/ui"
 _WINDOW_SECONDS: Final = 3600
@@ -239,10 +240,7 @@ def test_cost_sort_ranks_each_session_by_the_total_its_row_shows(
 
 _COPIED_ROWS: Final = 20_000
 _COPY_START: Final = datetime(2000, 1, 1, tzinfo=UTC)
-_COPY_WINDOW: Final = (
-    "\"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC') AND \"startTime\" <= ($2::timestamptz AT TIME ZONE 'UTC')"
-)
-_COPY_WINDOW_PARAMS: Final = (_COPY_START, _COPY_START + timedelta(days=1))
+_COPY_FILTERS: Final = SpendLogFilters(unrestricted=True, start=_COPY_START, end=_COPY_START + timedelta(days=1))
 
 
 def _generated_sessions(rows_per_session: int) -> tuple[sql.SQL, tuple[object, ...]]:
@@ -298,27 +296,13 @@ def _calls(calls: tuple[_Call, ...]) -> tuple[sql.SQL, tuple[object, ...]]:
 
 
 @asynccontextmanager
-async def _spend_logs_copy(insert: sql.SQL, args: tuple[object, ...]) -> AsyncIterator[Prisma]:
-    """A private schema holding a copy of the migrated `LiteLLM_SpendLogs` with its indexes, seeded by `insert`."""
-    schema: Final = f"integration_{uuid.uuid4().hex}"
-    url: Final = os.environ["DATABASE_URL"]
-    table: Final = sql.Identifier(schema, "LiteLLM_SpendLogs")
-    with psycopg.connect(url, autocommit=True) as setup:
-        setup.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        try:
-            setup.execute(sql.SQL('CREATE TABLE {} (LIKE "LiteLLM_SpendLogs" INCLUDING ALL)').format(table))
-            setup.execute(insert.format(table=table), args)
-            setup.execute(sql.SQL("ANALYZE {}").format(table))
-            parsed: Final = urlsplit(url)
-            query: Final = urlencode({**dict(parse_qsl(parsed.query)), "schema": schema})
-            database: Final = Prisma(datasource={"url": urlunsplit(parsed._replace(query=query))})
-            await database.connect()
-            try:
-                yield database
-            finally:
-                await database.disconnect()
-        finally:
-            setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+async def _spend_logs_copy(insert: sql.SQL, args: tuple[object, ...]) -> AsyncIterator[PrismaClient]:
+    with private_spend_schema() as (setup, schema, url):
+        table: Final = sql.Identifier(schema, "LiteLLM_SpendLogs")
+        setup.execute(insert.format(table=table), args)
+        setup.execute(sql.SQL("ANALYZE {}").format(table))
+        async with connected_proxy_database(url) as database:
+            yield database
 
 
 class _PlanNode(BaseModel):
@@ -345,30 +329,37 @@ class _Explained(BaseModel):
     plan: _PlanNode = Field(alias="Plan")
 
 
-class _ExplainedReads:
-    """Runs each read through Prisma, first under EXPLAIN ANALYZE to count the `LiteLLM_SpendLogs` rows it scans."""
+async def _rows_scanned(
+    database: PrismaClient,
+    statement: Literal["count_filtered_logs", "filtered_logs", "session_representatives", "scan_log_sessions"],
+    *args: object,
+) -> int:
+    directory: Final = Path(__file__).resolve().parents[3] / "litellm/rust/crates/repositories/src/spend_log/queries"
+    query: Final = (directory / f"{statement}.sql").read_text(encoding="utf-8")
+    params: Final = (*_COPY_FILTERS.predicates(), *_COPY_FILTERS.scope(), *args)
+    explain: Final = sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE spend_page({})").format(
+        sql.SQL(", ").join(sql.Literal(value) for value in params)
+    )
+    async with database.writer_db.tx() as tx:
+        await tx.execute_raw(f"PREPARE spend_page AS {query}")
+        try:
+            rows: Final = await tx.query_raw(explain.as_string())
+            return _Explained.model_validate(rows[0]["QUERY PLAN"][0]).plan.spend_log_rows_scanned()
+        finally:
+            await tx.execute_raw("DEALLOCATE spend_page")
 
-    def __init__(self, database: Prisma) -> None:
-        self.database: Final = database
-        self.rows_scanned: tuple[int, ...] = ()
 
-    @asynccontextmanager
-    async def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AsyncIterator["_ExplainedReads"]:
-        async with self.database.tx(max_wait=max_wait, timeout=timeout) as transaction:
-            reads: Final = _ExplainedReads(transaction)
-            try:
-                yield reads
-            finally:
-                self.rows_scanned = (*self.rows_scanned, *reads.rows_scanned)
-
-    async def execute_raw(self, query: str, *args: object) -> int:
-        return await self.database.execute_raw(query, *args)
-
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        explained: Final = await self.database.query_raw(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", *args)
-        plan: Final = _Explained.model_validate(explained[0]["QUERY PLAN"][0]).plan
-        self.rows_scanned = (*self.rows_scanned, plan.spend_log_rows_scanned())
-        return await self.database.query_raw(query, *args)
+@pytest.mark.parametrize("count_only", [True, False])
+async def test_a_bounded_page_does_not_scan_all_matching_calls(count_only: bool) -> None:
+    async with _spend_logs_copy(*_generated_sessions(1)) as database:
+        logs: Final = SpendLogRowsRepository(database)
+        if count_only:
+            assert await logs.count_filtered_logs(_COPY_FILTERS, False, 11) == 11
+            assert await _rows_scanned(database, "count_filtered_logs", False, 11) == 11
+        else:
+            rows: Final = await logs.filtered_logs(_COPY_FILTERS, "startTime", True, 11, 0)
+            assert [row["request_id"] for row in rows] == [f"r{_COPIED_ROWS - n}" for n in range(11)]
+            assert await _rows_scanned(database, "filtered_logs", "startTime", True, 11, 0) == 11
 
 
 @pytest.mark.parametrize(
@@ -389,14 +380,11 @@ async def test_a_newest_first_page_scans_only_the_rows_its_reads_ask_for(
     total: tuple[int, bool],
 ) -> None:
     async with _spend_logs_copy(*_generated_sessions(rows_per_session)) as database:
-        reads: Final = _ExplainedReads(database)
         session_page: Final = await read_session_page(
-            reads,
-            where_clause=_COPY_WINDOW,
-            params=_COPY_WINDOW_PARAMS,
+            database,
+            filters=_COPY_FILTERS,
             page=page,
             page_size=10,
-            status=None,
             sort_desc=True,
             session_cursor=None,
             cap=100,
@@ -406,55 +394,47 @@ async def test_a_newest_first_page_scans_only_the_rows_its_reads_ask_for(
             f"{prefix}{newest - n}" for n in range(10)
         )
         assert (session_page.total, session_page.total_is_capped) == total
-        assert reads.rows_scanned == rows_scanned_per_read
+        for size in rows_scanned_per_read:
+            assert (
+                await _rows_scanned(database, "scan_log_sessions", size, None, None, None, True, 11, (page - 1) * 10)
+                == size
+            )
 
 
 async def test_a_page_cut_inside_a_tie_reads_on_until_the_tie_is_whole() -> None:
     async with _spend_logs_copy(*_sessions_tied_at_the_newest_moment()) as database:
-        reads: Final = _ExplainedReads(database)
         session_page: Final = await read_session_page(
-            reads,
-            where_clause=_COPY_WINDOW,
-            params=_COPY_WINDOW_PARAMS,
+            database,
+            filters=_COPY_FILTERS,
             page=1,
             page_size=5,
-            status=None,
             sort_desc=True,
             session_cursor=None,
             cap=10,
         )
         assert tuple(session.key for session in session_page.sessions) == ("s29", "s28", "s27", "s26", "s25")
-        assert reads.rows_scanned == (12, 24, 48)
-
-
-@dataclass(frozen=True, slots=True)
-class _ExplainedPrisma:
-    read_db: _ExplainedReads
+        for size in (12, 24, 48):
+            assert await _rows_scanned(database, "scan_log_sessions", size, None, None, None, True, 6, 0) == size
 
 
 async def test_a_pages_representatives_are_found_by_session_not_by_scanning_the_window() -> None:
     async with _spend_logs_copy(*_generated_sessions(rows_per_session=10)) as database:
-        reads: Final = _ExplainedReads(database)
         representatives: Final = await _fetch_session_representatives(
-            prisma_client=_ExplainedPrisma(reads),  # pyright: ignore[reportArgumentType]  # only .read_db is used
-            where_clause=_COPY_WINDOW,
-            sql_params=_COPY_WINDOW_PARAMS,
-            next_param_index=len(_COPY_WINDOW_PARAMS) + 1,
+            prisma_client=database,
+            filters=_COPY_FILTERS,
             session_keys=(("s1999", "key-1"), ("s1998", "key-1")),
         )
         assert tuple(row["request_id"] for row in representatives) == ("r20000", "r19990")
-        assert reads.rows_scanned == (20,), "only the two sessions' rows, not the window's 20,000"
+        assert await _rows_scanned(database, "session_representatives", ["s1999", "s1998"], ["key-1", "key-1"]) == 20
 
 
 async def test_a_page_number_far_past_the_cap_shows_no_session() -> None:
     async with _spend_logs_copy(*_generated_sessions(rows_per_session=1)) as database:
         session_page: Final = await read_session_page(
-            _ExplainedReads(database),
-            where_clause=_COPY_WINDOW,
-            params=_COPY_WINDOW_PARAMS,
+            database,
+            filters=_COPY_FILTERS,
             page=9_300_000_000_000_000,
             page_size=1000,
-            status=None,
             sort_desc=True,
             session_cursor=None,
             cap=100,
@@ -486,10 +466,8 @@ async def test_a_status_filter_keeps_sessions_whose_representative_call_has_that
     counts as success. The page stays ordered by each session's newest call."""
     async with _spend_logs_copy(*_calls(_OUTCOME_CALLS)) as database:
         session_page: Final = await read_session_page(
-            _ExplainedReads(database),
-            where_clause=_COPY_WINDOW,
-            params=_COPY_WINDOW_PARAMS,
-            status=status,
+            database,
+            filters=_COPY_FILTERS.model_copy(update={"session_status": status}),
             page=1,
             page_size=10,
             sort_desc=True,
@@ -498,3 +476,104 @@ async def test_a_status_filter_keeps_sessions_whose_representative_call_has_that
         )
         assert tuple(session.key for session in session_page.sessions) == expected
         assert (session_page.total, session_page.total_is_capped) == (len(expected), False)
+
+
+def _mixed_logs() -> tuple[sql.SQL, tuple[object, ...]]:
+    return sql.SQL(
+        """
+        INSERT INTO {table} (
+            request_id, call_type, api_key, "startTime", "endTime", "completionStartTime",
+            session_id, status, model, total_tokens, spend, request_duration_ms, cache_hit, litellm_call_id, metadata
+        )
+        SELECT id, kind, 'owner', origin + started * INTERVAL '1 second',
+               origin + ended * INTERVAL '1 second', origin + first * INTERVAL '1 second',
+               session_id, status, model, tokens, cost, duration, hit, call_id,
+               jsonb_build_object('used_client_oauth_token', hit = 'TRUE',
+                   'error_information', jsonb_build_object('error_code', '429', 'error_message', message))
+        FROM (VALUES
+            ('a','asend_message',0,9,4,'run%%_1','failure','z',10,2,800,'TRUE','other','retry 1%%'),
+            ('b','asend_message',1,6,2,'run%%_1','success','a',30,1,NULL,'False','a','retry 10'),
+            ('c','acompletion',2,8,8,'runXX1',NULL,'m',20,3,3000,NULL,'else','retry 12'),
+            ('d','call_mcp_tool',3,4,4,'runXX1','failure','a',0,0,NULL,'False','tool',''),
+            ('archived','acompletion',-20,-19,-19,'old','success','a',0,0,NULL,'False','old',''),
+            ('outside','acompletion',-15,-14,-14,'archived','success','a',0,0,NULL,'False','old','')
+        ) AS calls(id, kind, started, ended, first, session_id, status, model, tokens, cost,
+                   duration, hit, call_id, message)
+        CROSS JOIN (SELECT %s::timestamp AS origin) AS clock
+        """
+    ), (_COPY_START.replace(tzinfo=None),)
+
+
+@pytest.mark.parametrize(
+    "column, ascending, descending",
+    (
+        ("startTime", "abc", "cba"),
+        ("endTime", "bca", "acb"),
+        ("model", "bca", "acb"),
+        ("spend", "bac", "cab"),
+        ("total_tokens", "acb", "bca"),
+        ("request_duration_ms", "acb", "bca"),
+        ("ttft_ms", "bac", "abc"),
+    ),
+)
+async def test_a_sorted_log_page_keeps_missing_stream_latencies_last(
+    column: str, ascending: str, descending: str
+) -> None:
+    async with _spend_logs_copy(*_mixed_logs()) as database:
+        rows: Final = SpendLogRowsRepository(database)
+        filters: Final = _COPY_FILTERS.model_copy(update={"min_spend": 1.0})
+        for reverse, expected in ((False, ascending), (True, descending)):
+            page: Final = await rows.filtered_logs(filters, column, reverse, 3, 0)
+            assert tuple(row["request_id"] for row in page) == tuple(expected)
+            assert {row["request_id"]: row["request_duration_ms"] for row in page} == {"a": 800, "b": 5000, "c": 3000}
+
+
+@pytest.mark.parametrize(
+    "changes, expected",
+    (
+        ({"scope_keys": ()}, ()),
+        ({"organization_ids": ()}, ()),
+        ({"excluded_keys": ("owner",)}, ()),
+        ({"span_type": "mcp"}, ("d",)),
+        ({"span_type": "agent", "cache_hit": False}, ("b",)),
+        ({"row_status": "success", "cache_hit": False}, ("c", "b")),
+        ({"session_pattern": r"%run\%\_%"}, ("b", "a")),
+        ({"error_pattern": r"%1\%%", "error_code": "429"}, ("a",)),
+        ({"used_client_oauth_token": True}, ("a",)),
+        ({"search": "archived"}, ()),
+        ({"search": "archived", "search_all_dates": True}, ("archived",)),
+        ({"search": "archived", "search_all_dates": True, "scope_keys": ()}, ()),
+        ({"request_id": "a"}, ("a", "b")),
+    ),
+)
+async def test_a_page_and_its_count_apply_the_same_search_and_visibility_rules(
+    changes: Mapping[str, object], expected: tuple[str, ...]
+) -> None:
+    async with _spend_logs_copy(*_mixed_logs()) as database:
+        rows: Final = SpendLogRowsRepository(database)
+        filters: Final = _COPY_FILTERS.model_copy(update=changes)
+        page: Final = await rows.filtered_logs(filters, "startTime", True, 10, 0)
+        assert tuple(row["request_id"] for row in page) == expected
+        assert await rows.count_filtered_logs(filters, False, 11) == len(expected)
+
+
+async def test_a_session_shows_the_last_completed_agent_or_the_newest_non_tool_call() -> None:
+    async with _spend_logs_copy(*_mixed_logs()) as database:
+        selected: Final = await _fetch_session_representatives(
+            database, _COPY_FILTERS, (("runXX1", "owner"), ("run%_1", "owner"), ("runXX1", "another"))
+        )
+        assert tuple((row["request_id"], row["status"]) for row in selected) == (("c", None), ("a", "failure"))
+
+
+async def test_a_cursor_keeps_the_status_filter_and_orders_by_last_activity() -> None:
+    async with _spend_logs_copy(*_calls(_OUTCOME_CALLS)) as database:
+        filters: Final = _COPY_FILTERS.model_copy(update={"session_status": "failure"})
+        first: Final = await read_session_page(
+            database, filters=filters, page=1, page_size=2, sort_desc=True, session_cursor=None, cap=100
+        )
+        assert first.next_cursor is not None
+        second: Final = await read_session_page(
+            database, filters=filters, page=2, page_size=2, sort_desc=True, session_cursor=first.next_cursor, cap=100
+        )
+        assert tuple(session.key for session in first.sessions + second.sessions) == ("failed", "mcp", "agent")
+        assert not second.has_more

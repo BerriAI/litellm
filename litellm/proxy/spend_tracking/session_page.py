@@ -2,20 +2,16 @@
 until one settles both, so the result is what grouping every row would give."""
 
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Final, Protocol, TypeAlias
+from typing import Final, TypeAlias
 
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-MCP_CALL_TYPES_SQL: Final = "('call_mcp_tool', 'list_mcp_tools')"
-AGENT_CALL_TYPE_SQL: Final = "'asend_message'"
-SESSION_KEY_EXPR: Final = "COALESCE(NULLIF(session_id, ''), request_id)"
-SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
-    f"(call_type = {AGENT_CALL_TYPE_SQL}) DESC, "
-    f'CASE WHEN call_type = {AGENT_CALL_TYPE_SQL} THEN "endTime" END DESC NULLS LAST, '
-    f'call_type IN {MCP_CALL_TYPES_SQL}, "startTime" DESC, request_id'
-)
+from litellm.proxy.utils import read_spend_rows
+from litellm.repositories import rows as database_rows
+from litellm.repositories.spend_log_filters import SpendLogFilters
 
 
 class _ReadRow(TypedDict):
@@ -27,8 +23,7 @@ class _ReadRow(TypedDict):
     session_count: ReadOnly[int]
 
 
-class _SupportsQueryRaw(Protocol):
-    async def query_raw(self, query: str, *args: object) -> Sequence[_ReadRow]: ...
+_PAGE_ROWS: Final = TypeAdapter(tuple[_ReadRow, ...])
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,23 +92,50 @@ def _parse_session_cursor(session_cursor: str | None) -> tuple[str, str, str] | 
 
 
 async def read_session_page(
-    db: _SupportsQueryRaw,
+    prisma_client: object,
     *,
-    where_clause: str,
-    params: Sequence[object],
-    status: str | None,
+    filters: SpendLogFilters,
     page: int,
     page_size: int,
     sort_desc: bool,
     session_cursor: str | None,
     cap: int,
 ) -> SessionPage:
-    """One page of sessions after ``session_cursor``, or after ``(page - 1) * page_size`` sessions, keeping only those
-    whose outcome is ``status`` when given. ``where_clause`` reads ``params`` as ``$1`` onward."""
     cursor: Final = _parse_session_cursor(session_cursor)
     offset: Final = (page - 1) * page_size if cursor is None else 0
-    request: Final = _Request(cursor, offset, min(page_size, cap - offset), sort_desc, status, cap)
-    return await _session_page(_sql_reader(db, where_clause, params, request), request)
+    request: Final = _Request(cursor, offset, min(page_size, cap - offset), sort_desc, filters.session_status, cap)
+    take: Final = request.page_limit + 1 if request.page_limit > 0 else 0
+    last_activity, session_key, api_key = cursor or (None, None, None)
+
+    async def read(size: int | None) -> _Read:
+        values: Final = await read_spend_rows(
+            prisma_client,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).scan_log_sessions(
+                filters,
+                size,
+                last_activity,
+                session_key,
+                api_key,
+                sort_desc,
+                take,
+                offset if take else 0,
+            ),
+        )
+        rows: Final = _PAGE_ROWS.validate_python(values)
+        rows_read: Final = rows[0]["rows_read"]
+        return _Read(
+            candidates=tuple(
+                Session(str(row["session_key"]), str(row["api_key"]), str(row["last_activity"]))
+                for row in rows
+                if row["session_key"] is not None
+            ),
+            last_settled=bool(rows[-1]["settled"]),
+            rows_read=rows_read,
+            session_count=rows[0]["session_count"],
+            saw_every_row=size is None or rows_read < size,
+        )
+
+    return await _session_page(read, request)
 
 
 async def _session_page(read: _Reader, request: _Request) -> SessionPage:
@@ -130,92 +152,3 @@ async def _session_page(read: _Reader, request: _Request) -> SessionPage:
         total=min(last.session_count, request.cap),
         total_is_capped=last.session_count > request.cap,
     )
-
-
-def _sessions_sql(request: _Request, status_index: int) -> str:
-    """Each session's last activity, from its rows in ``scanned``, keeping only sessions whose outcome is the status."""
-    if request.status is None:
-        return (
-            'SELECT session_key, api_key, MAX("startTime") AS last_activity FROM scanned GROUP BY session_key, api_key'
-        )
-    return f"""
-        SELECT session_key, api_key, last_activity
-        FROM (
-            SELECT DISTINCT ON (session_key, api_key)
-                   session_key,
-                   api_key,
-                   status,
-                   MAX("startTime") OVER (PARTITION BY session_key, api_key) AS last_activity
-            FROM scanned
-            ORDER BY session_key, api_key, {SESSION_REPRESENTATIVE_ORDER_SQL}
-        ) AS outcomes
-        WHERE COALESCE(status, 'success') = ${status_index}
-    """
-
-
-def _sql_reader(db: _SupportsQueryRaw, where_clause: str, params: Sequence[object], request: _Request) -> _Reader:
-    status_index: Final = len(params) + 1
-    status_args: Final = () if request.status is None else (request.status,)
-    cursor_index: Final = status_index + len(status_args)
-    after_cursor: Final = (
-        f"WHERE (last_activity, session_key, api_key) {'<' if request.sort_desc else '>'} "
-        f"(${cursor_index}::timestamp, ${cursor_index + 1}, ${cursor_index + 2})"
-        if request.cursor
-        else ""
-    )
-    outcome_columns: Final = ', status, call_type, "endTime", request_id' if request.status is not None else ""
-    direction: Final = "DESC" if request.sort_desc else "ASC"
-    page_rows: Final = request.page_limit + 1 if request.page_limit > 0 else 0
-    skip: Final = f"OFFSET {request.offset}" if page_rows and request.offset else ""
-
-    async def read(size: int | None) -> _Read:
-        # LEFT JOIN keeps the summary row when no session is on the page.
-        rows: Final = await db.query_raw(
-            f"""
-            WITH scanned AS (
-                SELECT {SESSION_KEY_EXPR} AS session_key, api_key, "startTime"{outcome_columns}
-                FROM "LiteLLM_SpendLogs"
-                WHERE {where_clause}
-                {f'ORDER BY "startTime" DESC LIMIT {size}' if size is not None else ""}
-            ),
-            sessions AS ({_sessions_sql(request, status_index)}),
-            summary AS (
-                SELECT COUNT(*) AS rows_read,
-                       MIN("startTime") AS oldest,
-                       (SELECT COUNT(*) FROM sessions) AS session_count
-                FROM scanned
-            )
-            SELECT page.session_key,
-                   page.api_key,
-                   page.last_activity::text AS last_activity,
-                   page.last_activity > summary.oldest AS settled,
-                   summary.rows_read,
-                   summary.session_count
-            FROM summary
-            LEFT JOIN LATERAL (
-                SELECT session_key, api_key, last_activity
-                FROM sessions
-                {after_cursor}
-                ORDER BY last_activity {direction}, session_key {direction}, api_key {direction}
-                LIMIT {page_rows} {skip}
-            ) AS page ON TRUE
-            ORDER BY page.last_activity {direction}, page.session_key {direction}, page.api_key {direction}
-            """,
-            *params,
-            *status_args,
-            *(request.cursor or ()),
-        )
-        rows_read: Final = int(rows[0]["rows_read"])
-        return _Read(
-            candidates=tuple(
-                Session(str(row["session_key"]), str(row["api_key"]), str(row["last_activity"]))
-                for row in rows
-                if row["session_key"] is not None
-            ),
-            last_settled=bool(rows[-1]["settled"]),
-            rows_read=rows_read,
-            session_count=int(rows[0]["session_count"]),
-            saw_every_row=size is None or rows_read < size,
-        )
-
-    return read

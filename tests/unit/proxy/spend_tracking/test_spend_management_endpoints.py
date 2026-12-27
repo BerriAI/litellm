@@ -6,7 +6,6 @@ import hashlib
 import json
 import operator
 import re
-import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import timezone
 from functools import partial
@@ -32,6 +31,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
 from litellm.proxy.utils import hash_token_if_needed
 from litellm.redis.stores.cache_invalidation import PythonCaches
+from litellm.repositories.spend_log_filters import SpendLogFilters
 from tests.unit.proxy.db.fake_prisma_engine import (
     ReadTargetOf,
     statement_timeout_error,
@@ -81,14 +81,6 @@ def _filter_logs_by_date_range(logs, where):
     return filtered
 
 
-_SEARCH_CLAUSE_RE = re.compile(
-    r'\(request_id = \$(\d+) OR \("startTime" >= \(\$(\d+)::timestamptz AT TIME ZONE \'UTC\'\) '
-    r'AND "startTime" <= \(\$(\d+)::timestamptz AT TIME ZONE \'UTC\'\) '
-    r'AND \(litellm_call_id = \$\1 OR api_key = \$\1 OR team_id = \$\1 OR "user" = \$\1 OR end_user = \$\1 '
-    r"OR session_id = \$\1 OR model_id = \$\1\)\)\)"
-)
-
-
 def _matches_spend_log_search(log, search):
     """Mirror the search clause: request_id across all time, the other id columns inside the window."""
     if log.get("request_id") == search["value"]:
@@ -99,138 +91,47 @@ def _matches_spend_log_search(log, search):
     return any(log.get(col) == search["value"] for col in columns)
 
 
-def _reconstruct_ui_where_from_sql(sql_query, params):
-    """
-    Rebuild the Prisma-style ``where`` dict the filter_fns below expect from the
-    raw SQL + params the endpoint emits.
-
-    ``ui_view_spend_logs`` computes the total with a bounded
-    ``SELECT COUNT(*) FROM (SELECT 1 ... LIMIT $cap+1)`` query and fetches the
-    page with a separate ``ORDER BY ... LIMIT/OFFSET`` query. Both carry the
-    same WHERE clause, so the terminator can be ``ORDER BY`` (page query) or
-    ``LIMIT`` (bounded count query).
-    """
-    where: dict = {}
-    clause = re.search(r"WHERE (.*?)\s+(?:ORDER BY|LIMIT)", sql_query, re.DOTALL)
-    if clause is None:
-        return where
-
-    def _iso(value):
-        return value.isoformat() if hasattr(value, "isoformat") else str(value)
-
-    search_clause = _SEARCH_CLAUSE_RE.search(clause.group(1))
-    if search_clause:
-        raw_index, start_index, end_index = (int(g) for g in search_clause.groups())
-        where["search"] = {
-            "value": params[raw_index - 1],
-            "gte": _iso(params[start_index - 1]),
-            "lte": _iso(params[end_index - 1]),
-        }
-    remaining = clause.group(1) if search_clause is None else clause.group(1).replace(search_clause.group(0), "")
-
-    eq_cols = {
-        "team_id": "team_id",
-        '"user"': "user",
-        "api_key": "api_key",
-        "request_id": "request_id",
-        "model": "model",
-        "model_id": "model_id",
-        "model_group": "model_group",
-        "end_user": "end_user",
+def _mock_filters(filters: SpendLogFilters) -> Mapping[str, object]:
+    dates: Final = {
+        **({"gte": filters.start.isoformat()} if filters.start else {}),
+        **({"lte": filters.end.isoformat()} if filters.end else {}),
     }
-    date_bounds: dict = {}
-    metadata_conds: list = []
-    for cond in (c.strip() for c in remaining.split(" AND ")):
-        gte = re.search(r'"startTime" >= \(\$(\d+)', cond)
-        lte = re.search(r'"startTime" <= \(\$(\d+)', cond)
-        alias = re.search(r"user_api_key_alias' LIKE \$(\d+)", cond)
-        code = re.search(r"error_code' = \$(\d+)", cond)
-        msg = re.search(r"error_message' LIKE \$(\d+)", cond)
-        credential = re.fullmatch(r"metadata->>'used_client_oauth_token' = \$(\d+)", cond)
-        sess = re.fullmatch(r"session_id LIKE \$(\d+)", cond)
-        status = re.fullmatch(r"status = \$(\d+)", cond)
-        api_key_not_in = re.fullmatch(r"api_key NOT IN \(\$(\d+), \$(\d+)\)", cond)
-        api_key_any = re.fullmatch(r"api_key = ANY\(\$(\d+)::text\[\]\)", cond)
-        organization_any = re.fullmatch(r'"?organization_id"? = ANY\(\$(\d+)::text\[\]\)', cond)
-        req_or_call = re.fullmatch(r"\(request_id = \$(\d+) OR litellm_call_id = \$\1\)", cond)
-        if req_or_call:
-            where["request_id_or_call_id"] = params[int(req_or_call.group(1)) - 1]
-        elif gte:
-            date_bounds["gte"] = _iso(params[int(gte.group(1)) - 1])
-        elif lte:
-            date_bounds["lte"] = _iso(params[int(lte.group(1)) - 1])
-        elif "OR team_id = ANY" in cond:
-            where["OR"] = where.get("OR", []) + [{"multi_team": True}]
-        elif "status = 'success'" in cond:
-            where["OR"] = where.get("OR", []) + [{"status": "success"}]
-        elif cond == "LOWER(cache_hit) = 'true'":
-            where["cache_hit"] = "hit"
-        elif cond == "(cache_hit IS NULL OR LOWER(cache_hit) != 'true')":
-            where["cache_hit"] = "miss"
-        elif "call_type" in cond:
-            if "call_type NOT IN" in cond:
-                where["span_type"] = "llm"
-            elif "call_mcp_tool" in cond:
-                where["span_type"] = "mcp"
-            elif "call_type = 'asend_message'" in cond:
-                where["span_type"] = "agent"
-            elif "acreate_batch" in cond:
-                where["span_type"] = "batch"
-        elif sess:
-            where["session_id"] = {"contains": str(params[int(sess.group(1)) - 1]).strip("%")}
-        elif status:
-            where["status"] = {"equals": params[int(status.group(1)) - 1]}
-        elif api_key_any:
-            where["api_key_in"] = list(params[int(api_key_any.group(1)) - 1])
-        elif organization_any:
-            where["organization_id"] = {"in": params[int(organization_any.group(1)) - 1]}
-        elif api_key_not_in:
-            where["api_key_not_in"] = [
-                params[int(api_key_not_in.group(1)) - 1],
-                params[int(api_key_not_in.group(2)) - 1],
-            ]
-        elif alias:
-            metadata_conds.append(
-                {
-                    "path": ["user_api_key_alias"],
-                    "string_contains": str(params[int(alias.group(1)) - 1]).strip("%"),
-                }
-            )
-        elif code:
-            metadata_conds.append(
-                {
-                    "path": ["error_information", "error_code"],
-                    "equals": params[int(code.group(1)) - 1],
-                }
-            )
-        elif msg:
-            metadata_conds.append(
-                {
-                    "path": ["error_information", "error_message"],
-                    "string_contains": str(params[int(msg.group(1)) - 1]).strip("%"),
-                }
-            )
-        elif credential:
-            metadata_conds.append(
-                {
-                    "path": ["used_client_oauth_token"],
-                    "equals": params[int(credential.group(1)) - 1],
-                }
-            )
-        else:
-            for sql_col, key in eq_cols.items():
-                eq = re.fullmatch(rf"{re.escape(sql_col)} = \$(\d+)", cond)
-                if eq:
-                    where[key] = params[int(eq.group(1)) - 1]
-                    break
-
-    if date_bounds:
-        where["startTime"] = date_bounds
-    if len(metadata_conds) == 1:
-        where["metadata"] = metadata_conds[0]
-    elif len(metadata_conds) > 1:
-        where["AND"] = [{"metadata": cond} for cond in metadata_conds]
-    return where
+    alternatives: Final = [
+        *([{"multi_team": True}] if filters.teams else []),
+        *([{"status": "success"}] if filters.row_status == "success" else []),
+    ]
+    metadata: Final = tuple(
+        condition
+        for condition in (
+            {"path": ["error_information", "error_code"], "equals": filters.error_code} if filters.error_code else None,
+            {"path": ["error_information", "error_message"], "string_contains": filters.error_pattern[1:-1]}
+            if filters.error_pattern
+            else None,
+            {"path": ["used_client_oauth_token"], "equals": json.dumps(filters.used_client_oauth_token)}
+            if filters.used_client_oauth_token is not None
+            else None,
+        )
+        if condition is not None
+    )
+    return {
+        **({"user": filters.owner} if filters.owner and not filters.teams else {}),
+        **filters.model_dump(
+            include={"api_key", "model", "model_id", "model_group", "user", "team_id", "end_user", "span_type"},
+            exclude_none=True,
+        ),
+        **({"OR": alternatives} if alternatives else {}),
+        **({"status": {"equals": filters.row_status}} if filters.row_status not in (None, "success") else {}),
+        **({"api_key_not_in": list(filters.excluded_keys)} if filters.excluded_keys else {}),
+        **({"api_key_in": list(filters.scope_keys)} if filters.scope_keys is not None else {}),
+        **({"organization_id": {"in": list(filters.organization_ids)}} if filters.organization_ids is not None else {}),
+        **({"session_id": {"contains": filters.session_pattern[1:-1]}} if filters.session_pattern else {}),
+        **({"request_id_or_call_id": filters.request_id} if filters.request_id else {}),
+        **({"cache_hit": "hit" if filters.cache_hit else "miss"} if filters.cache_hit is not None else {}),
+        **({"metadata": metadata[0]} if len(metadata) == 1 else {}),
+        **({"AND": [{"metadata": cond} for cond in metadata]} if len(metadata) > 1 else {}),
+        **({"startTime": dates} if dates and not filters.search_all_dates else {}),
+        **({"search": {"value": filters.search, **dates}} if filters.search else {}),
+    }
 
 
 def _emulate_owner_api_key_lookup(mock_spend_logs: list[dict], sql_query: str, params: tuple) -> list[dict]:
@@ -284,7 +185,7 @@ def make_ui_spend_logs_mock_prisma(
             if query_observer is not None:
                 query_observer(sql_query, params)
             if "rows_read" in sql_query:
-                filtered = filter_fn(_reconstruct_ui_where_from_sql(sql_query, params))
+                filtered = filter_fn(_mock_filters(params[0]))
                 return _session_read_rows(
                     [
                         {
@@ -328,7 +229,7 @@ def make_ui_spend_logs_mock_prisma(
                 if owner_api_keys_fn is not None:
                     return owner_api_keys_fn(params)
                 return _emulate_owner_api_key_lookup(mock_spend_logs, sql_query, params)
-            filtered = filter_fn(_reconstruct_ui_where_from_sql(sql_query, params))
+            filtered = filter_fn(_mock_filters(params[0]))
             total = len(filtered)
             if "COUNT(*)" in sql_query:
                 cap_plus_one = params[-1]
@@ -342,13 +243,9 @@ def make_ui_spend_logs_mock_prisma(
                 ]
             page_size = params[-2] if len(params) >= 2 else 50
             skip = params[-1] if len(params) >= 1 else 0
-            exact_first = re.search(r"ORDER BY \(request_id = \$(\d+)\) DESC", sql_query)
-            ordered = (
-                sorted(
-                    filtered, key=lambda row: row["request_id"] == params[int(exact_first.group(1)) - 1], reverse=True
-                )
-                if exact_first
-                else filtered
+            exact: Final = params[0].request_id
+            ordered: Final = (
+                sorted(filtered, key=lambda row: row["request_id"] == exact, reverse=True) if exact else filtered
             )
             return [row for row in ordered[skip : skip + page_size]]
 
@@ -982,10 +879,11 @@ def _owner_api_keys(daily_rows: dict[str, set[str]], live_keys: dict[str, set[st
     return lookup
 
 
-def _spend_logs_page_query(queries: list[tuple[str, tuple]]) -> tuple[str, tuple, list[str] | None]:
-    sql, params = next((sql, params) for sql, params in queries if '"LiteLLM_SpendLogs"' in sql and "ORDER BY" in sql)
-    key_param = re.search(r"api_key = ANY\(\$(\d+)::text\[\]\)", sql)
-    return sql, params, None if key_param is None else params[int(key_param.group(1)) - 1]
+def _page_keys(queries: list[tuple[str, tuple]]) -> list[str] | None:
+    keys: Final = next(
+        params[0].scope_keys for _, params in queries if params and isinstance(params[0], SpendLogFilters)
+    )
+    return None if keys is None else list(keys)
 
 
 @pytest.mark.asyncio
@@ -1021,9 +919,8 @@ async def test_ui_view_spend_logs_user_filter_reads_spend_logs_through_the_users
     lookup_sql, lookup_params = next((sql, params) for sql, params in queries if '"LiteLLM_DailyUserSpend"' in sql)
     assert '"LiteLLM_VerificationToken"' in lookup_sql
     assert lookup_params == ("alice", "2026-08-31", "2026-09-04", SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1)
-    page_sql, _, scoped_api_keys = _spend_logs_page_query(queries)
+    scoped_api_keys = _page_keys(queries)
     assert scoped_api_keys == ["sk-deleted", "sk-live", ""]
-    assert '"user" = $' in page_sql
 
 
 @pytest.mark.asyncio
@@ -1105,9 +1002,8 @@ async def test_ui_view_spend_logs_team_filter_reads_spend_logs_through_the_teams
     assert {row["request_id"] for row in response.json()["data"]} == {"req1", "req2"}
     _, lookup_params = next((sql, params) for sql, params in queries if '"LiteLLM_DailyTeamSpend"' in sql)
     assert lookup_params[:3] == (["team-alpha"], "2026-08-31", "2026-09-04")
-    page_sql, _, scoped_api_keys = _spend_logs_page_query(queries)
+    scoped_api_keys = _page_keys(queries)
     assert scoped_api_keys == ["sk-alpha-1", "sk-alpha-2", ""]
-    assert "team_id = $" in page_sql
 
 
 @pytest.mark.asyncio
@@ -1135,9 +1031,8 @@ async def test_ui_view_spend_logs_without_a_usable_key_list_keeps_the_plain_user
 
     assert response.status_code == 200, response.text
     assert [row["request_id"] for row in response.json()["data"]] == ["req1"]
-    page_sql, _, scoped_api_keys = _spend_logs_page_query(queries)
+    scoped_api_keys = _page_keys(queries)
     assert scoped_api_keys is None
-    assert '"user" = $' in page_sql
 
 
 @pytest.mark.asyncio
@@ -1167,9 +1062,8 @@ async def test_ui_view_spend_logs_search_with_user_filter_is_not_narrowed_to_the
 
     assert response.status_code == 200, response.text
     assert [row["request_id"] for row in response.json()["data"]] == ["req-old"]
-    page_sql, _, scoped_api_keys = _spend_logs_page_query(queries)
+    scoped_api_keys = _page_keys(queries)
     assert scoped_api_keys is None
-    assert "request_id = $" in page_sql and '"user" = $' in page_sql
 
 
 @pytest.mark.asyncio
@@ -1233,152 +1127,6 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
     assert all(session_id_query in log["session_id"] for log in data["data"])
 
 
-# Mock spend logs with distinct values for sorting tests.
-# req_a: spend=0.10, tokens=500, start/end earliest
-# req_b: spend=0.05, tokens=200, start/end 2nd
-# req_c: spend=0.20, tokens=50, start/end latest
-# req_d: spend=0.01, tokens=100, start/end 3rd
-_SORT_TEST_LOGS = [
-    {
-        "request_id": "req_a",
-        "api_key": "sk-test-key",
-        "user": "user1",
-        "spend": 0.10,
-        "total_tokens": 500,
-        "startTime": "2025-01-01T00:00:00+00:00",
-        "endTime": "2025-01-01T00:01:00+00:00",
-        "model": "gpt-3.5-turbo",
-    },
-    {
-        "request_id": "req_b",
-        "api_key": "sk-test-key",
-        "user": "user1",
-        "spend": 0.05,
-        "total_tokens": 200,
-        "startTime": "2025-01-01T00:00:01+00:00",
-        "endTime": "2025-01-01T00:01:01+00:00",
-        "model": "gpt-3.5-turbo",
-    },
-    {
-        "request_id": "req_c",
-        "api_key": "sk-test-key",
-        "user": "user1",
-        "spend": 0.20,
-        "total_tokens": 50,
-        "startTime": "2025-01-01T00:00:03+00:00",
-        "endTime": "2025-01-01T00:01:03+00:00",
-        "model": "gpt-3.5-turbo",
-    },
-    {
-        "request_id": "req_d",
-        "api_key": "sk-test-key",
-        "user": "user1",
-        "spend": 0.01,
-        "total_tokens": 100,
-        "startTime": "2025-01-01T00:00:02+00:00",
-        "endTime": "2025-01-01T00:01:02+00:00",
-        "model": "gpt-3.5-turbo",
-    },
-]
-
-
-def _sort_logs(logs, order_clause):
-    """Sort logs by the given Prisma-style order clause, e.g. {'spend': 'asc'}."""
-    if not order_clause:
-        return list(logs)
-    key, direction = next(iter(order_clause.items()))
-    reverse = direction.lower() == "desc"
-    return sorted(logs, key=lambda x: x.get(key, 0), reverse=reverse)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "sort_by,sort_order,expected_request_ids",
-    [
-        # spend: 0.01(d) < 0.05(b) < 0.10(a) < 0.20(c)
-        ("spend", "asc", ["req_d", "req_b", "req_a", "req_c"]),
-        ("spend", "desc", ["req_c", "req_a", "req_b", "req_d"]),
-        # total_tokens: 50(c) < 100(d) < 200(b) < 500(a)
-        ("total_tokens", "asc", ["req_c", "req_d", "req_b", "req_a"]),
-        ("total_tokens", "desc", ["req_a", "req_b", "req_d", "req_c"]),
-        # startTime: 00:00:00(a) < 00:00:01(b) < 00:00:02(d) < 00:00:03(c)
-        ("startTime", "asc", ["req_a", "req_b", "req_d", "req_c"]),
-        ("startTime", "desc", ["req_c", "req_d", "req_b", "req_a"]),
-        # endTime: same ordering as startTime
-        ("endTime", "asc", ["req_a", "req_b", "req_d", "req_c"]),
-        ("endTime", "desc", ["req_c", "req_d", "req_b", "req_a"]),
-        # default when sort_by not provided: startTime desc
-        (None, "desc", ["req_c", "req_d", "req_b", "req_a"]),
-    ],
-)
-async def test_ui_view_spend_logs_sort_by_and_sort_order(
-    client, monkeypatch, sort_by, sort_order, expected_request_ids
-):
-    """Test that spend logs are returned in the correct order for each sort_by/sort_order."""
-    base_logs = list(_SORT_TEST_LOGS)
-
-    async def mock_count(*args, **kwargs):
-        return len(base_logs)
-
-    async def mock_query_raw(sql_query, *params):
-        if "COUNT(*)" in sql_query:
-            return [{"total_count": len(base_logs)}]
-        # Endpoint uses raw SQL with ORDER BY startTime DESC; mock returns sorted data
-        order = {"startTime": "desc"} if sort_by is None else {sort_by: sort_order or "desc"}
-        sorted_logs = _sort_logs(base_logs, order)
-        page_size = params[-2] if len(params) >= 2 else 50
-        skip = params[-1] if len(params) >= 1 else 0
-        return [row for row in sorted_logs[skip : skip + page_size]]
-
-    class MockPrismaClient:
-        read_db = property(lambda self: ReadTargetOf(self.db))
-
-        def __init__(self):
-            self.db = MagicMock()
-            self.db.litellm_spendlogs = MagicMock()
-            self.db.litellm_spendlogs.count = AsyncMock(side_effect=mock_count)
-            self.db.query_raw = AsyncMock(side_effect=mock_query_raw)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
-    monkeypatch.setattr(
-        "litellm.proxy.spend_tracking.spend_management_endpoints._is_admin_view_safe",
-        lambda user_api_key_dict: True,
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
-    )
-
-    try:
-        start_date = "2024-12-25 00:00:00"
-        end_date = "2025-01-02 23:59:59"
-
-        params = {
-            "start_date": start_date,
-            "end_date": end_date,
-        }
-        if sort_by is not None:
-            params["sort_by"] = sort_by
-        if sort_order is not None:
-            params["sort_order"] = sort_order
-
-        response = client.get(
-            "/spend/logs/ui",
-            params=params,
-            headers={"Authorization": "Bearer sk-test"},
-        )
-
-        assert response.status_code == 200, response.text
-        data = response.json()
-        assert "data" in data
-
-        actual_ids = [log["request_id"] for log in data["data"]]
-        assert actual_ids == expected_request_ids, (
-            f"Expected order {expected_request_ids}, got {actual_ids} (sort_by={sort_by}, sort_order={sort_order})"
-        )
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "sort_by,sort_order",
@@ -1427,312 +1175,6 @@ async def test_ui_view_spend_logs_sort_validation_errors(client, monkeypatch, so
         )
 
         assert response.status_code == 400
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-@pytest.mark.asyncio
-async def test_ui_view_spend_logs_sort_by_request_duration_ms(client, monkeypatch):
-    """Test that request_duration_ms is accepted as a valid sort_by field."""
-    base_logs = [
-        {
-            "request_id": "req_fast",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "request_duration_ms": 100,
-            "startTime": "2025-01-01T00:00:00+00:00",
-            "endTime": "2025-01-01T00:00:00.100000+00:00",
-            "model": "gpt-4",
-        },
-        {
-            "request_id": "req_slow",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.05,
-            "total_tokens": 50,
-            "request_duration_ms": 5000,
-            "startTime": "2025-01-01T00:00:01+00:00",
-            "endTime": "2025-01-01T00:00:06+00:00",
-            "model": "gpt-4",
-        },
-    ]
-
-    async def mock_count(*args, **kwargs):
-        return len(base_logs)
-
-    async def mock_query_raw(sql_query, *params):
-        if "COUNT(*)" in sql_query:
-            return [{"total_count": len(base_logs)}]
-        reverse = "DESC" in sql_query
-        sorted_logs = sorted(base_logs, key=lambda x: x.get("request_duration_ms", 0), reverse=reverse)
-        page_size = params[-2] if len(params) >= 2 else 50
-        skip = params[-1] if len(params) >= 1 else 0
-        return [row for row in sorted_logs[skip : skip + page_size]]
-
-    class MockPrismaClient:
-        read_db = property(lambda self: ReadTargetOf(self.db))
-
-        def __init__(self):
-            self.db = MagicMock()
-            self.db.litellm_spendlogs = MagicMock()
-            self.db.litellm_spendlogs.count = AsyncMock(side_effect=mock_count)
-            self.db.query_raw = AsyncMock(side_effect=mock_query_raw)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
-    monkeypatch.setattr(
-        "litellm.proxy.spend_tracking.spend_management_endpoints._is_admin_view_safe",
-        lambda user_api_key_dict: True,
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
-    )
-
-    try:
-        response = client.get(
-            "/spend/logs/ui",
-            params={
-                "start_date": "2024-12-25 00:00:00",
-                "end_date": "2025-01-02 23:59:59",
-                "sort_by": "request_duration_ms",
-                "sort_order": "asc",
-            },
-            headers={"Authorization": "Bearer sk-test"},
-        )
-
-        assert response.status_code == 200, response.text
-        data = response.json()
-        actual_ids = [log["request_id"] for log in data["data"]]
-        assert actual_ids == ["req_fast", "req_slow"]
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "sort_order,expected_request_ids",
-    [
-        ("asc", ["req_anthropic", "req_gpt35", "req_gpt4"]),
-        ("desc", ["req_gpt4", "req_gpt35", "req_anthropic"]),
-    ],
-)
-async def test_ui_view_spend_logs_sort_by_model(client, monkeypatch, sort_order, expected_request_ids):
-    """Test that model is accepted as a valid sort_by field and orders alphabetically."""
-    base_logs = [
-        {
-            "request_id": "req_gpt4",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:00+00:00",
-            "endTime": "2025-01-01T00:00:01+00:00",
-            "model": "gpt-4",
-        },
-        {
-            "request_id": "req_anthropic",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:01+00:00",
-            "endTime": "2025-01-01T00:00:02+00:00",
-            "model": "claude-3-opus",
-        },
-        {
-            "request_id": "req_gpt35",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:02+00:00",
-            "endTime": "2025-01-01T00:00:03+00:00",
-            "model": "gpt-3.5-turbo",
-        },
-    ]
-
-    async def mock_count(*args, **kwargs):
-        return len(base_logs)
-
-    async def mock_query_raw(sql_query, *params):
-        if "COUNT(*)" in sql_query:
-            return [{"total_count": len(base_logs)}]
-        assert "model" in sql_query
-        # model is non-nullable in the schema, so NULLS LAST should NOT be
-        # appended — only ttft_ms gets that clause. This guards against
-        # accidentally widening the change to all sort columns.
-        assert "NULLS LAST" not in sql_query
-        reverse = "DESC" in sql_query
-        sorted_logs = sorted(base_logs, key=lambda x: x.get("model", ""), reverse=reverse)
-        page_size = params[-2] if len(params) >= 2 else 50
-        skip = params[-1] if len(params) >= 1 else 0
-        return [row for row in sorted_logs[skip : skip + page_size]]
-
-    class MockPrismaClient:
-        read_db = property(lambda self: ReadTargetOf(self.db))
-
-        def __init__(self):
-            self.db = MagicMock()
-            self.db.litellm_spendlogs = MagicMock()
-            self.db.litellm_spendlogs.count = AsyncMock(side_effect=mock_count)
-            self.db.query_raw = AsyncMock(side_effect=mock_query_raw)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
-    monkeypatch.setattr(
-        "litellm.proxy.spend_tracking.spend_management_endpoints._is_admin_view_safe",
-        lambda user_api_key_dict: True,
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
-    )
-
-    try:
-        response = client.get(
-            "/spend/logs/ui",
-            params={
-                "start_date": "2024-12-25 00:00:00",
-                "end_date": "2025-01-02 23:59:59",
-                "sort_by": "model",
-                "sort_order": sort_order,
-            },
-            headers={"Authorization": "Bearer sk-test"},
-        )
-
-        assert response.status_code == 200, response.text
-        data = response.json()
-        actual_ids = [log["request_id"] for log in data["data"]]
-        assert actual_ids == expected_request_ids
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-@pytest.mark.asyncio
-async def test_ui_view_spend_logs_sort_by_ttft_ms(client, monkeypatch):
-    """sort_by=ttft_ms orders streaming rows by TTFT and pushes non-streaming rows last (NULLS LAST)."""
-    # req_fast_stream: TTFT = 100ms (streaming)
-    # req_slow_stream: TTFT = 2000ms (streaming)
-    # req_no_stream:   completionStartTime == endTime (non-streaming, treated as NULL)
-    # req_null_stream: completionStartTime is null (non-streaming, NULL)
-    base_logs = [
-        {
-            "request_id": "req_fast_stream",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:00+00:00",
-            "completionStartTime": "2025-01-01T00:00:00.100000+00:00",
-            "endTime": "2025-01-01T00:00:01+00:00",
-            "model": "gpt-4",
-            "_ttft_ms": 100,
-        },
-        {
-            "request_id": "req_slow_stream",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:02+00:00",
-            "completionStartTime": "2025-01-01T00:00:04+00:00",
-            "endTime": "2025-01-01T00:00:05+00:00",
-            "model": "gpt-4",
-            "_ttft_ms": 2000,
-        },
-        {
-            "request_id": "req_no_stream",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:06+00:00",
-            "completionStartTime": "2025-01-01T00:00:07+00:00",
-            "endTime": "2025-01-01T00:00:07+00:00",
-            "model": "gpt-4",
-            "_ttft_ms": None,
-        },
-        {
-            "request_id": "req_null_stream",
-            "api_key": "sk-test-key",
-            "user": "user1",
-            "spend": 0.10,
-            "total_tokens": 100,
-            "startTime": "2025-01-01T00:00:08+00:00",
-            "completionStartTime": None,
-            "endTime": "2025-01-01T00:00:09+00:00",
-            "model": "gpt-4",
-            "_ttft_ms": None,
-        },
-    ]
-
-    async def mock_count(*args, **kwargs):
-        return len(base_logs)
-
-    async def mock_query_raw(sql_query, *params):
-        if "COUNT(*)" in sql_query:
-            return [{"total_count": len(base_logs)}]
-        # Endpoint must compute TTFT inline and use NULLS LAST.
-        assert "completionStartTime" in sql_query
-        assert "NULLS LAST" in sql_query
-        reverse = "DESC" in sql_query
-        non_null = [r for r in base_logs if r["_ttft_ms"] is not None]
-        nulls = [r for r in base_logs if r["_ttft_ms"] is None]
-        non_null.sort(key=lambda x: x["_ttft_ms"], reverse=reverse)
-        sorted_logs = non_null + nulls
-        page_size = params[-2] if len(params) >= 2 else 50
-        skip = params[-1] if len(params) >= 1 else 0
-        return [{k: v for k, v in row.items() if k != "_ttft_ms"} for row in sorted_logs[skip : skip + page_size]]
-
-    class MockPrismaClient:
-        read_db = property(lambda self: ReadTargetOf(self.db))
-
-        def __init__(self):
-            self.db = MagicMock()
-            self.db.litellm_spendlogs = MagicMock()
-            self.db.litellm_spendlogs.count = AsyncMock(side_effect=mock_count)
-            self.db.query_raw = AsyncMock(side_effect=mock_query_raw)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
-    monkeypatch.setattr(
-        "litellm.proxy.spend_tracking.spend_management_endpoints._is_admin_view_safe",
-        lambda user_api_key_dict: True,
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
-    )
-
-    try:
-        # asc: fast stream, slow stream, then NULLs (non-streaming) last
-        response = client.get(
-            "/spend/logs/ui",
-            params={
-                "start_date": "2024-12-25 00:00:00",
-                "end_date": "2025-01-02 23:59:59",
-                "sort_by": "ttft_ms",
-                "sort_order": "asc",
-            },
-            headers={"Authorization": "Bearer sk-test"},
-        )
-        assert response.status_code == 200, response.text
-        actual_ids = [log["request_id"] for log in response.json()["data"]]
-        assert actual_ids[:2] == ["req_fast_stream", "req_slow_stream"]
-        assert set(actual_ids[2:]) == {"req_no_stream", "req_null_stream"}
-
-        # desc: slow stream, fast stream, then NULLs still last
-        response = client.get(
-            "/spend/logs/ui",
-            params={
-                "start_date": "2024-12-25 00:00:00",
-                "end_date": "2025-01-02 23:59:59",
-                "sort_by": "ttft_ms",
-                "sort_order": "desc",
-            },
-            headers={"Authorization": "Bearer sk-test"},
-        )
-        assert response.status_code == 200, response.text
-        actual_ids = [log["request_id"] for log in response.json()["data"]]
-        assert actual_ids[:2] == ["req_slow_stream", "req_fast_stream"]
-        assert set(actual_ids[2:]) == {"req_no_stream", "req_null_stream"}
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -1884,16 +1326,6 @@ async def test_ui_view_spend_logs_exclude_internal_health_checks(client, monkeyp
         data = response.json()
         assert data["total"] == 1
         assert [row["request_id"] for row in data["data"]] == ["req1"]
-
-        page_sql, page_params = next((sql, params) for sql, params in observed_queries if "ORDER BY" in sql)
-        not_in = re.search(r"api_key NOT IN \(\$(\d+), \$(\d+)\)", page_sql)
-        assert not_in is not None
-        assert LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME not in page_sql
-        assert _HEALTH_CHECK_HASHED_API_KEY not in page_sql
-        assert {
-            page_params[int(not_in.group(1)) - 1],
-            page_params[int(not_in.group(2)) - 1],
-        } == {LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME, _HEALTH_CHECK_HASHED_API_KEY}
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -1934,7 +1366,6 @@ async def test_ui_view_spend_logs_includes_internal_health_checks_by_default(cli
         data = response.json()
         assert data["total"] == 3
         assert [row["request_id"] for row in data["data"]] == ["req1", "req2", "req3"]
-        assert all("NOT IN" not in sql for sql, _ in observed_queries)
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -3321,24 +2752,6 @@ async def test_ui_view_spend_logs_request_id_owner_lookup_drops_window_keeps_sco
         assert captured["where"]["user"] == "user_1"
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-def test_build_spend_log_search_condition_windows_every_branch_except_request_id():
-    """LIT-4741: request_id matches across all time; the six other id columns only inside the window,
-    all comparing the pasted value verbatim."""
-    start = datetime.datetime(2026, 8, 1, tzinfo=timezone.utc)
-    end = datetime.datetime(2026, 8, 2, tzinfo=timezone.utc)
-
-    condition = spend_management_endpoints._build_spend_log_search_condition(
-        search="key-hash-7", start_date=start, end_date=end, next_param_index=3
-    )
-
-    assert condition.sql == (
-        "(request_id = $3 OR (\"startTime\" >= ($4::timestamptz AT TIME ZONE 'UTC') "
-        "AND \"startTime\" <= ($5::timestamptz AT TIME ZONE 'UTC') "
-        'AND (litellm_call_id = $3 OR api_key = $3 OR team_id = $3 OR "user" = $3 OR end_user = $3 OR session_id = $3 OR model_id = $3)))'
-    )
-    assert condition.params == ("key-hash-7", start, end)
 
 
 def _search_fixture_logs(today):
@@ -8025,9 +7438,6 @@ def test_scoped_spend_report_range_at_max_allowed(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
-SESSION_GROUP_KEY_SQL = "COALESCE(NULLIF(session_id, ''), request_id), api_key"
-
-
 def _session_grouped_mock_prisma(
     session_page_rows: Sequence[Mapping[str, object]],
     session_total: int,
@@ -8099,12 +7509,11 @@ def _session_grouped_paginating_prisma(sessions: Sequence[tuple[str, str]]) -> M
     """Mock prisma serving the grouped page read out of ``sessions``, honoring the LIMIT and OFFSET it asks for."""
 
     async def mock_query_raw(sql_query: str, *params: object) -> Sequence[Mapping[str, object]]:
-        if "DISTINCT ON" in sql_query:
+        if "DISTINCT ON" in sql_query and "rows_read" not in sql_query:
             return [_session_representative_row(f"req-{session_key}", session_key) for session_key in params[-2]]
         if "COALESCE(SUM(spend)" in sql_query:
             return []
-        bounds: Final = re.search(r"LIMIT (\d+)(?: OFFSET (\d+))?\s+\) AS page", sql_query)
-        limit, offset = int(bounds.group(1)), int(bounds.group(2) or 0)
+        limit, offset = params[-2:]
         return _session_read_rows(
             [
                 _session_page_row(session_key, last_activity)
@@ -8162,20 +7571,6 @@ async def test_ui_view_spend_logs_group_by_session_first_page(client, monkeypatc
         assert request_ids == ["req-1", "req-solo"], "representatives must follow the page order"
         assert data["data"][0]["session_total_count"] == 3
         assert data["data"][1]["session_total_count"] == 1
-
-        emitted = [call.args for call in mock_prisma.db.query_raw.await_args_list]
-        assert len(emitted) == 3, "one read picks the page and counts it, then the representatives and their totals"
-        page_query_sql = emitted[0][0]
-        assert "OFFSET" not in page_query_sql
-        assert "LIMIT 3 " in page_query_sql, "the read fetches page_size + 1 sessions to detect has_more"
-
-        rep_call: Final = emitted[1]
-        assert f"DISTINCT ON ({SESSION_GROUP_KEY_SQL})" in rep_call[0]
-        assert (
-            f"ORDER BY {SESSION_GROUP_KEY_SQL}, " + spend_management_endpoints.SESSION_REPRESENTATIVE_ORDER_SQL
-        ) in rep_call[0]
-        assert rep_call[-2] == ["sess-1", "req-solo"]
-        assert rep_call[-1] == ["hashed-key", "hashed-key"]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -8212,17 +7607,6 @@ async def test_ui_view_spend_logs_group_by_session_cursor_page(client, monkeypat
         assert data["has_more"] is False
         assert data["next_session_cursor"] is None
         assert [row["request_id"] for row in data["data"]] == ["req-2"]
-
-        page_query_call = mock_prisma.db.query_raw.await_args_list[0]
-        page_query_sql = page_query_call.args[0]
-        assert "WHERE (last_activity, session_key, api_key) <" in page_query_sql
-        assert "OFFSET" not in page_query_sql
-        cursor_index = page_query_call.args.index("2026-08-29 09:00:00")
-        assert page_query_call.args[cursor_index : cursor_index + 3] == (
-            "2026-08-29 09:00:00",
-            "req-solo",
-            "hashed-key",
-        ), "cursor params must line up with (MAX(startTime), session key, api_key)"
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -8462,10 +7846,6 @@ async def test_ui_view_spend_logs_group_by_session_offset_for_non_starttime_sort
         assert response.status_code == 200, response.text
         data = response.json()
         assert "next_session_cursor" not in data
-        emitted_sql = [call.args[0] for call in mock_prisma.db.query_raw.await_args_list]
-        assert "HAVING" not in " ".join(emitted_sql)
-        assert f"DISTINCT ON ({SESSION_GROUP_KEY_SQL})" in emitted_sql[1]
-        assert "OFFSET" in emitted_sql[1]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -8479,7 +7859,7 @@ async def test_ui_view_spend_logs_search_returns_flat_rows_when_grouping_by_sess
     async def mock_query_raw(sql_query, *params):
         if "mcp_tool_call_count" in sql_query:
             return []
-        grouped = "DISTINCT ON" in sql_query or "GROUP BY" in sql_query
+        grouped = params[-2] if "COUNT(*)" in sql_query else "DISTINCT ON" in sql_query
         visible = rows[:1] if grouped else rows
         if "COUNT(*)" in sql_query:
             return [{"total_count": len(visible)}]
@@ -8828,39 +8208,6 @@ def test_ui_view_request_response_rejects_malformed_start_date_with_400(client, 
         assert response.status_code == 400, response.text
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-@pytest.mark.parametrize(
-    ("parent_status", "child_status", "expected"),
-    [("failure", "success", "failure"), ("success", "failure", "success")],
-)
-def test_session_representative_uses_completed_agent_outcome(parent_status, child_status, expected):
-    with sqlite3.connect(":memory:") as connection:
-        connection.execute(
-            'CREATE TABLE logs (request_id TEXT, call_type TEXT, status TEXT, "startTime" TEXT, "endTime" TEXT)'
-        )
-        connection.executemany(
-            "INSERT INTO logs VALUES (?, ?, ?, ?, ?)",
-            (
-                ("parent", "asend_message", parent_status, "10:00:00", "10:00:05"),
-                ("nested-agent", "asend_message", child_status, "10:00:01", "10:00:03"),
-                ("llm", "acompletion", "success", "10:00:02", "10:00:04"),
-                ("tool", "call_mcp_tool", child_status, "10:00:04", "10:00:04"),
-            ),
-        )
-        result = connection.execute(
-            "SELECT request_id, status FROM logs ORDER BY "
-            + spend_management_endpoints.SESSION_REPRESENTATIVE_ORDER_SQL
-            + " LIMIT 1"
-        ).fetchone()
-        assert result == ("parent", expected)
-        connection.execute("DELETE FROM logs WHERE call_type = 'asend_message'")
-        fallback = connection.execute(
-            "SELECT request_id, status FROM logs ORDER BY "
-            + spend_management_endpoints.SESSION_REPRESENTATIVE_ORDER_SQL
-            + " LIMIT 1"
-        ).fetchone()
-        assert fallback == ("llm", "success")
 
 
 @pytest.mark.asyncio

@@ -17,14 +17,13 @@ from typing import (
     NamedTuple,
     Protocol,
     TypeAlias,
-    TypeVar,
     cast,  # noqa: TID251  # custom-logger and cold-storage payloads are untyped JSON
 )
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import TypedDict, assert_never
+from typing_extensions import assert_never
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -62,13 +61,7 @@ from litellm.proxy.spend_tracking.experimental_cost_features import (
     SPEND_RECONCILIATION_DISABLED_DETAIL,
     spend_reconciliation_flag_enabled,
 )
-from litellm.proxy.spend_tracking.session_page import (
-    AGENT_CALL_TYPE_SQL,
-    MCP_CALL_TYPES_SQL,
-    SESSION_KEY_EXPR,
-    SESSION_REPRESENTATIVE_ORDER_SQL,
-    read_session_page,
-)
+from litellm.proxy.spend_tracking.session_page import read_session_page
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     BedrockBillingScope,
     ProviderBillingCredentialMissing,
@@ -90,12 +83,12 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
 from litellm.proxy.utils import (
     handle_exception_on_proxy,
     hash_token_if_needed,
-    query_raw_within_statement_timeout,
     read_spend_rows,
 )
 from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories.spend_log_filters import SpendLogFilters
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.proxy.spend_capture_rate import (
     CaptureRateReport,
@@ -114,38 +107,12 @@ router: Final = APIRouter()
 SPEND_LOGS_PAGINATION_COUNT_CAP: Final = 10000
 _DECODED_JSON: Final = TypeAdapter(object)
 
-_SESSION_GROUP_KEY_SQL: Final = f"{SESSION_KEY_EXPR}, api_key"
-_BATCH_CALL_TYPES_SQL: Final = "('acreate_batch', 'create_batch', 'aretrieve_batch', 'retrieve_batch')"
-_SPAN_TYPE_SQL_CONDITIONS: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "mcp": f"call_type IN {MCP_CALL_TYPES_SQL}",
-        "agent": f"call_type = {AGENT_CALL_TYPE_SQL}",
-        "batch": f"call_type IN {_BATCH_CALL_TYPES_SQL}",
-        "llm": (
-            f"(call_type NOT IN {MCP_CALL_TYPES_SQL} AND call_type != {AGENT_CALL_TYPE_SQL} "
-            f"AND call_type NOT IN {_BATCH_CALL_TYPES_SQL})"
-        ),
-    }
-)
-_SPEND_LOG_LIST_COLUMNS: Final = """
-                request_id, call_type, api_key, spend, total_tokens,
-                prompt_tokens, completion_tokens, "startTime", "endTime",
-                "completionStartTime", model, model_id, model_group,
-                custom_llm_provider, api_base, "user", metadata,
-                cache_hit, cache_key, request_tags, team_id,
-                organization_id, end_user, requester_ip_address,
-                session_id, status, mcp_namespaced_tool_name, agent_id,
-                litellm_call_id,
-                COALESCE(request_duration_ms,
-                    (EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000)::INTEGER) AS request_duration_ms
-"""
+_SPAN_TYPES: Final = frozenset(("mcp", "llm", "batch", "agent"))
 
 _INTERNAL_HEALTH_CHECK_API_KEYS: Final = (
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     hash_token(token=LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME),
 )
-
-_RowT = TypeVar("_RowT")
 
 
 class _SupportsModelDump(Protocol):
@@ -169,10 +136,6 @@ def _registered_deployment(registry: _DeploymentRegistry, model: str) -> _Deploy
     )
     matches: Final = [deployment for deployment in registry.all() if deployment.get("model_name") == model_name]
     return matches[-1] if matches else None
-
-
-class _SpendLogsCountRow(TypedDict):
-    total_count: int
 
 
 _SESSION_MODELS_LIMIT: Final = 10
@@ -227,25 +190,21 @@ def _rounded_spend(value: object) -> float:
 
 
 async def _scope_api_keys(
-    prisma_client: PrismaClient, *, where_conditions: Mapping[str, object], start: datetime | None, end: datetime | None
+    prisma_client: PrismaClient,
+    *,
+    api_key: str | None,
+    user_id: str | None,
+    team_id: str | None,
+    start: datetime | None,
+    end: datetime | None,
 ) -> tuple[str, ...] | None:
-    """The api_keys behind a ``"user"`` / ``team_id`` filter, so the unindexed column is only checked on rows the
-    ``(api_key, "startTime")`` index already picked."""
-    if start is None or end is None or isinstance(where_conditions.get("api_key"), str):
+    if start is None or end is None or api_key is not None:
         return None
-    user_id: Final = where_conditions.get("user")
-    if isinstance(user_id, str):
+    if user_id is not None:
         return await spend_log_api_keys_for_user(prisma_client, user_id, start.date(), end.date())
-    team_id: Final = where_conditions.get("team_id")
-    if isinstance(team_id, str):
+    if team_id is not None:
         return await spend_log_api_keys_for_teams(prisma_client, (team_id,), start.date(), end.date())
     return None
-
-
-async def _query_spend_logs(prisma_client: PrismaClient, sql_query: str, *args: object) -> Sequence[_RowT]:
-    return cast(  # cast-ok: callers declare the row shape their SELECT list produces
-        "Sequence[_RowT]", await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
-    )
 
 
 _SpendLogIdColumn: TypeAlias = Literal["request_id", "litellm_call_id"]
@@ -269,14 +228,6 @@ def _spend_log_lookup_timeout_hint(id_column: _SpendLogIdColumn) -> str:
                 "Pass a narrower start_date and end_date, or ask an admin to check that the "
                 "LiteLLM_SpendLogs_litellm_call_id_idx index exists and is valid"
             )
-
-
-@dataclass(frozen=True, slots=True)
-class _SpendLogsReader:
-    prisma_client: PrismaClient
-
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        return await query_raw_within_statement_timeout(self.prisma_client, query, *args)
 
 
 async def _org_admin_organization_ids(
@@ -2025,29 +1976,11 @@ async def calculate_spend(request: SpendCalculateRequest):
         )
 
 
-class _SpendLogSearchCondition(NamedTuple):
-    sql: str
-    params: tuple[object, ...]
-
-
-def _build_spend_log_search_condition(
-    search: str,
-    start_date: datetime,
-    end_date: datetime,
-    next_param_index: int,
-) -> _SpendLogSearchCondition:
-    """request_id (indexed) matches across all time; the unindexed id columns only inside the window."""
-    raw: Final = f"${next_param_index}"
-    window_start: Final = f"${next_param_index + 1}"
-    window_end: Final = f"${next_param_index + 2}"
-    sql: Final = (
-        f"(request_id = {raw} OR ("
-        f"\"startTime\" >= ({window_start}::timestamptz AT TIME ZONE 'UTC') "
-        f"AND \"startTime\" <= ({window_end}::timestamptz AT TIME ZONE 'UTC') "
-        f'AND (litellm_call_id = {raw} OR api_key = {raw} OR team_id = {raw} OR "user" = {raw} OR end_user = {raw} '
-        f"OR session_id = {raw} OR model_id = {raw})))"
-    )
-    return _SpendLogSearchCondition(sql=sql, params=(search, start_date, end_date))
+def _session_pattern(session_id: str | None) -> str | None:
+    if session_id is None:
+        return None
+    escaped: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 @router.get(
@@ -2236,7 +2169,7 @@ async def ui_view_spend_logs(
             param="cache_hit_filter",
             code=status.HTTP_400_BAD_REQUEST,
         )
-    if isinstance(span_type, str) and span_type not in _SPAN_TYPE_SQL_CONDITIONS:
+    if isinstance(span_type, str) and span_type not in _SPAN_TYPES:
         raise ProxyException(
             message=f"Invalid span_type: {span_type}. Must be one of: llm, agent, mcp, batch",
             type="bad_request",
@@ -2288,69 +2221,6 @@ async def ui_view_spend_logs(
             start_date_obj = parse_date(start_date)
             end_date_obj = parse_date(end_date)
 
-        # Build where conditions
-        where_conditions: Final[dict[str, object]] = {}
-        if start_date_obj is not None and end_date_obj is not None:
-            where_conditions["startTime"] = {
-                "gte": start_date_obj.isoformat(),  # Already in UTC, no need to add Z
-                "lte": end_date_obj.isoformat(),
-            }
-
-        if team_id is not None:
-            where_conditions["team_id"] = team_id
-
-        status_condition: Final = _build_status_filter_condition(status_filter)
-        if status_condition:
-            where_conditions.update(status_condition)
-
-        if api_key is not None:
-            where_conditions["api_key"] = api_key
-
-        if user_id is not None:
-            where_conditions["user"] = user_id
-
-        if request_id is not None:
-            where_conditions["request_id"] = request_id
-
-        if model is not None:
-            where_conditions["model"] = model
-
-        if model_id is not None:
-            where_conditions["model_id"] = model_id
-
-        if model_group is not None:
-            where_conditions["model_group"] = model_group
-
-        # Build metadata filters
-        metadata_filters: Final = []
-        if error_code is not None:
-            metadata_filters.append(
-                {
-                    "path": ["error_information", "error_code"],
-                    "equals": f'"{error_code}"',
-                }
-            )
-
-        if error_message is not None:
-            metadata_filters.append(
-                {
-                    "path": ["error_information", "error_message"],
-                    "string_contains": error_message,
-                }
-            )
-
-        if metadata_filters:
-            if len(metadata_filters) == 1:
-                where_conditions["metadata"] = metadata_filters[0]
-            else:
-                where_conditions["AND"] = [{"metadata": filter_cond} for filter_cond in metadata_filters]
-        if end_user is not None:
-            where_conditions["end_user"] = end_user
-
-        if min_spend is not None or max_spend is not None:
-            where_conditions["spend"] = {
-                key: value for key, value in (("gte", min_spend), ("lte", max_spend)) if value is not None
-            }
         # A request_id lookup drops the date window, so a non-admin could otherwise
         # reach any single row by id; require they own one of the matches, mirroring
         # the detail endpoint, and keep the general scoping below so a colliding
@@ -2372,16 +2242,13 @@ async def ui_view_spend_logs(
         read_scope: Final = (
             await _spend_log_read_scope(user_api_key_dict, log_team_lookup) if user_scope_applies else AllRows()
         )
-        if _reads_spend_logs_as_key(user_api_key_dict, route=get_request_route(request)):
-            own_key_result: Final = _own_spend_log_api_key(user_api_key_dict, api_key=api_key, user_id=user_id)
-            match own_key_result:
-                case str() as own_api_key:
-                    where_conditions["api_key"] = own_api_key
-                case _SpendLogFilterDenied() as denial:
-                    raise _spend_log_filter_forbidden(denial)
-                case _:
-                    assert_never(own_key_result)
-        elif user_scope_applies and isinstance(read_scope, OwnedRows):
+        reads_as_key: Final = _reads_spend_logs_as_key(user_api_key_dict, route=get_request_route(request))
+        effective_api_key: Final = (
+            _own_spend_log_api_key(user_api_key_dict, api_key=api_key, user_id=user_id) if reads_as_key else api_key
+        )
+        if isinstance(effective_api_key, _SpendLogFilterDenied):
+            raise _spend_log_filter_forbidden(effective_api_key)
+        if not reads_as_key and user_scope_applies and isinstance(read_scope, OwnedRows):
             filter_denial: Final = await _internal_user_spend_log_filter_denial(
                 prisma_client,
                 user_api_key_dict,
@@ -2403,271 +2270,79 @@ async def ui_view_spend_logs(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail={"error": f"Not authorized to view team spend for team_id={team_id}"},
                     )
-                where_conditions["team_id"] = team_id
-        # Calculate skip value for pagination
         skip: Final = (page - 1) * page_size
-
-        # Build order clause from sort_by and sort_order
-        order_column: Final = sort_by
-        order_direction: Final = (sort_order or "desc").lower()
-
-        # Build raw SQL to fetch paginated data WITHOUT heavy columns
-        # (messages, response, proxy_server_request can be hundreds of KB per row).
-        # These are only needed in the detail endpoint /spend/logs/ui/{request_id}.
-        sql_conditions: Final[list[str]] = ["organization_id = ANY($1::text[])"] if organization_ids is not None else []
-        sql_params: Final[list[object]] = [organization_ids] if organization_ids is not None else []
-        p = len(sql_params) + 1
-
-        # Date range. Wrap the param side with `AT TIME ZONE 'UTC'` so comparison
-        # against the plain `timestamp` column does not depend on the DB session
-        # timezone (see #22529). Absent for a request_id-only lookup (see above).
-        if start_date_obj is not None and end_date_obj is not None and not search_owns_window:
-            sql_conditions.append(f"\"startTime\" >= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(start_date_obj)
-            p += 1
-            sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(end_date_obj)
-            p += 1
-
-        if search is not None and start_date_obj is not None and end_date_obj is not None:
-            search_condition: Final = _build_spend_log_search_condition(
-                search=search,
-                start_date=start_date_obj,
-                end_date=end_date_obj,
-                next_param_index=p,
+        descending: Final = (sort_order or "desc").lower() == "desc"
+        grouping: Final = group_by_session is True and not is_search_lookup
+        unrestricted, owner, teams = _read_grants(read_scope)
+        scope_keys: Final = (
+            None
+            if search_owns_window
+            else await _scope_api_keys(
+                prisma_client,
+                api_key=effective_api_key,
+                user_id=user_id,
+                team_id=team_id,
+                start=start_date_obj,
+                end=end_date_obj,
             )
-            sql_conditions.append(search_condition.sql)
-            sql_params.extend(search_condition.params)
-            p += len(search_condition.params)  # rebind-ok: advances the file's shared $N placeholder counter
-
-        # Equality filters - read effective values from where_conditions (post-authorization)
-        for sql_col, wc_key in [
-            ("team_id", "team_id"),
-            ('"user"', "user"),
-            ("api_key", "api_key"),
-            ("model", "model"),
-            ("model_id", "model_id"),
-            ("model_group", "model_group"),
-            ("end_user", "end_user"),
-        ]:
-            val = where_conditions.get(wc_key)
-            if val is not None and isinstance(val, str):
-                sql_conditions.append(f"{sql_col} = ${p}")
-                sql_params.append(val)
-                p += 1
-
-        request_id_filter: Final = where_conditions.get("request_id")
-        exact_request_id_first: Final = f"(request_id = ${p}) DESC, " if isinstance(request_id_filter, str) else ""
-        if isinstance(request_id_filter, str):
-            sql_conditions.append(f"(request_id = ${p} OR litellm_call_id = ${p})")
-            sql_params.append(request_id_filter)
-            p += 1
-
-        scope_clause, scope_params = read_scope_sql(read_scope, p)
-        if scope_clause:
-            sql_conditions.append(scope_clause)
-            sql_params.extend(scope_params)
-            p += len(scope_params)
-
-        if session_id is not None and isinstance(session_id, str):
-            like_escaped_session_id: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            sql_conditions.append(f"session_id LIKE ${p}")
-            sql_params.append(f"%{like_escaped_session_id}%")
-            p += 1
-
-        scope_api_keys: Final = (
-            await _scope_api_keys(
-                prisma_client, where_conditions=where_conditions, start=start_date_obj, end=end_date_obj
-            )
-            if not search_owns_window
-            else None
         )
-        if scope_api_keys is not None:
-            sql_conditions.append(f"api_key = ANY(${p}::text[])")
-            sql_params.append(list(scope_api_keys))
-            p += 1  # rebind-ok: advances the file's shared $N placeholder counter
-
-        # Status filter
-        if status_filter is not None and not (group_by_session is True and not is_search_lookup):
-            if status_filter == "success":
-                sql_conditions.append("(status = 'success' OR status IS NULL)")
-            else:
-                sql_conditions.append(f"status = ${p}")
-                sql_params.append(status_filter)
-                p += 1
-
-        if cache_hit_filter == "hit":
-            sql_conditions.append("LOWER(cache_hit) = 'true'")
-        elif cache_hit_filter == "miss":
-            sql_conditions.append("(cache_hit IS NULL OR LOWER(cache_hit) != 'true')")
-
-        span_type_condition: Final = _span_type_sql_condition(span_type)
-        if span_type_condition is not None:
-            sql_conditions.append(span_type_condition)
-
-        if exclude_internal_health_checks:
-            sql_conditions.append(f"api_key NOT IN (${p}, ${p + 1})")
-            sql_params.extend(_INTERNAL_HEALTH_CHECK_API_KEYS)
-            p += 2  # rebind-ok: advances the file's shared $N placeholder counter
-
-        # Spend range
-        if min_spend is not None:
-            sql_conditions.append(f"spend >= ${p}")
-            sql_params.append(min_spend)
-            p += 1
-        if max_spend is not None:
-            sql_conditions.append(f"spend <= ${p}")
-            sql_params.append(max_spend)
-            p += 1
-
-        # Metadata JSON filters (PostgreSQL JSONB operators)
-        if key_alias is not None:
-            sql_conditions.append(
-                f'api_key IN (SELECT token FROM "LiteLLM_VerificationToken" WHERE key_alias = ${p} '
-                f'UNION SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE key_alias = ${p} '
-                f"UNION SELECT ${p}::text)"
-            )
-            sql_params.append(key_alias)
-            p += 1
-        if project_id is not None:
-            sql_conditions.append(
-                f'api_key IN (SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = ${p} '
-                f'UNION SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE project_id = ${p})'
-            )
-            sql_params.append(project_id)
-            p += 1  # rebind-ok: advances the file's shared $N placeholder counter
-        if error_code is not None:
-            sql_conditions.append(f"metadata->'error_information'->>'error_code' = ${p}")
-            sql_params.append(error_code)
-            p += 1
-        if error_message is not None:
-            sql_conditions.append(f"metadata->'error_information'->>'error_message' LIKE ${p}")
-            sql_params.append(f"%{error_message}%")
-            p += 1
-        if used_client_oauth_token is not None:
-            sql_conditions.append(f"metadata->>'used_client_oauth_token' = ${p}")
-            sql_params.append(json.dumps(used_client_oauth_token))
-            p += 1
-
-        if (
-            group_by_session is True
-            and not is_v2
-            and not is_request_id_lookup
-            and not is_search_lookup
-            and sort_by == "startTime"
-        ):
+        filters: Final = SpendLogFilters(
+            unrestricted=unrestricted,
+            owner=owner,
+            teams=teams,
+            organization_ids=organization_ids,
+            scope_keys=scope_keys,
+            excluded_keys=_INTERNAL_HEALTH_CHECK_API_KEYS if exclude_internal_health_checks else (),
+            start=start_date_obj,
+            end=end_date_obj,
+            search=search,
+            search_all_dates=search_owns_window,
+            request_id=request_id,
+            api_key=effective_api_key,
+            user=user_id,
+            team_id=team_id,
+            model=model,
+            model_id=model_id,
+            model_group=model_group,
+            end_user=end_user,
+            session_pattern=_session_pattern(session_id),
+            row_status=None if grouping else status_filter,
+            session_status=status_filter if grouping else None,
+            cache_hit=None if cache_hit_filter is None else cache_hit_filter == "hit",
+            span_type=span_type,
+            min_spend=min_spend,
+            max_spend=max_spend,
+            key_alias=key_alias,
+            project_id=project_id,
+            error_code=error_code,
+            error_pattern=f"%{error_message}%" if error_message is not None else None,
+            used_client_oauth_token=used_client_oauth_token,
+        )
+        if grouping and not is_v2 and not is_request_id_lookup and sort_by == "startTime":
             return await _ui_session_grouped_spend_logs(
                 prisma_client=prisma_client,
-                sql_conditions=sql_conditions,
-                sql_params=sql_params,
-                next_param_index=p,
-                status_filter=status_filter,
+                filters=filters,
                 page=page,
                 page_size=page_size,
-                sort_desc=order_direction != "asc",
+                sort_desc=descending,
                 session_cursor=session_cursor,
-                organization_ids=organization_ids,
             )
 
-        if status_filter is not None and group_by_session is True and not is_search_lookup:
-            session_filter_conditions: Final = " AND ".join(sql_conditions) or "TRUE"
-            sql_conditions.append(
-                f"""({_SESSION_GROUP_KEY_SQL}) IN (
-                    SELECT session_key, api_key FROM (
-                        SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                            {SESSION_KEY_EXPR} AS session_key, api_key, status
-                        FROM "LiteLLM_SpendLogs"
-                        WHERE {session_filter_conditions}
-                        ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                    ) AS session_outcomes
-                    WHERE COALESCE(status, 'success') = ${p}
-                )"""
-            )
-            sql_params.append(status_filter)
-            p += 1
-
-        # Build the ORDER BY expression. ttft_ms is computed from
-        # completionStartTime - startTime; non-streaming rows (where
-        # completionStartTime is null or equals endTime) yield NULL, so we
-        # append NULLS LAST in that case to keep them at the bottom regardless
-        # of direction. The other sort columns are non-null in the result set,
-        # so we leave the NULLS clause off and preserve their existing DESC
-        # semantics.
-        _sql_dir: Final = "ASC" if order_direction == "asc" else "DESC"
-        _nulls_clause = ""
-        if order_column == "ttft_ms":
-            _order_expr = (
-                'CASE WHEN "completionStartTime" IS NULL '
-                'OR "completionStartTime" = "endTime" THEN NULL '
-                'ELSE (EXTRACT(EPOCH FROM ("completionStartTime" - "startTime")) * 1000) END'
-            )
-            _nulls_clause = " NULLS LAST"
-        elif order_column in ("startTime", "endTime"):
-            _order_expr = f'"{order_column}"'
-        else:
-            _order_expr = order_column
-
-        joined_conditions: Final = " AND ".join(sql_conditions)
-        session_grouping: Final = group_by_session is True and not is_search_lookup
-        count_group_clause: Final = f"GROUP BY {_SESSION_GROUP_KEY_SQL}" if session_grouping else ""
-        count_query: Final = f"""
-            SELECT COUNT(*) AS total_count
-            FROM (
-                SELECT 1
-                FROM "LiteLLM_SpendLogs"
-                WHERE {joined_conditions}
-                {count_group_clause}
-                LIMIT ${p}
-            ) AS bounded_matches
-        """
-        count_rows: Final[Sequence[_SpendLogsCountRow]] = await _query_spend_logs(
-            prisma_client, count_query, *sql_params, SPEND_LOGS_PAGINATION_COUNT_CAP + 1
+        raw_total: Final = await read_spend_rows(
+            prisma_client,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).count_filtered_logs(
+                filters, grouping, SPEND_LOGS_PAGINATION_COUNT_CAP + 1
+            ),
         )
-        raw_total: Final = int(count_rows[0]["total_count"]) if count_rows else 0
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
-        total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
+        total_records: Final = min(raw_total, SPEND_LOGS_PAGINATION_COUNT_CAP)
 
-        session_total_join: Final = (
-            f"""
-                LEFT JOIN LATERAL (
-                    SELECT SUM(spend) AS session_sort_spend
-                    FROM "LiteLLM_SpendLogs" AS session_calls
-                    WHERE session_calls.session_id = session_representatives.session_id
-                      AND session_calls.api_key = session_representatives.api_key
-                      {"AND session_calls.organization_id = ANY($1::text[])" if organization_ids is not None else ""}
-                ) AS session_totals ON session_representatives.session_id <> ''
-            """
-            if order_column == "spend"
-            else ""
-        )
-        session_order_expr: Final = (
-            "COALESCE(session_sort_spend, session_representatives.spend)" if session_total_join else _order_expr
-        )
-        sql_query: Final = (
-            f"""
-                SELECT session_representatives.* FROM (
-                    SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                        {_SPEND_LOG_LIST_COLUMNS}
-                    FROM "LiteLLM_SpendLogs"
-                    WHERE {joined_conditions}
-                    ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                ) AS session_representatives{session_total_join}
-                ORDER BY {exact_request_id_first}{session_order_expr} {_sql_dir}{_nulls_clause}, request_id
-                LIMIT ${p} OFFSET ${p + 1}
-            """
-            if session_grouping
-            else f"""
-            SELECT
-                {_SPEND_LOG_LIST_COLUMNS}
-            FROM "LiteLLM_SpendLogs"
-            WHERE {joined_conditions}
-            ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}
-            LIMIT ${p} OFFSET ${p + 1}
-        """
-        )
-        sql_params.extend([page_size, skip])
+        async def fetch_page(tx: database_transactions.QueryTransaction) -> Sequence[Mapping[str, object]]:
+            logs: Final = database_rows.SpendLogRowsRepository(tx)
+            fetch: Final = logs.filtered_log_sessions if grouping else logs.filtered_logs
+            return await fetch(filters, sort_by, descending, page_size, skip)
 
-        data: Final[Sequence[Mapping[str, object]]] = await _query_spend_logs(prisma_client, sql_query, *sql_params)
+        data: Final = await read_spend_rows(prisma_client, fetch_page)
 
         if request_id is not None and enforce_request_id_ownership:
             await _assert_user_owns_fetched_spend_rows(
@@ -2701,60 +2376,29 @@ async def ui_view_spend_logs(
 
 
 async def _fetch_session_representatives(
-    prisma_client: "PrismaClient",
-    where_clause: str,
-    sql_params: Sequence[object],
-    next_param_index: int,
-    session_keys: Sequence[tuple[str, str]],
-) -> list[dict[str, object]]:  # mutable-ok: _build_ui_spend_logs_response writes session counts onto each row
-    """Fetch the final agent outcome, or newest non-MCP row, of each ``(session_key, api_key)`` session, in ``session_keys`` order."""
-    # Lets Postgres use the session_id and request_id indexes.
-    rep_query: Final = f"""
-        SELECT * FROM (
-            SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                {_SPEND_LOG_LIST_COLUMNS}
-            FROM "LiteLLM_SpendLogs"
-            WHERE {where_clause}
-              AND (session_id = ANY(${next_param_index}::text[]) OR request_id = ANY(${next_param_index}::text[]))
-              AND ({_SESSION_GROUP_KEY_SQL}) IN (
-                  SELECT * FROM unnest(${next_param_index}::text[], ${next_param_index + 1}::text[])
-              )
-            ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-        ) AS session_representatives
-    """
-    rep_rows: Final[Sequence[dict[str, object]]] = await _query_spend_logs(  # mutable-ok: rows are enriched in place
+    prisma_client: "PrismaClient", filters: SpendLogFilters, session_keys: Sequence[tuple[str, str]]
+) -> list[Mapping[str, object]]:
+    rep_rows: Final = await read_spend_rows(
         prisma_client,
-        rep_query,
-        *sql_params,
-        [session_key for session_key, _ in session_keys],
-        [api_key for _, api_key in session_keys],
+        lambda tx: database_rows.SpendLogRowsRepository(tx).session_representatives(
+            filters, tuple(session for session, _ in session_keys), tuple(key for _, key in session_keys)
+        ),
     )
-    rep_by_key: Final[Mapping[tuple[str, str], dict[str, object]]] = MappingProxyType(  # mutable-ok: same rows
-        {(str(row["session_id"] or row["request_id"]), str(row["api_key"])): row for row in rep_rows}
-    )
+    rep_by_key: Final = {(str(row["session_id"] or row["request_id"]), str(row["api_key"])): row for row in rep_rows}
     return [rep_by_key[key] for key in session_keys if key in rep_by_key]
 
 
 async def _ui_session_grouped_spend_logs(
     prisma_client: "PrismaClient",
-    sql_conditions: Sequence[str],
-    sql_params: Sequence[object],
-    next_param_index: int,
-    status_filter: str | None,
+    filters: SpendLogFilters,
     page: int,
     page_size: int,
     sort_desc: bool,
     session_cursor: str | None,
-    organization_ids: tuple[str, ...] | None = None,
 ) -> Mapping[str, object]:
-    """One row per session, keyset-paginated by last activity. ``read_session_page`` picks and counts the sessions,
-    and each is shown by its final agent outcome or newest non-MCP row."""
-    where_clause: Final = " AND ".join(sql_conditions) if sql_conditions else "TRUE"
     session_page: Final = await read_session_page(
-        _SpendLogsReader(prisma_client),  # pyright: ignore[reportArgumentType]  # rows are the TypedDict the session SQL selects
-        where_clause=where_clause,
-        params=sql_params,
-        status=status_filter,
+        prisma_client,
+        filters=filters,
         page=page,
         page_size=page_size,
         sort_desc=sort_desc,
@@ -2762,17 +2406,7 @@ async def _ui_session_grouped_spend_logs(
         cap=SPEND_LOGS_PAGINATION_COUNT_CAP,
     )
     session_keys: Final = tuple((session.key, session.api_key) for session in session_page.sessions)
-    data: Final[list[dict[str, object]]] = (  # mutable-ok: _build_ui_spend_logs_response writes onto each row
-        await _fetch_session_representatives(
-            prisma_client=prisma_client,
-            where_clause=where_clause,
-            sql_params=sql_params,
-            next_param_index=next_param_index,
-            session_keys=session_keys,
-        )
-        if session_keys
-        else []
-    )
+    data: Final = await _fetch_session_representatives(prisma_client, filters, session_keys) if session_keys else []
     _hydrate_spend_log_metadata(data)
 
     response: Final[Mapping[str, object]] = await _build_ui_spend_logs_response(
@@ -2784,7 +2418,7 @@ async def _ui_session_grouped_spend_logs(
         (session_page.total + page_size - 1) // page_size,
         enrich_session_counts=True,
         total_is_capped=session_page.total_is_capped,
-        organization_ids=organization_ids,
+        organization_ids=filters.organization_ids,
     )
     return {**response, "next_session_cursor": session_page.next_cursor, "has_more": session_page.has_more}
 
@@ -4117,31 +3751,6 @@ async def _build_ui_spend_logs_response(
     }
 
 
-def _build_status_filter_condition(status_filter: str | None) -> Mapping[str, object]:
-    """
-    Helper function to build the status filter condition for database queries.
-
-    Args:
-        status_filter (Optional[str]): The status to filter by. Can be "success" or "failure".
-
-    Returns:
-        Mapping[str, object]: A mapping containing the status filter condition.
-    """
-    if status_filter is None:
-        return {}
-
-    if status_filter == "success":
-        return {"OR": [{"status": {"equals": "success"}}, {"status": None}]}
-    else:
-        return {"status": {"equals": status_filter}}
-
-
-def _span_type_sql_condition(span_type: str | None) -> str | None:
-    if span_type is None:
-        return None
-    return _SPAN_TYPE_SQL_CONDITIONS.get(span_type)
-
-
 def is_admin_view_safe(user_api_key_dict: UserAPIKeyAuth) -> bool:
     """
     Safely determine if the current user has admin view permissions.
@@ -4358,21 +3967,6 @@ async def _spend_log_read_scope(user_api_key_dict: UserAPIKeyAuth, log_team_look
         user_api_key_dict.user_id,
         partial(log_team_lookup, user_api_key_dict),
     )
-
-
-def read_scope_sql(scope: ReadScope, next_param: int) -> tuple[str, tuple[object, ...]]:
-    if isinstance(scope, AllRows):
-        return "", ()
-    if scope.user_id is not None and scope.team_ids:
-        return (
-            f'("user" = ${next_param} OR team_id = ANY(${next_param + 1}::text[]))',
-            (scope.user_id, scope.team_ids),
-        )
-    if scope.user_id is not None:
-        return f'"user" = ${next_param}', (scope.user_id,)
-    if scope.team_ids:
-        return f"team_id = ANY(${next_param}::text[])", (scope.team_ids,)
-    return "FALSE", ()
 
 
 def _read_grants(scope: ReadScope) -> tuple[bool, str | None, tuple[str, ...]]:

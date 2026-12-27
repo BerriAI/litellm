@@ -12,7 +12,7 @@ from integration._support.client import Gateway, string_value
 def _seed_spend_row(
     request_id: str, key: str, user: str = "", organization_id: str | None = None, spend: float = 0.0
 ) -> None:
-    started: Final = datetime.now(timezone.utc) - timedelta(minutes=5)
+    started: Final = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(tzinfo=None)
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
         connection.execute(
             'INSERT INTO "LiteLLM_SpendLogs" '

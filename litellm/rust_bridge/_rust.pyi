@@ -5320,6 +5320,47 @@ class RustSpendLogRepository:
     def daily_first_token_time(
         self, model_group: str | None, start: datetime, end: datetime, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def count_filtered_logs(
+        self,
+        predicates: tuple[str, datetime | None, datetime | None],
+        scope: tuple[list[str] | None, list[str] | None, list[str], list[str]],
+        page: tuple[bool, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[int]: ...
+    def filtered_logs(
+        self,
+        predicates: tuple[str, datetime | None, datetime | None],
+        scope: tuple[list[str] | None, list[str] | None, list[str], list[str]],
+        page: tuple[str, bool, int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def filtered_log_sessions(
+        self,
+        predicates: tuple[str, datetime | None, datetime | None],
+        scope: tuple[list[str] | None, list[str] | None, list[str], list[str]],
+        page: tuple[str, bool, int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def session_representatives(
+        self,
+        predicates: tuple[str, datetime | None, datetime | None],
+        scope: tuple[list[str] | None, list[str] | None, list[str], list[str]],
+        requested: tuple[list[str], list[str]],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def scan_log_sessions(
+        self,
+        predicates: tuple[str, datetime | None, datetime | None],
+        scope: tuple[list[str] | None, list[str] | None, list[str], list[str]],
+        scan: tuple[int | None, str | None, str | None, str | None],
+        page: tuple[bool, int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
 
 @final
 class RustTagRepository:

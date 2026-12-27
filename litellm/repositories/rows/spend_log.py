@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
 from litellm.repositories.row_values import encode_fields
+from litellm.repositories.spend_log_filters import SpendLogFilters
 from litellm.repositories.spend_log_insert import encode_cost_update, encode_spend_logs
 from litellm.rust_bridge._rust import RustSpendLogRepository
 
@@ -977,6 +978,101 @@ class SpendLogRowsRepository:
             model_group,
             rust_database.utc(start),
             rust_database.utc(end),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def count_filtered_logs(
+        self,
+        filters: SpendLogFilters,
+        by_session: bool,
+        limit: int,
+        *,
+        use_writer: bool = False,
+    ) -> int:
+        return await self._repository.count_filtered_logs(
+            filters.predicates(),
+            filters.scope(),
+            (by_session, limit),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+
+    async def filtered_logs(
+        self,
+        filters: SpendLogFilters,
+        order_by: str,
+        descending: bool,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.filtered_logs(
+            filters.predicates(),
+            filters.scope(),
+            (order_by, descending, take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("startTime", "endTime", "completionStartTime"), float_columns=("spend",)
+        )
+
+    async def filtered_log_sessions(
+        self,
+        filters: SpendLogFilters,
+        order_by: str,
+        descending: bool,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.filtered_log_sessions(
+            filters.predicates(),
+            filters.scope(),
+            (order_by, descending, take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("startTime", "endTime", "completionStartTime"), float_columns=("spend",)
+        )
+
+    async def session_representatives(
+        self,
+        filters: SpendLogFilters,
+        sessions: Sequence[str],
+        keys: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.session_representatives(
+            filters.predicates(),
+            filters.scope(),
+            (list(sessions), list(keys)),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("startTime", "endTime", "completionStartTime"), float_columns=("spend",)
+        )
+
+    async def scan_log_sessions(
+        self,
+        filters: SpendLogFilters,
+        scan_limit: int | None,
+        last_activity: str | None,
+        session_key: str | None,
+        api_key: str | None,
+        descending: bool,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.scan_log_sessions(
+            filters.predicates(),
+            filters.scope(),
+            (scan_limit, last_activity, session_key, api_key),
+            (descending, take, skip),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)

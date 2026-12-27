@@ -2198,4 +2198,201 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (predicates, scope, page, *, use_writer=false))]
+    fn count_filtered_logs<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: LogPredicates,
+        scope: LogScope,
+        page: (bool, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (criteria, start, end) = predicates;
+        let (by_session, limit) = page;
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_filtered_logs(
+                        litellm_repositories::CountFilteredLogsParams {
+                            filters: log_filters(&criteria, start, end, &scope),
+                            by_session,
+                            limit,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (predicates, scope, page, *, use_writer=false))]
+    fn filtered_logs<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: LogPredicates,
+        scope: LogScope,
+        page: (String, bool, i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (criteria, start, end) = predicates;
+        let (order_by, descending, take, skip) = page;
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .filtered_logs(
+                        litellm_repositories::FilteredLogsParams {
+                            filters: log_filters(&criteria, start, end, &scope),
+                            order_by: &order_by,
+                            descending,
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (predicates, scope, page, *, use_writer=false))]
+    fn filtered_log_sessions<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: LogPredicates,
+        scope: LogScope,
+        page: (String, bool, i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (criteria, start, end) = predicates;
+        let (order_by, descending, take, skip) = page;
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .filtered_log_sessions(
+                        litellm_repositories::FilteredLogsParams {
+                            filters: log_filters(&criteria, start, end, &scope),
+                            order_by: &order_by,
+                            descending,
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (predicates, scope, requested, *, use_writer=false))]
+    fn session_representatives<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: LogPredicates,
+        scope: LogScope,
+        requested: (Vec<String>, Vec<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (criteria, start, end) = predicates;
+        let (sessions, keys) = requested;
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .session_representatives(
+                        litellm_repositories::SessionRepresentativesParams {
+                            filters: log_filters(&criteria, start, end, &scope),
+                            sessions: &sessions,
+                            keys: &keys,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (predicates, scope, scan, page, *, use_writer=false))]
+    fn scan_log_sessions<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: LogPredicates,
+        scope: LogScope,
+        scan: SessionScan,
+        page: (bool, i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (criteria, start, end) = predicates;
+        let (scan_limit, last_activity, session_key, api_key) = scan;
+        let (descending, take, skip) = page;
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .scan_log_sessions(
+                        litellm_repositories::ScanLogSessionsParams {
+                            filters: log_filters(&criteria, start, end, &scope),
+                            scan_limit,
+                            last_activity: last_activity.as_deref(),
+                            session_key: session_key.as_deref(),
+                            api_key: api_key.as_deref(),
+                            descending,
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+}
+
+type LogPredicates = (String, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+type LogScope = (
+    Option<Vec<String>>,
+    Option<Vec<String>>,
+    Vec<String>,
+    Vec<String>,
+);
+type SessionScan = (Option<i64>, Option<String>, Option<String>, Option<String>);
+
+fn log_filters<'a>(
+    criteria: &'a serde_json::value::RawValue,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    scope: &'a LogScope,
+) -> litellm_repositories::SpendLogFilters<'a> {
+    let (organizations, scope_keys, teams, excluded_keys) = scope;
+    litellm_repositories::SpendLogFilters {
+        criteria,
+        start,
+        end,
+        organizations: organizations.as_deref(),
+        scope_keys: scope_keys.as_deref(),
+        teams,
+        excluded_keys,
+    }
 }

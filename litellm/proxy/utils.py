@@ -7262,12 +7262,12 @@ _STATEMENT_TIMEOUT_TRANSACTION_GRACE: Final = timedelta(seconds=5)
 
 async def read_spend_rows(
     prisma_client: object,
-    read: Callable[[database_transactions.QueryTransaction], Awaitable[Sequence[Mapping[str, object]]]],
+    read: Callable[[database_transactions.QueryTransaction], Awaitable[_T]],
     *,
     what: str = "Spend logs",
     hint: str = "Pick a shorter date range",
     timeout: timedelta = _SPEND_LOG_READ_STATEMENT_TIMEOUT,
-) -> Sequence[Mapping[str, object]]:
+) -> _T:
     milliseconds: Final = int(timeout / timedelta(milliseconds=1))
     try:
         async with database_transactions.transaction(
@@ -7285,40 +7285,6 @@ async def read_spend_rows(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"error": f"{what} took longer than {int(timeout.total_seconds())}s. {hint}"},
         ) from error
-
-
-class _ReadTransactionClient(Protocol):
-    @property
-    def read_db(self) -> PrismaWrapper: ...
-
-
-async def query_raw_within_statement_timeout(
-    prisma_client: _ReadTransactionClient,
-    sql: str,
-    *params: object,
-    what: str = "Spend logs",
-    hint: str = "Pick a shorter date range",
-    timeout: timedelta = _SPEND_LOG_READ_STATEMENT_TIMEOUT,
-) -> Sequence[Mapping[str, object]]:
-    """One raw read on the read target that Postgres cancels at ``timeout``.
-
-    Prisma's HTTP client gives up on a statement after 30s anyway, so without
-    this the Admin UI's error is the same but Postgres keeps running the scan.
-    Whichever of the two limits fires first, the read surfaces as a 503 carrying ``hint``.
-    """
-    try:
-        async with prisma_client.read_db.tx(
-            max_wait=timeout, timeout=timeout + _STATEMENT_TIMEOUT_TRANSACTION_GRACE
-        ) as transaction:
-            await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
-            return await transaction.query_raw(sql, *params)
-    except Exception as e:
-        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.ReadTimeout)):
-            raise
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error": f"{what} took longer than {int(timeout.total_seconds())}s. {hint}"},
-        ) from e
 
 
 # DualCache for LiteLLM_Config param_name reads.

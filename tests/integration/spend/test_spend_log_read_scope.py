@@ -8,31 +8,30 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Final, Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import psycopg
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from integration._support.client import Gateway, delete_key_if_present, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import private_spend_schema, read_rows
 from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import owned_proxy_process
-from prisma import Prisma
 from psycopg import sql
 from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
 
 from litellm.proxy.auth.authorization import AllRows, OwnedRows, ReadScope
-from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.spend_tracking.spend_management_endpoints import (
     _query_spend_log_payload,
     _read_grants,
     _SpendLogWindow,
-    read_scope_sql,
 )
-from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
+from litellm.proxy.utils import PrismaClient, read_spend_rows
+from litellm.repositories import transactions
 from litellm.repositories.rows import SpendLogRowsRepository
+from litellm.repositories.spend_log_filters import SpendLogFilters
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,25 +123,10 @@ def _seed_alias_rows(
 
 @pytest_asyncio.fixture(loop_scope="function")
 async def spend_database() -> AsyncIterator[PrismaClient]:
-    schema: Final = f"integration_spend_scope_{uuid.uuid4().hex}"
-    url: Final = os.environ["DATABASE_URL"]
-    parsed: Final = urlsplit(url)
-    scoped_url: Final = urlunsplit(
-        parsed._replace(query=urlencode({**dict(parse_qsl(parsed.query)), "schema": schema}))
-    )
-    with psycopg.connect(url, autocommit=True) as setup:
-        setup.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        try:
-            setup.execute(
-                sql.SQL('CREATE TABLE {} (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL)').format(
-                    sql.Identifier(schema, "LiteLLM_SpendLogs")
-                )
-            )
-            _seed_rows(setup, schema, ROWS, "scope-session", datetime(2026, 1, 1, tzinfo=timezone.utc))
-            async with connected_proxy_database(scoped_url) as database:
-                yield database
-        finally:
-            setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+    with private_spend_schema() as (setup, schema, url):
+        _seed_rows(setup, schema, ROWS, "scope-session", datetime(2026, 1, 1, tzinfo=timezone.utc))
+        async with connected_proxy_database(url) as database:
+            yield database
 
 
 @pytest.mark.asyncio
@@ -168,21 +152,26 @@ async def test_ownership_sql_selects_allowed_rows_and_intersects_filters(
     expected: tuple[str, ...],
     preceding_filters: bool,
 ) -> None:
-    window_params: Final = ("scope-session", "2026-01-01", "2026-01-02") if preceding_filters else ()
-    window_sql: Final = (
-        'session_id = $1 AND "startTime" >= $2::timestamp AND "startTime" < $3::timestamp AND '
-        if preceding_filters
-        else ""
+    unrestricted, owner, teams = _read_grants(scope)
+    filters: Final = SpendLogFilters(
+        unrestricted=unrestricted,
+        owner=owner,
+        teams=teams,
+        user=user_filter,
+        session_pattern="scope-session" if preceding_filters else None,
+        start=datetime(2026, 1, 1, tzinfo=timezone.utc) if preceding_filters else None,
+        end=datetime(2026, 1, 2, tzinfo=timezone.utc) if preceding_filters else None,
     )
-    clause, scope_params = read_scope_sql(scope, len(window_params) + 1)
-    filter_sql: Final = f' AND "user" = ${len(window_params) + len(scope_params) + 1}' if user_filter else ""
-    params: Final = window_params + scope_params + ((user_filter,) if user_filter else ())
-    result: Final = await spend_database.writer_db.query_raw(
-        f'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE {window_sql}{clause or "TRUE"}{filter_sql} '
-        "ORDER BY request_id",
-        *params,
-    )
-    assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == expected
+    logs: Final = SpendLogRowsRepository(spend_database)
+    for grouped in (False, True):
+        fetch: Final = logs.filtered_log_sessions if grouped else logs.filtered_logs
+        result: Final = await fetch(filters, "startTime", False, 20, 0)
+        ids: Final = tuple(sorted(row.request_id for row in REQUEST_IDS.validate_python(result)))
+        if grouped:
+            assert ids == expected[:1]
+        else:
+            assert ids == expected
+        assert await logs.count_filtered_logs(filters, grouped, 20) == len(ids)
 
 
 @pytest.mark.asyncio
@@ -303,29 +292,36 @@ async def test_payload_sql_reads_through_an_index_without_the_call_id_index(
     assert "Index Cond" in plan, plan
 
 
-@dataclass(frozen=True, slots=True)
-class _ReadTarget:
-    read_db: PrismaWrapper
+async def _count_logs(tx: transactions.QueryTransaction) -> int:
+    return await SpendLogRowsRepository(tx).count_filtered_logs(SpendLogFilters(unrestricted=True), False, 10)
 
 
 @pytest.mark.asyncio
 async def test_statement_timeout_read_waits_for_a_busy_connection() -> None:
-    parsed: Final = urlsplit(os.environ["DATABASE_URL"])
-    one_connection_url: Final = urlunsplit(
-        parsed._replace(query=urlencode({**dict(parse_qsl(parsed.query)), "connection_limit": 1, "pool_timeout": 60}))
-    )
-    database: Final = Prisma(datasource={"url": one_connection_url})
-    await database.connect()
-    try:
-        holder: Final = asyncio.create_task(database.query_raw("SELECT pg_sleep(3)::text AS slept"))
-        await asyncio.sleep(0.5)
-        rows: Final = await query_raw_within_statement_timeout(
-            _ReadTarget(PrismaWrapper(original_prisma=database, iam_token_db_auth=False)), "SELECT 1 AS ready"
-        )
-        await holder
-    finally:
-        await database.disconnect()
-    assert rows == [{"ready": 1}]
+    with private_spend_schema() as (_, _, url):
+        async with connected_proxy_database(url, writer_connections=1) as client:
+            async with transactions.transaction(client, mode="read"):
+                pending: Final = asyncio.create_task(read_spend_rows(client, _count_logs))
+                done, _ = await asyncio.wait((pending,), timeout=0.2)
+                assert not done
+            assert await asyncio.wait_for(pending, timeout=5) == 0
+
+
+@pytest.mark.asyncio
+async def test_spend_reads_cancel_at_the_statement_deadline_and_the_connection_recovers() -> None:
+    with private_spend_schema() as (setup, schema, url):
+        async with connected_proxy_database(url, writer_connections=1) as client:
+            with setup.transaction():
+                setup.execute(
+                    sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(
+                        sql.Identifier(schema, "LiteLLM_SpendLogs")
+                    )
+                )
+                with pytest.raises(HTTPException) as error:
+                    await read_spend_rows(client, _count_logs, timeout=timedelta(seconds=1))
+                assert error.value.status_code == 503
+                assert error.value.detail == {"error": "Spend logs took longer than 1s. Pick a shorter date range"}
+            assert await read_spend_rows(client, _count_logs) == 0
 
 
 def _delete_session(session_id: str, database_url: str | None = None) -> None:

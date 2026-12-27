@@ -1,0 +1,61 @@
+WITH matches AS NOT MATERIALIZED (
+    SELECT COALESCE(NULLIF(session_id, ''), request_id) AS session_key, api_key, status, call_type, "endTime", "startTime", request_id
+    FROM "LiteLLM_SpendLogs"
+    WHERE ($4::text[] IS NULL OR organization_id = ANY($4))
+      AND (($1::jsonb ->> 'unrestricted')::boolean OR "user" = ($1 ->> 'owner') OR team_id = ANY($6::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND api_key <> ALL($7::text[])
+      AND (
+        (  ($2::timestamptz IS NULL OR "startTime" >= ($2 AT TIME ZONE 'UTC'))
+           AND ($3::timestamptz IS NULL OR "startTime" <= ($3 AT TIME ZONE 'UTC'))
+           AND (($1 ->> 'search') IS NULL OR ($1 ->> 'search') IN
+                (request_id, litellm_call_id, api_key, team_id, "user", end_user, session_id, model_id)))
+        OR (($1 ->> 'search_all_dates')::boolean AND request_id = ($1 ->> 'search'))
+    )
+      AND (($1 ->> 'request_id') IS NULL OR request_id = ($1 ->> 'request_id') OR litellm_call_id = ($1 ->> 'request_id'))
+      AND (($1 ->> 'api_key') IS NULL OR api_key = ($1 ->> 'api_key'))
+      AND (($1 ->> 'user') IS NULL OR "user" = ($1 ->> 'user'))
+      AND (($1 ->> 'team_id') IS NULL OR team_id = ($1 ->> 'team_id'))
+      AND (($1 ->> 'model') IS NULL OR model = ($1 ->> 'model'))
+      AND (($1 ->> 'model_id') IS NULL OR model_id = ($1 ->> 'model_id'))
+      AND (($1 ->> 'model_group') IS NULL OR model_group = ($1 ->> 'model_group'))
+      AND (($1 ->> 'end_user') IS NULL OR end_user = ($1 ->> 'end_user'))
+      AND (($1 ->> 'session_pattern') IS NULL OR session_id LIKE ($1 ->> 'session_pattern'))
+      AND (($1 ->> 'row_status') IS NULL OR COALESCE(status, 'success') = ($1 ->> 'row_status'))
+      AND (($1 ->> 'cache_hit') IS NULL OR COALESCE(LOWER(cache_hit) = 'true', FALSE) = ($1 ->> 'cache_hit')::boolean)
+      AND (($1 ->> 'span_type') IS NULL OR CASE
+        WHEN call_type IN ('call_mcp_tool', 'list_mcp_tools') THEN 'mcp'
+        WHEN call_type = 'asend_message' THEN 'agent'
+        WHEN call_type IN ('acreate_batch', 'create_batch', 'aretrieve_batch', 'retrieve_batch') THEN 'batch'
+        ELSE 'llm'
+    END = ($1 ->> 'span_type'))
+      AND (($1 ->> 'min_spend') IS NULL OR spend >= ($1 ->> 'min_spend')::float8)
+      AND (($1 ->> 'max_spend') IS NULL OR spend <= ($1 ->> 'max_spend')::float8)
+      AND (($1 ->> 'key_alias') IS NULL OR api_key = ($1 ->> 'key_alias') OR api_key IN (
+        SELECT token FROM "LiteLLM_VerificationToken" WHERE key_alias = ($1 ->> 'key_alias')
+        UNION ALL SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE key_alias = ($1 ->> 'key_alias')
+    ))
+      AND (($1 ->> 'project_id') IS NULL OR api_key IN (
+        SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = ($1 ->> 'project_id')
+        UNION ALL SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE project_id = ($1 ->> 'project_id')
+    ))
+      AND (($1 ->> 'error_code') IS NULL OR metadata -> 'error_information' ->> 'error_code' = ($1 ->> 'error_code'))
+      AND (($1 ->> 'error_pattern') IS NULL OR metadata -> 'error_information' ->> 'error_message' LIKE ($1 ->> 'error_pattern'))
+      AND (($1 ->> 'used_client_oauth_token') IS NULL OR metadata ->> 'used_client_oauth_token' = ($1 ->> 'used_client_oauth_token'))
+)
+SELECT COUNT(*) AS "total_count!" FROM (
+    SELECT 1 FROM matches WHERE NOT $8::boolean
+    UNION ALL
+    SELECT 1 FROM (
+        SELECT DISTINCT ON (session_key, api_key) status FROM matches
+        WHERE $8 AND ($1 ->> 'session_status') IS NOT NULL
+        ORDER BY session_key, api_key, (call_type = 'asend_message') DESC,
+         CASE WHEN call_type = 'asend_message' THEN "endTime" END DESC NULLS LAST,
+         call_type IN ('call_mcp_tool', 'list_mcp_tools'), "startTime" DESC, request_id
+    ) AS outcomes WHERE (($1 ->> 'session_status') IS NULL OR COALESCE(status, 'success') = ($1 ->> 'session_status'))
+    UNION ALL
+    SELECT 1 FROM matches
+    WHERE $8 AND ($1 ->> 'session_status') IS NULL
+    GROUP BY session_key, api_key
+    LIMIT $9
+) AS bounded_matches

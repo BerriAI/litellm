@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('startTime', to_char(result.\"startTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'endTime', to_char(result.\"endTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'completionStartTime', to_char(result.\"completionStartTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT request_id, call_type, api_key, spend, total_tokens, prompt_tokens, completion_tokens,\n           \"startTime\", \"endTime\", \"completionStartTime\", model, model_id, model_group,\n           custom_llm_provider, api_base, \"user\", metadata, cache_hit, cache_key, request_tags,\n           team_id, organization_id, end_user, requester_ip_address, session_id, status,\n           mcp_namespaced_tool_name, agent_id, litellm_call_id,\n           COALESCE(request_duration_ms, (EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000)::integer) AS request_duration_ms\n    FROM \"LiteLLM_SpendLogs\"\n    WHERE ($4::text[] IS NULL OR organization_id = ANY($4))\n      AND (($1::jsonb ->> 'unrestricted')::boolean OR \"user\" = ($1 ->> 'owner') OR team_id = ANY($6::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND api_key <> ALL($7::text[])\n      AND (\n        (  ($2::timestamptz IS NULL OR \"startTime\" >= ($2 AT TIME ZONE 'UTC'))\n           AND ($3::timestamptz IS NULL OR \"startTime\" <= ($3 AT TIME ZONE 'UTC'))\n           AND (($1 ->> 'search') IS NULL OR ($1 ->> 'search') IN\n                (request_id, litellm_call_id, api_key, team_id, \"user\", end_user, session_id, model_id)))\n        OR (($1 ->> 'search_all_dates')::boolean AND request_id = ($1 ->> 'search'))\n    )\n      AND (($1 ->> 'request_id') IS NULL OR request_id = ($1 ->> 'request_id') OR litellm_call_id = ($1 ->> 'request_id'))\n      AND (($1 ->> 'api_key') IS NULL OR api_key = ($1 ->> 'api_key'))\n      AND (($1 ->> 'user') IS NULL OR \"user\" = ($1 ->> 'user'))\n      AND (($1 ->> 'team_id') IS NULL OR team_id = ($1 ->> 'team_id'))\n      AND (($1 ->> 'model') IS NULL OR model = ($1 ->> 'model'))\n      AND (($1 ->> 'model_id') IS NULL OR model_id = ($1 ->> 'model_id'))\n      AND (($1 ->> 'model_group') IS NULL OR model_group = ($1 ->> 'model_group'))\n      AND (($1 ->> 'end_user') IS NULL OR end_user = ($1 ->> 'end_user'))\n      AND (($1 ->> 'session_pattern') IS NULL OR session_id LIKE ($1 ->> 'session_pattern'))\n      AND (($1 ->> 'row_status') IS NULL OR COALESCE(status, 'success') = ($1 ->> 'row_status'))\n      AND (($1 ->> 'cache_hit') IS NULL OR COALESCE(LOWER(cache_hit) = 'true', FALSE) = ($1 ->> 'cache_hit')::boolean)\n      AND (($1 ->> 'span_type') IS NULL OR CASE\n        WHEN call_type IN ('call_mcp_tool', 'list_mcp_tools') THEN 'mcp'\n        WHEN call_type = 'asend_message' THEN 'agent'\n        WHEN call_type IN ('acreate_batch', 'create_batch', 'aretrieve_batch', 'retrieve_batch') THEN 'batch'\n        ELSE 'llm'\n    END = ($1 ->> 'span_type'))\n      AND (($1 ->> 'min_spend') IS NULL OR spend >= ($1 ->> 'min_spend')::float8)\n      AND (($1 ->> 'max_spend') IS NULL OR spend <= ($1 ->> 'max_spend')::float8)\n      AND (($1 ->> 'key_alias') IS NULL OR api_key = ($1 ->> 'key_alias') OR api_key IN (\n        SELECT token FROM \"LiteLLM_VerificationToken\" WHERE key_alias = ($1 ->> 'key_alias')\n        UNION ALL SELECT token FROM \"LiteLLM_DeletedVerificationToken\" WHERE key_alias = ($1 ->> 'key_alias')\n    ))\n      AND (($1 ->> 'project_id') IS NULL OR api_key IN (\n        SELECT token FROM \"LiteLLM_VerificationToken\" WHERE project_id = ($1 ->> 'project_id')\n        UNION ALL SELECT token FROM \"LiteLLM_DeletedVerificationToken\" WHERE project_id = ($1 ->> 'project_id')\n    ))\n      AND (($1 ->> 'error_code') IS NULL OR metadata -> 'error_information' ->> 'error_code' = ($1 ->> 'error_code'))\n      AND (($1 ->> 'error_pattern') IS NULL OR metadata -> 'error_information' ->> 'error_message' LIKE ($1 ->> 'error_pattern'))\n      AND (($1 ->> 'used_client_oauth_token') IS NULL OR metadata ->> 'used_client_oauth_token' = ($1 ->> 'used_client_oauth_token'))\n    ORDER BY (request_id = ($1 ->> 'request_id')) DESC,\n             CASE WHEN $8::text = 'startTime' AND $9::boolean THEN \"startTime\" END DESC,\n             CASE WHEN $8::text = 'startTime' AND NOT $9::boolean THEN \"startTime\" END ASC,\n             CASE WHEN $8::text = 'endTime' AND $9::boolean THEN \"endTime\" END DESC,\n             CASE WHEN $8::text = 'endTime' AND NOT $9::boolean THEN \"endTime\" END ASC,\n             CASE WHEN $8::text = 'total_tokens' AND $9::boolean THEN total_tokens END DESC,\n             CASE WHEN $8::text = 'total_tokens' AND NOT $9::boolean THEN total_tokens END ASC,\n             CASE WHEN $8::text = 'spend' AND $9::boolean THEN spend END DESC,\n             CASE WHEN $8::text = 'spend' AND NOT $9::boolean THEN spend END ASC,\n             CASE WHEN $8::text = 'model' AND $9::boolean THEN model END DESC,\n             CASE WHEN $8::text = 'model' AND NOT $9::boolean THEN model END ASC,\n             CASE WHEN $8::text = 'request_duration_ms' AND $9::boolean THEN COALESCE(request_duration_ms, (EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000)::integer) END DESC,\n             CASE WHEN $8::text = 'request_duration_ms' AND NOT $9::boolean THEN COALESCE(request_duration_ms, (EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000)::integer) END ASC,\n             CASE WHEN $8::text = 'ttft_ms' AND $9::boolean THEN CASE WHEN \"completionStartTime\" <> \"endTime\" THEN \"completionStartTime\" - \"startTime\" END END DESC NULLS LAST,\n             CASE WHEN $8::text = 'ttft_ms' AND NOT $9::boolean THEN CASE WHEN \"completionStartTime\" <> \"endTime\" THEN \"completionStartTime\" - \"startTime\" END END ASC NULLS LAST\n    LIMIT $10 OFFSET $11\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Bool",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "02554df6f330669661a55153a83afbbd96347d0f414755a7a1f20d1dee6370fe"
+}

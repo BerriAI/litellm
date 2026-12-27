@@ -156,53 +156,27 @@ async def test_global_activity_internal_user_wraps_params_in_at_time_zone_utc(
     )
 
 
-@pytest.mark.asyncio
-async def test_spend_logs_ui_wraps_params_in_at_time_zone_utc(monkeypatch):
-    """
-    /spend/logs/ui builds its WHERE clause dynamically. The date-range
-    conditions must wrap the param side with `AT TIME ZONE 'UTC'` so the
-    log filter window doesn't drift with the DB session TZ. Regression
-    guard for GH #22529.
-    """
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.spend_tracking.spend_management_endpoints import (
-        ui_view_spend_logs,
+_NO_EXTRA_FILTERS: Final = {
+    field: None
+    for field in (
+        "session_id",
+        "team_id",
+        "min_spend",
+        "max_spend",
+        "cache_hit_filter",
+        "span_type",
+        "model",
+        "model_id",
+        "model_group",
+        "key_alias",
+        "project_id",
+        "end_user",
+        "error_code",
+        "error_message",
+        "session_cursor",
+        "status_filter",
     )
-
-    mock_prisma = MagicMock()
-    mock_prisma.db = MagicMock()
-    statement_timeout_reads(mock_prisma, AsyncMock(return_value=[]))
-    mock_prisma.db.litellm_spendlogs = MagicMock()
-    mock_prisma.db.litellm_spendlogs.count = AsyncMock(return_value=0)
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
-
-    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
-
-    mock_request = MagicMock()
-    mock_request.url.path = "/spend/logs/ui"
-
-    await ui_view_spend_logs(
-        log_team_lookup=await get_log_team_lookup(),
-        request=mock_request,
-        api_key=None,
-        user_id=None,
-        request_id=None,
-        search=None,
-        start_date="2026-02-16 00:00:00",
-        end_date="2026-02-16 23:59:59",
-        page=1,
-        page_size=50,
-        sort_by="startTime",
-        sort_order="desc",
-        user_api_key_dict=auth,
-    )
-
-    assert _spend_log_reads(mock_prisma).called, "query_raw should have been called"
-    sql = _spend_log_reads(mock_prisma).call_args[0][0]
-    assert sql.count("AT TIME ZONE 'UTC'") >= 2, (
-        f"/spend/logs/ui must wrap both `startTime` bounds with `AT TIME ZONE 'UTC'`. SQL was:\n{sql}"
-    )
+}
 
 
 def _spend_log_reads(mock_prisma: MagicMock) -> AsyncMock:
@@ -225,17 +199,9 @@ def _make_ui_spend_logs_mock(count_total, page_rows):
 
 
 @pytest.mark.asyncio
-async def test_spend_logs_ui_uses_bounded_count_not_full_scan(monkeypatch):
-    """
-    /spend/logs/ui must compute its pagination total with a bounded
-    `SELECT COUNT(*) FROM (SELECT 1 ... LIMIT $cap+1)` so it never scans the
-    whole time window of a huge LiteLLM_SpendLogs table (Aurora ACU spike,
-    LIT-4119). It must also avoid the unbounded prisma `.count()` /
-    `COUNT(*) OVER ()` full-window count that reads every matching row.
-    """
+async def test_spend_logs_ui_shows_the_true_total_below_the_cap(monkeypatch):
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.spend_tracking.spend_management_endpoints import (
-        SPEND_LOGS_PAGINATION_COUNT_CAP,
         ui_view_spend_logs,
     )
 
@@ -252,6 +218,8 @@ async def test_spend_logs_ui_uses_bounded_count_not_full_scan(monkeypatch):
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -264,24 +232,6 @@ async def test_spend_logs_ui_uses_bounded_count_not_full_scan(monkeypatch):
         sort_by="startTime",
         sort_order="desc",
         user_api_key_dict=auth,
-    )
-
-    mock_prisma.db.litellm_spendlogs.count.assert_not_called()
-
-    count_call = _spend_log_reads(mock_prisma).call_args_list[0]
-    count_sql = count_call[0][0]
-    assert "COUNT(*) OVER ()" not in count_sql
-    assert "LIMIT" in count_sql and "FROM (" in count_sql, (
-        f"the total must come from a bounded subquery count, not a full-window scan. SQL was:\n{count_sql}"
-    )
-    assert count_call[0][-1] == SPEND_LOGS_PAGINATION_COUNT_CAP + 1, "the bounded count must probe at most cap+1 rows"
-
-    page_sql = _spend_log_reads(mock_prisma).call_args_list[1][0][0]
-    assert "COUNT(*) OVER ()" not in page_sql, (
-        f"the page query must not carry a window count that forces a full-window scan. SQL was:\n{page_sql}"
-    )
-    assert "GROUP BY" not in count_sql and "DISTINCT ON" not in page_sql, (
-        "without group_by_session the endpoint must keep raw per-call pagination"
     )
 
     assert response["total"] == 137
@@ -315,6 +265,8 @@ async def test_spend_logs_ui_caps_total_for_large_result_sets(monkeypatch):
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -362,6 +314,8 @@ async def test_spend_logs_ui_empty_page_reports_zero_total(monkeypatch):
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -411,6 +365,8 @@ async def test_spend_logs_ui_out_of_range_page_keeps_total(monkeypatch):
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -595,7 +551,6 @@ async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.spend_tracking.spend_management_endpoints import ui_view_spend_logs
 
-    group_key = "COALESCE(NULLIF(session_id, ''), request_id), api_key"
     session_rows = [
         {"session_key": f"req-{index}", "api_key": "k", "last_activity": f"2026-02-16 10:{59 - index:02d}:00"}
         for index in range(51)
@@ -608,7 +563,7 @@ async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
     async def mock_query_raw(sql_query: str, *params: object) -> Sequence[Mapping[str, object]]:
         if "rows_read" in sql_query:
             return [{**row, "settled": True, "rows_read": 0, "session_count": 60} for row in session_rows]
-        if "AS session_representatives" in sql_query:
+        if "DISTINCT ON" in sql_query:
             return representative_rows
         return []
 
@@ -623,6 +578,8 @@ async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -636,24 +593,7 @@ async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
         sort_order="desc",
         user_api_key_dict=auth,
         group_by_session=True,
-        session_cursor=None,
-        status_filter=None,
     )
-
-    emitted = [call[0] for call in _spend_log_reads(mock_prisma).call_args_list]
-    page_sql = emitted[0][0]
-    assert "GROUP BY session_key, api_key" in page_sql, f"page must select sessions, not calls. SQL was:\n{page_sql}"
-    assert "OFFSET" not in page_sql, "the startTime page must be keyset-selected, not offset-selected"
-    assert "LIMIT 51 " in page_sql, "the page read fetches page_size + 1 sessions to detect has_more"
-
-    rep_sql: Final = emitted[1][0]
-    assert f"DISTINCT ON ({group_key})" in rep_sql, f"page must return one row per session. SQL was:\n{rep_sql}"
-    assert (
-        f"ORDER BY {group_key}, (call_type = 'asend_message') DESC, "
-        "CASE WHEN call_type = 'asend_message' THEN \"endTime\" END DESC NULLS LAST, "
-        "call_type IN ('call_mcp_tool', 'list_mcp_tools'), \"startTime\" DESC"
-    ) in rep_sql, "the session representative must prefer the final agent outcome, then the newest non-MCP call"
-    assert "COUNT(*) OVER ()" not in rep_sql
 
     assert [row["request_id"] for row in response["data"]] == ["req-1", "req-2"]
     assert response["total"] == 60
@@ -685,6 +625,8 @@ async def test_spend_logs_ui_group_by_session_offset_pages_for_other_sorts(monke
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -699,16 +641,6 @@ async def test_spend_logs_ui_group_by_session_offset_pages_for_other_sorts(monke
         user_api_key_dict=auth,
         group_by_session=True,
     )
-
-    group_key = "COALESCE(NULLIF(session_id, ''), request_id), api_key"
-    count_sql = _spend_log_reads(mock_prisma).call_args_list[0][0][0]
-    assert f"GROUP BY {group_key}" in count_sql
-
-    page_call = _spend_log_reads(mock_prisma).call_args_list[1][0]
-    page_sql = page_call[0]
-    assert f"DISTINCT ON ({group_key})" in page_sql
-    assert "OFFSET" in page_sql
-    assert page_call[-2:] == (50, 50), "page 2 of 50 skips the first 50 sessions"
 
     assert response["total"] == 12
     assert "next_session_cursor" not in response
@@ -734,6 +666,8 @@ async def test_spend_logs_ui_request_id_lookup_with_grouping_returns_exact_row(m
 
     response = await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
@@ -749,9 +683,6 @@ async def test_spend_logs_ui_request_id_lookup_with_grouping_returns_exact_row(m
         group_by_session=True,
     )
 
-    page_call = _spend_log_reads(mock_prisma).call_args_list[1]
-    assert "request_id = $" in page_call[0][0], "the request_id equality filter must survive grouping"
-    assert "req-deep-link" in page_call[0]
     assert [row["request_id"] for row in response["data"]] == ["req-deep-link"]
     assert response["total"] == 1
 
@@ -765,6 +696,8 @@ async def _spend_logs_ui_page(mock_prisma: MagicMock, monkeypatch: pytest.Monkey
     mock_request.url.path = "/spend/logs/ui"
     return await ui_view_spend_logs(
         log_team_lookup=await get_log_team_lookup(),
+        exclude_internal_health_checks=False,
+        **_NO_EXTRA_FILTERS,
         request=mock_request,
         api_key=None,
         user_id=None,
