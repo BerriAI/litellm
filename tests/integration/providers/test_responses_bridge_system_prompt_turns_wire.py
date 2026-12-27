@@ -187,11 +187,17 @@ class _Upstream:
         return _ITEMS.validate_python(self.body["input"])
 
 
-def _converse(gateway: Gateway, deployment: _Deployment, conversation: _Conversation) -> tuple[_Upstream, ...]:
+def _converse(
+    gateway: Gateway, deployment: _Deployment, conversation: _Conversation, *, cache_key_opt_in: bool = False
+) -> tuple[_Upstream, ...]:
     with wire_server(_upstream(conversation)) as wire, gateway.scenario() as scenario:
         model: Final = deployment.register(scenario, wire.url)
+        key: Final = (
+            scenario.key(models=[model], metadata={"enable_prompt_caching": True}) if cache_key_opt_in else None
+        )
         replies: Final = tuple(
-            gateway.request("POST", _PATHS[conversation.endpoint], conversation.body(model, turn)) for turn in _TURNS
+            gateway.request("POST", _PATHS[conversation.endpoint], conversation.body(model, turn), key=key)
+            for turn in _TURNS
         )
         posted: Final = tuple(request for request in wire.drain() if request.method == "POST")
     assert [reply.status_code for reply in replies] == [200] * len(_TURNS), [reply.text for reply in replies]
@@ -236,13 +242,49 @@ def test_system_prompt_leads_the_input_on_every_turn_of_a_bridged_conversation(
 
 @pytest.mark.parametrize("stream", _STREAMS)
 @pytest.mark.parametrize("endpoint", _ENDPOINTS)
-def test_bedrock_runtime_system_prompt_leads_each_turn(gateway: Gateway, endpoint: Endpoint, stream: bool) -> None:
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_bedrock_runtime_system_prompt_cache_opt_in(
+    gateway: Gateway, endpoint: Endpoint, stream: bool, opt_in: bool
+) -> None:
     conversation: Final = _Conversation(endpoint=endpoint, marker=uuid.uuid4().hex, stream=stream)
-    upstream: Final = _converse(gateway, _RUNTIME_DEPLOYMENT, conversation)
+    upstream: Final = _converse(gateway, _RUNTIME_DEPLOYMENT, conversation, cache_key_opt_in=opt_in)
 
     for sent in upstream:
-        _assert_system_prompt_leads_the_input(sent, conversation.system_prompt)
+        assert "enable_prompt_caching" not in sent.body
+        if opt_in:
+            _assert_system_prompt_leads_the_input(sent, conversation.system_prompt)
+        else:
+            assert sent.body.get("instructions") == conversation.system_prompt
     _assert_each_turn_extends_the_last(upstream)
+
+
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("client_marks", [False, True], ids=["one-shot-subagent", "client-breakpoint"])
+def test_bedrock_runtime_cache_opt_in_stands_down(gateway: Gateway, endpoint: Endpoint, client_marks: bool) -> None:
+    conversation: Final = _Conversation(endpoint=endpoint, marker=uuid.uuid4().hex)
+    prompt: Final = "Be brief." if client_marks else "x-anthropic-billing-header: cc_is_subagent=true;"
+    user: Final[JsonValue] = (
+        [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}] if client_marks else "hi"
+    )
+    history: Final[list[JsonValue]] = [{"role": "user", "content": user}]
+    fields: Final[dict[str, JsonValue]] = (
+        {"messages": [{"role": "system", "content": prompt}, *history]}
+        if endpoint == "chat"
+        else {"system": prompt, "messages": history, "max_tokens": 64}
+    )
+    with wire_server(_upstream(conversation)) as wire, gateway.scenario() as scenario:
+        model: Final = _RUNTIME_DEPLOYMENT.register(scenario, wire.url)
+        response: Final = gateway.request(
+            "POST",
+            _PATHS[endpoint],
+            {"model": model, **fields},
+            key=scenario.key(models=[model], metadata={"enable_prompt_caching": True}),
+            headers={"user-agent": "claude-cli/2.1.263 (external, cli)"},
+        )
+        posted: Final = tuple(request for request in wire.drain() if request.method == "POST")
+    assert response.status_code == 200, response.text
+    assert len(posted) == 1
+    assert _JSON_OBJECT.validate_json(posted[0].body).get("instructions") == prompt
 
 
 @pytest.mark.parametrize("stream", _STREAMS)

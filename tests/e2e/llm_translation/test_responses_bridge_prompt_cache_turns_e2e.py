@@ -74,7 +74,12 @@ BACKENDS: Final = (
         "bedrock_runtime",
         "bedrock_runtime",
         Provider.BEDROCK,
-        LiteLLMParamsBody(model="bedrock/global.openai.gpt-6.2-sol", aws_region_name="us-east-1", drop_params=True),
+        LiteLLMParamsBody(
+            model="bedrock/global.openai.gpt-6.2-sol",
+            aws_region_name="us-east-1",
+            drop_params=True,
+            enable_prompt_caching=True,
+        ),
         skip_reason="Stage IAM lacks bedrock:InvokeModel on the default Bedrock Runtime project",
         mode="responses",
     ),
