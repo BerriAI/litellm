@@ -1887,6 +1887,17 @@ def _redacted_registry_dump(servers: dict[str, MCPServer]) -> dict[str, dict[str
     }
 
 
+def caller_authorization_consumer_ids(
+    scope_servers: Sequence[MCPServer],
+) -> frozenset[str]:
+    """Server IDs in ``scope_servers`` that consume the caller's request-wide ``Authorization``."""
+    return frozenset(
+        other.server_id
+        for other in scope_servers
+        if other is not None and _consumes_caller_authorization(other)
+    )
+
+
 def caller_authorization_fans_out(
     server: MCPServer,
     scope_servers: Sequence[MCPServer] | None,

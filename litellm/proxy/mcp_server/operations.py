@@ -6,7 +6,7 @@ import traceback
 import types
 import uuid
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -137,6 +137,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legac
     _client_forwarded_authorization_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _resolve_openapi_tool_auth,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _should_strip_caller_authorization,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    caller_authorization_consumer_ids,
     caller_authorization_fans_out,
     client_forwarded_authorization_headers,
     global_mcp_server_manager,
@@ -376,17 +377,16 @@ _mcp_server_admission_memo: Final[ContextVar[dict[str, asyncio.Task[ProxyRateLim
 )
 
 
-_mcp_listing_credential_scope: Final[ContextVar[tuple[MCPServer, ...]]] = ContextVar(
-    "mcp_listing_credential_scope", default=()
+_mcp_listing_credential_scope: Final[ContextVar[frozenset[str]]] = ContextVar(
+    "mcp_listing_credential_scope", default=frozenset()
 )
 
 
 @contextmanager
-def shared_mcp_listing(servers: Sequence[MCPServer]) -> Generator[None]:
-    """Treat every listing made inside the block as one discovery over ``servers``: each server's rate
-    limit is charged once, and the caller's request-wide Authorization is withheld as if all of them
-    were listed together."""
-    credential_scope: Final = _mcp_listing_credential_scope.set((*_mcp_listing_credential_scope.get(), *servers))
+def _shared_mcp_listing_scope(consuming_server_ids: frozenset[str]) -> Generator[None]:
+    credential_scope: Final = _mcp_listing_credential_scope.set(
+        _mcp_listing_credential_scope.get() | consuming_server_ids
+    )
     admission: Final = _mcp_server_admission_memo.set({}) if _mcp_server_admission_memo.get() is None else None
     try:
         yield
@@ -394,6 +394,13 @@ def shared_mcp_listing(servers: Sequence[MCPServer]) -> Generator[None]:
         if admission is not None:
             _mcp_server_admission_memo.reset(admission)
         _mcp_listing_credential_scope.reset(credential_scope)
+
+
+def shared_mcp_listing(servers: Sequence[MCPServer]) -> AbstractContextManager[None]:
+    """Treat every listing made inside the block as one discovery over ``servers``: each server's rate
+    limit is charged once, and the caller's request-wide Authorization is withheld as if all of them
+    were listed together."""
+    return _shared_mcp_listing_scope(caller_authorization_consumer_ids(servers))
 
 
 async def _enforce_mcp_server_rate_limit(
@@ -1196,8 +1203,12 @@ def _prepare_mcp_server_headers(
     # x-mcp-{alias}-authorization. The decision is computed once so BOTH the forwarding branch and
     # the extra_headers copy loop below honor it — otherwise a server that lists Authorization in
     # extra_headers would re-copy the withheld bearer from raw_headers and replay it anyway.
-    withhold_forwarded_authorization: Final = is_client_forwarded_mode and caller_authorization_fans_out(
-        server, None if scope_servers is None else (*scope_servers, *_mcp_listing_credential_scope.get())
+    withhold_forwarded_authorization: Final = is_client_forwarded_mode and (
+        caller_authorization_fans_out(server, scope_servers)
+        or (
+            scope_servers is not None
+            and any(server_id != server.server_id for server_id in _mcp_listing_credential_scope.get())
+        )
     )
     if server.auth_type == MCPAuth.oauth2:
         # For OAuth2 M2M servers, upstream Authorization must come from
