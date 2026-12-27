@@ -179,6 +179,15 @@ class _SupportsGetWithDefault(Protocol):
     def get(self, key: str, default: object = None, /) -> object: ...
 
 
+def _entries_are_messages(messages: object) -> bool:
+    if isinstance(messages, str):
+        return True
+    if not isinstance(messages, Iterable):
+        return False
+    entries: Final = cast(Iterable[object], messages)  # cast-ok: isinstance leaves the element type unknown
+    return all(has_attributes(entry, _SupportsGetWithDefault, "get") for entry in entries)
+
+
 @dataclass(frozen=True, slots=True)
 class _AttributeReads:
     source: object
@@ -2975,16 +2984,19 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 tools: Final = optional_params["tools"]
                 self.set_tools_attributes(span, tools)
 
-            if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
+            if (
+                kwargs.get("messages")
+                and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES
+                and _entries_are_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
+            ):
                 transformed_messages = self._transform_messages_to_otel_semantic_conventions(
                     logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
                 )
-                if transformed_messages:
-                    self.safe_set_attribute(
-                        span=span,
-                        key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
-                        value=safe_dumps(transformed_messages),
-                    )
+                self.safe_set_attribute(
+                    span=span,
+                    key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
+                    value=safe_dumps(transformed_messages),
+                )
 
             # Coalesce the different kwarg names that carry the system
             # prompt depending on the call path:
@@ -3174,9 +3186,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         transformed: Final = []
         for msg in messages:
-            if not has_attributes(msg, _SupportsGetWithDefault, "get"):
-                continue
-            msg_fields = msg
+            msg_fields = require_attributes(msg, _SupportsGetWithDefault, "get")
             role = msg_fields.get("role", "user")
             content = msg_fields.get("content", "")
             parts = []

@@ -3807,7 +3807,7 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         )
 
     def test_embedding_token_array_input_does_not_stop_later_attributes(self):
-        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], ["tool_calls id"]):
+        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], [{"role": "user", "content": "hi"}, [1, 2, 3]]):
             with self.subTest(tokens=tokens):
                 span = MagicMock()
                 kwargs = {
