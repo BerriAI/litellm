@@ -1488,9 +1488,10 @@ def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mappi
         return result
     return TextCompletionStreamWrapper(
         completion_stream=result,
+        cached_stream=result,
+        custom_llm_provider=result.custom_llm_provider,
         model=kwargs.get("model"),
         stream_options=as_str_mapping(kwargs.get("stream_options")),
-        custom_llm_provider=result.custom_llm_provider,
         usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
     )
 
@@ -7236,6 +7237,8 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model

@@ -790,20 +790,27 @@ class LLMCachingHandler:
                         model=f"{custom_llm_provider}/{provider_model}",
                         kwargs=kwargs,
                         cached_result=stored_response,
+                        original_response="",
                         is_async=False,
                         custom_llm_provider=custom_llm_provider,
                         entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
                     )
-                    converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=stored_response,
-                        call_type=call_type,
-                        kwargs=kwargs,
-                        logging_obj=logging_obj,
-                        model=model,
-                        custom_llm_provider=kwargs.get("custom_llm_provider", None),
-                        args=args,
-                        stored_model_prefix=_stored_model_prefix(cached_result),
-                    )
+                    try:
+                        converted_result: Final = self._convert_cached_result_to_model_response(
+                            cached_result=stored_response,
+                            call_type=call_type,
+                            kwargs=kwargs,
+                            logging_obj=logging_obj,
+                            model=model,
+                            custom_llm_provider=kwargs.get("custom_llm_provider", None),
+                            args=args,
+                            stored_model_prefix=_stored_model_prefix(cached_result),
+                        )
+                    except Exception:
+                        logging_obj.model_call_details["original_response"] = str(  # rebind-ok: failure callbacks
+                            stored_response
+                        )
+                        raise
                     logging_obj.model_call_details["original_response"] = str(  # rebind-ok: callbacks read it later
                         converted_result
                     )
@@ -1739,6 +1746,7 @@ class LLMCachingHandler:
         custom_llm_provider: str | None = None,
         cache_duration_ms: float | None = None,
         entry_prompt_follows_key: bool = False,
+        original_response: str | None = None,
     ):
         """
         Helper function to update the LiteLLMLoggingObj environment variables.
@@ -1788,7 +1796,7 @@ class LLMCachingHandler:
             litellm_params=litellm_params,
             input=(request_kwargs.get("messages", "") if not is_embedding else request_kwargs.get("input", "")),
             api_key=request_kwargs.get("api_key", None),
-            original_response=str(cached_result),
+            original_response=str(cached_result) if original_response is None else original_response,
             additional_args=None,
             stream=request_kwargs.get("stream", False),
             custom_llm_provider=custom_llm_provider,

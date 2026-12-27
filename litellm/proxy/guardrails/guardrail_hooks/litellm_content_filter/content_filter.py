@@ -91,6 +91,7 @@ _StreamItemT = TypeVar("_StreamItemT")
 _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
+ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 
 
 WORD_NUMBER_MAP: Final = {
@@ -374,6 +375,12 @@ class CategoryFileData(TypedDict, total=False):
     additional_block_words: Sequence[str]
     phrase_patterns: Sequence[str]
     match_whole_words: ReadOnly[bool]
+
+
+def _scan_views(text: str) -> tuple[str, ...]:
+    """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
+    unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
+    return (text,) if unescaped == text else (text, unescaped)
 
 
 def _contains_whole_phrase(phrase: str, text: str) -> bool:
@@ -1052,6 +1059,15 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _find_pattern_spans(self, text: str, pattern_entry: CompiledPatternEntry) -> list[tuple[int, int]]:
         """Return all match spans for a pattern, applying contextual rules if required."""
 
+        return self._merge_spans(
+            list(
+                itertools.chain.from_iterable(
+                    self._find_pattern_spans_in_view(view, pattern_entry) for view in _scan_views(text)
+                )
+            )
+        )
+
+    def _find_pattern_spans_in_view(self, text: str, pattern_entry: CompiledPatternEntry) -> Sequence[tuple[int, int]]:
         regex: Final[Pattern[str]] = pattern_entry["regex"]
         keyword_regex: Final[Pattern[str] | None] = pattern_entry.get("keyword_regex")
         allow_word_numbers: Final[bool] = pattern_entry.get("allow_word_numbers", False)
@@ -1671,19 +1687,26 @@ class ContentFilterGuardrail(CustomGuardrail):
             all_exceptions.extend(category.exceptions)
 
         # Check conditional categories first
-        conditional_match: Final = self._check_conditional_categories(text, all_exceptions)
+        views: Final = _scan_views(text)
+        conditional_match: Final = next(
+            filter(None, (self._check_conditional_categories(view, all_exceptions) for view in views)), None
+        )
         if conditional_match:
             matched_phrase, category_name, severity, action = conditional_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check phrase patterns (regex-based paraphrase detection)
-        phrase_match: Final = self._check_phrase_patterns(text, all_exceptions)
+        phrase_match: Final = next(
+            filter(None, (self._check_phrase_patterns(view, all_exceptions) for view in views)), None
+        )
         if phrase_match:
             matched_phrase, category_name, severity, action = phrase_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, all_exceptions)
+        category_keyword_match: Final = next(
+            filter(None, (self._check_category_keywords(view, all_exceptions) for view in views)), None
+        )
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)

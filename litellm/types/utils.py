@@ -2762,7 +2762,7 @@ def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
     text_choices: Final = [
         text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
     ]
-    return text_choices if text_choices or not choices else [TextChoices()]
+    return text_choices or [TextChoices()]
 
 
 class TextCompletionResponse(OpenAIObject):
