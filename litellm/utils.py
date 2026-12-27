@@ -352,6 +352,7 @@ except (ImportError, AttributeError, TypeError):
 claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import (
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -1501,6 +1502,12 @@ def _is_converted_stream_result(result: object) -> bool:
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     return isinstance(result, (CustomStreamWrapper, BaseResponsesAPIStreamingIterator))
+
+
+async def _collect_complete_response_chunks(result: object) -> list[object]:
+    if isinstance(result, AsyncIterable):
+        return [chunk async for chunk in result]
+    return list(cast(Iterable[object], result))
 
 
 async def _run_success_deployment_hook_on_converted_chat_stream(
@@ -3121,7 +3128,9 @@ def client(original_function):
                         else None
                     )
                     streamed_chunks: Final = (
-                        [chunk async for chunk in bedrock_stream] if bedrock_stream is not None else list(result)
+                        [chunk async for chunk in bedrock_stream]
+                        if bedrock_stream is not None
+                        else await _collect_complete_response_chunks(result)
                     )
                     assembly_chunks: Final = (
                         bedrock_stream.chunks

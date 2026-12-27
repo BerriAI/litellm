@@ -6112,6 +6112,16 @@ def _assert_cache_hit_logged_as_stream(capture: _SuccessKwargsCapture, success_k
 
 
 @pytest.mark.asyncio
+async def test_complete_response_collects_an_async_stream() -> None:
+    from litellm.utils import _collect_complete_response_chunks
+
+    async def stream():
+        yield "Hello"
+
+    assert await _collect_complete_response_chunks(stream()) == ["Hello"]
+
+
+@pytest.mark.asyncio
 async def test_wrapper_async_logs_converted_chat_stream_with_standard_logging_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
