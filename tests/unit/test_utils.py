@@ -37,6 +37,7 @@ from litellm._internal_context import is_internal_call
 from litellm._logging import (
     CorrelationContextFilter,
     JsonFormatter,
+    sanitize_verbose_output,
     session_id_var,
     trace_id_var,
     verbose_logger,
@@ -8223,6 +8224,63 @@ class TestVerboseRequestLineRedaction:
         assert "model='gpt-3.5-turbo'" in printed
         assert "max_tokens=17" in printed
         assert "temperature=0.25" in printed
+
+
+def test_print_verbose_redacts_credentials_and_escapes_control_chars(capsys, monkeypatch):
+    from litellm.utils import print_verbose
+
+    monkeypatch.setattr(litellm, "set_verbose", True)
+    print_verbose({"api_key": "sk-fake-lit9999-secret", "message": "safe\nforged"})
+
+    printed: Final = capsys.readouterr().out
+    assert "sk-fake-lit9999-secret" not in printed
+    assert "REDACTED" in printed
+    assert "safe\\nforged" in printed
+
+
+def test_logging_print_verbose_redacts_short_structured_api_key(capsys, monkeypatch) -> None:
+    from litellm._logging import print_verbose
+
+    monkeypatch.setattr("litellm._logging.set_verbose", True)
+    print_verbose({"api_key": "short"})
+
+    printed: Final = capsys.readouterr().out
+    assert "short" not in printed
+    assert "REDACTED" in printed
+
+
+@pytest.mark.parametrize(
+    ("value", "secret"),
+    [
+        ({"api_key": "sk-fake-lit6823-plain"}, "sk-fake-lit6823-plain"),
+        ({"extra": [{"api_key": "sk-fake-lit6823-nested"}]}, "sk-fake-lit6823-nested"),
+        ([{"api_key": "sk-fake-lit6823-list"}], "sk-fake-lit6823-list"),
+        (({"api_key": "sk-fake-lit6823-tuple"},), "sk-fake-lit6823-tuple"),
+        ("Authorization: Bearer sk-fake-lit6823-string", "sk-fake-lit6823-string"),
+        (b"sk-fake-lit6823-bytes", "sk-fake-lit6823-bytes"),
+        (ValueError("api_key=sk-fake-lit6823-exception"), "sk-fake-lit6823-exception"),
+    ],
+)
+def test_sanitize_verbose_output_redacts_credentials(value: object, secret: str) -> None:
+    assert secret not in sanitize_verbose_output(value)
+
+
+def test_sanitize_verbose_output_escapes_terminal_controls() -> None:
+    value: Final = "before\r\n\x85\u2028\u2029\x1b[31mred\x00after"
+
+    sanitized: Final = sanitize_verbose_output(value)
+
+    assert sanitized == r"before\x0d\x0a\x85\u2028\u2029\x1b[31mred\x00after"
+
+
+def test_sanitize_verbose_output_keeps_control_sanitizing_when_secret_redaction_is_disabled(monkeypatch) -> None:
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", False)
+    value: Final = {"api_key": "plain-secret", "message": "safe\nforged"}
+
+    sanitized: Final = sanitize_verbose_output(value)
+
+    assert "plain-secret" in sanitized
+    assert r"safe\nforged" in sanitized
 
 
 class TestFinalOptionalParamsLineRedaction:

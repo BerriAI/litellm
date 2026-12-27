@@ -12,6 +12,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
+from litellm._logging import sanitize_verbose_output
 from litellm.integrations.custom_logger import CustomLogger
 
 _ATTRIBUTE_VALUE: Final = TypeAdapter(object)
@@ -21,7 +22,7 @@ _ATTRIBUTE_VALUE: Final = TypeAdapter(object)
 # Once defined, these can be passed in proxy_config.yaml
 def print_verbose(print_statement: object):
     if litellm.set_verbose:
-        print(print_statement)  # noqa
+        print(sanitize_verbose_output(print_statement))  # noqa
 
 
 class MyCustomHandler(CustomLogger):
