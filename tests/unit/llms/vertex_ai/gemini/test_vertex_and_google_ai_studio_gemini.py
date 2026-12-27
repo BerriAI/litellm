@@ -4317,13 +4317,8 @@ def test_gemini_citations_cover_the_cited_sentence_in_each_of_two_cited_answer_p
     first_part: Final = "Here are the numbers. " + " ".join(first)
     second_part: Final = "The ratio is 1.09. " + " ".join(second)
     supports: Final = [
-        {
-            "segment": {"startIndex": start, "endIndex": start + len(sentence.encode()), "text": sentence},
-            "groundingChunkIndices": [0],
-        }
-        for part, sentences in ((first_part, first), (second_part, second))
-        for sentence in sentences
-        for start in (len(part[: part.index(sentence)].encode()),)
+        *_split_turn_grounding(first_part, first)["groundingSupports"],
+        *_split_turn_grounding(second_part, second)["groundingSupports"],
     ]
     respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:generateContent").mock(
         return_value=httpx.Response(
@@ -4343,7 +4338,7 @@ def test_gemini_citations_cover_the_cited_sentence_in_each_of_two_cited_answer_p
                         "index": 0,
                         "finishReason": "STOP",
                         "groundingMetadata": {
-                            "groundingChunks": [{"web": {"uri": "https://example.com/un", "title": "un"}}],
+                            "groundingChunks": _split_turn_grounding(second_part, second)["groundingChunks"],
                             "groundingSupports": supports,
                         },
                     }
