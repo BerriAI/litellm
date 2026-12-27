@@ -10,6 +10,7 @@ spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 """
 
 import asyncio
+import gc
 import json
 import os
 import queue
@@ -1568,6 +1569,76 @@ def test_spans_queued_from_a_second_event_loop_are_still_sent_after_the_first_lo
     finally:
         first.exit()
         second.exit()
+
+
+class _LoopThatCollectsGarbageWhenRunningCodeCreatesATask(asyncio.SelectorEventLoop):
+    def create_task(self, *args: Any, **kwargs: Any) -> Any:
+        if self.is_running():
+            _ = gc.collect()
+        return super().create_task(*args, **kwargs)
+
+
+def test_sync_calls_that_each_log_on_a_short_lived_event_loop_never_freeze_on_a_discarded_flush_timer(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+) -> None:
+    logger_built_without_event_loop.flush_interval = 3600
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    logged: Final[list[int]] = []
+
+    async def log_one_call_and_let_its_flush_timer_start() -> None:
+        await logger_built_without_event_loop.async_log_success_event(
+            build_payload(), None, start, start + timedelta(seconds=2)
+        )
+        await asyncio.sleep(0)
+
+    def log_each_call_on_its_own_loop() -> None:
+        for call in range(4):
+            loop = _LoopThatCollectsGarbageWhenRunningCodeCreatesATask()
+            loop.run_until_complete(log_one_call_and_let_its_flush_timer_start())
+            loop.close()
+            logged.append(call)
+
+    app_thread: Final = threading.Thread(target=log_each_call_on_its_own_loop, daemon=True)
+    app_thread.start()
+    app_thread.join(timeout=30)
+
+    assert logged == [0, 1, 2, 3], f"logging froze after calls {logged} while a discarded flush timer was collected"
+
+
+def test_event_loop_that_runs_only_during_its_own_calls_still_sends_its_spans_when_another_loop_logs_in_between(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    flush_timers: "queue.Queue[_FlushTimer]",
+    respx_mock: respx.MockRouter,
+) -> None:
+    sent: Final = asyncio.Event()
+
+    def accept(_: httpx.Request) -> httpx.Response:
+        sent.set()
+        return httpx.Response(202)
+
+    intake: Final = respx_mock.post(INTAKE_URL).mock(side_effect=accept)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    first: Final = asyncio.new_event_loop()
+    second: Final = asyncio.new_event_loop()
+    try:
+        for paused_loop in (first, second, first, second):
+            paused_loop.run_until_complete(
+                logger_built_without_event_loop.async_log_success_event(
+                    build_payload(), None, start, start + timedelta(seconds=2)
+                )
+            )
+        while not flush_timers.empty():
+            timer_loop, fire = flush_timers.get()
+            if timer_loop is first:
+                fire.set()
+
+        first.run_until_complete(asyncio.wait_for(sent.wait(), timeout=30))
+
+        assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 4
+    finally:
+        first.close()
+        second.close()
 
 
 def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
