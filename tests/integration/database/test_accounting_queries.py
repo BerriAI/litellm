@@ -561,10 +561,14 @@ async def test_customer_budget_update_validates_the_limits_it_locked_before_repl
         ) == [{"max_budget": 3}]
     patch: Final = Budget(max_budget=12, budget_limits=None)
     async with connected_proxy_database(shadowed_database) as client:
-        with pytest.raises(ValidationError):
+
+        async def update() -> str:
             async with transactions.transaction(client) as tx:
                 store: Final = CustomerHierarchyStore(tx, datetime.now(timezone.utc), premium_user=True)
-                await store.update_budget(budget_id, patch, "editor")
+                return await store.update_budget(budget_id, patch, "editor")
+
+        with pytest.raises(ValidationError):
+            await update()
         assert read_rows(
             'SELECT max_budget, updated_by FROM public."LiteLLM_BudgetTable" WHERE budget_id = %s',
             (budget_id,),
@@ -575,9 +579,7 @@ async def test_customer_budget_update_validates_the_limits_it_locked_before_repl
             (budget_id,),
             database_url=shadowed_database,
         )
-        async with transactions.transaction(client) as retry:
-            retried: Final = CustomerHierarchyStore(retry, datetime.now(timezone.utc), premium_user=True)
-            assert await retried.update_budget(budget_id, patch, "editor") == budget_id
+        assert await update() == budget_id
     assert read_rows(
         'SELECT max_budget, updated_by FROM public."LiteLLM_BudgetTable" WHERE budget_id = %s',
         (budget_id,),

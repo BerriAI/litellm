@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import fetch_in_chunks
+from litellm.repositories.transactions import QueryFailure
 
 if TYPE_CHECKING:
     import httpx
@@ -2948,7 +2949,7 @@ async def resolve_claude_sso_team(
 
     try:
         user: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(user_id, use_writer=True)
-    except (OSError, PrismaError, *DB_CONNECTION_ERROR_TYPES) as exc:
+    except (OSError, PrismaError, QueryFailure, *DB_CONNECTION_ERROR_TYPES) as exc:
         raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from exc
     if user is None or team_id not in user.teams:
         return None

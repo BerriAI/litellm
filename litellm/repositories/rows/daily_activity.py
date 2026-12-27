@@ -37,7 +37,7 @@ class DailyActivityRowsRepository:
     ) -> int:
         return await self._repository.daily_count(filters.arguments(), use_writer=rust_database.read_from_writer(False))
 
-    async def daily_page(self, filters: ActivityFilters, limit: int, offset: int) -> tuple["DailyActivityRow", ...]:
+    async def daily_page(self, filters: ActivityFilters, limit: int, offset: int) -> tuple[DailyActivityRow, ...]:
         from prisma import models
 
         result: Final = await self._repository.daily_page(

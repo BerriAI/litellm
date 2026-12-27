@@ -19652,7 +19652,7 @@ async def _fetch_team_access_group_models(
             access_group_ids,
             lambda chunk: database_rows.AccessGroupRowsRepository(prisma_client).records_by_access_group_id_in(chunk),
         )
-    except (PrismaError, httpx.TransportError) as e:
+    except (PrismaError, database_transactions.QueryFailure, httpx.TransportError) as e:
         verbose_proxy_logger.warning(
             "Could not read access groups %s for team %s, so their models are left out of its model info: %s",
             access_group_ids,

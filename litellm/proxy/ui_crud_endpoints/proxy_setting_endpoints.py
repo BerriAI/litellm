@@ -1386,6 +1386,8 @@ async def _load_environment_variables_param(
             "environment_variables", use_writer=repo.use_writer
         )
         param_value: Final = None if entry is None else _parse_environment_variables_param(entry.param_value)
+    except database_transactions.QueryFailure:
+        return ValueError("Database read failed")
     except (PrismaError, ValueError) as e:
         return e
     else:

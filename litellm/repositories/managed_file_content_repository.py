@@ -4,7 +4,7 @@ from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
+    from prisma import models as prisma_models  # noqa: F401  # referenced in the quoted base class
 
 
 class ManagedFileContentRepository(PrismaTableRepository["prisma_models.LiteLLM_ManagedFileContentTable"]):

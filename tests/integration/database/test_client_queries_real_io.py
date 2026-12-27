@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from litellm.proxy.utils import hash_token_if_needed
 from litellm.repositories.transactions import QueryFailure
 from tests.integration._support.agent_database import migrated_database
-from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.database import private_schema, read_rows, write_rows
 from tests.integration._support.prisma_clients import connected_proxy_database
 
 
@@ -299,3 +299,73 @@ async def test_expiry_alerts_respect_opt_in_and_exclude_blocked_ownerless_and_pa
         selected: Final = frozenset(row["token"] for row in due)
         assert {ordinary, extended} <= selected
         assert selected.isdisjoint(rejected)
+
+
+@pytest.mark.asyncio
+async def test_discovered_tools_remain_listed_when_the_owner_lookup_fails() -> None:
+    from psycopg import sql
+
+    from litellm.proxy.db.tool_registry_writer import list_tools
+
+    tool_name: Final = uuid.uuid4().hex
+    with private_schema("LiteLLM_ToolTable") as (connection, schema, url):
+        connection.execute(
+            sql.SQL('INSERT INTO {}."LiteLLM_ToolTable" (tool_id, tool_name, key_hash) VALUES (%s, %s, %s)').format(
+                sql.Identifier(schema)
+            ),
+            (uuid.uuid4().hex, tool_name, uuid.uuid4().hex),
+        )
+        async with connected_proxy_database(url) as client:
+            tools: Final = await list_tools(client)
+        assert [(tool.tool_name, tool.user) for tool in tools] == [(tool_name, None)]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_access_groups_contribute_no_models_to_team_info() -> None:
+    from litellm.proxy.proxy_server import _fetch_team_access_group_models
+
+    with private_schema() as (_, _, url):
+        async with connected_proxy_database(url) as client:
+            assert await _fetch_team_access_group_models(uuid.uuid4().hex, (uuid.uuid4().hex,), client) == ()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_sso_membership_is_distinct_from_an_unknown_user() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.ui_sso import resolve_claude_sso_team
+
+    with private_schema() as (_, _, url):
+        async with connected_proxy_database(url) as client:
+            with pytest.raises(HTTPException) as failed:
+                await resolve_claude_sso_team(prisma_client=client, user_id=uuid.uuid4().hex, team_id=uuid.uuid4().hex)
+        assert failed.value.status_code == 503
+        assert failed.value.detail == "User membership is temporarily unavailable"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_legacy_sso_settings_report_the_error_after_saving_the_dedicated_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+    from psycopg import sql
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import SSOConfig, update_sso_settings
+
+    with private_schema("LiteLLM_SSOConfig") as (connection, schema, url):
+        async with connected_proxy_database(url) as client:
+            monkeypatch.setattr(proxy_server, "prisma_client", client)
+            monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+            monkeypatch.setattr(proxy_server.proxy_config, "get_config", AsyncMock(return_value={}))
+            monkeypatch.setattr(proxy_server, "create_config_audit_log", AsyncMock())
+            with pytest.raises(HTTPException) as failed:
+                await update_sso_settings(SSOConfig(), UserAPIKeyAuth())
+        assert failed.value.status_code == 500
+        assert failed.value.detail == {"error": "Error updating environment_variables: Database read failed"}
+        assert connection.execute(
+            sql.SQL('SELECT id FROM {}."LiteLLM_SSOConfig"').format(sql.Identifier(schema))
+        ).fetchall() == [("sso_config",)]

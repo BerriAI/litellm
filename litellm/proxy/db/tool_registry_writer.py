@@ -32,6 +32,7 @@ from litellm.proxy.db.exception_handler import (
 from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
 from litellm.proxy.db.tool_table_bulk_upsert import tool_discovery_rows, tool_upsert_chunks
 from litellm.repositories import rows as database_rows
+from litellm.repositories.transactions import QueryFailure
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.tool_management import (
@@ -224,7 +225,7 @@ async def _key_owners_or_none(
 
     try:
         return await _key_owners(prisma_client, key_hashes)
-    except PrismaError as e:
+    except (PrismaError, QueryFailure) as e:
         verbose_proxy_logger.error("tool_registry_writer owner lookup error: %s", e)
         return _NO_OWNERS
 
