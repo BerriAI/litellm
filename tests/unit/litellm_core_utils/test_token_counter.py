@@ -4681,6 +4681,39 @@ def test_a_pick_and_its_attempt_share_a_failed_image_download_and_the_next_pick_
     assert downloads.urls == [url, url]
 
 
+@pytest.mark.parametrize(
+    ("outcomes", "attempt_sees"),
+    [
+        ((ConnectionError("unreachable"), ConnectionError("still unreachable"), _png_bytes(512, 384)), None),
+        ((ConnectionError("unreachable"), _png_bytes(512, 384)), (512, 384)),
+    ],
+    ids=["a-later-failure-keeps-the-picks", "a-later-read-replaces-it"],
+)
+def test_a_check_outside_the_pick_that_fails_again_leaves_the_picks_failure_for_its_attempt(
+    outcomes: tuple[bytes | Exception, ...], attempt_sees: tuple[int, int] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: Final = _ImageDownloads(*outcomes)
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    def _sized_or_none() -> tuple[int, int] | None:
+        try:
+            return get_image_dimensions(url)
+        except ValueError:
+            return None
+
+    with image_urls_sized_once_per_call():
+        begin_image_pick()
+        with image_download_failures_shared():
+            picked: Final = _sized_or_none()
+        _outside_the_pick: Final = _sized_or_none()
+        with image_download_failures_shared():
+            attempted: Final = _sized_or_none()
+
+    assert (picked, attempted) == (None, attempt_sees)
+    assert downloads.urls == [url, url]
+
+
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:
     outcome: Final[Future[tuple[int, int]]] = Future()
     context: Final = contextvars.copy_context()

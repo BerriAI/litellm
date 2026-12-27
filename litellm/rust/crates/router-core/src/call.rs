@@ -842,9 +842,9 @@ impl<H: RouterHost> Call<'_, H> {
         checked.iter().filter(|d| ids.contains(&d.id)).count() < ids.len()
     }
 
-    /// `run_async_fallback` over one chain: the depth is checked once on entry, unless the chain
-    /// is a request over one deployment's itpm re-picking its own group (`uncounted`), then every
-    /// target tried counts one more. When the chain served nothing, the error its last hop
+    /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
+    /// target tried counts one more, except in a chain that re-picks the group of a request over
+    /// one deployment's itpm (`uncounted`), which neither checks nor adds to the depth. When the chain served nothing, the error its last hop
     /// raised (`error_from_fallbacks`), or `None` when no hop ran.
     fn run_fallbacks<'a>(
         &'a self,
@@ -963,7 +963,9 @@ impl<H: RouterHost> Call<'_, H> {
                     _ => unroutable = None,
                 }
                 let group = unroutable.as_ref().map_or(group, id_text);
-                hop += 1;
+                if !uncounted {
+                    hop += 1;
+                }
                 self.host.observe(&RouterEvent::RetryLogged {
                     scope: at.scope,
                     level: at.level,
@@ -1040,7 +1042,9 @@ impl<H: RouterHost> Call<'_, H> {
                 });
                 match result {
                     Ok(mut response) => {
-                        response.attempted_fallbacks = hop;
+                        if !uncounted {
+                            response.attempted_fallbacks = hop;
+                        }
                         return Ok(response);
                     }
                     Err(raised)

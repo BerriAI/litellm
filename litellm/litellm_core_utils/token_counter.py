@@ -366,12 +366,17 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
             return sizing.size.result().dimensions
     else:
         sizes[url] = claim
+    earlier_failure: Final = known if claim.batch is None else None
     try:
         size: Final = _downloaded_image_size(url)
     except BaseException as error:
         claim.size.set_exception(error)
+        if earlier_failure is not None and sizes.get(url) is claim:
+            sizes[url] = earlier_failure
         raise
     claim.size.set_result(size)
+    if earlier_failure is not None and not size.read_from_image and sizes.get(url) is claim:
+        sizes[url] = earlier_failure
     return size.dimensions
 
 

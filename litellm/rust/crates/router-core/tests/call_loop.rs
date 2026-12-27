@@ -2435,9 +2435,37 @@ async fn a_request_over_one_deployments_itpm_re_picks_its_group_with_fallbacks_o
     let router = router(primary_pair_and_backup(), dynamic, host.clone());
     let response = router.call(Op::from("acompletion"), call).await.unwrap();
     let selected = host.selected();
-    assert_eq!(response.model_group, "primary");
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("primary", 0)
+    );
     assert_eq!(selected.len(), 2);
     assert_ne!(selected[0], selected[1]);
+}
+
+#[tokio::test]
+async fn re_picking_a_group_too_small_for_a_request_counts_only_the_fallback_after_it() {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![
+            over_the_picked_deployments_itpm(),
+            over_the_picked_deployments_itpm(),
+        ],
+    ));
+    let router = router(
+        primary_pair_and_backup(),
+        json!({"max_fallbacks": 1, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("backup", 1)
+    );
+    assert_eq!(host.selected().len(), 3);
 }
 
 #[rstest]

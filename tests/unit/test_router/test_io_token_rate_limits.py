@@ -3328,6 +3328,22 @@ async def test_a_request_too_big_for_its_deployment_goes_to_another_of_its_group
     assert content == "roomy"
 
 
+@pytest.mark.asyncio
+async def test_a_strategy_that_sizes_an_image_again_leaves_no_failing_download_for_the_itpm_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    router: Final = _pair_too_tight_for_the_image({"routing_strategy": "cost-based-routing"})
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(return_value=httpx.Response(503, text="busy"))
+        await router.acompletion(model="pair", messages=messages)
+
+    assert image.call_count == 2
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra
