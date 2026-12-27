@@ -25,6 +25,12 @@ def get_default_encoding() -> "Tokenizer":
 _get_default_encoding = get_default_encoding
 
 
+def get_openai_tokenizer_encoding(model: str) -> "Tokenizer":
+    from litellm.litellm_core_utils.token_counter import openai_tokenizer_encoding
+
+    return openai_tokenizer_encoding(model)
+
+
 def _get_modified_max_tokens() -> "Callable[..., int | None]":
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 

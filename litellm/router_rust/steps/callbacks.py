@@ -230,7 +230,8 @@ class OptionalChecks:
             if model_group is None or self._is_priority_group(model_group):
                 return
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
-                model=model_group, team_id=get_request_team_id(litellm_params)
+                model=model_group,
+                team_id=callback.get_served_team_id(litellm_params) or get_request_team_id(litellm_params),
             )
             cooldown_ids: Final = frozenset(
                 model_id
@@ -238,8 +239,12 @@ class OptionalChecks:
                     model_ids=list(registered_ids), parent_otel_span=None
                 )
             )
+            deployment_name: Final = callback.get_served_deployment_name(litellm_params)
             await callback.async_repin_session_after_success(
-                litellm_params, model_group, registered_ids - cooldown_ids - _declined_session_pin(litellm_params)
+                litellm_params,
+                model_group,
+                registered_ids - cooldown_ids - _declined_session_pin(litellm_params),
+                () if deployment_name is None else self._hosted._core_deployments_named(deployment_name) or (),  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
             )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)
@@ -255,7 +260,17 @@ class OptionalChecks:
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
             session_pin_admits=self._session_pin_admits,
+            registered_deployment_ids=self._registered_deployment_ids,
+            deployments_named=self._deployments_named,
         )
+
+    def _deployments_named(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        return self._hosted._core_deployments_named(model_name) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+
+    def _registered_deployment_ids(self, model_group: str, team_id: str | None) -> Sequence[str]:
+        if team_id is None:
+            return self._hosted._core_get_model_ids(model_group)  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+        return tuple(self._hosted._core_get_candidate_model_ids_for_route(model=model_group, team_id=team_id))  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
 
     async def _session_pin_admits(
         self,
@@ -302,6 +317,8 @@ class OptionalChecks:
         existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
         existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
         existing.session_pin_admits = self._session_pin_admits
+        existing.registered_deployment_ids = self._registered_deployment_ids
+        existing.deployments_named = self._deployments_named
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 
@@ -327,10 +344,7 @@ class OptionalChecks:
 
     def _add_encrypted_content_affinity(self, enable_global_affinity: bool) -> None:
         """``_add_encrypted_content_affinity_check``."""
-        if not (
-            enable_global_affinity
-            or EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
-        ):
+        if not (enable_global_affinity or self._model_group_affinity_needs_encrypted_content()):
             return
         if self.optional_callbacks is None:
             self.optional_callbacks = []
@@ -395,9 +409,40 @@ class OptionalChecks:
         listed: Final[tuple[object, ...]] = tuple(checks) if isinstance(checks, list | tuple) else ()  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # names as given
         requested: Final = frozenset(listed)
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
-            if name not in requested:
-                self._remove_of_type(callback_cls)
+            if name in requested:
+                continue
+            if (
+                callback_cls is EncryptedContentAffinityCheck
+                and self._model_group_affinity_needs_encrypted_content()
+                and not self._another_live_router_owns(callback_cls)
+            ):
+                self._turn_off_global_encrypted_content_affinity()
+                continue
+            self._remove_of_type(callback_cls)
         self.add(listed)
+
+    def _model_group_affinity_needs_encrypted_content(self) -> bool:
+        return EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
+
+    def _turn_off_global_encrypted_content_affinity(self) -> None:
+        owned: Final = tuple(
+            cb for cb in self.optional_callbacks or () if isinstance(cb, EncryptedContentAffinityCheck)
+        )
+        for callback in owned:
+            callback.enable_global_affinity = False
+        for listed in tuple(_callbacks(self._host)):
+            if type(listed) is EncryptedContentAffinityCheck and not any(listed is cb for cb in owned):
+                self._host.callbacks.remove_callback_from_all_lists(listed)
+        if not self._outcome_callbacks_listed:
+            return
+        for callback in owned:
+            self._host.callbacks.add_litellm_callback(callback)
+
+    def _another_live_router_owns(self, callback_cls: type[CustomLogger]) -> bool:
+        others: Final = tuple(
+            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
+        )
+        return any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others)
 
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:
         """``_remove_optional_callbacks_of_type``: kept on the host while any other live router of
@@ -405,15 +450,11 @@ class OptionalChecks:
         if self.optional_callbacks is None or not any(type(cb) is callback_cls for cb in self.optional_callbacks):
             return
         self.optional_callbacks = [cb for cb in self.optional_callbacks if type(cb) is not callback_cls]
-        others: Final = tuple(
-            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
-        )
-        if any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others):
+        if self._another_live_router_owns(callback_cls):
             return
-        callbacks: Final = _callbacks(self._host)
-        for cb in tuple(callbacks):
+        for cb in tuple(_callbacks(self._host)):
             if type(cb) is callback_cls:
-                self._host.callbacks.remove_callback_from_list_by_object(callbacks, cb, require_self=False)  # pyright: ignore[reportUnknownMemberType]  # the manager's untyped helper
+                self._host.callbacks.remove_callback_from_all_lists(cb)
 
     # -- budgets --------------------------------------------------------------------------------
 

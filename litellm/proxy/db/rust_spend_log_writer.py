@@ -41,7 +41,7 @@ def rust_spend_log_queue_size(prisma_client: object) -> int:
 
 
 def spend_log_writer_runs_in_rust(general_settings: Mapping[str, object]) -> bool:
-    return general_settings.get("use_spend_logs_ledger", True) is not False
+    return general_settings.get("use_spend_logs_ledger", False) is True
 
 
 def _json_default(value: object) -> str:
@@ -69,7 +69,7 @@ def dequeue_from_rust(
 
 def _parks_spend_logs(proxy_logging_obj: "ProxyLogging") -> bool:
     buffer: Final = proxy_logging_obj.db_spend_update_writer.redis_update_buffer
-    return buffer.redis_cache is not None and RedisUpdateBuffer.should_commit_spend_updates_to_redis()
+    return buffer.buffer is not None and RedisUpdateBuffer.should_commit_spend_updates_to_redis()
 
 
 async def _park_failed_pass(

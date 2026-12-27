@@ -3,7 +3,8 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.cost.shared.utils import get_cost_per_unit, resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
+from litellm.cost.shared.rate_keys import get_cost_per_unit
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
 from litellm.types.utils import ImageResponse, ModelInfo
 

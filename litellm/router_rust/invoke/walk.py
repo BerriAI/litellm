@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 
 from litellm.exceptions import logged_class_name
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_rust.invoke.streaming import provider_error
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -98,7 +99,7 @@ def _breadcrumb(
         "deployment_id": known_id,
         "model": deployment if isinstance(deployment, str) else None,
         "base_model": base_model,
-        "exception_type": logged_class_name(error),
+        "exception_type": logged_class_name(provider_error(error)),
         "exception_string": str(error),
         "attempted_retries": attempted if type(attempted) is int else None,
     }
