@@ -5,7 +5,8 @@ SET ("model_name", "litellm_params", "updated_by", "blocked", "model_info", "upd
         CASE WHEN $2::jsonb ? 'updated_by' THEN v."updated_by" ELSE r."updated_by" END,
         CASE WHEN $2::jsonb ? 'blocked' THEN v."blocked" ELSE r."blocked" END,
         CASE WHEN $2::jsonb ? 'model_info' THEN ($2::jsonb ->> 'model_info')::jsonb ELSE r."model_info" END,
-        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')
+        CASE WHEN $2::jsonb ? 'updated_at' THEN v."updated_at"
+             ELSE date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC' END
     FROM jsonb_populate_record(NULL::"LiteLLM_ProxyModelTable", $2::jsonb) AS v
 )
 WHERE r."model_id" = $1

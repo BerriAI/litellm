@@ -4,6 +4,7 @@ import datetime
 import json
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,6 +39,8 @@ from litellm.types.router import (
     updateDeployment,
     updateLiteLLMParams,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 async def _passthrough_row(update_data):
@@ -955,7 +958,7 @@ def _shared_model_info(shares: Mapping[str, int]) -> Mapping[str, object]:
 async def test_share_team_check_refuses_a_team_that_does_not_exist():
     with pytest.raises(HTTPException) as exc:
         await _raise_if_ptu_share_teams_missing(
-            _shared_model_info({"team-a": 3, "ghost-team": 2}), lambda: _TeamLookup(frozenset({"team-a"}))
+            _shared_model_info({"team-a": 3, "ghost-team": 2}), SimpleNamespace(db=SimpleNamespace(litellm_teamtable=_TeamLookup(frozenset({"team-a"}))))
         )
     assert exc.value.status_code == 400
     assert exc.value.detail == {"error": "Team id=ghost-team does not exist in db"}
@@ -964,7 +967,7 @@ async def test_share_team_check_refuses_a_team_that_does_not_exist():
 @pytest.mark.asyncio
 async def test_share_team_check_accepts_shares_naming_existing_teams():
     lookup: Final = _TeamLookup(frozenset({"team-a", "team-b"}))
-    await _raise_if_ptu_share_teams_missing(_shared_model_info({"team-a": 3, "team-b": 2}), lambda: lookup)
+    await _raise_if_ptu_share_teams_missing(_shared_model_info({"team-a": 3, "team-b": 2}), SimpleNamespace(db=SimpleNamespace(litellm_teamtable=lookup)))
     assert lookup.looked_up == ("team-a", "team-b")
 
 
@@ -972,7 +975,7 @@ async def test_share_team_check_accepts_shares_naming_existing_teams():
 async def test_share_team_check_splits_a_share_list_longer_than_one_in_list_chunk():
     team_ids: Final = tuple(f"team-{index}" for index in range(IN_LIST_CHUNK_SIZE + 1))
     lookup: Final = _TeamLookup(frozenset(team_ids))
-    await _raise_if_ptu_share_teams_missing(_shared_model_info(dict.fromkeys(team_ids, 1)), lambda: lookup)
+    await _raise_if_ptu_share_teams_missing(_shared_model_info(dict.fromkeys(team_ids, 1)), SimpleNamespace(db=SimpleNamespace(litellm_teamtable=lookup)))
     assert lookup.looked_up == team_ids
     assert max(lookup.batch_sizes) <= IN_LIST_CHUNK_SIZE
 
@@ -982,7 +985,7 @@ async def test_share_team_check_leaves_a_team_id_holder_to_the_team_model_check(
     lookup: Final = _TeamLookup(frozenset())
     await _raise_if_ptu_share_teams_missing(
         {"team_id": "team-a", "ptu_count": 5, "cost_per_ptu_per_hour": 2.0, "ptu_effective_from": _SHARED_START},
-        lambda: lookup,
+        SimpleNamespace(db=SimpleNamespace(litellm_teamtable=lookup)),
     )
     assert lookup.looked_up == ()
 

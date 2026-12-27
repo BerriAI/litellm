@@ -456,4 +456,134 @@ impl ProxyModelRepository {
             })
             .await
     }
+    pub async fn lock_capability(
+        &self,
+        key: i64,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_capability(db, key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_model(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_model(db, model_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn routers_claiming_capability(
+        &self,
+        input: RoutersClaimingCapabilityParams<'_>,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::routers_claiming_capability(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn team_deployments(
+        &self,
+        prefix: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::team_deployments(db, prefix).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn strategy_router_identities(
+        &self,
+        model_name: Option<&str>,
+        model_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::strategy_router_identities(db, model_name, model_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_team_deployments(
+        &self,
+        model_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_team_deployments(db, model_ids).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RoutersClaimingCapabilityParams<'a> {
+    pub except_id: &'a str,
+    pub capability: &'a str,
+    pub built_in_tiers: &'a [String],
+    pub llm_types: &'a [String],
+    pub operator_fields: &'a [String],
+    pub default_instructions: &'a str,
 }

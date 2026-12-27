@@ -268,6 +268,7 @@ pub use policy_attachment::PolicyAttachmentRepository;
 pub use project::{Project, ProjectRepository};
 pub use prompt::PromptRepository;
 pub use provider_daily_billed_spend::ProviderDailyBilledSpendRepository;
+pub use proxy_model::RoutersClaimingCapabilityParams;
 pub use proxy_model::{NewProxyModel, ProxyModel, ProxyModelRepository};
 pub use proxy_worker_heartbeat::ProxyWorkerHeartbeatRepository;
 pub use raw_json::RawJson;

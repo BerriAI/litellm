@@ -11,7 +11,6 @@ model/{model_id}/update - PATCH endpoint for model update.
 #### MODEL MANAGEMENT ####
 
 import asyncio
-import datetime
 import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
@@ -31,7 +30,6 @@ from typing import (
     TypeVar,
     cast,
     final,
-    runtime_checkable,
 )
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -107,7 +105,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, is_team_admin
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  # legacy module exports
@@ -155,15 +152,15 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
 from litellm.router_api import ChangeSet
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
-    GATED_AUTO_ROUTER_CAPABILITIES,
+    OPERATOR_CLASSIFIER_PROMPT_FIELDS,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
     StrategyRouterKind,
@@ -195,7 +192,11 @@ from litellm.router_strategy.complexity_router import (
     normalize_classification_examples,
     normalize_classification_prompt,
 )
-from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
+from litellm.router_strategy.complexity_router.config import (
+    DEFAULT_JEV_INSTRUCTIONS,
+    LLM_CLASSIFIER_TYPES,
+    resolve_complexity_router_config_write,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
 from litellm.types.proxy.control_plane.fleet_models import (
@@ -233,7 +234,6 @@ from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-    from prisma import types as prisma_types
 
     from litellm.provider_plugins import ProviderMetadata
 
@@ -357,71 +357,7 @@ def _model_write_response(
     }
 
 
-class _ProxyModelTable(Protocol):
-    def find_unique(self, *, where: Mapping[str, object]) -> Awaitable[BaseModel | None]: ...
-
-    def find_many(self, *, where: Mapping[str, object]) -> Awaitable[Sequence[_ProxyModelRow]]: ...
-
-    def create(self, *, data: Mapping[str, object]) -> Awaitable[_ProxyModelRow]: ...
-
-    def update(
-        self, *, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> Awaitable[_ProxyModelRow | None]: ...
-
-    def delete(self, *, where: Mapping[str, object]) -> Awaitable[_ProxyModelRow | None]: ...
-
-    def delete_many(self, *, where: Mapping[str, object]) -> Awaitable[int]: ...
-
-
-class _TxModelTables(Protocol):
-    litellm_proxymodeltable: _ProxyModelTable
-
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
-@runtime_checkable
-class _TransactionFactory(Protocol):
-    def __call__(
-        self, *, timeout: datetime.timedelta = ..., max_wait: datetime.timedelta = ...
-    ) -> AbstractAsyncContextManager[_TxModelTables]: ...
-
-
-class _ModelTransactionClient(LiteLLMBaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True, from_attributes=True, hide_input_in_errors=True)
-
-    tx: _TransactionFactory
-
-
-@dataclass(frozen=True, slots=True)
-class _TransactionClient:
-    db: _TxModelTables
-
-
 _RowT = TypeVar("_RowT")
-
-
-class _TeamRow(Protocol):
-    @property
-    def team_id(self) -> str: ...
-
-    @property
-    def models(self) -> Sequence[str]: ...
-
-    def model_dump(self) -> Mapping[str, object]: ...
-
-
-class _TeamLookupTable(Protocol):
-    def find_unique(self, *, where: Mapping[str, object]) -> Awaitable[_TeamRow | None]: ...
-
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_TeamRow]: ...
-
-
-def _proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
-    return ModelRepository(prisma_client).table
-
-
-def _repo_team_table(prisma_client: PrismaClient) -> _TeamLookupTable:
-    return TeamRepository(WriterPinnedClient(prisma_client.db)).table
 
 
 @dataclass(frozen=True, slots=True)
@@ -665,23 +601,6 @@ async def _raise_on_invalid_credential_name(
 
 
 AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY: Final = 5_872_301
-_CAPABILITY_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock($1)"
-_MODEL_ROW_LOCK_SQL: Final = 'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = $1 FOR UPDATE'
-_STORED_LITELLM_PARAMS_SQL: Final = (
-    "(CASE jsonb_typeof(litellm_params) WHEN 'string' THEN (litellm_params #>> '{}')::jsonb ELSE litellm_params END)"
-)
-_STORED_COMPLEXITY_CONFIG_SQL: Final = f"{_STORED_LITELLM_PARAMS_SQL} -> 'complexity_router_config'"
-_CAPABILITY_DB_ROWS_SQL: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        capability.key: f"""
-SELECT {_STORED_LITELLM_PARAMS_SQL} ->> 'model' AS model
-FROM "LiteLLM_ProxyModelTable"
-WHERE model_id <> $1
-  AND ({capability.sql_config_predicate.format(config=_STORED_COMPLEXITY_CONFIG_SQL)})
-"""
-        for capability in GATED_AUTO_ROUTER_CAPABILITIES
-    }
-)
 
 
 def _effective_complexity_router_config(
@@ -829,14 +748,21 @@ def _raise_on_tuning_quota_violation(
 
 
 async def _claimed_capability_violation(
-    tables: _TxModelTables,
+    tx: database_transactions.QueryTransaction,
     *,
     capability: GatedAutoRouterCapability,
     config_rows: Sequence[Mapping[str, object]],
     model_id: str | None,
     limit: int | None,
 ) -> str | None:
-    rows: Final = await tables.query_raw(_CAPABILITY_DB_ROWS_SQL[capability.key], model_id or "")
+    rows: Final = await database_rows.ProxyModelRowsRepository(tx).routers_claiming_capability(
+        model_id or "",
+        capability.key,
+        tuple(tier.value for tier in ComplexityTier),
+        tuple(sorted(LLM_CLASSIFIER_TYPES)),
+        OPERATOR_CLASSIFIER_PROMPT_FIELDS,
+        DEFAULT_JEV_INSTRUCTIONS,
+    )
     db_held: Final = sum(1 for row in rows if is_complexity_router_model(_decrypted_model(row.get("model"))))
     held: Final = db_held + count_capability_routers(config_rows, capability=capability)
     return capability_limit_violation(capability=capability, held=held + 1, limit=limit)
@@ -852,13 +778,6 @@ _UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = Mappin
     }
 )
 _ROUTER_TAGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
-_STRATEGY_ROUTER_IDENTITY_ROWS_SQL: Final = f"""
-SELECT model_id, model_name, {_STORED_LITELLM_PARAMS_SQL} ->> 'model' AS model,
-       ({_STORED_LITELLM_PARAMS_SQL} -> 'tags')::text AS tags
-FROM "LiteLLM_ProxyModelTable"
-WHERE model_id = $2
-   OR model_name = COALESCE($1::text, (SELECT model_name FROM "LiteLLM_ProxyModelTable" WHERE model_id = $2))
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -899,7 +818,7 @@ def _deployment_router_identity(deployment: Deployment) -> _StrategyRouterIdenti
 
 
 async def _raise_on_duplicate_strategy_router(
-    tables: _TxModelTables,
+    tx: database_transactions.QueryTransaction,
     *,
     written: _StrategyRouterIdentity,
     model_id: str,
@@ -913,7 +832,9 @@ async def _raise_on_duplicate_strategy_router(
     """
     rows: Final = tuple(
         _StoredRouterIdentityRow.model_validate(row)
-        for row in await tables.query_raw(_STRATEGY_ROUTER_IDENTITY_ROWS_SQL, written.model_name, model_id)
+        for row in await database_rows.ProxyModelRowsRepository(tx).strategy_router_identities(
+            written.model_name, model_id
+        )
     )
     current: Final = next((row for row in rows if row.model_id == model_id), None)
     model_name: Final = written.model_name or (None if current is None else current.model_name)
@@ -951,8 +872,8 @@ async def _auto_router_capability_slot(
     member_write: MemberAutoRouterWrite | None = None,
     lock_model_row: bool = False,
     router_identity: _StrategyRouterIdentity | None = None,
-) -> AsyncGenerator[_ProxyModelTable | None, None]:
-    """Hand out the transaction's model table to write through while the row's claim on a licensed capability is
+) -> AsyncGenerator[database_transactions.QueryTransaction | None, None]:
+    """Hand out the transaction to write through while the row's claim on a licensed capability is
     settled, or None when the write needs no transaction, which ``lock_model_row`` always opens.
 
     A write that leaves the row claiming a licensed capability under a limited license runs
@@ -991,28 +912,20 @@ async def _auto_router_capability_slot(
     if not checks_license and not lock_model_row and router_identity is None:
         yield None
         return
-    transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
-    transaction: Final = (
-        transaction_client.tx(timeout=datetime.timedelta(seconds=30))
-        if member_write is not None
-        else transaction_client.tx()
-    )
-    async with transaction as tx_ctx:
-        tables: Final[_TxModelTables] = tx_ctx
+    async with database_transactions.transaction(
+        prisma_client, timeout_ms=30000 if member_write is not None else 5000
+    ) as tx:
         if checks_license or router_identity is not None:
-            await tx_ctx.query_raw(_CAPABILITY_LOCK_SQL, AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY)
+            await database_rows.ProxyModelRowsRepository(tx).lock_capability(AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY)
         locked_model_id: Final = (
             member_write.model_id if member_write is not None else (model_id if lock_model_row else None)
         )
         if locked_model_id is not None:
-            await tx_ctx.query_raw(_MODEL_ROW_LOCK_SQL, locked_model_id)
+            await database_rows.ProxyModelRowsRepository(tx).lock_model(locked_model_id)
         config_rows: Final = () if llm_router is None else tuple(llm_router.registry().deployments(source="config"))
         if member_write is not None:
-            pinned_client: Final = _TransactionClient(tx_ctx)
-            team_where: Final[prisma_types.LiteLLM_TeamTableWhereUniqueInput] = {"team_id": member_write.team_id}
-            team_include: Final[prisma_types.LiteLLM_TeamTableInclude] = {"litellm_model_table": True}
-            team_row: Final = await TeamRepository(pinned_client).table.find_unique(
-                where=team_where, include=team_include
+            team_row: Final = await database_rows.TeamRowsRepository(tx).record_by_team_id_with_model(
+                member_write.team_id
             )
             if team_row is None or llm_router is None:
                 raise HTTPException(status_code=403, detail="The auto router's team or model catalog is unavailable.")
@@ -1021,8 +934,9 @@ async def _auto_router_capability_slot(
                 user_api_key_dict=member_write.actor, team=team, premium_user=premium_user
             )
             if member_write.model_id is not None:
-                model_where: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {"model_id": member_write.model_id}
-                current_row: Final = await tables.litellm_proxymodeltable.find_unique(where=model_where)
+                current_row: Final = await database_rows.ProxyModelRowsRepository(tx).record_by_model_id(
+                    member_write.model_id
+                )
                 current_identity: Final = (
                     StoredAutoRouterIdentity.model_validate(current_row.model_dump())
                     if current_row is not None
@@ -1039,8 +953,7 @@ async def _auto_router_capability_slot(
                 if current_identity.updated_at != member_write.updated_at:
                     raise HTTPException(status_code=409, detail="This auto router changed. Reload it before updating.")
             else:
-                all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
-                rows_for_names: Final = await tables.litellm_proxymodeltable.find_many(where=all_models)
+                rows_for_names: Final = await database_rows.ProxyModelRowsRepository(tx).records()
                 stored_names: Final = tuple(
                     (
                         row.model_name,
@@ -1074,25 +987,25 @@ async def _auto_router_capability_slot(
                 default_model=member_write.default_model,
                 user_api_key_dict=member_write.actor,
                 team=team,
-                prisma_client=pinned_client,
+                prisma_client=tx,
                 llm_router=llm_router,
             )
         if router_identity is not None:
             await _raise_on_duplicate_strategy_router(
-                tables, written=router_identity, model_id=model_id or "", config_rows=config_rows
+                tx, written=router_identity, model_id=model_id or "", config_rows=config_rows
             )
         judged_capabilities: Final = capabilities if checks_license else ()
         for capability in judged_capabilities:
             if (
                 violation := await _claimed_capability_violation(
-                    tables, capability=capability, config_rows=config_rows, model_id=model_id, limit=limit
+                    tx, capability=capability, config_rows=config_rows, model_id=model_id, limit=limit
                 )
             ) is not None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN, detail=f"{violation} {AUTO_ROUTER_LICENSE_REMEDY}"
                 )
         if checks_license and judges_tuning and baselines is not None:
-            model_rows: Final = await ModelRepository(_TransactionClient(tx_ctx)).find_all_except(model_id or "")
+            model_rows: Final = await ModelRepository(tx).find_all_except(model_id or "")
             _raise_on_tuning_quota_violation(
                 candidate=tuning_candidate,
                 others=tuple(
@@ -1108,7 +1021,7 @@ async def _auto_router_capability_slot(
                 baselines=baselines,
                 limit=limit,
             )
-        yield tables.litellm_proxymodeltable
+        yield tx
     await publish_config_change(
         redis_cache=coordination_redis_cache(),
         object_type="litellm_proxymodeltable",
@@ -1401,14 +1314,15 @@ def _validate_ptu_model_info(model_info: Mapping[str, object]) -> None:
         raise HTTPException(status_code=400, detail=error)
 
 
-async def _raise_if_ptu_share_teams_missing(
-    model_info: Mapping[str, object], team_table: Callable[[], _TeamLookupTable]
-) -> None:
+async def _raise_if_ptu_share_teams_missing(model_info: Mapping[str, object], prisma_client: PrismaClient) -> None:
     """Hold every team named in ``ptu_shares`` to the existence check ``team_id`` already gets."""
     shares: Final = parsed_ptu_shares(model_info.get("ptu_shares"))
     if shares is None:
         return
-    rows: Final = await find_many_in(team_table(), "team_id", shares.keys())
+    rows: Final = await fetch_in_chunks(
+        shares.keys(),
+        lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk, prefer_writer=True),
+    )
     found: Final = frozenset(row.team_id for row in rows)
     missing: Final = tuple(team_id for team_id in shares if team_id not in found)
     if not missing:
@@ -2121,8 +2035,11 @@ async def _patch_model_once(
         ) -> _ProxyModelRow | _ModelRowChangedBeforeLock | None:
             nonlocal stored_model_name
             stored_model_name = update_data.get("model_name")
-            update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
-            update_data["updated_at"] = cast(str, get_utc_datetime())
+            changes: Final = {
+                **update_data,
+                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
+                "updated_at": get_utc_datetime(),
+            }
             written_litellm_params: Final = _STR_OBJECT_DICT.validate_json(update_data.get("litellm_params") or "{}")
             async with _auto_router_capability_slot(
                 prisma_client,
@@ -2135,13 +2052,13 @@ async def _patch_model_once(
                     written_litellm_params.get("tags"),
                 ),
                 lock_model_row=True,
-            ) as table:
-                if table is None:
+            ) as tx:
+                if tx is None:
                     raise RuntimeError("a locked model row is written inside a transaction")
-                locked_row: Final = await table.find_unique(where={"model_id": model_id})
+                locked_row: Final = await database_rows.ProxyModelRowsRepository(tx).record_by_model_id(model_id)
                 if locked_row is not None and _dump_model_row(locked_row, exclude_none=True).deployment != db_model:
                     return _ModelRowChangedBeforeLock()
-                return await table.update(where={"model_id": model_id}, data=update_data)
+                return await database_rows.ProxyModelRowsRepository(tx).change_deployment(model_id, changes)
 
         # Handle team model updates with proper alias management
         updated_model: Final = await _update_team_model_in_db(
@@ -2402,7 +2319,7 @@ async def add_model_to_db(
     prisma_client: PrismaClient,
     new_encryption_key: str | None = None,
     should_create_model_in_db: bool = True,
-    slot: AbstractAsyncContextManager[_ProxyModelTable | None] | None = None,
+    slot: AbstractAsyncContextManager[database_transactions.QueryTransaction | None] | None = None,
 ) -> "_ProxyModelRow | LiteLLM_ProxyModelTable":
     # encrypt litellm params #
     _litellm_params_dict: Final = _STR_OBJECT_DICT.validate_python(
@@ -2421,24 +2338,20 @@ async def add_model_to_db(
     litellm_params_json: Final = model_params.litellm_params.model_dump_json(exclude_none=True)
     model_info_json: Final = model_params.model_info.model_dump_json(exclude_none=True)
     written_by: Final = user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
-    _data: Final[dict] = {
-        "model_id": model_params.model_info.id,
+    _create_data: Final[Mapping[str, object]] = {
+        **({"model_id": model_params.model_info.id} if model_params.model_info.id is not None else {}),
         "model_name": model_params.model_name,
         "litellm_params": litellm_params_json,
         "model_info": model_info_json,
         "created_by": written_by,
         "updated_by": written_by,
+        **({"blocked": model_params.blocked} if model_params.blocked is not None else {}),
     }
-    if model_params.model_info.id is not None:
-        _data["model_id"] = model_params.model_info.id
-    if model_params.blocked is not None:
-        _data["blocked"] = model_params.blocked
-    _create_data: Final = cast("Mapping[str, object]", _data)  # cast-ok: str-keyed json payload built just above
     if not should_create_model_in_db:
-        return LiteLLM_ProxyModelTable(**_data)
-    async with slot if slot is not None else nullcontext() as table:
-        if table is not None:
-            return await table.create(data=_create_data)
+        return LiteLLM_ProxyModelTable.model_validate(_create_data)
+    async with slot if slot is not None else nullcontext() as tx:
+        if tx is not None:
+            return await database_rows.ProxyModelRowsRepository(tx).insert_deployment(_create_data)
         return await ProxyModelRepository().create(
             model_id=model_params.model_info.id or str(uuid.uuid4()),
             model_name=model_params.model_name,
@@ -2456,7 +2369,7 @@ async def add_team_model_to_db(
     model_params: Deployment,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-    slot: AbstractAsyncContextManager[_ProxyModelTable | None] | None = None,
+    slot: AbstractAsyncContextManager[database_transactions.QueryTransaction | None] | None = None,
 ) -> "_ProxyModelRow | LiteLLM_ProxyModelTable | None":
     """
     If 'team_id' is provided,
@@ -2554,7 +2467,7 @@ async def _update_team_model_in_db(
         incoming_model_info: Final = patch_data.model_info.model_dump(exclude_none=True)
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(_merged_ptu_model_info(db_model=db_model, patch_data=patch_data))
-        await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
+        await _raise_if_ptu_share_teams_missing(incoming_model_info, prisma_client)
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -2685,28 +2598,10 @@ async def _setup_new_team_model_assignment(
 
 
 async def _get_team_deployments(
-    team_id: str, prisma_client: PrismaClient, table: _ProxyModelTable | None = None
+    team_id: str, prisma_client: PrismaClient | database_transactions.QueryTransaction
 ) -> Sequence[_ProxyModelRow]:
-    """
-    Fetch all deployments for a given team_id from the database.
-
-    Centralizes team deployment queries to ensure consistent filtering and error handling.
-    This is the established helper pattern for team deployment DB access in this module.
-
-    Note: prisma-client-py 0.11.0 does not support JSON path filtering, so we filter
-    by the model_name prefix (team models use "model_name_{team_id}_*") and confirm
-    team_id in model_info with Python-side filtering.
-
-    Pass ``table`` (a transaction's proxy-model table) to run the read inside an
-    existing transaction.
-    """
     prefix: Final = f"model_name_{team_id}_"
-    table = table or _proxy_model_table(prisma_client)
-    response: Final = await table.find_many(
-        where={
-            "model_name": {"startswith": prefix},
-        }
-    )
+    response: Final = await database_rows.ProxyModelRowsRepository(prisma_client).team_deployments(prefix)
     if not response:
         return []
 
@@ -2736,14 +2631,13 @@ async def delete_team_models(
     Returns the model_ids that were deleted.
     """
     deleted_model_ids: Final[list[str]] = []
-    transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
-    tx_budget: Final = datetime.timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)
-    async with transaction_client.tx(max_wait=tx_budget, timeout=tx_budget) as tx:
+    tx_budget: Final = TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS * 1000
+    async with database_transactions.transaction(prisma_client, max_wait_ms=tx_budget, timeout_ms=tx_budget) as tx:
         for team_id in team_ids:
-            rows = await _get_team_deployments(team_id, prisma_client, table=tx.litellm_proxymodeltable)
+            rows = await _get_team_deployments(team_id, tx)
             model_ids = [row.model_id for row in rows]
             if model_ids:
-                await tx.litellm_proxymodeltable.delete_many(where={"model_id": {"in": model_ids}})
+                await database_rows.ProxyModelRowsRepository(tx).delete_team_deployments(model_ids)
                 deleted_model_ids.extend(model_ids)
 
     if deleted_model_ids:
@@ -3632,7 +3526,7 @@ async def add_new_model(
         _raise_if_routing_metric_invalid(model_params.litellm_params.model_dump(exclude_none=True))
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(incoming_model_info)
-        await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
+        await _raise_if_ptu_share_teams_missing(incoming_model_info, prisma_client)
 
         if store_model_in_db is True:
             """

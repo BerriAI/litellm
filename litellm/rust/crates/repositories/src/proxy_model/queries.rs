@@ -300,6 +300,91 @@ pub(super) async fn change_deployment(
     .await?)
 }
 
+pub(super) async fn lock_capability(
+    executor: impl sqlx::PgExecutor<'_>,
+    key: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/lock_capability.sql", key)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/lock_model.sql", model_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn routers_claiming_capability(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::RoutersClaimingCapabilityParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::RoutersClaimingCapabilityParams {
+        except_id,
+        capability,
+        built_in_tiers,
+        llm_types,
+        operator_fields,
+        default_instructions,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/routers_claiming_capability.sql",
+        except_id,
+        capability,
+        built_in_tiers,
+        llm_types,
+        operator_fields,
+        default_instructions
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_deployments(
+    executor: impl sqlx::PgExecutor<'_>,
+    prefix: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/team_deployments.sql", prefix)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn strategy_router_identities(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: Option<&str>,
+    model_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/strategy_router_identities.sql",
+        model_name,
+        model_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_team_deployments(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/proxy_model/queries/delete_team_deployments.sql",
+        model_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

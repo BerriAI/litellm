@@ -448,4 +448,122 @@ impl RustProxyModelRepository {
             })?,
         )
     }
+
+    fn lock_capability<'py>(&self, py: Python<'py>, key: i64) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.lock_capability(key).await.map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_model<'py>(&self, py: Python<'py>, model_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.lock_model(&model_id).await.map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn routers_claiming_capability<'py>(
+        &self,
+        py: Python<'py>,
+        except_id: String,
+        capability: String,
+        classifiers: (Vec<String>, Vec<String>),
+        prompts: (Vec<String>, String),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (built_in_tiers, llm_types) = classifiers;
+        let (operator_fields, default_instructions) = prompts;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .routers_claiming_capability(
+                        litellm_repositories::RoutersClaimingCapabilityParams {
+                            except_id: &except_id,
+                            capability: &capability,
+                            built_in_tiers: &built_in_tiers,
+                            llm_types: &llm_types,
+                            operator_fields: &operator_fields,
+                            default_instructions: &default_instructions,
+                        },
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (prefix, *, use_writer=false))]
+    fn team_deployments<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_deployments(&prefix, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (model_name, model_id))]
+    fn strategy_router_identities<'py>(
+        &self,
+        py: Python<'py>,
+        model_name: Option<String>,
+        model_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .strategy_router_identities(model_name.as_deref(), &model_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn delete_team_deployments<'py>(
+        &self,
+        py: Python<'py>,
+        model_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_team_deployments(&model_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

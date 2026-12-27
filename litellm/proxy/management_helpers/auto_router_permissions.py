@@ -30,6 +30,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.project_repository import ProjectRepository
@@ -192,7 +193,7 @@ async def authorize_auto_router_dependencies(
     litellm_params: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
     llm_router: Router,
     enforce_member_access: bool = False,
     dependency_objects: MemberAutoRouterDependencyObjects | None = None,
@@ -289,7 +290,7 @@ async def authorize_member_auto_router_dependencies(
     default_model: str | None,
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
     llm_router: Router,
     dependency_objects: MemberAutoRouterDependencyObjects | None = None,
 ) -> None:
@@ -312,7 +313,7 @@ async def _load_auto_router_dependency_objects(
     *,
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
     enforce_member_access: bool,
 ) -> MemberAutoRouterDependencyObjects:
     if prisma_client is None:
@@ -363,7 +364,7 @@ async def authorize_member_auto_router_write(
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
     premium_user: bool,
-    prisma_client: DatabaseClient,
+    prisma_client: DatabaseClient | transactions.QueryTransaction,
     llm_router: Router,
 ) -> MemberAutoRouterWrite:
     authorize_member_auto_router_team(user_api_key_dict=user_api_key_dict, team=team, premium_user=premium_user)

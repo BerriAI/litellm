@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 class ProxyModelRowsRepository:
     def __init__(self, client: object) -> None:
+        self._publish: Final = not isinstance(client, rust_database.QueryTransaction)
         self._repository: Final = rust_database.connected_repository(RustProxyModelRepository, client)
 
     async def record_by_model_id(
@@ -132,7 +133,8 @@ class ProxyModelRowsRepository:
             )
         )
         result: Final = LiteLLM_ProxyModelTable.model_validate_json(stored)
-        await publish_config_change_for_object_type("litellm_proxymodeltable")
+        if self._publish:
+            await publish_config_change_for_object_type("litellm_proxymodeltable")
         return result
 
     async def change_deployment(self, model_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProxyModelTable | None":
@@ -144,10 +146,51 @@ class ProxyModelRowsRepository:
             model_id,
             encode_fields(
                 changes,
-                ("model_name", "litellm_params", "updated_by", "blocked", "model_info"),
+                ("model_name", "litellm_params", "updated_by", "blocked", "model_info", "updated_at"),
                 ("litellm_params", "model_info"),
             ),
         )
         result: Final = rust_database.decode(LiteLLM_ProxyModelTable, stored)
-        await publish_config_change_for_object_type("litellm_proxymodeltable")
+        if self._publish:
+            await publish_config_change_for_object_type("litellm_proxymodeltable")
         return result
+
+    async def lock_capability(self, key: int) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_capability(key)
+        return rust_database.raw_rows(stored)
+
+    async def lock_model(self, model_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_model(model_id)
+        return rust_database.raw_rows(stored)
+
+    async def routers_claiming_capability(
+        self,
+        except_id: str,
+        capability: str,
+        built_in_tiers: Sequence[str],
+        llm_types: Sequence[str],
+        operator_fields: Sequence[str],
+        default_instructions: str,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.routers_claiming_capability(
+            except_id,
+            capability,
+            (list(built_in_tiers), list(llm_types)),
+            (list(operator_fields), default_instructions),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def team_deployments(self, prefix: str, *, use_writer: bool = False) -> "Sequence[LiteLLM_ProxyModelTable]":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        stored: Final = await self._repository.team_deployments(
+            prefix, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in stored]
+
+    async def strategy_router_identities(self, model_name: str | None, model_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.strategy_router_identities(model_name, model_id)
+        return rust_database.raw_rows(stored)
+
+    async def delete_team_deployments(self, model_ids: Sequence[str]) -> int:
+        return await self._repository.delete_team_deployments(list(model_ids))

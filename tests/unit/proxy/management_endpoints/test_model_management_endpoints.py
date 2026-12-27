@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import copy
-import inspect
 import json
 import socket
 import threading
@@ -55,10 +54,11 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     update_model,
 )
 from litellm.proxy.management_helpers.model_quota_policy import REQUIRE_BOTH_LIMITS, ModelQuotaPolicy
-from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
+from litellm.rust_bridge._rust import RustProxyModelRepository
 from litellm.types.proxy.control_plane.fleet_models import ModelComparison, ModelComparisonRequest
 from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
 from litellm.types.router import (
@@ -70,7 +70,6 @@ from litellm.types.router import (
     updateDeployment,
     updateLiteLLMParams,
 )
-from litellm.rust_bridge._rust import RustProxyModelRepository
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
 
 pytestmark = pytest.mark.usefixtures('rust_auth_stores', "row_stores")
@@ -7653,7 +7652,7 @@ class TestStrategyRouterWriteValidation:
                 create=AsyncMock(), update=AsyncMock(), find_unique=AsyncMock(return_value=existing_row)
             )
 
-        def tx(self) -> "TestStrategyRouterWriteValidation._FakeTx":
+        def tx(self, *, timeout: object = None) -> "TestStrategyRouterWriteValidation._FakeTx":
             return self.tx_obj
 
     _V2 = {"classifier_type": "heuristic_v2", "tiers": {"SIMPLE": "gpt-4o-mini"}}
@@ -7824,19 +7823,16 @@ class TestStrategyRouterWriteValidation:
             assert handle is None
             assert fake.tx_obj.raw_calls == []
             return
-        assert handle is fake.tx_obj.litellm_proxymodeltable
+        assert handle is not None
         published.assert_awaited_once_with(
             redis_cache=None,
             object_type="litellm_proxymodeltable",
             model_ids=(model_id,) if model_id else (),
         )
-        (lock_sql, lock_params), (count_sql, count_params) = fake.tx_obj.raw_calls
-        assert "pg_advisory_xact_lock($1)" in lock_sql and "count" not in lock_sql
+        (_, lock_params), (_, count_params) = fake.tx_obj.raw_calls
         assert lock_params == (AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY,)
-        assert count_params == (model_id or "",)
-        assert "AS model" in count_sql
         assert len(capabilities) == 1
-        assert capabilities[0].sql_config_predicate.split("{config}")[-1].strip() in count_sql
+        assert count_params[:2] == (model_id or "", capabilities[0].key)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("classifier", ("heuristic_first", "hybrid"))
@@ -7883,11 +7879,11 @@ class TestStrategyRouterWriteValidation:
                 assert denied_subject in str(failure.value.detail)
             else:
                 async with _auto_router_capability_slot(fake, effective_params=candidate, model_id="held-id") as table:
-                    assert table is fake.tx_obj.litellm_proxymodeltable
+                    assert table is not None
         assert sum("pg_advisory_xact_lock" in sql for sql, _ in fake.tx_obj.raw_calls) == 1
         counts: Final = tuple((sql, args) for sql, args in fake.tx_obj.raw_calls if "AS model" in sql)
         assert len(counts) == (1 if denied_subject == "heuristic_v2" else 2)
-        assert all(args == ("held-id",) for _, args in counts)
+        assert all(args[0] == "held-id" for _, args in counts)
 
     _TUNED_A = {"classifier_type": "heuristic", "tiers": {"SIMPLE": "gpt-4o-mini", "MEDIUM": "gpt-4o"}}
     _TUNED_A_EDITED = {**_TUNED_A, "dimension_weights": {"codePresence": 0.9}}
@@ -7979,8 +7975,8 @@ class TestStrategyRouterWriteValidation:
                 assert "changed heuristic scoring rules" in str(exc_info.value.detail)
                 assert "'auto_router' feature lifts the limit" in str(exc_info.value.detail)
                 return
-            async with _auto_router_capability_slot(fake, effective_params=effective_params, model_id=candidate_id) as table:
-                assert table is None or hasattr(table, "create")
+            async with _auto_router_capability_slot(fake, effective_params=effective_params, model_id=candidate_id):
+                pass
 
     @pytest.mark.asyncio
     async def test_slot_counts_tuned_routers_whose_stored_params_are_json_strings(
@@ -8117,7 +8113,7 @@ class TestStrategyRouterWriteValidation:
         @asynccontextmanager
         async def slot():
             events.append("slot-enter")
-            yield MagicMock(create=AsyncMock(return_value=created))
+            yield MagicMock(db=MagicMock(litellm_proxymodeltable=MagicMock(create=AsyncMock(return_value=created))))
             events.append("slot-exit")
 
         async def team_model_add(**_: object) -> None:
@@ -9506,7 +9502,7 @@ class TestAccessGroupModelSync:
             return TestAccessGroupModelSync._ALLOWLIST_ROWS
 
         @contextlib.asynccontextmanager
-        async def transaction():
+        async def transaction(*, timeout: object = None):
             yield mock_prisma.db
 
         mock_prisma = MagicMock()
@@ -9839,7 +9835,8 @@ class TestTeamMemberAutoRouterWrites:
             litellm_proxymodeltable=table,
             tx=MagicMock(return_value=context),
         )
-        return MagicMock(db=db, writer_db=MagicMock(litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None))), transaction=transaction)
+        db.litellm_uisettings = MagicMock(find_unique=AsyncMock(return_value=None))
+        return MagicMock(db=db, writer_db=db, transaction=transaction)
 
     @staticmethod
     def _catalog() -> Router:
@@ -11379,7 +11376,7 @@ class TestTeamMemberAutoRouterWrites:
                 assert denied.value.status_code == (409 if changed_state in ("collision", "global-alias") else 403)
                 return
             async with _auto_router_capability_slot(database, effective_params={}, model_id=grant.model_id, member_write=grant) as table:
-                await table.update(where={"model_id": row.model_id}, data={"updated_by": "owner"})
+                await database_rows.ProxyModelRowsRepository(table).change_deployment(row.model_id, {"updated_by": "owner"})
         assert database.transaction.query_raw.await_count == 2
         database.transaction.litellm_proxymodeltable.update.assert_awaited_once()
 
@@ -11417,7 +11414,7 @@ class TestTeamMemberAutoRouterWrites:
         async with _auto_router_capability_slot(
             database, effective_params={}, model_id=grant.model_id, member_write=grant
         ) as table:
-            await table.update(where={"model_id": row.model_id}, data={"updated_by": "owner"})
+            await database_rows.ProxyModelRowsRepository(table).change_deployment(row.model_id, {"updated_by": "owner"})
 
         database.transaction.litellm_proxymodeltable.update.assert_awaited_once_with(
             where={"model_id": row.model_id}, data={"updated_by": "owner"}
@@ -13556,7 +13553,7 @@ class _RouterRowsDatabase:
         self.lock_requests: asyncio.Queue[str] = asyncio.Queue()
         self.litellm_proxymodeltable = _RouterRowsWrites(self.committed)
 
-    def tx(self) -> "_RouterRowsTransaction":
+    def tx(self, *, timeout: object = None) -> "_RouterRowsTransaction":
         return _RouterRowsTransaction(self)
 
 
@@ -13852,11 +13849,11 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
     with _slot_environment():
         if not refused:
             async with slot as slot_table:
-                table: Final = slot_table or database.litellm_proxymodeltable
+                table: Final = database_rows.ProxyModelRowsRepository(slot_table or database)
                 if stored_name is None:
-                    await table.create(data=written_row)
+                    await table.insert_deployment(written_row)
                 else:
-                    await table.update(where={"model_id": written_id}, data=written_row)
+                    await table.change_deployment(written_id, written_row)
             assert {row["model_id"]: row for row in database.committed} == {**before, written_id: written_row}
             assert not database.advisory.locked()
             return
@@ -13923,8 +13920,8 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_mo
             if hold:
                 first_checked.set()
                 await release_first.wait()
-            await table.create(
-                data={
+            await database_rows.ProxyModelRowsRepository(table).insert_deployment(
+                {
                     "model_id": model_id,
                     "model_name": "ar-race",
                     "litellm_params": json.dumps({"model": router_model}),

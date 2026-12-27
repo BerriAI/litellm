@@ -324,26 +324,12 @@ def uses_custom_tier_or_classifier_prompt(complexity_router_config: object) -> b
     return defines_custom_tiers(complexity_router_config) or defines_custom_classifier_prompt(complexity_router_config)
 
 
-_LLM_CLASSIFIER_TYPES_SQL: Final = ", ".join(f"'{name}'" for name in sorted(LLM_CLASSIFIER_TYPES))
-
-
 @dataclass(frozen=True, slots=True)
 class GatedAutoRouterCapability:
-    """A complexity-router capability the license meters, in every spelling an enforcement point needs.
-
-    ``uses`` and ``sql_config_predicate`` answer the same question, in process and in a DB count over
-    stored ``litellm_params`` (``{config}`` is the caller's expression for the normalized
-    ``complexity_router_config`` jsonb, substituted as many times as the predicate needs); they live
-    on one record so they cannot drift apart. ``subject`` and ``remedy`` build the shared refusal
-    message. A router chaining heuristic_v2 with an operator-written judge prompt claims both
-    capabilities.
-    """
-
     key: str
     subject: str
     remedy: str
     uses: Callable[[object], bool]
-    sql_config_predicate: str
 
 
 HEURISTIC_V2_CAPABILITY: Final = GatedAutoRouterCapability(
@@ -351,11 +337,6 @@ HEURISTIC_V2_CAPABILITY: Final = GatedAutoRouterCapability(
     subject="using the heuristic_v2 classifier",
     remedy="Choose the heuristic v1 classifier for this router or remove an existing heuristic_v2 router.",
     uses=uses_heuristic_v2_classifier,
-    sql_config_predicate=(
-        "{config} ->> 'classifier_type' = 'heuristic_v2' OR "
-        "({config} ->> 'classifier_type' IN ('heuristic_first', 'hybrid') AND "
-        "{config} ->> 'local_heuristic' = 'heuristic_v2')"
-    ),
 )
 
 CAPABILITY_CLASSIFIER_CAPABILITY: Final = GatedAutoRouterCapability(
@@ -363,7 +344,6 @@ CAPABILITY_CLASSIFIER_CAPABILITY: Final = GatedAutoRouterCapability(
     subject="with classifier_type 'capability' (Capability)",
     remedy="Use a different classifier or remove an existing Capability router.",
     uses=lambda config: _mapping(config).get("classifier_type") == "capability",
-    sql_config_predicate="{config} ->> 'classifier_type' = 'capability'",
 )
 
 LLM_V2_CAPABILITY: Final = GatedAutoRouterCapability(
@@ -371,18 +351,7 @@ LLM_V2_CAPABILITY: Final = GatedAutoRouterCapability(
     subject="with classifier_type 'llm_v2' (Fuse v2)",
     remedy="Use a different classifier or remove an existing Fuse v2 router.",
     uses=lambda config: _mapping(config).get("classifier_type") == "llm_v2",
-    sql_config_predicate="{config} ->> 'classifier_type' = 'llm_v2'",
 )
-
-_OPERATOR_PROMPT_FIELDS_SQL: Final = " OR ".join(
-    f"{{config}} ->> '{field}' IS NOT NULL" for field in OPERATOR_CLASSIFIER_PROMPT_FIELDS
-)
-_DEFAULT_JEV_INSTRUCTIONS_SQL: Final = DEFAULT_JEV_INSTRUCTIONS.replace("'", "''")
-_OPENSOURCE_CLASSIFIER_CONFIG_SQL: Final = (
-    "COALESCE({config} -> 'opensource_classifier_config', {config} -> 'jev_classifier_config')"
-)
-
-_BUILT_IN_TIER_KEYS_SQL: Final = ", ".join(f"'{tier.value}'" for tier in ComplexityTier)
 
 CUSTOMIZATION_CAPABILITY: Final = GatedAutoRouterCapability(
     key="tier_or_classifier_prompt",
@@ -392,18 +361,6 @@ CUSTOMIZATION_CAPABILITY: Final = GatedAutoRouterCapability(
         "with tier_definitions or its own classifier prompt."
     ),
     uses=uses_custom_tier_or_classifier_prompt,
-    sql_config_predicate=(
-        "jsonb_typeof({config} -> 'tier_definitions') = 'array' OR "
-        "({config} ->> 'classifier_type' = 'custom' AND "
-        "jsonb_typeof({config} -> 'tiers') = 'object' AND "
-        f"({{config}} -> 'tiers') - ARRAY[{_BUILT_IN_TIER_KEYS_SQL}]::text[] <> jsonb_build_object()) OR "
-        f"({{config}} ->> 'classifier_type' IN ({_LLM_CLASSIFIER_TYPES_SQL}) AND ("
-        "{config} -> 'classifier_llm_config' ->> 'system_prompt' IS NOT NULL OR "
-        f"{_OPERATOR_PROMPT_FIELDS_SQL})) OR "
-        "({config} ->> 'classifier_type' IN ('oss_classifier', 'jev') AND "
-        f"jsonb_typeof({_OPENSOURCE_CLASSIFIER_CONFIG_SQL} -> 'instructions') = 'string' AND "
-        f"{_OPENSOURCE_CLASSIFIER_CONFIG_SQL} ->> 'instructions' <> '{_DEFAULT_JEV_INSTRUCTIONS_SQL}')"
-    ),
 )
 
 GATED_AUTO_ROUTER_CAPABILITIES: Final = (

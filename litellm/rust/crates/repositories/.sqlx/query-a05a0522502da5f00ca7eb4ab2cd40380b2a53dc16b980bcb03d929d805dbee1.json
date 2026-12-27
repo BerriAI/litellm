@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ProxyModelTable\" WHERE model_id = ANY($1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a05a0522502da5f00ca7eb4ab2cd40380b2a53dc16b980bcb03d929d805dbee1"
+}

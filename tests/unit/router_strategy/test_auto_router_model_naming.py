@@ -873,15 +873,6 @@ def test_capability_limit_violation(held: int, limit: int | None, violates: bool
         assert "license" not in violation
 
 
-def test_every_gated_capability_has_a_distinct_predicate_and_sql_spelling() -> None:
-    """The in-process and SQL halves of a capability must stay paired, and no two capabilities may collide."""
-    keys = tuple(capability.key for capability in GATED_AUTO_ROUTER_CAPABILITIES)
-    assert len(set(keys)) == len(keys)
-    for capability in GATED_AUTO_ROUTER_CAPABILITIES:
-        assert "{config}" in capability.sql_config_predicate
-        assert capability.uses is not None
-
-
 @pytest.mark.parametrize(
     "config",
     [

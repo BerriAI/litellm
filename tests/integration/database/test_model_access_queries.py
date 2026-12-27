@@ -1,5 +1,7 @@
+import asyncio
+import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -172,3 +174,107 @@ async def test_passthrough_batch_replay_updates_the_snapshot_without_minting_ano
         assert page is not None
         (item,) = page["data"]
         assert (item["id"], item["status"]) == (created["id"], "running")
+
+
+@pytest.mark.asyncio
+async def test_classifier_queries_agree_with_in_process_checks_for_wrapped_and_plain_json(writer: str) -> None:
+    from litellm.router_strategy.auto_router.auto_router_model_naming import (
+        GATED_AUTO_ROUTER_CAPABILITIES,
+        OPERATOR_CLASSIFIER_PROMPT_FIELDS,
+        claimed_capabilities,
+    )
+    from litellm.router_strategy.complexity_router.config import (
+        DEFAULT_JEV_INSTRUCTIONS,
+        LLM_CLASSIFIER_TYPES,
+        ComplexityTier,
+    )
+
+    cases: Final[tuple[Mapping[str, object], ...]] = (
+        {},
+        {"classifier_type": "capability"},
+        {"classifier_type": "llm_v2"},
+        {"classifier_type": "heuristic_v2"},
+        {"classifier_type": "hybrid", "local_heuristic": "heuristic_v2"},
+        {"classifier_type": "heuristic_first", "local_heuristic": "heuristic_v2", "classification_prompt": "custom"},
+        {"classifier_type": "custom", "tiers": {tier.value: {} for tier in ComplexityTier}},
+        {"classifier_type": "custom", "tiers": {"operator": {}}},
+        {"classifier_type": "custom", "tier_definitions": []},
+        {"classifier_type": "llm_v2", "classification_examples": []},
+        {"classifier_type": "llm_v2", "classification_prompt": None},
+        {"classifier_type": "llm_v2", "classifier_llm_config": {"system_prompt": "custom"}},
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"instructions": DEFAULT_JEV_INSTRUCTIONS},
+        },
+        {"classifier_type": "jev", "jev_classifier_config": {"instructions": "custom"}},
+        {"classifier_type": "heuristic", "classification_prompt": "ignored"},
+    )
+    ids: Final = tuple(uuid.uuid4().hex for _ in cases)
+    for wrapped in (False, True):
+        records: Final = tuple(
+            {"id": key, "model": {"model": key, "complexity_router_config": config}}
+            for key, config in zip(ids, cases, strict=True)
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,created_by,updated_by)
+               SELECT id, id, CASE WHEN %s::boolean THEN to_jsonb(model::text) ELSE model END, id, id
+               FROM jsonb_to_recordset(%s::jsonb) AS entry(id text,model jsonb)
+               ON CONFLICT (model_id) DO UPDATE SET litellm_params = EXCLUDED.litellm_params""",
+            (str(wrapped), json.dumps(records)),
+            database_url=writer,
+        )
+        async with connected_proxy_database(writer) as client:
+            for capability in GATED_AUTO_ROUTER_CAPABILITIES:
+                expected: Final = {
+                    key for key, config in zip(ids, cases, strict=True) if capability in claimed_capabilities(config)
+                }
+                assert expected
+                for excluded in ("", min(expected)):
+                    found: Final = await rows.ProxyModelRowsRepository(client).routers_claiming_capability(
+                        excluded,
+                        capability.key,
+                        tuple(tier.value for tier in ComplexityTier),
+                        tuple(sorted(LLM_CLASSIFIER_TYPES)),
+                        OPERATOR_CLASSIFIER_PROMPT_FIELDS,
+                        DEFAULT_JEV_INSTRUCTIONS,
+                    )
+                    assert {row["model"] for row in found if row["model"] in ids} == expected - {excluded}
+
+
+@pytest.mark.asyncio
+async def test_two_writers_competing_for_the_last_router_slot_commit_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+    from litellm.proxy.management_endpoints.model_management_endpoints import _auto_router_capability_slot
+
+    monkeypatch.delenv("LITELLM_LICENSE", raising=False)
+    monkeypatch.setattr(proxy_server, "_license_check", LicenseCheck())
+    params: Final = {
+        "model": "auto_router/complexity_router",
+        "complexity_router_config": {"classifier_type": "capability"},
+    }
+    with migrated_database() as url:
+        async with connected_proxy_database(url) as client:
+
+            async def claim(model_id: str) -> int:
+                try:
+                    async with _auto_router_capability_slot(client, effective_params=params, model_id=model_id) as tx:
+                        assert tx is not None
+                        await rows.ProxyModelRowsRepository(tx).insert_deployment(
+                            {
+                                "model_id": model_id,
+                                "model_name": model_id,
+                                "litellm_params": json.dumps(params),
+                                "created_by": model_id,
+                                "updated_by": model_id,
+                            }
+                        )
+                except HTTPException as failure:
+                    return failure.status_code
+                return 200
+
+            statuses: Final = await asyncio.gather(claim(uuid.uuid4().hex), claim(uuid.uuid4().hex))
+            assert sorted(statuses) == [200, 403]
+            assert len(await rows.ProxyModelRowsRepository(client).records()) == 1

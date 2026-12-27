@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    WITH normalized AS (\n        SELECT CASE jsonb_typeof(litellm_params)\n            WHEN 'string' THEN (litellm_params #>> '{}')::jsonb\n            ELSE litellm_params\n        END AS params\n        FROM \"LiteLLM_ProxyModelTable\"\n        WHERE model_id <> $1\n    ), routers AS (\n        SELECT params ->> 'model' AS model, params -> 'complexity_router_config' AS config\n        FROM normalized\n    ), classifiers AS (\n        SELECT model, config, config ->> 'classifier_type' AS classifier,\n               COALESCE(config -> 'opensource_classifier_config', config -> 'jev_classifier_config') AS oss\n        FROM routers\n    )\n    SELECT model FROM classifiers\n    WHERE CASE $2::text\n        WHEN 'heuristic_v2' THEN classifier = 'heuristic_v2'\n            OR (classifier IN ('heuristic_first', 'hybrid') AND config ->> 'local_heuristic' = 'heuristic_v2')\n        WHEN 'capability' THEN classifier = 'capability'\n        WHEN 'llm_v2' THEN classifier = 'llm_v2'\n        WHEN 'tier_or_classifier_prompt' THEN\n            jsonb_typeof(config -> 'tier_definitions') = 'array'\n            OR (classifier = 'custom' AND jsonb_typeof(config -> 'tiers') = 'object'\n                AND (config -> 'tiers') - $3::text[] <> '{}'::jsonb)\n            OR (classifier = ANY($4::text[]) AND (\n                config -> 'classifier_llm_config' ->> 'system_prompt' IS NOT NULL\n                OR EXISTS (\n                    SELECT 1 FROM unnest($5::text[]) AS prompt(field)\n                    WHERE config ->> prompt.field IS NOT NULL\n                )\n            ))\n            OR (classifier IN ('oss_classifier', 'jev')\n                AND jsonb_typeof(oss -> 'instructions') = 'string'\n                AND oss ->> 'instructions' <> $6)\n    END\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d72001812d6b45187a8493fc511baf47196fd5e5007f3da0a353e204e8d46267"
+}

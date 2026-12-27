@@ -368,6 +368,10 @@ _STATEMENTS: Final = MappingProxyType(
         "lock_organization_keys": ("key_lookup", "client", False),
         "lock_organization_teams": ("team", "client", False),
         "lock_organization_members": ("organization_membership", "client", False),
+        "lock_model": ("proxy_model", "client", False),
+        "lock_capability": ("proxy_model", "client", False),
+        "strategy_router_identities": ("proxy_model", "client", False),
+        "routers_claiming_capability": ("proxy_model", "client", False),
         "lock_tag_models": ("proxy_model", "client", False),
         "try_lock_access_group": ("proxy_model", "client", False),
         "try_lock_access_group_models": ("proxy_model", "client", False),
@@ -732,6 +736,10 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if name == "team_deployments":
+        return await client.db.litellm_proxymodeltable.find_many(where={"model_name": {"startswith": args[0]}})
+    if name == "delete_team_deployments":
+        return await client.db.litellm_proxymodeltable.delete_many(where={"model_id": {"in": list(args[0])}})
     if name == "legacy_access_counts":
         return await _statement(client.db, "key_lookup", name, args, False)
     if name == "model_alias_warnings":

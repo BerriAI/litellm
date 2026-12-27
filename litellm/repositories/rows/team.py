@@ -26,12 +26,12 @@ class TeamRowsRepository:
         return await self._repository.count_records(use_writer=rust_database.read_from_writer(use_writer))
 
     async def records_by_team_id_in(
-        self, team_id_in: Sequence[str], *, use_writer: bool = False
+        self, team_id_in: Sequence[str], *, prefer_writer: bool = False, use_writer: bool = False
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
         rows: Final = await self._repository.records_by_team_id_in(
-            list(team_id_in), use_writer=rust_database.read_from_writer(use_writer)
+            list(team_id_in), prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 

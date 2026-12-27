@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT model_id, model_name, (CASE jsonb_typeof(litellm_params) WHEN 'string' THEN (litellm_params #>> '{}')::jsonb ELSE litellm_params END) ->> 'model' AS model,\n       ((CASE jsonb_typeof(litellm_params) WHEN 'string' THEN (litellm_params #>> '{}')::jsonb ELSE litellm_params END) -> 'tags')::text AS tags\nFROM \"LiteLLM_ProxyModelTable\"\nWHERE model_id = $2\n   OR model_name = COALESCE($1::text, (SELECT model_name FROM \"LiteLLM_ProxyModelTable\" WHERE model_id = $2))\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fa41fbbcceb9b178d4f60fdcec50d5dde4bf8b7cbbfc5199114a76978cc98feb"
+}
