@@ -1,7 +1,7 @@
 import asyncio
 import inspect
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace

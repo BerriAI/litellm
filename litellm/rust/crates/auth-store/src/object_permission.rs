@@ -30,7 +30,7 @@ impl ObjectPermissions {
         };
         match (self.read(id, side).await, side) {
             (Ok(permission), _) => Ok(permission),
-            (Err(error), Side::Writer) => Err(error),
+            (Err(error), Side::Writer | Side::PreferWriter) => Err(error),
             (Err(error), Side::Read) => {
                 tracing::debug!(
                     error = %litellm_error::Report::new(&error),
