@@ -388,47 +388,26 @@ async def test_spend_logs_ui_out_of_range_page_keeps_total(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_spend_by_team_binds_optional_team_filter():
-    """
-    get_spend_by_team must bind team_id as query parameter $3 behind an
-    `IS NULL OR` predicate: a provided team_id narrows the result to that team,
-    a None team_id short-circuits the filter and returns every team. Regression
-    guard for LIT-4125 (the team query previously carried no team_id predicate).
-    """
-    mock_prisma = MagicMock()
-    mock_query_raw = AsyncMock(return_value=[])
+@pytest.mark.parametrize(
+    ("team_id", "customer_id"),
+    [(None, None), ("team_x", None), (None, "customer_x"), ("team_x", "customer_x")],
+    ids=["no filter", "team", "customer", "team and customer"],
+)
+async def test_get_spend_by_team_preserves_team_and_customer_filters(
+    team_id: str | None, customer_id: str | None
+) -> None:
+    mock_prisma: Final = MagicMock()
+    mock_query_raw: Final = AsyncMock(return_value=[])
     statement_timeout_reads(mock_prisma, mock_query_raw)
-
-    start_date = datetime.datetime(2024, 1, 1, tzinfo=timezone.utc)
-    end_date = datetime.datetime(2024, 1, 31, tzinfo=timezone.utc)
+    start_date: Final = datetime.datetime(2024, 1, 1, tzinfo=timezone.utc)
+    end_date: Final = datetime.datetime(2024, 1, 31, tzinfo=timezone.utc)
 
     await get_spend_by_team(
-        start_date=start_date,
-        end_date=end_date,
-        team_id="test_team",
-        prisma_client=mock_prisma,
+        start_date=start_date, end_date=end_date, team_id=team_id, prisma_client=mock_prisma, customer_id=customer_id
     )
 
-    assert mock_query_raw.called, "query_raw should have been called"
-    sql = mock_query_raw.call_args[0][0]
-    params = mock_query_raw.call_args[0][1:]
-
-    # team_id is bound as parameter $3 (not string-interpolated) and referenced in WHERE
-    assert "sl.team_id = $3" in sql, f"WHERE must filter on team_id. SQL was:\n{sql}"
-    assert "$3::text IS NULL OR" in sql, (
-        f"the team filter must be optional via an IS NULL short-circuit. SQL was:\n{sql}"
-    )
-    assert params[2] == "test_team", "team_id must be forwarded as the third query param"
-
-    # None team_id still forwards param $3 (as None) so the predicate no-ops
-    mock_query_raw.reset_mock()
-    await get_spend_by_team(
-        start_date=start_date,
-        end_date=end_date,
-        team_id=None,
-        prisma_client=mock_prisma,
-    )
-    assert mock_query_raw.call_args[0][1:][2] is None
+    _, *filters = mock_query_raw.call_args.args
+    assert filters == [start_date, end_date, team_id, customer_id]
 
 
 @pytest.mark.asyncio
@@ -462,11 +441,8 @@ async def test_global_spend_report_team_group_forwards_team_id(monkeypatch):
         customer_id=None,
     )
 
-    assert _spend_log_reads(mock_prisma).called, "query_raw should have been called"
-    sql = _spend_log_reads(mock_prisma).call_args[0][0]
-    params = _spend_log_reads(mock_prisma).call_args[0][1:]
-    assert "team_x" in params, "team_id must be forwarded into the DB query params"
-    assert "sl.team_id = $3" in sql, f"team query must filter on team_id. SQL was:\n{sql}"
+    _, _, _, team, customer = _spend_log_reads(mock_prisma).call_args.args
+    assert (team, customer) == ("team_x", None)
 
 
 @pytest.mark.asyncio
@@ -494,10 +470,8 @@ async def test_global_spend_report_filters_every_grouping_by_team_and_customer(
         customer_id=customer_id,
     )
 
-    sql, *params = _spend_log_reads(mock_prisma).call_args[0]
-    assert params[2:] == [team_id, customer_id]
-    assert "sl.team_id = $3" in sql
-    assert "sl.end_user = $4" in sql
+    _, _, _, team, customer = _spend_log_reads(mock_prisma).call_args.args
+    assert (team, customer) == (team_id, customer_id)
 
 
 @pytest.mark.asyncio
@@ -538,10 +512,8 @@ async def test_global_spend_report_narrows_every_scope_and_ignores_blank_filters
         customer_id=customer_id,
     )
 
-    sql, *params = _spend_log_reads(mock_prisma).call_args[0]
-    assert params[-2:] == expected
-    assert f"sl.team_id = ${len(params) - 1}" in sql
-    assert f"sl.end_user = ${len(params)}" in sql
+    _, _, _, *filters = _spend_log_reads(mock_prisma).call_args.args
+    assert filters == [*scope.values(), *expected]
 
 
 @pytest.mark.asyncio

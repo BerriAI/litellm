@@ -2218,6 +2218,78 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn changing_report_filters_does_not_leave_reusable_plans_on_the_connection(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut tx = database_pool?.begin().await?;
+        let start = at("2026-11-02 00:00:00").and_utc();
+        let logs = [
+            ("west", "customer-a", "model-west"),
+            ("east", "customer-b", "model-east"),
+        ]
+        .map(|(team, customer, model)| SpendLogRecord {
+            team_id: Some(team.into()),
+            end_user: Some(customer.into()),
+            model: model.into(),
+            user: Some("report-user".into()),
+            ..row(model)
+        });
+        queries::insert_spend_log_rows(&mut *tx, json_text(&logs.each_ref())?).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The session catalog is outside the migrated schema"
+        )]
+        let retained = || {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(
+                "SELECT count(*) FROM pg_prepared_statements",
+            ))
+            .persistent(false)
+        };
+        let before = retained().fetch_one(&mut *tx).await?;
+        for (team_id, customer_id, expected) in [
+            (None, None, [true, true]),
+            (Some("west"), None, [true, false]),
+            (None, Some("customer-b"), [false, true]),
+            (Some("west"), Some("customer-b"), [false, false]),
+            (Some("east"), Some("customer-b"), [false, true]),
+            (None, None, [true, true]),
+            (None, Some("customer-a"), [true, false]),
+            (Some("east"), None, [false, true]),
+        ] {
+            let key = super::ReportForKeyParams {
+                start,
+                end: start,
+                api_key: "hashed",
+                team_id,
+                customer_id,
+            };
+            let user = super::ReportForUserParams {
+                start,
+                end: start,
+                user_id: "report-user",
+                team_id,
+                customer_id,
+            };
+            for rows in [
+                queries::team_report(&mut *tx, start, start, team_id, customer_id).await?,
+                queries::report_by_customer(&mut *tx, start, start, team_id, customer_id).await?,
+                queries::report_by_key(&mut *tx, start, start, team_id, customer_id).await?,
+                queries::report_for_user(&mut *tx, user).await?,
+                queries::report_for_key(&mut *tx, key).await?,
+            ] {
+                let visible = ["model-west", "model-east"]
+                    .map(|model| rows.iter().any(|item| item.0.get().contains(model)));
+                assert_eq!(visible, expected);
+            }
+        }
+        assert_eq!(retained().fetch_one(&mut *tx).await?, before);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn spend_logs_are_written_and_summed_in_the_schema_the_role_selects()
     -> Result<(), Box<dyn StdError>> {
         use sqlx::{Executor, Row};

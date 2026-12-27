@@ -543,6 +543,7 @@ pub(super) async fn report_for_key(
         team_id,
         customer_id
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }
@@ -566,6 +567,7 @@ pub(super) async fn report_for_user(
         team_id,
         customer_id
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }
@@ -584,6 +586,7 @@ pub(super) async fn report_by_customer(
         team_id,
         customer_id
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }
@@ -602,6 +605,7 @@ pub(super) async fn report_by_key(
         team_id,
         customer_id
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }
@@ -917,6 +921,7 @@ pub(super) async fn team_report(
         team_id,
         customer_id
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }

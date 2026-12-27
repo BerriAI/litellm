@@ -225,11 +225,11 @@ def _is_a_silent_model_copy(spend_log: Mapping[str, object]) -> bool:
             return False
 
 
-def _is_a_conversation_turn(spend_log: Mapping[str, object]) -> bool:
+def _is_a_conversation_turn(spend_log: Mapping[str, object], shown_to_the_caller: Container[object] = ()) -> bool:
     return (
         spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES
         and not _is_a_failed_turn(spend_log)
-        and not _is_a_silent_model_copy(spend_log)
+        and (not _is_a_silent_model_copy(spend_log) or spend_log.get("request_id") in shown_to_the_caller)
     )
 
 
@@ -328,8 +328,56 @@ def _with_only_new_output(
     return replayed_turn
 
 
-def _conversation_turns(spend_logs: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    turns: Final = tuple(filter(_is_a_conversation_turn, spend_logs))
+def _request_ids_shown_to_the_caller(
+    spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str]
+) -> frozenset[object]:
+    """A response cache hit serves a silent_model copy's answer under that copy's id, so a follow-up can name it."""
+    return frozenset(
+        chain(referenced_request_ids, *(path for path in map(_stored_previous_response_ids, spend_logs) if path))
+    )
+
+
+def _mirrored_call_id(spend_log: Mapping[str, object]) -> object:
+    """A silent_model copy stores the request it mirrors, so it carries that request's call id."""
+    stored_request: Final = spend_log.get("proxy_server_request")
+    try:
+        parsed: Final[object] = json.loads(stored_request) if isinstance(stored_request, str) else stored_request
+    except json.JSONDecodeError:
+        return None
+    request: Final = as_str_mapping(parsed)
+    return None if request is None else request.get("litellm_call_id")
+
+
+def _is_a_cache_hit(spend_log: Mapping[str, object]) -> bool:
+    return spend_log.get("cache_hit") in (True, "True")
+
+
+def _repeats_a_shown_copy(
+    spend_log: Mapping[str, object], mirrored_call_ids: Container[object], served_cache_keys: Container[object]
+) -> bool:
+    """The answer a shown silent_model copy mirrored, or a cache hit that served that copy's answer again."""
+    return _mirrored_call_id(spend_log) in mirrored_call_ids or (
+        _is_a_cache_hit(spend_log) and spend_log.get("cache_key") in served_cache_keys
+    )
+
+
+def _conversation_turns(
+    spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str] = ()
+) -> tuple[Mapping[str, object], ...]:
+    shown_to_the_caller: Final = _request_ids_shown_to_the_caller(spend_logs, referenced_request_ids)
+    shown_turns: Final = tuple(
+        spend_log for spend_log in spend_logs if _is_a_conversation_turn(spend_log, shown_to_the_caller)
+    )
+    shown_copies: Final = tuple(filter(_is_a_silent_model_copy, shown_turns))
+    mirrored_call_ids: Final = frozenset(map(_mirrored_call_id, shown_copies)) - {None}
+    served_cache_keys: Final = frozenset(copy.get("cache_key") for copy in shown_copies) - {None, ""}
+    turns: Final = tuple(
+        turn
+        for turn in shown_turns
+        if _is_a_silent_model_copy(turn)
+        or turn.get("request_id") in shown_to_the_caller
+        or not _repeats_a_shown_copy(turn, mirrored_call_ids, served_cache_keys)
+    )
     turn_replaying: Final = _turn_replaying_each_item(turns)
     latest_copy: Final = _latest_read_copy_of_each_item(turns)
     replayed: Final = (
@@ -864,7 +912,8 @@ class ResponsesSessionHandler:
         spend_logs: Final = _conversation_turns(
             await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
                 previous_response_id, client_response_ids
-            )
+            ),
+            _referenced_request_ids(previous_response_id, client_response_ids),
         )
         return StoredTurns(
             spend_logs=spend_logs,

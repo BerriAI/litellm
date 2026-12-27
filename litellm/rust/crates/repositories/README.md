@@ -63,6 +63,8 @@ Snapshot transactions are read-only and use repeatable read. A required statemen
 
 For a multi-statement writer that used raw SQL, use `Database::transaction_in(DefaultSchema::SearchPath, ...)`. An explicit URL schema still wins. The retention repository passes its partition arguments to a checked DO block through a transaction-local setting because the block has no bind parameters. Only hex-encoded JSON enters the setting. PostgreSQL quotes the identifiers and bounds, locks the parent, and rechecks the child before dropping it.
 
+The five global spend reports with optional filters use `.persistent(false)`. The checked SQL still binds all values. On a connection using the default PostgreSQL plan policy, each call can drop unused predicates and plan for the supplied team and customer. A reusable generic plan can scan the whole date range even for one rare customer. Keep the reader, statement deadline, and transaction unchanged. Check repeated calls on one backend and alternate the filters. The report with two required filters does not need this exception.
+
 ## Tests
 
 - Database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
