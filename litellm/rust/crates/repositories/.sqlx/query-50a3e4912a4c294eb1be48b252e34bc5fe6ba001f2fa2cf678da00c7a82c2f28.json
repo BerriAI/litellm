@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"remaining!\" FROM (\n    SELECT \"id\" FROM \"LiteLLM_DailyTagSpend\"\n    WHERE \"date\" < $1\n    LIMIT $2\n) capped\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "remaining!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "50a3e4912a4c294eb1be48b252e34bc5fe6ba001f2fa2cf678da00c7a82c2f28"
+}

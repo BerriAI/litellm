@@ -49,7 +49,6 @@ from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdate
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
-from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
@@ -65,6 +64,7 @@ from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpush
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
+from tests.unit.row_transactions import rollup_lock_timeout_sql
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 

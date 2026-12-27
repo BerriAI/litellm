@@ -1,12 +1,17 @@
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prisma import Prisma
 from prisma.types import DatasourceOverride
 
+from litellm._service_logger import ServiceTypes
+from litellm.integrations.otel.model.payloads import ServiceSpanData
+from litellm.integrations.otel.model.spans import service_span_name
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.database import Database
@@ -58,3 +63,28 @@ async def connected_proxy_database(
             yield client
         finally:
             await database.aclose()
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseEvents:
+    async_service_success_hook: AsyncMock
+    async_service_failure_hook: AsyncMock
+
+    def spans(self, operation: str, *, failed: bool = False) -> tuple[str, ...]:
+        hook: Final = self.async_service_failure_hook if failed else self.async_service_success_hook
+        return tuple(
+            service_span_name(
+                ServiceSpanData(
+                    service_name="postgres", call_type=operation, event_metadata=call.kwargs["event_metadata"]
+                )
+            )
+            for call in hook.call_args_list
+            if call.kwargs["call_type"] == operation and call.kwargs["service"] == ServiceTypes.DB
+        )
+
+
+@contextmanager
+def recorded_database_events() -> Iterator[DatabaseEvents]:
+    events: Final = DatabaseEvents(AsyncMock(), AsyncMock())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=events)):
+        yield events

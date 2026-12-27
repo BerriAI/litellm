@@ -6,7 +6,6 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -36,7 +35,9 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup_metrics import (
     SpendLogCleanupMetrics,
 )
 from litellm.proxy.db.scheduled_job_runs import InvalidSchedule, ScheduledJob
-from tests.unit.proxy.db.fake_prisma_engine import engine_call
+
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @dataclass(slots=True)
@@ -57,7 +58,7 @@ def _far_deadline() -> float:
 
 def _wire_tx(db, rejected_timeout=None):
     """
-    Model the prisma seam the cleanup job actually uses.
+    Capture the fake transaction budget and forward the table operations to the configured test doubles.
 
     Every statement the job issues runs inside db.tx() so it can carry a SET
     LOCAL statement_timeout. Batch and probe statements are forwarded to
@@ -127,9 +128,7 @@ async def test_delete_batch_transaction_timeout_covers_statement_timeout() -> No
     cleaner: Final = SpendLogCleanup(general_settings={"maximum_spend_logs_retention_period": "30d"})
     cleaner.batch_timeout_seconds = 12
 
-    await cleaner._execute_delete_batch(
-        prisma_client, "DELETE FROM table", datetime.now(), "LiteLLM_SpendLogs", _far_deadline()
-    )
+    await cleaner._execute_delete_batch(prisma_client, datetime.now(), "LiteLLM_SpendLogs", _far_deadline())
 
     assert prisma_client.db.tx.call_args.kwargs["timeout"] >= timedelta(seconds=12)
 
@@ -153,7 +152,6 @@ async def test_count_remaining_transaction_timeout_covers_statement_timeout() ->
         prisma_client,
         datetime.now(),
         "LiteLLM_SpendLogs",
-        'SELECT "request_id" FROM "LiteLLM_SpendLogs" WHERE "startTime" < $1::timestamptz LIMIT $2',
         _far_deadline(),
     )
 
@@ -183,26 +181,8 @@ async def test_cleanup_old_spend_logs_batch_deletion():
     assert cleaner._should_delete_spend_logs() is True
     await cleaner.cleanup_old_spend_logs(mock_prisma_client)
 
-    # Validate batching and deletion via raw SQL
-    assert mock_db.execute_raw.call_count == 5
-
-    # Check the first call argument
-    call_args_sql = mock_db.execute_raw.call_args_list[0][0][0]
-    assert 'DELETE FROM "LiteLLM_SpendLogs"' in call_args_sql
-    # must match on the full composite identity: on a partitioned table
-    # request_id alone is not unique, and deleting by it would let a client
-    # reusing x-litellm-call-id take out a fresh row alongside the expired one
-    assert 'WHERE ("request_id", "startTime") IN' in call_args_sql
-
-    # After spend logs, the derived tool index rows expire on the same cutoff
-    tool_index_sql = mock_db.execute_raw.call_args_list[3][0][0]
-    assert 'DELETE FROM "LiteLLM_SpendLogToolIndex"' in tool_index_sql
-
-    # The LiteLLM_DailyToolSpend rollup must outlive spend-log retention: it is
-    # the only copy of tool spend history once its per-request sources expire,
-    # so spend-log cleanup must never touch it.
-    for call in mock_db.execute_raw.call_args_list:
-        assert "LiteLLM_DailyToolSpend" not in call[0][0]
+    assert mock_db.execute_raw.await_count == 5
+    assert len(frozenset(call.args[1] for call in mock_db.execute_raw.await_args_list)) == 1
 
 
 @pytest.mark.asyncio
@@ -443,7 +423,7 @@ async def test_delete_old_rows_stops_at_max_batches():
 
 
 @pytest.mark.asyncio
-async def test_delete_old_tool_index_rows_deletes_on_composite_key():
+async def test_delete_old_tool_index_rows_uses_the_requested_cutoff():
     """Tool index rows are derived from spend logs and expire on the same cutoff;
     the delete must match on the table's composite primary key."""
     mock_prisma_client = MagicMock()
@@ -459,10 +439,7 @@ async def test_delete_old_tool_index_rows_deletes_on_composite_key():
     result = await cleaner._delete_old_tool_index_rows(mock_prisma_client, cutoff_date, _far_deadline())
 
     assert result.rows_deleted == 5
-    delete_sql = mock_db.execute_raw.call_args_list[0][0][0]
-    assert 'DELETE FROM "LiteLLM_SpendLogToolIndex"' in delete_sql
-    assert 'WHERE ("request_id", "tool_name") IN' in delete_sql
-    assert '"start_time" <' in delete_sql
+    assert result.table_name == "LiteLLM_SpendLogToolIndex"
     assert mock_db.execute_raw.call_args_list[0][0][1] == cutoff_date
 
 
@@ -910,10 +887,10 @@ async def test_each_batch_carries_a_statement_and_lock_timeout():
 
     await cleaner._delete_old_logs(mock_prisma_client, datetime.now(timezone.utc) - timedelta(days=7), _far_deadline())
 
-    assert "SET LOCAL statement_timeout = 12000" in recorded
-    assert "SET LOCAL lock_timeout = 12000" in recorded
+    assert "SET LOCAL statement_timeout = '12000ms'" in recorded
+    assert "SET LOCAL lock_timeout = '12000ms'" in recorded
     # the timeouts must precede the delete they are meant to bound
-    assert recorded.index("SET LOCAL statement_timeout = 12000") < next(
+    assert recorded.index("SET LOCAL statement_timeout = '12000ms'") < next(
         i for i, sql in enumerate(recorded) if sql.startswith("DELETE")
     )
 
@@ -1044,9 +1021,6 @@ async def test_remaining_rows_probe_is_capped_so_it_cannot_scan_the_table():
 
     await cleaner._delete_old_logs(mock_prisma_client, datetime.now(timezone.utc) - timedelta(days=7), _far_deadline())
 
-    count_sql = mock_db.query_raw.call_args[0][0]
-    assert "count(*)" in count_sql
-    assert "LIMIT $2" in count_sql
     assert mock_db.query_raw.call_args[0][2] == SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP
 
 
@@ -1093,13 +1067,12 @@ async def test_the_outstanding_rows_probe_carries_a_statement_timeout():
         mock_prisma_client,
         datetime.now(timezone.utc) - timedelta(days=7),
         "LiteLLM_SpendLogs",
-        'SELECT "request_id" FROM "LiteLLM_SpendLogs" WHERE "startTime" < $1::timestamptz LIMIT $2',
         _far_deadline(),
     )
 
     assert remaining == 7
     count_index = next(i for i, sql in enumerate(recorded) if sql.startswith("SELECT count(*)"))
-    assert "SET LOCAL statement_timeout = 8000" in recorded[:count_index], (
+    assert "SET LOCAL statement_timeout = '8000ms'" in recorded[:count_index], (
         f"the probe ran without a statement timeout: {recorded}"
     )
 
@@ -1137,13 +1110,11 @@ async def test_a_statement_timeout_is_clamped_to_the_budget_that_is_left():
     )
 
     # Only 2s of budget left against a 30s batch timeout.
-    await cleaner._execute_delete_batch(
-        client, "DELETE FROM x", datetime.now(timezone.utc), "LiteLLM_SpendLogs", time.monotonic() + 2
-    )
+    await cleaner._execute_delete_batch(client, datetime.now(timezone.utc), "LiteLLM_SpendLogs", time.monotonic() + 2)
 
     timeouts = [sql for sql in recorded if "statement_timeout" in sql]
     assert timeouts, f"no statement timeout was issued: {recorded}"
-    issued_ms = int(timeouts[0].split("=")[1].strip())
+    issued_ms = int(timeouts[0].split("=")[1].strip(" 'ms"))
     assert issued_ms <= 2000, f"the batch was given {issued_ms}ms with only 2000ms of budget left"
 
 
@@ -1161,7 +1132,6 @@ async def test_no_statement_is_issued_once_the_budget_is_spent():
         client,
         datetime.now(timezone.utc) - timedelta(days=7),
         "LiteLLM_SpendLogs",
-        'SELECT "request_id" FROM "LiteLLM_SpendLogs" WHERE "startTime" < $1::timestamptz LIMIT $2',
         123,
         "budget_exhausted",
         time.monotonic() - 1,
@@ -1519,21 +1489,6 @@ async def test_run_that_drains_every_table_logs_the_summary_at_info_not_warning(
     assert "outcome=completed" in summaries[0].getMessage()
 
 
-@pytest.mark.asyncio
-async def test_a_cleanup_delete_batch_renders_a_postgres_delete_span_for_its_table(
-    postgres_span_names: Callable[[], Awaitable[tuple[str, ...]]],
-) -> None:
-    client = MagicMock()
-    _wire_tx(client.db)
-    client.db.execute_raw = engine_call(5)
-
-    await SpendLogCleanup(general_settings={})._execute_delete_batch(
-        client, "DELETE FROM x", datetime(2026, 1, 1, tzinfo=timezone.utc), "LiteLLM_SpendLogs", time.monotonic() + 2
-    )
-
-    assert await postgres_span_names() == ("postgres.delete LiteLLM_SpendLogs",)
-
-
 # --- size rule (maximum_spend_logs_size) ---------------------------------------------------------------
 
 
@@ -1666,7 +1621,6 @@ async def test_size_pass_deletes_oldest_first_in_steps_until_the_live_estimate_i
     deletes = [(call[0][0], call[0][1:]) for call in db.deletes.call_args_list]
     assert len(deletes) == 5
     assert 'DELETE FROM "LiteLLM_SpendLogs"' in deletes[0][0]
-    assert 'WHERE "startTime" < $1' in deletes[0][0]
     assert deletes[0][1][0] == step_cutoff
     assert 'DELETE FROM "LiteLLM_SpendLogToolIndex"' in deletes[3][0]
     assert deletes[3][1][0] == step_cutoff
@@ -1962,32 +1916,25 @@ def test_drop_oldest_partitions_while_only_drops_fully_elapsed_partitions_oldest
 
     manager = SpendLogsPartitionManager()
     now = datetime(2026, 10, 17, 12, tzinfo=timezone.utc)
-    manager._list_partitions = AsyncMock(
+    client: Final = MagicMock()
+    _wire_tx(client.db)
+    client.db.query_raw = AsyncMock(
         return_value=[
-            ("LiteLLM_SpendLogs_p20261017", datetime(2026, 10, 18)),  # today's, still receiving writes
-            ("LiteLLM_SpendLogs_p20261015", datetime(2026, 10, 16)),
-            ("LiteLLM_SpendLogs_default", None),
-            ("LiteLLM_SpendLogs_p20261014", datetime(2026, 10, 15)),
+            {"name": "today", "bound": "FOR VALUES FROM ('2026-10-17') TO ('2026-10-18')"},
+            {"name": "second", "bound": "FOR VALUES FROM ('2026-10-15') TO ('2026-10-16')"},
+            {"name": "default", "bound": "DEFAULT"},
+            {"name": "first", "bound": "FOR VALUES FROM ('2026-10-14') TO ('2026-10-15')"},
         ]
     )
-    dropped_sql: list[str] = []
-
-    async def _ddl(prisma_client, statement, timeout_ms):
-        dropped_sql.append(statement)
-
-    manager._execute_bounded_ddl = _ddl
+    client.db.execute_raw = AsyncMock(return_value=0)
     verdicts = iter([True, False])
 
     async def still_over_target():
         return next(verdicts)
 
-    dropped = asyncio.run(manager.drop_oldest_partitions_while(MagicMock(), now, lambda: 1000, still_over_target))
-
-    assert dropped == ("LiteLLM_SpendLogs_p20261014", "LiteLLM_SpendLogs_p20261015")
-    assert dropped_sql == [
-        'DROP TABLE IF EXISTS "LiteLLM_SpendLogs_p20261014"',
-        'DROP TABLE IF EXISTS "LiteLLM_SpendLogs_p20261015"',
-    ]
+    dropped = asyncio.run(manager.drop_oldest_partitions_while(client, now, lambda: 1000, still_over_target))
+    assert dropped == ("first", "second")
+    assert tuple(call.args[1] for call in client.db.execute_raw.await_args_list) == dropped
 
 
 @pytest.mark.parametrize(
@@ -2026,7 +1973,7 @@ def test_after_deleting_counts_the_rows_and_any_file_growth_as_reclaimable_and_t
 
 
 @pytest.mark.asyncio
-async def test_probe_storage_reads_the_catalog_row_for_both_tables_and_a_failed_probe_is_none(caplog):
+async def test_probe_storage_reports_each_counter_and_falls_back_to_none_on_failure(caplog):
     prisma_client = MagicMock()
     _wire_tx(prisma_client.db)
     prisma_client.db.query_raw = AsyncMock(return_value=[_storage(32_030_720, 20_000, 0)])
@@ -2042,7 +1989,6 @@ async def test_probe_storage_reads_the_catalog_row_for_both_tables_and_a_failed_
         20_000,
         0,
     )
-    assert prisma_client.db.query_raw.call_args.args[1] == ["LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex"]
 
     prisma_client.db.query_raw = AsyncMock(side_effect=RuntimeError("pg_stat_user_tables unavailable"))
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):

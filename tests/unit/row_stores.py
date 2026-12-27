@@ -165,6 +165,7 @@ _STORES: Final = MappingProxyType(
             ),
         ),
         "RoleAssignmentRowsRepository": ("litellm_roleassignment", MappingProxyType({})),
+        "RetentionRowsRepository": ("retention", MappingProxyType({})),
         "RoleRowsRepository": ("litellm_role", MappingProxyType({})),
         "ScheduledJobRunRowsRepository": ("litellm_scheduledjobrun", MappingProxyType({})),
         "SpendLogToolIndexRowsRepository": (

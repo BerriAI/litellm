@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_AutoRouterSession\"\nWHERE (\"api_key\", \"session_id\", \"router_name\") IN (\n    SELECT \"api_key\", \"session_id\", \"router_name\" FROM \"LiteLLM_AutoRouterSession\"\n    WHERE \"last_turn_at\" < $1\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c056f25aeadb3b302d2e132a50a04776cad9dce365443b8fa6116a0803318b8a"
+}

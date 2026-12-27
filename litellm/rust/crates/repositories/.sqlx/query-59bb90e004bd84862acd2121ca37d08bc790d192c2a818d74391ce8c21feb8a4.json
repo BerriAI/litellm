@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $$\nDECLARE\n    args jsonb := pg_catalog.convert_from(\n        pg_catalog.decode(pg_catalog.current_setting('litellm.retention_partition'), 'hex'), 'UTF8'\n    )::jsonb;\n    parent_table regclass := pg_catalog.format('%I.%I', current_schema(), 'LiteLLM_SpendLogs')::regclass;\n    child_table text := pg_catalog.format('%I.%I', current_schema(), args ->> 'name');\nBEGIN\n    EXECUTE pg_catalog.format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', parent_table);\n    IF NOT EXISTS (\n        SELECT 1 FROM pg_catalog.pg_inherits i\n        JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid\n        WHERE i.inhparent = parent_table AND c.oid = pg_catalog.to_regclass(child_table)\n          AND c.relispartition AND pg_catalog.pg_get_expr(c.relpartbound, c.oid) = args ->> 'bound'\n          AND args ->> 'bound' <> 'DEFAULT'\n    ) THEN\n        RAISE EXCEPTION 'Spend log partition changed since the retention scan';\n    END IF;\n    EXECUTE pg_catalog.format('DROP TABLE %s', child_table);\nEND\n$$\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "59bb90e004bd84862acd2121ca37d08bc790d192c2a818d74391ce8c21feb8a4"
+}

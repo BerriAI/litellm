@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"remaining!\" FROM (\n    SELECT \"user_id\", \"api_key\", \"session_id\", \"router_name\" FROM \"LiteLLM_AutoRouterUserSession\"\n    WHERE \"last_turn_at\" < $1\n    LIMIT $2\n) capped\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "remaining!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "76075df38732e5501a8c49be64eab55e3078b7d84e85f965cfce1f1976beb2dc"
+}

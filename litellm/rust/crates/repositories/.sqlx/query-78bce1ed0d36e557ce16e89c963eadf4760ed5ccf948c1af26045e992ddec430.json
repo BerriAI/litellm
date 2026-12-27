@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $$\nDECLARE\n    args jsonb := pg_catalog.convert_from(\n        pg_catalog.decode(pg_catalog.current_setting('litellm.retention_partition'), 'hex'), 'UTF8'\n    )::jsonb;\n    parent_table regclass := pg_catalog.format('%I.%I', current_schema(), 'LiteLLM_SpendLogs')::regclass;\n    child_table text := pg_catalog.format('%I.%I', current_schema(), args ->> 'name');\n    default_table regclass;\nBEGIN\n    IF EXISTS (\n        SELECT 1 FROM pg_catalog.pg_inherits\n        WHERE inhparent = parent_table AND inhrelid = pg_catalog.to_regclass(child_table)\n    ) THEN\n        RETURN;\n    END IF;\n    EXECUTE pg_catalog.format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', parent_table);\n    IF EXISTS (\n        SELECT 1 FROM pg_catalog.pg_inherits\n        WHERE inhparent = parent_table AND inhrelid = pg_catalog.to_regclass(child_table)\n    ) THEN\n        RETURN;\n    END IF;\n    SELECT partdefid::regclass INTO default_table\n    FROM pg_catalog.pg_partitioned_table WHERE partrelid = parent_table AND partdefid <> 0;\n    IF default_table IS NOT NULL THEN\n        EXECUTE pg_catalog.format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', default_table);\n    END IF;\n    EXECUTE pg_catalog.format('CREATE TABLE %s (LIKE %s INCLUDING ALL)', child_table, parent_table);\n    EXECUTE pg_catalog.format(\n        'ALTER TABLE %s ATTACH PARTITION %s FOR VALUES FROM (%L) TO (%L)',\n        parent_table, child_table, args ->> 'lower', args ->> 'upper'\n    );\nEND\n$$\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "78bce1ed0d36e557ce16e89c963eadf4760ed5ccf948c1af26045e992ddec430"
+}

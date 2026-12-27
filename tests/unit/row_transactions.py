@@ -755,6 +755,52 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
             raise AssertionError(name)
 
 
+def rollup_lock_timeout_sql() -> str:
+    from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+
+    return f"SET LOCAL lock_timeout = {SPEND_ROLLUP_LOCK_TIMEOUT_MS}"
+
+
+_RETENTION_TABLES: Final = MappingProxyType(
+    {
+        "LiteLLM_SpendLogs": "logs",
+        "LiteLLM_SpendLogToolIndex": "tool_index",
+        "LiteLLM_SpendLogGuardrailIndex": "guardrail_index",
+        "LiteLLM_AutoRouterSession": "router_session",
+        "LiteLLM_AutoRouterUserSession": "router_user_session",
+        "LiteLLM_AutoRouterDailySpend": "router_day",
+        "LiteLLM_HealthCheckTable": "health",
+        "LiteLLM_DailyTagSpend": "tag_day",
+    }
+)
+
+
+async def _retention(db: object, name: str, *args: object) -> object:
+    if name in ("delete_expired", "count_expired"):
+        table, cutoff, limit = args
+        statement: Final = name.replace("expired", _RETENTION_TABLES[table])
+        result: Final = await _statement(db, "retention", statement, (cutoff, limit), name == "delete_expired")
+        if name == "delete_expired":
+            return result if isinstance(result, int) else None
+        return result[0]["remaining"] if result else None
+    if name in ("analyze", "ensure_partition", "drop_partition", "save_size_state"):
+        return await _statement(db, "retention", name, args, True)
+    records: Final = await _statement(db, "retention", name, args, False)
+    if name == "measure_storage":
+        return tuple(
+            records[0][key] for key in ("allocated_bytes", "live_rows", "dead_rows", "inserted_total", "deleted_total")
+        )
+    if name == "is_partitioned":
+        return bool(records and records[0]["partitioned"])
+    if name == "list_partitions":
+        return [(r["name"], r["bound"]) for r in records]
+    if name == "load_size_state":
+        return records[0]["state_json"] if records else None
+    if name == "size_step_cutoff":
+        return records[0]["startTime"] if records else None
+    raise AssertionError(name)
+
+
 async def _daily_activity(client: object, name: str, *args: object) -> object:
     from litellm.repositories.daily_activity_sql import ActivityFilters
 
@@ -791,6 +837,8 @@ async def _daily_activity(client: object, name: str, *args: object) -> object:
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if table == "retention":
+        return await _retention(client.db, name, *args)
     if table == "daily_activity":
         return await _daily_activity(client, name, *args)
     if name in {

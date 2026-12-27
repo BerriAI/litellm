@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_SpendLogs\"\nWHERE (\"request_id\", \"startTime\") IN (\n    SELECT \"request_id\", \"startTime\" FROM \"LiteLLM_SpendLogs\"\n    WHERE \"startTime\" < $1\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c0d3d9fd9a29a95f492b0770a696062b1b40313333688269dd87ff54f6495c4f"
+}

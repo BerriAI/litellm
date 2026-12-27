@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"remaining!\" FROM (\n    SELECT \"request_id\", \"startTime\" FROM \"LiteLLM_SpendLogs\"\n    WHERE \"startTime\" < $1\n    LIMIT $2\n) capped\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "remaining!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fdc6ff619192eb9caf2b32f2553a80705e3d6dc732ffc747d8bb5217428e61e0"
+}

@@ -13,20 +13,9 @@ pins the connection behind AWS RDS Proxy. ``SET`` takes no bind parameters, so t
 integer millisecond budget is formatted into the statement.
 """
 
-from typing_extensions import LiteralString
-
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import trusted_sql
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-
-
-def lock_timeout_sql(timeout_ms: int) -> LiteralString:
-    return trusted_sql(f"SET LOCAL lock_timeout = {int(timeout_ms)}")
-
-
-def rollup_lock_timeout_sql(timeout_ms: int | None = None) -> LiteralString:
-    return lock_timeout_sql(SPEND_ROLLUP_LOCK_TIMEOUT_MS if timeout_ms is None else timeout_ms)
 
 
 async def apply_rollup_lock_timeout(

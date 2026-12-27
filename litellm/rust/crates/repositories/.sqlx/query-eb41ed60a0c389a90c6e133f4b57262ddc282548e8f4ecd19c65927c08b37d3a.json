@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_SpendLogGuardrailIndex\"\nWHERE (\"request_id\", \"guardrail_id\") IN (\n    WITH RECURSIVE guardrails AS (\n        (SELECT guardrail_id FROM \"LiteLLM_SpendLogGuardrailIndex\" ORDER BY guardrail_id LIMIT 1)\n        UNION ALL\n        SELECT (\n            SELECT g.guardrail_id FROM \"LiteLLM_SpendLogGuardrailIndex\" g\n            WHERE g.guardrail_id > guardrails.guardrail_id ORDER BY g.guardrail_id LIMIT 1\n        )\n        FROM guardrails WHERE guardrails.guardrail_id IS NOT NULL\n    )\n    SELECT expired.request_id, expired.guardrail_id FROM guardrails\n    CROSS JOIN LATERAL (\n        SELECT request_id, guardrail_id FROM \"LiteLLM_SpendLogGuardrailIndex\"\n        WHERE guardrail_id = guardrails.guardrail_id AND start_time < $1::timestamp\n        ORDER BY start_time\n        LIMIT $2\n    ) expired\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb41ed60a0c389a90c6e133f4b57262ddc282548e8f4ecd19c65927c08b37d3a"
+}

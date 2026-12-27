@@ -38,7 +38,7 @@ def scratch_database(prefix: str = "integration") -> Generator[str]:
 
 
 @contextmanager
-def private_spend_schema() -> Generator[tuple[psycopg.Connection, str, str]]:
+def private_schema(*tables: str) -> Generator[tuple[psycopg.Connection, str, str]]:
     schema: Final = f"integration_spend_{uuid.uuid4().hex}"
     url: Final = os.environ["DATABASE_URL"]
     parsed: Final = urlsplit(url)
@@ -46,7 +46,7 @@ def private_spend_schema() -> Generator[tuple[psycopg.Connection, str, str]]:
     with psycopg.connect(url, autocommit=True) as setup:
         setup.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         try:
-            for table in ("LiteLLM_SpendLogs", "LiteLLM_VerificationToken", "LiteLLM_DeletedVerificationToken"):
+            for table in tables:
                 setup.execute(
                     sql.SQL("CREATE TABLE {} (LIKE {} INCLUDING ALL)").format(
                         sql.Identifier(schema, table), sql.Identifier("public", table)
@@ -55,3 +55,11 @@ def private_spend_schema() -> Generator[tuple[psycopg.Connection, str, str]]:
             yield setup, schema, urlunsplit(parsed._replace(query=query))
         finally:
             setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@contextmanager
+def private_spend_schema() -> Generator[tuple[psycopg.Connection, str, str]]:
+    with private_schema(
+        "LiteLLM_SpendLogs", "LiteLLM_VerificationToken", "LiteLLM_DeletedVerificationToken"
+    ) as fixture:
+        yield fixture

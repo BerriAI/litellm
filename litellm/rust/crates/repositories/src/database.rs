@@ -121,11 +121,19 @@ impl Database {
         &self,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
+        self.transaction_in(DefaultSchema::Public, steps).await
+    }
+
+    pub(crate) async fn transaction_in<T>(
+        &self,
+        default: DefaultSchema,
+        steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
         if let Some(scope) = &self.scope {
-            return scope.with(DefaultSchema::Public, steps).await;
+            return scope.with(default, steps).await;
         }
         let mut session = self.open_session(Side::Writer).await?;
-        session.transaction(DefaultSchema::Public, steps).await
+        session.transaction(default, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
@@ -212,6 +220,17 @@ pub(crate) struct Transaction<'c> {
 }
 
 impl Transaction<'_> {
+    pub(crate) async fn set_partition_args(&mut self, args: &str) -> Result<(), litellm_db::Error> {
+        set_local(
+            self,
+            format!(
+                "SET LOCAL litellm.retention_partition = '{}'",
+                hex::encode(args)
+            ),
+        )
+        .await
+    }
+
     pub(crate) fn executor(&mut self) -> Statements<&mut PgConnection> {
         Statements::new(&mut *self.inner, self.named)
     }

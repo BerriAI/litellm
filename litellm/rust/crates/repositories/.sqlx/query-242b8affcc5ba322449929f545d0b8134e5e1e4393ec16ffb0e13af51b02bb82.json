@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_AutoRouterDailySpend\"\nWHERE (\"date\", \"api_key\", \"user_id\", \"router_name\", \"router_type\") IN (\n    SELECT \"date\", \"api_key\", \"user_id\", \"router_name\", \"router_type\" FROM \"LiteLLM_AutoRouterDailySpend\"\n    WHERE \"date\" < $1\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "242b8affcc5ba322449929f545d0b8134e5e1e4393ec16ffb0e13af51b02bb82"
+}

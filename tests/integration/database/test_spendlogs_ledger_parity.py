@@ -1149,8 +1149,7 @@ async def test_spend_logs_cleanup_does_not_remove_pending_accounting(parity_data
     database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0.25)
-        delete_sql = 'DELETE FROM "LiteLLM_SpendLogs" WHERE request_id IN (SELECT request_id FROM "LiteLLM_SpendLogs" WHERE "startTime" < $1::timestamp LIMIT $2::integer)'
-        assert await cleanup._execute_delete_batch(client, delete_sql, _NOW + timedelta(days=1), "LiteLLM_SpendLogs", 60) == 1
+        assert await cleanup._execute_delete_batch(client, _NOW + timedelta(days=1), "LiteLLM_SpendLogs", 60) == 1
         await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
         assert await _retrieve_batch(writer, 0.25) is False
         with psycopg.connect(parity_database) as connection:

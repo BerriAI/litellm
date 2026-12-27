@@ -3,23 +3,17 @@ import logging
 import os
 import time
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
-from integration._support.database import read_rows
-from prisma import Prisma
+from integration._support.database import private_schema, read_rows
 from psycopg import sql
 
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import SpendLogCleanup
-
-
-@dataclass(frozen=True)
-class PartitionConnection:
-    db: Prisma
+from tests.integration._support.prisma_clients import connected_proxy_database, recorded_database_events
 
 
 async def test_delete_batch_survives_witnessed_lock_past_transaction_default(caplog: pytest.LogCaptureFixture) -> None:
@@ -50,20 +44,16 @@ async def test_delete_batch_survives_witnessed_lock_past_transaction_default(cap
                     now,
                 ),
             )
-            database: Final = Prisma(datasource={"url": scoped_url})
-            await database.connect()
-            try:
+            async with connected_proxy_database(scoped_url, writer_connections=1) as client:
                 cleanup: Final = SpendLogCleanup(general_settings={"maximum_spend_logs_retention_period": "30d"})
                 with psycopg.connect(url) as blocker:
                     blocker.execute(sql.SQL("LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE").format(table))
                     blocker_pid: Final = blocker.info.backend_pid
                     operation: Final = asyncio.create_task(
                         cleanup._delete_old_rows_batched(
-                            PartitionConnection(database),
+                            client,
                             cutoff_date=cutoff_date,
                             table_name="LiteLLM_SpendLogs",
-                            key_columns=("request_id",),
-                            time_column="startTime",
                             deadline=time.monotonic() + 30,
                         )
                     )
@@ -76,6 +66,7 @@ async def test_delete_batch_survives_witnessed_lock_past_transaction_default(cap
                                 "FROM pg_stat_activity a WHERE %s = ANY(pg_blocking_pids(a.pid)) "
                                 "AND a.wait_event_type = 'Lock' AND a.query LIKE '%%DELETE FROM%%'",
                                 (blocker_pid,),
+                                database_url=url,
                             )
                             if witnesses:
                                 break
@@ -100,9 +91,8 @@ async def test_delete_batch_survives_witnessed_lock_past_transaction_default(cap
                 assert read_rows(
                     f"SELECT request_id FROM {table.as_string(setup)} ORDER BY request_id",
                     (),
+                    database_url=url,
                 ) == [{"request_id": "fresh"}]
-            finally:
-                await database.disconnect()
         finally:
             setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
@@ -141,7 +131,7 @@ async def test_size_rule_deletes_the_oldest_rows_until_under_the_target_and_does
                 sql.SQL(
                     'CREATE TABLE {} (request_id text, "startTime" timestamp NOT NULL, payload text, '
                     'PRIMARY KEY (request_id, "startTime")) '
-                    'WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)'
+                    "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
                 ).format(logs)
             )
             setup.execute(
@@ -204,12 +194,8 @@ async def test_size_rule_deletes_the_oldest_rows_until_under_the_target_and_does
             )
 
             async def size_check() -> None:
-                database: Final = Prisma(datasource={"url": scoped_url})
-                await database.connect()
-                try:
-                    await cleanup.cleanup_spend_logs_by_size(PartitionConnection(database))
-                finally:
-                    await database.disconnect()
+                async with connected_proxy_database(scoped_url, writer_connections=1) as client:
+                    await cleanup.cleanup_spend_logs_by_size(client)
 
             await size_check()
 
@@ -269,3 +255,94 @@ async def test_size_rule_deletes_the_oldest_rows_until_under_the_target_and_does
             assert any("is under maximum_spend_logs_size" in record.getMessage() for record in caplog.records)
         finally:
             setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.mark.parametrize(
+    ("target", "ids", "column"),
+    (
+        ("LiteLLM_SpendLogs", ("request_id",), "startTime"),
+        ("LiteLLM_SpendLogToolIndex", ("request_id", "tool_name"), "start_time"),
+        ("LiteLLM_SpendLogGuardrailIndex", ("request_id", "guardrail_id"), "start_time"),
+        ("LiteLLM_AutoRouterSession", ("api_key", "session_id", "router_name"), "last_turn_at"),
+        ("LiteLLM_AutoRouterUserSession", ("user_id", "api_key", "session_id", "router_name"), "last_turn_at"),
+        ("LiteLLM_AutoRouterDailySpend", ("api_key", "user_id", "router_name", "router_type"), "date"),
+        ("LiteLLM_HealthCheckTable", ("health_check_id",), "checked_at"),
+        ("LiteLLM_DailyTagSpend", ("id",), "date"),
+    ),
+)
+async def test_expiration_caps_both_operations_and_preserves_the_exact_cutoff(
+    target: str, ids: tuple[str, ...], column: str
+) -> None:
+    from litellm.repositories.rows import RetentionRowsRepository
+
+    with private_schema() as (setup, schema, url):
+        table: Final = sql.Identifier(schema, target)
+        day: Final = column == "date"
+        key_fields: Final = sql.SQL(", ").join(sql.SQL("{} text").format(sql.Identifier(key)) for key in ids)
+        setup.execute(
+            sql.SQL("CREATE TABLE {} ({},{} {}, marker integer)").format(
+                table, key_fields, sql.Identifier(column), sql.SQL("text") if day else sql.SQL("timestamp")
+            )
+        )
+        instant: Final = datetime(2026, 1, 2, 0, 0, 0, 987000)
+        cutoff: Final = (
+            instant.date().isoformat()
+            if day
+            else instant.replace(tzinfo=timezone.utc, microsecond=987654).astimezone(
+                timezone(timedelta(hours=5, minutes=30))
+            )
+        )
+        seed: Final = sql.SQL("INSERT INTO {} VALUES ({})").format(
+            table, sql.SQL(",").join(sql.Placeholder() for _ in range(len(ids) + 2))
+        )
+        varied_key: Final = {
+            "LiteLLM_SpendLogs": None,
+            "LiteLLM_SpendLogToolIndex": "tool_name",
+            "LiteLLM_SpendLogGuardrailIndex": "guardrail_id",
+            "LiteLLM_AutoRouterDailySpend": None,
+        }.get(target, ids[0])
+        for delta in (-2, -1, 0, 1):
+            timestamp: Final = (
+                (instant + timedelta(days=delta)).date().isoformat() if day else instant + timedelta(milliseconds=delta)
+            )
+            identity: Final = tuple(f"row-{delta}" if key == varied_key else "shared" for key in ids)
+            setup.execute(seed, (*identity, timestamp, delta))
+        async with connected_proxy_database(url, writer_connections=1) as client:
+            rows: Final = RetentionRowsRepository(client)
+            assert await rows.count_expired(target, cutoff, 1) == 1
+            assert await rows.count_expired(target, cutoff, 10) == 2
+            assert await rows.delete_expired(target, cutoff, 1) == 1
+            assert await rows.count_expired(target, cutoff, 10) == 1
+            assert await rows.delete_expired(target, cutoff, 10) == 1
+            assert await rows.delete_expired(target, cutoff, 10) == 0
+        assert setup.execute(sql.SQL("SELECT marker FROM {} ORDER BY 1").format(table)).fetchall() == [(0,), (1,)]
+
+
+async def test_each_retention_operation_reports_its_table_and_size_counts_both_tables() -> None:
+    from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import SpendLogsPartitionManager
+    from litellm.repositories.rows import RetentionRowsRepository
+
+    with private_schema("LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex") as (setup, schema, url):
+        logs: Final = sql.Identifier(schema, "LiteLLM_SpendLogs")
+        tools: Final = sql.Identifier(schema, "LiteLLM_SpendLogToolIndex")
+        async with connected_proxy_database(url, writer_connections=1) as client:
+            cleaner: Final = SpendLogCleanup(general_settings={})
+            deadline: Final = time.monotonic() + 30
+            with recorded_database_events() as events:
+                assert not await SpendLogsPartitionManager().is_partitioned(client, lambda: 2000)
+                assert (
+                    await cleaner._execute_delete_batch(
+                        client, datetime.now(timezone.utc), "LiteLLM_SpendLogs", deadline
+                    )
+                    == 0
+                )
+                await RetentionRowsRepository(client).analyze()
+                probe: Final = await cleaner._probe_storage(client, deadline)
+            assert probe is not None
+            size: Final = setup.execute(
+                "SELECT pg_total_relation_size(%s::regclass) + pg_total_relation_size(%s::regclass)",
+                (logs.as_string(), tools.as_string()),
+            ).fetchone()
+            assert size == (probe.allocated_bytes,)
+            assert events.spans("cleanup_expired_rows") == ("postgres.delete LiteLLM_SpendLogs",)
+            assert events.spans("check_spend_log_partitioning") == ("postgres.select LiteLLM_SpendLogs",)

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "ANALYZE \"LiteLLM_SpendLogs\", \"LiteLLM_SpendLogToolIndex\"\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "57a97c9cdee31763c969f5de6a86f47e5ea8793ff42c1da9246c738ca9dd4fe5"
+}

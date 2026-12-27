@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"remaining!\" FROM (\n    SELECT \"health_check_id\" FROM \"LiteLLM_HealthCheckTable\"\n    WHERE \"checked_at\" < $1\n    LIMIT $2\n) capped\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "remaining!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4501418b5cb295e115434f699e1a97ae9b94e6239fbda166f0ef596f00603b64"
+}

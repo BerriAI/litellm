@@ -15,25 +15,19 @@ keeps the batched-DELETE path, so existing deployments are untouched.
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, timedelta, timezone
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    TypeAlias,
-    cast,  # noqa: TID251  # db.tx is reached through untyped __getattr__ delegation
-)
+from typing import TYPE_CHECKING, Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     SPEND_LOG_PARTITION_INTERVAL,
     SPEND_LOG_PARTITION_PRECREATE_AHEAD,
 )
-from litellm.proxy.db.db_span import db_span
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
-    from prisma.client import TransactionManager
-    from typing_extensions import LiteralString
-
     from litellm.proxy.utils import PrismaClient
 
 SPEND_LOGS_TABLE: Final = "LiteLLM_SpendLogs"
@@ -116,33 +110,24 @@ def parse_partition_upper_bound(bound_expr: str) -> datetime | None:
         return None
 
 
-def select_partitions_to_drop(partitions: list[tuple[str, datetime | None]], cutoff: datetime) -> list[str]:
-    """
-    Names of partitions whose entire range is older than `cutoff` (upper bound
-    <= cutoff). `cutoff` and the bounds are UTC-naive. Partitions without a
-    parseable upper bound (e.g. DEFAULT) are kept.
-    """
-    return [name for name, upper in partitions if upper is not None and upper <= cutoff]
-
-
-_TX_COMMIT_SLACK: Final = timedelta(seconds=5)
-
-
-def bounded_tx(prisma_client: "PrismaClient", timeout_ms: int) -> "TransactionManager":
-    """
-    Open an interactive transaction that outlives the statement bound it
-    carries. prisma's default 5s transaction timeout would close it mid
-    lock-wait, after which the engine answers the next call with a 422.
-    """
-    return cast(  # cast-ok: PrismaWrapper delegates tx via __getattr__ (untyped)
-        "TransactionManager",
-        prisma_client.db.tx(timeout=timedelta(milliseconds=timeout_ms) + _TX_COMMIT_SLACK),
+def select_partitions_to_drop(
+    partitions: Sequence[tuple[str, str]], cutoff: datetime
+) -> tuple[tuple[datetime, str, str], ...]:
+    return tuple(
+        (upper, name, bound)
+        for name, bound in partitions
+        if (upper := parse_partition_upper_bound(bound)) is not None and upper <= cutoff
     )
 
 
-def trusted_sql(sql: str) -> "LiteralString":
-    return cast(  # cast-ok: identifiers come from constants or the catalog, values are bound as $n parameters
-        "LiteralString", sql
+def bounded_tx(
+    prisma_client: "PrismaClient", timeout_ms: int, *, lock: bool = False
+) -> AbstractAsyncContextManager[database_transactions.QueryTransaction]:
+    return database_transactions.transaction(
+        prisma_client,
+        timeout_ms=timeout_ms + 5000,
+        statement_timeout_ms=timeout_ms,
+        lock_timeout_ms=timeout_ms if lock else None,
     )
 
 
@@ -167,24 +152,8 @@ class SpendLogsPartitionManager:
         if budget_ms is None:
             return False
         try:
-            async with (
-                db_span("check_spend_log_partitioning", "LiteLLM_SpendLogs"),
-                bounded_tx(prisma_client, budget_ms) as tx,
-            ):
-                await tx.execute_raw(f"SET LOCAL statement_timeout = {budget_ms}")
-                rows: Final = await tx.query_raw(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_partitioned_table pt
-                        JOIN pg_class c ON c.oid = pt.partrelid
-                        JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE c.relname = $1
-                          AND n.nspname = current_schema()
-                    ) AS partitioned
-                    """,
-                    SPEND_LOGS_TABLE,
-                )
+            async with bounded_tx(prisma_client, budget_ms) as tx:
+                return await database_rows.RetentionRowsRepository(tx).is_partitioned()
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Could not determine if %s is partitioned, assuming it is not: %s",
@@ -192,23 +161,11 @@ class SpendLogsPartitionManager:
                 e,
             )
             return False
-        return bool(rows and rows[0].get("partitioned"))
 
     @staticmethod
-    async def _execute_bounded_ddl(prisma_client: "PrismaClient", statement: str, timeout_ms: int) -> None:
-        """
-        Run one DDL statement under a Postgres statement and lock timeout.
-
-        lock_timeout bounds the wait for DDL locks, and statement_timeout bounds
-        the work itself, including validation of the DEFAULT partition on attach.
-        """
-        async with (
-            db_span("create_spend_log_partition", "LiteLLM_SpendLogs"),
-            bounded_tx(prisma_client, timeout_ms) as tx,
-        ):
-            await tx.execute_raw(f"SET LOCAL statement_timeout = {timeout_ms}")
-            await tx.execute_raw(f"SET LOCAL lock_timeout = {timeout_ms}")
-            await tx.execute_raw(statement)
+    async def _drop_partition(prisma_client: "PrismaClient", name: str, bound: str, timeout_ms: int) -> None:
+        async with bounded_tx(prisma_client, timeout_ms, lock=True) as tx:
+            await database_rows.RetentionRowsRepository(tx).drop_partition(name, bound)
 
     async def ensure_partitions(
         self, prisma_client: "PrismaClient", remaining_timeout_ms: RemainingTimeoutMs
@@ -226,42 +183,8 @@ class SpendLogsPartitionManager:
                 verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 break
             try:
-                await self._execute_bounded_ddl(
-                    prisma_client,
-                    f"""
-                    DO $$
-                    DECLARE
-                        default_partition pg_catalog.regclass;
-                    BEGIN
-                        IF NOT EXISTS (
-                            SELECT 1 FROM pg_catalog.pg_inherits
-                            WHERE inhparent = '"{SPEND_LOGS_TABLE}"'::regclass
-                              AND inhrelid = pg_catalog.to_regclass('"{name}"')
-                        ) THEN
-                            LOCK TABLE ONLY "{SPEND_LOGS_TABLE}" IN SHARE UPDATE EXCLUSIVE MODE;
-                            IF NOT EXISTS (
-                                SELECT 1 FROM pg_catalog.pg_inherits
-                                WHERE inhparent = '"{SPEND_LOGS_TABLE}"'::regclass
-                                  AND inhrelid = pg_catalog.to_regclass('"{name}"')
-                            ) THEN
-                                SELECT partdefid::pg_catalog.regclass INTO default_partition
-                                FROM pg_catalog.pg_partitioned_table
-                                WHERE partrelid = '"{SPEND_LOGS_TABLE}"'::regclass AND partdefid <> 0;
-                                IF default_partition IS NOT NULL THEN
-                                    EXECUTE pg_catalog.format(
-                                        'LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', default_partition
-                                    );
-                                END IF;
-                                CREATE TABLE "{name}" (LIKE "{SPEND_LOGS_TABLE}" INCLUDING ALL);
-                                ALTER TABLE "{SPEND_LOGS_TABLE}" ATTACH PARTITION "{name}"
-                                    FOR VALUES FROM ('{lower.isoformat()}') TO ('{upper.isoformat()}');
-                            END IF;
-                        END IF;
-                    END
-                    $$;
-                    """,
-                    budget_ms,
-                )
+                async with bounded_tx(prisma_client, budget_ms, lock=True) as tx:
+                    await database_rows.RetentionRowsRepository(tx).ensure_partition(name, lower, upper)
                 ensured.append(name)
             except Exception as e:
                 verbose_proxy_logger.error(
@@ -275,28 +198,9 @@ class SpendLogsPartitionManager:
                 )
         return ensured
 
-    async def _list_partitions(
-        self, prisma_client: "PrismaClient", timeout_ms: int
-    ) -> list[tuple[str, datetime | None]]:
-        async with (
-            db_span("list_spend_log_partitions", "LiteLLM_SpendLogs"),
-            bounded_tx(prisma_client, timeout_ms) as tx,
-        ):
-            await tx.execute_raw(f"SET LOCAL statement_timeout = {timeout_ms}")
-            rows: Final = await tx.query_raw(
-                """
-                SELECT c.relname AS name,
-                       pg_get_expr(c.relpartbound, c.oid) AS bound
-                FROM pg_inherits i
-                JOIN pg_class c ON c.oid = i.inhrelid
-                JOIN pg_class p ON p.oid = i.inhparent
-                JOIN pg_namespace n ON n.oid = p.relnamespace
-                WHERE p.relname = $1
-                  AND n.nspname = current_schema()
-                """,
-                SPEND_LOGS_TABLE,
-            )
-        return [(row["name"], parse_partition_upper_bound(row.get("bound") or "")) for row in rows]
+    async def _list_partitions(self, prisma_client: "PrismaClient", timeout_ms: int) -> list[tuple[str, str]]:
+        async with bounded_tx(prisma_client, timeout_ms) as tx:
+            return await database_rows.RetentionRowsRepository(tx).list_partitions()
 
     async def drop_oldest_partitions_while(
         self,
@@ -317,26 +221,24 @@ class SpendLogsPartitionManager:
             return ()
         now_naive: Final = now.astimezone(timezone.utc).replace(tzinfo=None)
         partitions: Final = await self._list_partitions(prisma_client, list_budget_ms)
-        elapsed: Final = sorted(
-            ((upper, name) for name, upper in partitions if upper is not None and upper <= now_naive),
-        )
+        elapsed: Final = sorted(select_partitions_to_drop(partitions, now_naive))
         drops: Final = self._drop_each_while(prisma_client, elapsed, remaining_timeout_ms, still_over_target)
         return tuple([name async for name in drops])
 
     async def _drop_each_while(
         self,
         prisma_client: "PrismaClient",
-        elapsed: Sequence[tuple[datetime, str]],
+        elapsed: Sequence[tuple[datetime, str, str]],
         remaining_timeout_ms: RemainingTimeoutMs,
         still_over_target: Callable[[], Awaitable[bool]],
     ) -> AsyncIterator[str]:
-        for _, name in elapsed:
+        for _, name, bound in elapsed:
             budget_ms: int | None = remaining_timeout_ms()
             if budget_ms is None:
                 verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 return
             try:
-                await self._execute_bounded_ddl(prisma_client, f'DROP TABLE IF EXISTS "{name}"', budget_ms)
+                await self._drop_partition(prisma_client, name, bound, budget_ms)
             except Exception as e:  # noqa: BLE001  # a partition this run cannot drop is left for the next one
                 verbose_proxy_logger.warning("Failed to drop spend-log partition %s: %s", name, e)
                 return
@@ -355,13 +257,13 @@ class SpendLogsPartitionManager:
         partitions: Final = await self._list_partitions(prisma_client, list_budget_ms)
         to_drop: Final = select_partitions_to_drop(partitions, cutoff_naive)
         dropped: Final[list[str]] = []
-        for name in to_drop:
+        for _, name, bound in to_drop:
             budget_ms = remaining_timeout_ms()
             if budget_ms is None:
                 verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 break
             try:
-                await self._execute_bounded_ddl(prisma_client, f'DROP TABLE IF EXISTS "{name}"', budget_ms)
+                await self._drop_partition(prisma_client, name, bound, budget_ms)
                 dropped.append(name)
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to drop spend-log partition %s: %s", name, e)

@@ -11,7 +11,6 @@ from math import isclose
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
-from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -58,7 +57,7 @@ from litellm.types.repositories.daily_activity import (
     KeyMetadataRow,
     SpendLogsWindow,
 )
-from tests.integration._support.prisma_clients import connected_proxy_database
+from tests.integration._support.prisma_clients import connected_proxy_database, recorded_database_events
 
 
 @dataclass(frozen=True, slots=True)
@@ -1213,31 +1212,21 @@ async def test_oversized_day_is_split_without_losing_or_repeating_aggregate_rows
 
 
 @pytest.mark.asyncio
-async def test_daily_report_records_each_table_even_when_the_optional_read_fails(mocker: MockerFixture) -> None:
+async def test_daily_report_records_each_table_even_when_the_optional_read_fails() -> None:
     async with _daily_activity_database() as database:
-        hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
-        mocker.patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks))
-        report: Final = await _repository(database).report_snapshot(
-            _scope(DailyActivityTable.USER, "user_id", "user-1"),
-            api_key_limit=2,
-            include_entity_breakdown=True,
-            include_guardrails=True,
-        )
-        assert report.guardrails is None
-        assert report.groups.api_keys
-        async with asyncio.timeout(3):
-            while not hooks.async_service_failure_hook.await_count:
-                await asyncio.sleep(0.01)
-        successes, failures = (
-            tuple(
-                call.kwargs["event_metadata"]["table_name"]
-                for call in hook.await_args_list
-                if call.kwargs["call_type"] == "daily_activity_query"
+        with recorded_database_events() as events:
+            report: Final = await _repository(database).report_snapshot(
+                _scope(DailyActivityTable.USER, "user_id", "user-1"),
+                api_key_limit=2,
+                include_entity_breakdown=True,
+                include_guardrails=True,
             )
-            for hook in (hooks.async_service_success_hook, hooks.async_service_failure_hook)
+            assert report.guardrails is None
+            assert report.groups.api_keys
+        assert events.spans("daily_activity_query") == ("postgres.select LiteLLM_DailyUserSpend",) * 2
+        assert events.spans("daily_activity_query", failed=True) == (
+            "postgres.select LiteLLM_DailyGuardrailUsageUnits",
         )
-        assert successes == ("LiteLLM_DailyUserSpend", "LiteLLM_DailyUserSpend")
-        assert failures == ("LiteLLM_DailyGuardrailUsageUnits",)
 
 
 @pytest.mark.asyncio

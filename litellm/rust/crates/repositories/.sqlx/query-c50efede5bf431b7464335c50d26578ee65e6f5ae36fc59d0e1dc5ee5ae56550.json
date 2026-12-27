@@ -1,0 +1,51 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(pg_total_relation_size(s.relid)), 0)::bigint AS \"allocated_bytes!\",\n       coalesce(sum(s.n_live_tup), 0)::bigint AS \"live_rows!\",\n       coalesce(sum(s.n_dead_tup), 0)::bigint AS \"dead_rows!\",\n       coalesce(sum(s.n_tup_ins), 0)::bigint AS \"inserted_total!\",\n       coalesce(sum(s.n_tup_del), 0)::bigint AS \"deleted_total!\"\nFROM pg_stat_user_tables s\nWHERE s.schemaname = current_schema()\n  AND (\n    s.relname = ANY($1::text[])\n    OR s.relid IN (\n      SELECT i.inhrelid FROM pg_inherits i\n      JOIN pg_class p ON p.oid = i.inhparent\n      JOIN pg_namespace n ON n.oid = p.relnamespace\n      WHERE p.relname = ANY($1::text[]) AND n.nspname = current_schema()\n    )\n  )\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allocated_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "live_rows!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "dead_rows!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "inserted_total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "deleted_total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c50efede5bf431b7464335c50d26578ee65e6f5ae36fc59d0e1dc5ee5ae56550"
+}

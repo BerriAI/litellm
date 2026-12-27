@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
@@ -26,7 +26,6 @@ from litellm.constants import (
     SPEND_LOG_SIZE_CLEANUP_RECHECK_BATCHES,
 )
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
-from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup_metrics import (
     RunOutcome,
     SpendLogCleanupMetrics,
@@ -35,7 +34,6 @@ from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import (
     RemainingTimeoutMs,
     SpendLogsPartitionManager,
     bounded_tx,
-    trusted_sql,
 )
 from litellm.proxy.db.scheduled_job_runs import (
     InvalidSchedule,
@@ -46,6 +44,7 @@ from litellm.proxy.db.scheduled_job_runs import (
     interval_schedule,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 StopReason: TypeAlias = Literal["exhausted", "target_reached", "budget_exhausted", "batch_cap_reached", "aborted"]
@@ -240,33 +239,8 @@ Cutoff: TypeAlias = datetime | str
 """Rows strictly older than this are expired: a timestamp, or an ISO calendar day for tables keyed by day"""
 
 
-def _cutoff_cast(cutoff: Cutoff) -> str:
-    return "timestamptz" if isinstance(cutoff, datetime) else "text"
-
-
 def _cutoff_text(cutoff: Cutoff) -> str:
     return cutoff.isoformat() if isinstance(cutoff, datetime) else cutoff
-
-
-_EXPIRED_GUARDRAIL_INDEX_ROWS_SQL: Final = """
-    WITH RECURSIVE guardrails AS (
-        (SELECT guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex" ORDER BY guardrail_id LIMIT 1)
-        UNION ALL
-        SELECT (
-            SELECT g.guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex" g
-            WHERE g.guardrail_id > guardrails.guardrail_id ORDER BY g.guardrail_id LIMIT 1
-        )
-        FROM guardrails WHERE guardrails.guardrail_id IS NOT NULL
-    )
-    SELECT expired.request_id, expired.guardrail_id FROM guardrails
-    CROSS JOIN LATERAL (
-        SELECT request_id, guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex"
-        WHERE guardrail_id = guardrails.guardrail_id AND start_time < $1::{cutoff_cast}
-        ORDER BY start_time
-        LIMIT $2
-    ) expired
-    LIMIT $2
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,76 +311,11 @@ def _record_run_batch(rows_deleted: int) -> None:
         progress.record_batch(rows_deleted)
 
 
-class _RemainingRow(LiteLLMBaseModel):
-    """One row of the capped outstanding-rows probe, validated out of prisma's untyped result."""
-
-    remaining: int
-
-
-_REMAINING_ROWS: Final = TypeAdapter(list[_RemainingRow])
-
-
-class _StorageRow(LiteLLMBaseModel):
-    """One row of the storage probe, validated out of prisma's untyped result."""
-
-    model_config = ConfigDict(frozen=True)
-    allocated_bytes: int
-    live_rows: int
-    dead_rows: int
-    inserted_total: int
-    deleted_total: int
-
-
-_STORAGE_ROWS: Final = TypeAdapter(list[_StorageRow])
-
-
-class _SizeStateRow(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-    state_json: str
-
-
-_SIZE_STATE_ROWS: Final = TypeAdapter(list[_SizeStateRow])
 SPEND_LOG_SIZE_CLEANUP_STATE_PARAM: Final = "spend_logs_size_cleanup_state"
-_LOAD_SIZE_STATE_SQL: Final = 'SELECT param_value::text AS state_json FROM "LiteLLM_Config" WHERE param_name = $1'
-_SAVE_SIZE_STATE_SQL: Final = """
-    INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, $2::jsonb)
-    ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value
-    """
-
-
-class _OffsetRow(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-    startTime: datetime
-
-
-_OFFSET_ROWS: Final = TypeAdapter(list[_OffsetRow])
-
-_SPEND_LOG_TABLES: Final = ("LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex")
-
-# Partition children are counted with their parent: a partitioned parent has no storage of its own.
-_STORAGE_SQL: Final = """
-    SELECT coalesce(sum(pg_total_relation_size(s.relid)), 0)::bigint AS allocated_bytes,
-           coalesce(sum(s.n_live_tup), 0)::bigint AS live_rows,
-           coalesce(sum(s.n_dead_tup), 0)::bigint AS dead_rows,
-           coalesce(sum(s.n_tup_ins), 0)::bigint AS inserted_total,
-           coalesce(sum(s.n_tup_del), 0)::bigint AS deleted_total
-    FROM pg_stat_user_tables s
-    WHERE s.schemaname = current_schema()
-      AND (
-        s.relname = ANY($1::text[])
-        OR s.relid IN (
-          SELECT i.inhrelid FROM pg_inherits i
-          JOIN pg_class p ON p.oid = i.inhparent
-          JOIN pg_namespace n ON n.oid = p.relnamespace
-          WHERE p.relname = ANY($1::text[]) AND n.nspname = current_schema()
-        )
-      )
-    """
 
 # The age job and the size job are scheduled on separate SpendLogCleanup instances, so the lock is per process.
 _PASS_LOCK: Final = asyncio.Lock()
 
-_ANALYZE_SQL: Final = 'ANALYZE "LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex"'
 # pg_stat_user_tables publishes what ANALYZE counted up to a second later (the stats collector on Postgres 14).
 _STATS_SETTLE_SECONDS: Final = 1.0
 _STATS_SETTLE_ATTEMPTS: Final = 5
@@ -620,24 +529,11 @@ class SpendLogCleanup:
             return None
         timeout_ms: Final = self._timeout_ms(deadline)
         try:
-            async with db_span("measure_storage", "LiteLLM_SpendLogs"), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                rows: Final = _STORAGE_ROWS.validate_python(
-                    await tx.query_raw(trusted_sql(_STORAGE_SQL), list(_SPEND_LOG_TABLES))
-                )
+            async with bounded_tx(prisma_client, timeout_ms) as tx:
+                return StorageProbe(*await database_rows.RetentionRowsRepository(tx).measure_storage())
         except Exception as e:  # noqa: BLE001  # a failed measurement skips the size pass, it must not fail the run
             verbose_proxy_logger.warning("Could not measure spend-log storage: %s: %s", type(e).__name__, e)
             return None
-        if not rows:
-            return None
-        row: Final = rows[0]
-        return StorageProbe(
-            allocated_bytes=row.allocated_bytes,
-            live_rows=row.live_rows,
-            dead_rows=row.dead_rows,
-            inserted_total=row.inserted_total,
-            deleted_total=row.deleted_total,
-        )
 
     async def _reprobe_after_analyze(
         self, prisma_client: PrismaClient, deadline: float, stale: StorageProbe
@@ -649,18 +545,15 @@ class SpendLogCleanup:
         new counts show up in pg_stat_user_tables a moment after ANALYZE returns, hence the settled re-reads.
         """
         verbose_proxy_logger.warning(
-            "Spend-log row statistics are stale (allocated=%s bytes, live_rows=0, dead_rows=0); running %s before "
-            "the size pass",
+            "Spend-log row statistics are stale (allocated=%s bytes, live_rows=0, dead_rows=0), running ANALYZE",
             stale.allocated_bytes,
-            _ANALYZE_SQL,
         )
         if self._clock() >= deadline:
             return None
         timeout_ms: Final = self._timeout_ms(deadline)
         try:
-            async with db_span("analyze", "LiteLLM_SpendLogs"), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                await tx.execute_raw(trusted_sql(_ANALYZE_SQL))
+            async with bounded_tx(prisma_client, timeout_ms) as tx:
+                await database_rows.RetentionRowsRepository(tx).analyze()
         except Exception as e:  # noqa: BLE001 - a failed ANALYZE skips the size pass, it must not fail the run
             verbose_proxy_logger.warning("Could not ANALYZE the spend-log tables: %s: %s", type(e).__name__, e)
             return None
@@ -687,12 +580,11 @@ class SpendLogCleanup:
             return None
         timeout_ms: Final = self._timeout_ms(deadline)
         try:
-            async with db_span("load_size_state", "LiteLLM_Config"), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                rows: Final = _SIZE_STATE_ROWS.validate_python(
-                    await tx.query_raw(trusted_sql(_LOAD_SIZE_STATE_SQL), SPEND_LOG_SIZE_CLEANUP_STATE_PARAM)
+            async with bounded_tx(prisma_client, timeout_ms) as tx:
+                saved: Final = await database_rows.RetentionRowsRepository(tx).load_size_state(
+                    SPEND_LOG_SIZE_CLEANUP_STATE_PARAM
                 )
-            return SizeCleanupState.model_validate_json(rows[0].state_json) if rows else None
+            return SizeCleanupState.model_validate_json(saved) if saved is not None else None
         except Exception as e:  # noqa: BLE001  # an unreadable count restarts from the catalog, it must not fail the run
             verbose_proxy_logger.warning("Could not read the spend-log size cleanup state: %s: %s", type(e).__name__, e)
             return None
@@ -700,10 +592,9 @@ class SpendLogCleanup:
     async def _save_size_state(self, prisma_client: PrismaClient, deadline: float, state: SizeCleanupState) -> None:
         timeout_ms: Final = max(self._timeout_ms(deadline), 1000)
         try:
-            async with db_span("save_size_state", "LiteLLM_Config"), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                await tx.execute_raw(
-                    trusted_sql(_SAVE_SIZE_STATE_SQL), SPEND_LOG_SIZE_CLEANUP_STATE_PARAM, state.model_dump_json()
+            async with bounded_tx(prisma_client, timeout_ms) as tx:
+                await database_rows.RetentionRowsRepository(tx).save_size_state(
+                    SPEND_LOG_SIZE_CLEANUP_STATE_PARAM, state.model_dump_json()
                 )
         except Exception as e:  # noqa: BLE001  # a lost save costs one re-seed from the catalog, it must not fail the run
             verbose_proxy_logger.warning("Could not save the spend-log size cleanup state: %s: %s", type(e).__name__, e)
@@ -719,20 +610,9 @@ class SpendLogCleanup:
         if self._clock() >= deadline:
             return None
         timeout_ms: Final = self._timeout_ms(deadline)
-        async with db_span("size_step_cutoff", "LiteLLM_SpendLogs"), bounded_tx(prisma_client, timeout_ms) as tx:
-            await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-            found: Final = _OFFSET_ROWS.validate_python(
-                await tx.query_raw(
-                    trusted_sql(
-                        'SELECT "startTime" FROM "LiteLLM_SpendLogs" ORDER BY "startTime" ASC OFFSET $1 LIMIT 1'
-                    ),
-                    rows,
-                )
-            )
-        if not found:
-            return datetime.now(timezone.utc)
-        start_time: Final = found[0].startTime
-        return start_time if start_time.tzinfo is not None else start_time.replace(tzinfo=timezone.utc)
+        async with bounded_tx(prisma_client, timeout_ms) as tx:
+            found: Final = await database_rows.RetentionRowsRepository(tx).size_step_cutoff(rows)
+        return found if found is not None else datetime.now(timezone.utc)
 
     def _timeout_ms(self, deadline: float) -> int:
         """
@@ -782,34 +662,16 @@ class SpendLogCleanup:
         return remaining
 
     async def _execute_delete_batch(
-        self, prisma_client: PrismaClient, delete_sql: str, cutoff_date: Cutoff, table_name: str, deadline: float
+        self, prisma_client: PrismaClient, cutoff_date: Cutoff, table_name: str, deadline: float
     ) -> int | None:
-        """
-        Run one delete batch under a Postgres statement and lock timeout.
-
-        The timeouts are what actually bound the work: a Prisma transaction
-        timeout cannot interrupt a statement that is already executing, so
-        without these a single batch blocked behind a lock would hold its
-        connection, and the row locks it already took, indefinitely. SET LOCAL
-        scopes both to this transaction so the pooled connection is unaffected.
-
-        Returns the row count, or None when the driver returned something that
-        is not a row count. That is a contract violation rather than a transient
-        fault, so the caller stops instead of retrying.
-        """
         timeout_ms: Final = self._timeout_ms(deadline)
-        async with db_span("cleanup_expired_rows", table_name), bounded_tx(prisma_client, timeout_ms) as tx:
-            await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-            await tx.execute_raw(trusted_sql(f"SET LOCAL lock_timeout = {timeout_ms}"))
-            deleted_result: Final = await tx.execute_raw(trusted_sql(delete_sql), cutoff_date, self.batch_size)
-        return (
-            deleted_result
-            if isinstance(deleted_result, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # driver may return None
-            else None
-        )
+        async with bounded_tx(prisma_client, timeout_ms, lock=True) as tx:
+            return await database_rows.RetentionRowsRepository(tx).delete_expired(
+                table_name, cutoff_date, self.batch_size
+            )
 
     async def _count_remaining(
-        self, prisma_client: PrismaClient, cutoff_date: Cutoff, table_name: str, expired_rows: str, deadline: float
+        self, prisma_client: PrismaClient, cutoff_date: Cutoff, table_name: str, deadline: float
     ) -> int | None:
         """
         Count expired rows still outstanding, stopping at a cap.
@@ -819,35 +681,26 @@ class SpendLogCleanup:
         SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP index entries. A result equal to
         the cap means "at least this many".
         """
-        count_sql: Final = f"SELECT count(*)::int AS remaining FROM ({expired_rows}) capped"
         timeout_ms: Final = self._timeout_ms(deadline)
         try:
-            async with db_span("count_expired_rows", table_name), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                rows: Final = _REMAINING_ROWS.validate_python(
-                    await tx.query_raw(trusted_sql(count_sql), cutoff_date, SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP)
+            async with bounded_tx(prisma_client, timeout_ms) as tx:
+                return await database_rows.RetentionRowsRepository(tx).count_expired(
+                    table_name, cutoff_date, SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP
                 )
         except Exception as e:  # noqa: BLE001 - an observability probe must never fail the cleanup run
             verbose_proxy_logger.warning("Could not count remaining %s rows: %s", table_name, e)
             return None
-        return rows[0].remaining if rows else None
 
     async def _delete_old_rows_batched(
         self,
         prisma_client: PrismaClient,
         cutoff_date: Cutoff,
         table_name: str,
-        key_columns: tuple[str, ...],
-        time_column: str,
         deadline: float,
         batch_cap: int | None = None,
-        expired_rows_sql: str | None = None,
     ) -> TableCleanupResult:
         """
         Delete a table's rows older than the cutoff in batches.
-
-        `expired_rows_sql` selects the key columns of at most $2 rows expired at cutoff $1,
-        for a table whose indexes cannot serve the default `time_column < $1` scan.
 
         Stops at whichever bound is reached first: the backlog running out, the
         shared wall-clock deadline, the per-table batch cap (`batch_cap` when a
@@ -855,21 +708,6 @@ class SpendLogCleanup:
         one), or too many consecutive batch failures.
         """
         max_batches: Final = self.max_batches if batch_cap is None else batch_cap
-        key_list: Final = ", ".join(f'"{col}"' for col in key_columns)
-        expired_rows: Final = (
-            f"""SELECT {key_list} FROM "{table_name}"
-                WHERE "{time_column}" < $1::{_cutoff_cast(cutoff_date)}
-                LIMIT $2"""
-            if expired_rows_sql is None
-            else expired_rows_sql
-        )
-        # bounded-ok: the IN slot is a SELECT subquery capped by LIMIT $2, never a spliced value list
-        delete_sql: Final = f"""
-            DELETE FROM "{table_name}"
-            WHERE ({key_list}) IN (
-                {expired_rows}
-            )
-            """
         total_deleted = 0
         run_count = 0
         consecutive_failures = 0
@@ -881,21 +719,19 @@ class SpendLogCleanup:
                     total_deleted,
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "budget_exhausted", deadline
+                    prisma_client, cutoff_date, table_name, total_deleted, "budget_exhausted", deadline
                 )
             if run_count >= max_batches:
                 verbose_proxy_logger.info(
                     "Max batches reached for %s cleanup, remaining rows will be deleted in next run", table_name
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "batch_cap_reached", deadline
+                    prisma_client, cutoff_date, table_name, total_deleted, "batch_cap_reached", deadline
                 )
             # Find rows and delete them in one go without fetching to application
             batch_started_at = self._clock()
             try:
-                batch_result = await self._execute_delete_batch(
-                    prisma_client, delete_sql, cutoff_date, table_name, deadline
-                )
+                batch_result = await self._execute_delete_batch(prisma_client, cutoff_date, table_name, deadline)
             except Exception as batch_exc:
                 if self._clock() >= deadline:
                     # The statement timeout was clamped to the budget that was
@@ -913,13 +749,10 @@ class SpendLogCleanup:
                         prisma_client,
                         cutoff_date,
                         table_name,
-                        expired_rows,
                         total_deleted,
                         "budget_exhausted",
                         deadline,
                     )
-                # A single batch failure (e.g. Prisma/DB timeout) must not abort
-                # the whole run — subsequent batches may still succeed.
                 consecutive_failures += 1
                 SpendLogCleanupMetrics.record_batch_failure(table_name)
                 verbose_proxy_logger.exception(
@@ -943,18 +776,18 @@ class SpendLogCleanup:
                         total_deleted,
                     )
                     return await self._finish_table(
-                        prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "aborted", deadline
+                        prisma_client, cutoff_date, table_name, total_deleted, "aborted", deadline
                     )
                 await asyncio.sleep(SPEND_LOG_CLEANUP_BATCH_FAILURE_BACKOFF_SECONDS)
                 continue
 
             if batch_result is None:
                 verbose_proxy_logger.error(
-                    "Unexpected execute_raw return type for %s cleanup; aborting cleanup to avoid infinite loop",
+                    "Missing row count for %s cleanup; aborting cleanup to avoid infinite loop",
                     table_name,
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "aborted", deadline
+                    prisma_client, cutoff_date, table_name, total_deleted, "aborted", deadline
                 )
 
             consecutive_failures = 0
@@ -965,7 +798,7 @@ class SpendLogCleanup:
             if deleted_count == 0:
                 verbose_proxy_logger.info("No more %s rows to delete. Total deleted: %s", table_name, total_deleted)
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "exhausted", deadline
+                    prisma_client, cutoff_date, table_name, total_deleted, "exhausted", deadline
                 )
 
             total_deleted += deleted_count
@@ -980,7 +813,6 @@ class SpendLogCleanup:
         prisma_client: PrismaClient,
         cutoff_date: Cutoff,
         table_name: str,
-        expired_rows: str,
         rows_deleted: int,
         stop_reason: StopReason,
         deadline: float,
@@ -998,7 +830,7 @@ class SpendLogCleanup:
         """
         if self._clock() >= deadline:
             return TableCleanupResult(table_name=table_name, rows_deleted=rows_deleted, stop_reason=stop_reason)
-        remaining: Final = await self._count_remaining(prisma_client, cutoff_date, table_name, expired_rows, deadline)
+        remaining: Final = await self._count_remaining(prisma_client, cutoff_date, table_name, deadline)
         if remaining is not None:
             SpendLogCleanupMetrics.set_rows_remaining(table_name, remaining)
         return TableCleanupResult(table_name=table_name, rows_deleted=rows_deleted, stop_reason=stop_reason)
@@ -1010,8 +842,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_SpendLogs",
-            key_columns=("request_id", "startTime"),
-            time_column="startTime",
             deadline=deadline,
         )
 
@@ -1024,8 +854,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_SpendLogToolIndex",
-            key_columns=("request_id", "tool_name"),
-            time_column="start_time",
             deadline=deadline,
         )
 
@@ -1036,10 +864,7 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_SpendLogGuardrailIndex",
-            key_columns=("request_id", "guardrail_id"),
-            time_column="start_time",
             deadline=deadline,
-            expired_rows_sql=_EXPIRED_GUARDRAIL_INDEX_ROWS_SQL.format(cutoff_cast=_cutoff_cast(cutoff_date)),
         )
 
     async def _delete_old_autorouter_session_rows(
@@ -1049,8 +874,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_AutoRouterSession",
-            key_columns=("api_key", "session_id", "router_name"),
-            time_column="last_turn_at",
             deadline=deadline,
         )
 
@@ -1061,8 +884,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_AutoRouterUserSession",
-            key_columns=("user_id", "api_key", "session_id", "router_name"),
-            time_column="last_turn_at",
             deadline=deadline,
         )
 
@@ -1073,8 +894,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_day,
             table_name="LiteLLM_AutoRouterDailySpend",
-            key_columns=("date", "api_key", "user_id", "router_name", "router_type"),
-            time_column="date",
             deadline=deadline,
         )
 
@@ -1085,8 +904,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_date,
             table_name="LiteLLM_HealthCheckTable",
-            key_columns=("health_check_id",),
-            time_column="checked_at",
             deadline=deadline,
         )
 
@@ -1097,8 +914,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff_day,
             table_name="LiteLLM_DailyTagSpend",
-            key_columns=("id",),
-            time_column="date",
             deadline=deadline,
         )
 
@@ -1328,8 +1143,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff,
             table_name="LiteLLM_SpendLogs",
-            key_columns=("request_id", "startTime"),
-            time_column="startTime",
             deadline=deadline,
             batch_cap=step_cap,
         )
@@ -1337,8 +1150,6 @@ class SpendLogCleanup:
             prisma_client,
             cutoff,
             table_name="LiteLLM_SpendLogToolIndex",
-            key_columns=("request_id", "tool_name"),
-            time_column="start_time",
             deadline=deadline,
             batch_cap=step_cap,
         )

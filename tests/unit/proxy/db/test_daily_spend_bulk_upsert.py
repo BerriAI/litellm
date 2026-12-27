@@ -17,7 +17,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
 )
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
-from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
+from tests.unit.row_transactions import rollup_lock_timeout_sql
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 

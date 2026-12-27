@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM pg_catalog.pg_partitioned_table pt\n    JOIN pg_catalog.pg_class c ON c.oid = pt.partrelid\n    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n    WHERE c.relname = 'LiteLLM_SpendLogs' AND n.nspname = current_schema()\n) AS \"partitioned!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "partitioned!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e3a05f5b2b7cb0eea0656a73de5f071255cd27aa147850368c9d7036904c5c32"
+}

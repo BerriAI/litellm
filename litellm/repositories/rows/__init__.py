@@ -108,6 +108,7 @@ from .provider_daily_billed_spend import (
 )
 from .proxy_model import ProxyModelRowsRepository as ProxyModelRowsRepository
 from .proxy_worker_heartbeat import ProxyWorkerHeartbeatRowsRepository as ProxyWorkerHeartbeatRowsRepository
+from .retention import RetentionRowsRepository as RetentionRowsRepository
 from .retired_agent import RetiredAgentRowsRepository as RetiredAgentRowsRepository
 from .retired_agent_identity import RetiredAgentIdentityRowsRepository as RetiredAgentIdentityRowsRepository
 from .role import RoleRowsRepository as RoleRowsRepository

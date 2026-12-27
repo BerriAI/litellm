@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_HealthCheckTable\"\nWHERE (\"health_check_id\") IN (\n    SELECT \"health_check_id\" FROM \"LiteLLM_HealthCheckTable\"\n    WHERE \"checked_at\" < $1\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamp",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aedfd03010d7c15de411f737a1f1452211476660a17dff71088d2ba8cc00de78"
+}

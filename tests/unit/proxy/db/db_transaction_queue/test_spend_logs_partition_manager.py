@@ -4,7 +4,6 @@ selection, the non-partitioned no-op safety path, and the drop/ensure SQL flow.
 """
 
 from contextlib import asynccontextmanager
-from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,7 +18,8 @@ from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import (
     select_partitions_to_drop,
     upcoming_partitions,
 )
-from tests.unit.proxy.db.fake_prisma_engine import engine_call
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 DDL_TIMEOUT_MS = 30000
 
@@ -109,13 +109,13 @@ def test_parse_partition_upper_bound_default_is_none():
 
 def test_select_partitions_to_drop_only_fully_expired():
     cutoff = datetime(2026, 6, 10, 0, 0, 0)
-    partitions = [
-        ("p_old", datetime(2026, 6, 9, 0, 0, 0)),  # upper < cutoff -> drop
-        ("p_boundary", datetime(2026, 6, 10, 0, 0, 0)),  # upper == cutoff -> drop
-        ("p_partial", datetime(2026, 6, 11, 0, 0, 0)),  # straddles cutoff -> keep
-        ("p_default", None),  # DEFAULT -> keep
-    ]
-    assert select_partitions_to_drop(partitions, cutoff) == ["p_old", "p_boundary"]
+    partitions = (
+        ("p_old", "FOR VALUES FROM ('2026-06-08') TO ('2026-06-09')"),
+        ("p_boundary", "FOR VALUES FROM ('2026-06-09') TO ('2026-06-10')"),
+        ("p_partial", "FOR VALUES FROM ('2026-06-10') TO ('2026-06-11')"),
+        ("p_default", "DEFAULT"),
+    )
+    assert tuple(name for _, name, _ in select_partitions_to_drop(partitions, cutoff)) == ("p_old", "p_boundary")
 
 
 @pytest.mark.asyncio
@@ -131,28 +131,6 @@ async def test_is_partitioned_true_and_false():
     client_false.db.query_raw = AsyncMock(return_value=[{"partitioned": False}])
     _wire_tx(client_false.db)
     assert await mgr.is_partitioned(client_false, _budget()) is False
-
-
-@pytest.mark.asyncio
-async def test_catalog_queries_are_scoped_to_current_schema():
-    """
-    Both catalog lookups must filter by current_schema(); otherwise a same-named
-    table in another schema can flip is_partitioned or return foreign partitions.
-    """
-    mgr = SpendLogsPartitionManager()
-    client = MagicMock()
-    client.db.query_raw = AsyncMock(return_value=[])
-    _wire_tx(client.db)
-
-    await mgr.is_partitioned(client, _budget())
-    is_partitioned_sql = client.db.query_raw.call_args.args[0]
-    assert "pg_namespace" in is_partitioned_sql
-    assert "current_schema()" in is_partitioned_sql
-
-    await mgr._list_partitions(client, DDL_TIMEOUT_MS)
-    list_sql = client.db.query_raw.call_args.args[0]
-    assert "pg_namespace" in list_sql
-    assert "current_schema()" in list_sql
 
 
 @pytest.mark.asyncio
@@ -191,10 +169,7 @@ async def test_drop_partitions_older_than_drops_expired_only():
     dropped = await mgr.drop_partitions_older_than(client, cutoff, _budget())
 
     assert dropped == ["LiteLLM_SpendLogs_p20260601"]
-    executed = " ".join(call.args[0] for call in client.db.execute_raw.call_args_list)
-    assert 'DROP TABLE IF EXISTS "LiteLLM_SpendLogs_p20260601"' in executed
-    assert "p20260609" not in executed
-    assert "pdefault" not in executed
+    assert tuple(call.args[1] for call in client.db.execute_raw.await_args_list) == tuple(dropped)
 
 
 @pytest.mark.asyncio
@@ -208,9 +183,8 @@ async def test_ensure_partitions_attaches_a_standalone_table_for_each_period() -
 
     assert len(created) == 3  # current + 2 ahead
     assert client.db.execute_raw.await_count == 3
-    first_sql = client.db.execute_raw.call_args_list[0].args[0]
-    assert f'CREATE TABLE "{created[0]}" (LIKE "LiteLLM_SpendLogs" INCLUDING ALL);' in first_sql
-    assert f'ALTER TABLE "LiteLLM_SpendLogs" ATTACH PARTITION "{created[0]}"' in first_sql
+    assert tuple(call.args[1] for call in client.db.execute_raw.await_args_list) == tuple(created)
+    assert all(call.args[3] - call.args[2] == timedelta(days=1) for call in client.db.execute_raw.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -240,8 +214,8 @@ async def test_partition_ddl_carries_a_statement_and_lock_timeout():
     # Three statements were issued: the CREATE, the catalog list the drop needs,
     # and the DROP. All three carry a statement timeout; only the two that take
     # a lock also carry a lock timeout, since the catalog read takes none.
-    assert session_settings.count("SET LOCAL statement_timeout = 7000") == 3
-    assert session_settings.count("SET LOCAL lock_timeout = 7000") == 2
+    assert session_settings.count("SET LOCAL statement_timeout = '7000ms'") == 3
+    assert session_settings.count("SET LOCAL lock_timeout = '7000ms'") == 2
 
 
 @pytest.mark.asyncio
@@ -257,13 +231,13 @@ async def test_catalog_queries_carry_a_statement_timeout():
     session_settings, _ = _wire_tx(client.db)
 
     await mgr.is_partitioned(client, _budget(4000))
-    assert session_settings == ["SET LOCAL statement_timeout = 4000"], (
+    assert session_settings == ["SET LOCAL statement_timeout = '4000ms'"], (
         f"is_partitioned issued no statement timeout: {session_settings}"
     )
 
     session_settings.clear()
     await mgr._list_partitions(client, 4000)
-    assert session_settings == ["SET LOCAL statement_timeout = 4000"], (
+    assert session_settings == ["SET LOCAL statement_timeout = '4000ms'"], (
         f"_list_partitions issued no statement timeout: {session_settings}"
     )
 
@@ -419,15 +393,3 @@ async def test_drop_partitions_continues_when_one_drop_fails():
 
     # both were eligible; the first drop failed so only the second is reported
     assert dropped == ["LiteLLM_SpendLogs_p20260602"]
-
-
-@pytest.mark.asyncio
-async def test_the_partitioning_probe_renders_a_postgres_select_span(
-    postgres_span_names: Callable[[], Awaitable[tuple[str, ...]]],
-) -> None:
-    client = MagicMock()
-    client.db.query_raw = engine_call([{"partitioned": True}])
-    _wire_tx(client.db)
-
-    assert await SpendLogsPartitionManager().is_partitioned(client, _budget()) is True
-    assert await postgres_span_names() == ("postgres.select LiteLLM_SpendLogs",)
