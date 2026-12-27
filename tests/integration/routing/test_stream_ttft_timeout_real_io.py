@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final, TypeAlias, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai import OpenAI
 from hypercorn.asyncio import (

@@ -2,7 +2,7 @@ import os
 from contextlib import ExitStack
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from integration._support.client import Gateway
 from integration._support.workers import wait_for_services
 from redis import Redis

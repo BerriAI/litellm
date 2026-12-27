@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast, get_args
 
-import httpx
+import httpx2 as httpx
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.llms.openai import (

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent

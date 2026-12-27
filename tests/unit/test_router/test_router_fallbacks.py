@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import time_machine

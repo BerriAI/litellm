@@ -5,7 +5,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from .contracts import MAX_WAIT, UNKNOWN_WAIT

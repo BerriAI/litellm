@@ -2874,7 +2874,7 @@ async def test_disable_flag_still_skips_batch_processing_with_enqueued_limits():
 async def test_input_audio_row_reserves_size_based_floor():
     import json as _json
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy.hooks.batch_rate_limiter import _PROXY_BatchRateLimiter
     from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent

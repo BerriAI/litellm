@@ -2,7 +2,7 @@ from collections.abc import Callable, Mapping, Sequence
 from types import UnionType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Union, get_args, get_origin
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic import fields as pyd_fields
 
@@ -106,7 +106,9 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         return supported
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> VolcEngineError:
-        typed_headers: httpx.Headers = headers if isinstance(headers, httpx.Headers) else httpx.Headers(headers or {})
+        typed_headers: Final[httpx.Headers] = (
+            headers if isinstance(headers, httpx.Headers) else httpx.Headers(headers or {})
+        )
         return VolcEngineError(
             status_code=status_code,
             message=error_message,

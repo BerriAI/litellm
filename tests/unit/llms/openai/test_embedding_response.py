@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai import OpenAI
 from opentelemetry.sdk.trace import TracerProvider

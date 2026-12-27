@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.proxy.control_plane.app import create_app

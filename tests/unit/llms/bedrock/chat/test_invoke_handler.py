@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from botocore.credentials import Credentials
 

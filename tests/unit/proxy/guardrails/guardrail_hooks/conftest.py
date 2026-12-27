@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Final
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import GraySwanGuardrail

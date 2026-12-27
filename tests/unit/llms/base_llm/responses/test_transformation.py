@@ -3,7 +3,7 @@
 import asyncio, importlib, json
 from collections.abc import AsyncIterator, Callable, Mapping
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

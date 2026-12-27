@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import ClassVar, Final
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header

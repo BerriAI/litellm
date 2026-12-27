@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import TypeAdapter
 

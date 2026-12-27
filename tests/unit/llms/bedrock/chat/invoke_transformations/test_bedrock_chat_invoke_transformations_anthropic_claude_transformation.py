@@ -9,7 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import BaseModel, ConfigDict
 

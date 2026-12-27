@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from math import isnan
 from typing import Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from pydantic import PositiveInt, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 

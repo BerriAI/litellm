@@ -14,7 +14,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import boto3
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx
@@ -94,7 +94,7 @@ async def _drive_async_completion(
     outer_dispatch: bool = False,
 ):
     """Run the real `async_completion` with a stubbed transport."""
-    import httpx as _httpx
+    import httpx2 as _httpx
 
     client = MagicMock()
 

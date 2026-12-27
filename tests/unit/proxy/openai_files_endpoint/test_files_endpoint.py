@@ -17,7 +17,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 import respx
-import httpx
+import httpx2 as httpx
 import openai
 from fastapi import HTTPException
 from fastapi.testclient import TestClient

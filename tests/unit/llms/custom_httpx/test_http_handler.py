@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import anyio
 import certifi
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from aiohttp import ClientResponse, ClientSession, RequestInfo, TCPConnector

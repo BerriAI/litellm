@@ -8,7 +8,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, NoReturn, TypeAlias
 from urllib.parse import quote, urlencode, urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger

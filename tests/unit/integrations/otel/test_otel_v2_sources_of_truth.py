@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
+import httpx2 as httpx
 import pytest
 
 import litellm
@@ -1234,9 +1235,7 @@ def test_speech_response_without_a_byte_count_produces_no_output() -> None:
     assert data.choices_out == ()
 
 
-@pytest.mark.parametrize("http_module", ("httpx", "httpx2"))
-def test_speech_binary_response_is_logged_as_its_summary_not_dropped(http_module: str) -> None:
-    httpx: Final = pytest.importorskip(http_module)
+def test_speech_binary_response_is_logged_as_its_summary_not_dropped() -> None:
     from openai import HttpxBinaryResponseContent as SDKBinaryResponse
 
     from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
@@ -1256,10 +1255,7 @@ def test_speech_binary_response_is_logged_as_its_summary_not_dropped(http_module
     assert hidden_params["headers"]["content-type"] == "audio/mpeg"
 
 
-@pytest.mark.parametrize("http_module", ("httpx", "httpx2"))
-def test_speech_binary_response_still_streaming_reports_the_bytes_downloaded_so_far(http_module: str) -> None:
-    httpx: Final = pytest.importorskip(http_module)
-
+def test_speech_binary_response_still_streaming_reports_the_bytes_downloaded_so_far() -> None:
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 
     unread: Final = httpx.Response(200, stream=httpx.ByteStream(b"\x00" * 10))

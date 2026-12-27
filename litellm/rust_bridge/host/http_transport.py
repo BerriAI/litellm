@@ -10,7 +10,7 @@ def uses_aiohttp_transport() -> bool:
 
 
 def _non_positive_timeout(timeout: object) -> bool:
-    import httpx
+    import httpx2 as httpx
 
     seconds: Final = (
         (timeout.connect, timeout.read, timeout.write, timeout.pool)

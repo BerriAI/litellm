@@ -9,10 +9,10 @@ import threading
 from collections.abc import Callable
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
-from httpx import Request, Response
+from httpx2 import Request, Response
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.common_utils import (

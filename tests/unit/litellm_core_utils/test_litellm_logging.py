@@ -34,7 +34,7 @@ from types import MappingProxyType, ModuleType
 from typing import ClassVar, Final, List, Literal, Optional, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 import respx
@@ -11424,7 +11424,7 @@ def test_get_error_information_logs_http_status_for_context_window_overflow():
 def test_get_error_information_keeps_overflow_code_when_the_error_has_no_http_status():
     """A streamed reply that overflows after HTTP 200 raises an error with the overflow
     code and no status, so the code is the only error code there is to log."""
-    import httpx
+    import httpx2 as httpx
     import openai
 
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -12570,7 +12570,7 @@ def test_handle_anthropic_messages_response_logging_preserves_fast_mode_speed():
     response. Anthropic's fast-mode multiplier is applied off ``usage.speed``, which the
     response body never carries, so the request's optional params have to be passed in or
     fast-mode spend is logged at the standard rate."""
-    import httpx
+    import httpx2 as httpx
 
     logging_obj = LitellmLogging(
         model="claude-opus-4-8",

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException
@@ -375,7 +375,7 @@ class TestCheckBatchCost:
     ):
         """Without the deployment's s3_bucket_name the cost poller cannot read a Bedrock
         batch's output file, and every completed Bedrock batch stays unbilled."""
-        import httpx
+        import httpx2 as httpx
 
         import litellm
 
@@ -578,7 +578,7 @@ class TestCheckBatchCost:
         import base64
         from unittest.mock import patch
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1389,7 +1389,7 @@ class TestCheckBatchCost:
         import base64
         from unittest.mock import patch
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         from litellm.litellm_core_utils.litellm_logging import Logging
@@ -3457,7 +3457,7 @@ class TestMultiPodBatchCostClaim:
         monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", False)
         from datetime import datetime
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3616,7 +3616,7 @@ class TestMultiPodBatchCostClaim:
         import base64
         from datetime import datetime
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3752,7 +3752,7 @@ class TestMultiPodBatchCostClaim:
     async def test_a_404_for_another_identifier_preserves_recovery(self, error_source: str) -> None:
         import base64
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm

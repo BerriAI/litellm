@@ -888,7 +888,7 @@ def _make_httpx_response(json_body: dict, status_code: int = 200):
     mock_resp.json.return_value = json_body
     mock_resp.raise_for_status = MagicMock()
     if status_code >= 400:
-        from httpx import HTTPStatusError, Request, Response
+        from httpx2 import HTTPStatusError, Request, Response
 
         mock_resp.raise_for_status.side_effect = HTTPStatusError("error", request=MagicMock(), response=MagicMock())
     return mock_resp
@@ -1567,7 +1567,7 @@ async def test_inject_mcp_jwt_signs_for_tool_call_path():
 async def test_inject_mcp_jwt_never_introspects_the_admission_key(
     raw_headers: dict[str, str], introspected: bool
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler

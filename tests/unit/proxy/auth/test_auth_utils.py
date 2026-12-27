@@ -1677,7 +1677,7 @@ def _cache_prediction_payload(candidate="candidate-id", current="current-id"):
 async def test_cache_prediction_authorizes_route_and_personal_models_before_provider_counts(
     monkeypatch, allowed_routes, user_models, candidate, status_code
 ):
-    import httpx
+    import httpx2 as httpx
 
     app, counts = _cache_prediction_auth_app(monkeypatch, allowed_routes, user_models)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -1704,7 +1704,7 @@ async def test_cache_prediction_authorizes_route_and_personal_models_before_prov
 async def test_cache_prediction_hides_foreign_and_missing_ids_before_model_authorization(
     monkeypatch, arm, team_id, key_models, user_models, team_models
 ):
-    import httpx
+    import httpx2 as httpx
 
     app, counts = _cache_prediction_auth_app(
         monkeypatch,
@@ -1736,7 +1736,7 @@ async def test_cache_prediction_hides_foreign_and_missing_ids_before_model_autho
 async def test_cache_prediction_checks_each_visible_team_deployment_model(
     monkeypatch, arm, key_models, team_models, status_code
 ):
-    import httpx
+    import httpx2 as httpx
 
     app, counts = _cache_prediction_auth_app(
         monkeypatch,
@@ -1756,7 +1756,7 @@ async def test_cache_prediction_checks_each_visible_team_deployment_model(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arm", ["current_deployment_id", "candidate_deployment_id"])
 async def test_cache_prediction_checks_each_visible_personal_deployment_model(monkeypatch, arm):
-    import httpx
+    import httpx2 as httpx
 
     app, counts = _cache_prediction_auth_app(monkeypatch, ["/cost/predict-cache"], ["current-group"])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -1782,7 +1782,7 @@ async def test_cache_prediction_checks_each_visible_personal_deployment_model(mo
 async def test_cache_prediction_preserves_authenticated_header_and_key_tag_rpm(
     monkeypatch, header_tag, key_tags, limit, status_code, provider_calls
 ):
-    import httpx
+    import httpx2 as httpx
 
     app, counts = _cache_prediction_auth_app(
         monkeypatch,
@@ -3987,7 +3987,7 @@ class TestClientsideBaseOverrideOutboundKey:
         monkeypatch.setattr(litellm, "api_key", None, raising=False)
 
     def test_caller_key_override_sends_caller_key_never_server_key(self):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         with respx.mock:

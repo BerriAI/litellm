@@ -8,7 +8,7 @@ from typing import Final
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
-import httpx
+import httpx2 as httpx
 import respx
 
 import litellm

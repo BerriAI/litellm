@@ -2,8 +2,8 @@ import io
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
-import httpx
-from httpx._types import RequestFiles
+import httpx2 as httpx
+from httpx2._types import RequestFiles
 
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.base_llm.chat.transformation import BaseLLMException

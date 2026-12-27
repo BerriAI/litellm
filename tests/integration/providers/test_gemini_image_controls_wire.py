@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import pytest
 from _pytest.mark.structures import ParameterSet
 from integration._support.client import JSON_OBJECT, Gateway, Scenario, list_value, object_value, string_value

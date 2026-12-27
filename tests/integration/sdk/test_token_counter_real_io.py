@@ -84,7 +84,7 @@ HUB_SETUP_SCRIPT: Final = """
 import json
 import sys
 sys.path.insert(0, sys.argv[1])
-import httpx
+import httpx2 as httpx
 import huggingface_hub
 import litellm
 served = json.loads(sys.argv[2])

@@ -28,7 +28,7 @@ from typing import (
 )
 
 import anyio
-import httpx
+import httpx2 as httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError

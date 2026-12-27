@@ -10,8 +10,7 @@ from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 import time_machine
 from fastapi import FastAPI, HTTPException
@@ -133,14 +132,14 @@ async def test_resource_read_requires_unique_owner_from_complete_listings(
     listing_authorizations: Final[asyncio.Queue[str | None]] = asyncio.Queue()
     message: Final = TypeAdapter(JSONRPCMessage)
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = message.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload.method == "initialize":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -154,7 +153,7 @@ async def test_resource_read_requires_unique_owner_from_complete_listings(
             )
         if payload.method == "resources/read":
             reads.put_nowait((request.url.host, request.headers.get("authorization")))
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -167,11 +166,11 @@ async def test_resource_read_requires_unique_owner_from_complete_listings(
         assert payload.method == "resources/list"
         listing_authorizations.put_nowait(request.headers.get("authorization"))
         if case == "failure" and request.url.host == "other.example":
-            return httpx2.Response(503, text="private upstream diagnostic")
+            return httpx.Response(503, text="private upstream diagnostic")
         if case == "incomplete_missing" and request.url.host == "owner.example":
-            return httpx2.Response(503, text="private upstream diagnostic")
+            return httpx.Response(503, text="private upstream diagnostic")
         if not (payload.params or {}).get("cursor"):
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -185,7 +184,7 @@ async def test_resource_read_requires_unique_owner_from_complete_listings(
         owns: Final = case not in ("missing", "rate_limited") and (
             request.url.host == "owner.example" or case == "ambiguous"
         )
-        return httpx2.Response(
+        return httpx.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -196,7 +195,7 @@ async def test_resource_read_requires_unique_owner_from_complete_listings(
             },
         )
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     forwarding: Final = {
         "owner": case in ("scoped_bearer", "blocked_stdio"),
         "other": case == "scoped_bearer",
@@ -410,14 +409,14 @@ async def test_resource_read_uri_match_policy(
     forwarded_reads: Final[asyncio.Queue[tuple[str, str]]] = asyncio.Queue()
     message: Final = TypeAdapter[JSONRPCMessage](JSONRPCMessage)
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = message.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload.method == "initialize":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -431,9 +430,9 @@ async def test_resource_read_uri_match_policy(
             )
         if payload.method == "resources/list":
             if other_fails and request.url.host == "other.example":
-                return httpx2.Response(503, text="private upstream diagnostic")
+                return httpx.Response(503, text="private upstream diagnostic")
             uris: Final = owner_uris if request.url.host == "owner.example" else other_uris
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -445,7 +444,7 @@ async def test_resource_read_uri_match_policy(
         read_uri: Final[object] = (payload.params or {}).get("uri")
         assert isinstance(read_uri, str)
         forwarded_reads.put_nowait((request.url.host, read_uri))
-        return httpx2.Response(
+        return httpx.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -454,7 +453,7 @@ async def test_resource_read_uri_match_policy(
             },
         )
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     caller: Final = UserAPIKeyAuth(api_key=hash_token("sk-resource-read-policy"))
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
@@ -523,16 +522,16 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
     read_calls: Final[asyncio.Queue[tuple[str, str, object]]] = asyncio.Queue()
     messages: Final = TypeAdapter[JSONRPCMessage](JSONRPCMessage)
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = messages.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         host: Final = request.url.host
         envelope: Final = {"jsonrpc": "2.0", "id": payload.id}
         if payload.method == "server/discover":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     **envelope,
@@ -548,7 +547,7 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
         if payload.method == "resources/list":
             list_calls.put_nowait(host)
             resources: Final = [{"name": "widget", "uri": advertised_uri}] if host == "owner.example" else []
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     **envelope,
@@ -562,7 +561,7 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
         request_state: Final[object] = params.get("requestState")
         read_calls.put_nowait((host, uri, request_state))
         if request_state is None:
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     **envelope,
@@ -582,12 +581,12 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
                 },
             )
         assert params.get("inputResponses") == {"confirm": {"action": "accept"}}
-        return httpx2.Response(
+        return httpx.Response(
             200,
             json={**envelope, "result": {"resultType": "complete", "contents": [{"uri": uri, "text": "resumed-ok"}]}},
         )
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     servers: Final = tuple(
         MCPServer(
             server_id=f"{name}-id",
@@ -644,17 +643,17 @@ def test_resource_read_times_out_an_incomplete_lookup_without_remembering_the_fa
     monkeypatch.setattr(operations, "MCP_TOOL_LISTING_TIMEOUT", 1.0)
     monkeypatch.setenv("LITELLM_MCP_DISCOVERY_CACHE_TTL", "0" if slow_method == "DELETE" else "60")
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            return httpx2.Response(405)
+            return httpx.Response(405)
         if request.method == "DELETE":
             if request.url.host == stalled_host and entered.empty():
                 entered.put_nowait(slow_method)
                 await asyncio.sleep(2)
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = message.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         owner: Final = request.url.host == "owner.example"
         if request.url.host == stalled_host and payload.method == slow_method and entered.empty():
             entered.put_nowait(slow_method)
@@ -669,9 +668,9 @@ def test_resource_read_times_out_an_incomplete_lookup_without_remembering_the_fa
             "resources/read": {"contents": [{"uri": uri, "text": request.url.host}]},
         }[payload.method]
         headers: Final = {"Mcp-Session-Id": "discovery"} if slow_method == "DELETE" else {}
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result}, headers=headers)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result}, headers=headers)
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     for name in ("owner", "other"):
         monkeypatch.setitem(
             manager.config_mcp_servers,
@@ -760,7 +759,6 @@ async def test_mapped_caller_bearer_reaches_agent_evaluation(
 ) -> None:
     from urllib.parse import parse_qs
 
-    import httpx
     from mcp.server.auth.middleware.auth_context import auth_context_var
     from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
     from starlette.requests import Request
@@ -2628,14 +2626,14 @@ async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorizat
 
     message: Final[TypeAdapter[JSONRPCMessage]] = TypeAdapter(JSONRPCMessage)
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if upstream_status != 200:
-            return httpx2.Response(upstream_status, json={"error": "refused"})
+            return httpx.Response(upstream_status, json={"error": "refused"})
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = message.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         assert payload.method in ("initialize", "tools/list"), payload.method
         result: Final = (
             {
@@ -2646,9 +2644,9 @@ async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorizat
             if payload.method == "initialize"
             else {"tools": []}
         )
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
@@ -3594,7 +3592,7 @@ class _HostRecordingUpstream(ProfileUpstream):
         super().__init__()
         self.hosts: Final[list[tuple[str, str]]] = []  # mutable-ok: the fake records where each request went
 
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+    def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             self.hosts.append((request.url.host, json.loads(request.content)["method"]))
         return super().__call__(request)
@@ -3745,12 +3743,12 @@ async def test_tool_call_raises_a_hanging_alert_only_until_the_upstream_answers_
     held: Final = asyncio.Queue[str]()
     release: Final = asyncio.Event()
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = message.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         tool: Final = str((payload.params or {}).get("name"))
         if payload.method == "tools/call" and tool != "echo":
             held.put_nowait(tool)
@@ -3766,9 +3764,9 @@ async def test_tool_call_raises_a_hanging_alert_only_until_the_upstream_answers_
             },
             "tools/call": {"content": [{"type": "text", "text": "done"}], "isError": False},
         }
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": results[payload.method]})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": results[payload.method]})
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     logger.alerting = ["slack"]
     slack: Final = logger.slack_alerting_instance
@@ -3828,7 +3826,7 @@ class _Stall:
 
 
 class _StallableLookupManager(MCPServerManager):
-    def __init__(self, upstream_transport: httpx2.AsyncBaseTransport, in_lookup: _Stall) -> None:
+    def __init__(self, upstream_transport: httpx.AsyncBaseTransport, in_lookup: _Stall) -> None:
         super().__init__(upstream_transport=upstream_transport)
         self.in_lookup: Final = in_lookup
 
@@ -3918,15 +3916,15 @@ async def stallable_tool_call(monkeypatch: pytest.MonkeyPatch) -> _StallableTool
         "tools/call": {"content": [{"type": "text", "text": "done"}], "isError": False},
     }
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         payload: Final = json.loads(request.content or b"{}")
         if payload.get("method") not in results:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload["method"] == "tools/call":
             await in_tool.wait()
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": results[payload["method"]]})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": results[payload["method"]]})
 
-    manager: Final = _StallableLookupManager(httpx2.MockTransport(respond), in_lookup)
+    manager: Final = _StallableLookupManager(httpx.MockTransport(respond), in_lookup)
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     logger.alerting = ["slack"]
     slack: Final = logger.slack_alerting_instance

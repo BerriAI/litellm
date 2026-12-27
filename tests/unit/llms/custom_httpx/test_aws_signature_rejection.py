@@ -13,7 +13,7 @@ from typing import Final
 import h2.config
 import h2.connection
 import h2.events
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

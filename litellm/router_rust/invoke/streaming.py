@@ -66,7 +66,7 @@ from typing import (
 )
 
 import anyio
-import httpx
+import httpx2 as httpx
 from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
 from openai.types.responses import ResponseFunctionWebSearch

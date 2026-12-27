@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
-import httpx
+import httpx2 as httpx
+import openai
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -242,7 +243,7 @@ def _get_response_headers(original_exception: Exception) -> httpx.Headers | None
 
     Used for accurate retry logic.
     """
-    _response_headers: httpx.Headers | None = None
+    _response_headers: httpx.Headers | None = None  # rebind-ok: filled from the exception or its response
     try:
         _response_headers = getattr(original_exception, "headers", None)
         error_response: Final[object] = getattr(original_exception, "response", None)
@@ -499,12 +500,22 @@ def _map_openai_exception(
     initial_message: Final = (
         get_error_message(error_obj=original_exception) if relayed_error is None else str(relayed_error["message"])
     )
-    provider_message: Final = (
+    raw_provider_message: Final = (
         initial_message
         if initial_message is not None
         else original_exception.message
         if hasattr(original_exception, "message")
         else str(original_exception)
+    )
+    upstream_status_body: Final = (
+        original_exception.body.strip()
+        if isinstance(original_exception, openai.APIStatusError) and isinstance(original_exception.body, str)
+        else ""
+    )
+    provider_message: Final = (
+        f"{raw_provider_message} - {upstream_status_body}"
+        if upstream_status_body and upstream_status_body not in str(raw_provider_message)
+        else raw_provider_message
     )
     normalized_message: Final = (
         provider_message.replace("OPENAI", custom_llm_provider.upper()).replace(

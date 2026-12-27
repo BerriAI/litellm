@@ -39,7 +39,7 @@ from unittest.mock import MagicMock, patch
 
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import BaseModel

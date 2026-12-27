@@ -7,7 +7,7 @@ from typing import Final
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 import respx

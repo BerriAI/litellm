@@ -14,7 +14,7 @@ from itertools import chain
 from typing import Final, NoReturn
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from openai.types.chat import ChatCompletionChunk

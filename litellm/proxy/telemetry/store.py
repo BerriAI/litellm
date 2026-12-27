@@ -5,7 +5,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import LiteralString
 
@@ -149,7 +149,9 @@ def store_read_errors() -> tuple[type[Exception], ...]:
     from prisma.errors import PrismaError
     from pydantic import ValidationError
 
-    return (PrismaError, OSError, httpx.HTTPError, ValidationError)
+    from litellm.litellm_core_utils.third_party_httpx import THIRD_PARTY_HTTP_ERROR_TYPES
+
+    return (PrismaError, OSError, httpx.HTTPError, ValidationError, *THIRD_PARTY_HTTP_ERROR_TYPES)
 
 
 class LocalTableExporter:

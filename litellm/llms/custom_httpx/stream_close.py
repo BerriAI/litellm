@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
 
 import anyio
-import httpx
+import httpx2 as httpx
 
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 

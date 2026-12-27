@@ -11,7 +11,7 @@ from queue import SimpleQueue
 from typing import Final, cast
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import yaml

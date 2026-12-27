@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fakeredis import FakeRedis as FakeSyncRedis
 from fakeredis import FakeServer

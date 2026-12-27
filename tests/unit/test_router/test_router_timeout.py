@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import pytest_asyncio

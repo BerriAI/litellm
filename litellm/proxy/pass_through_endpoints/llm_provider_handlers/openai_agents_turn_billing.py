@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 import openai
 from pydantic import BaseModel, ConfigDict, ValidationError
 

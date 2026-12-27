@@ -5,7 +5,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import responses
 import respx

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from _s3_v2_support import RecordingS3Sink, collect_payloads, s3_config
 from integration._support.client import Gateway, JsonValue

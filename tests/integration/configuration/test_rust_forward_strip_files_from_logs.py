@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support.anthropic_sse import message_json
 from integration._support.client import eventually, list_value, object_value

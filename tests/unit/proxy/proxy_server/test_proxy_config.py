@@ -29,7 +29,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import yaml
@@ -297,7 +297,7 @@ from tests._master_key import MASTER_KEY
 async def test_tracing_config_automatically_exports_spend_without_a_storage_dependency(
     shutdown_error: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.integrations.lens.exporter import LensExporter
     from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing

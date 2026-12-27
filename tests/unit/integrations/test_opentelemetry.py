@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 # Adds the grandparent directory to sys.path to allow importing project modules

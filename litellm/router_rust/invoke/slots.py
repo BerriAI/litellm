@@ -13,7 +13,7 @@ import contextlib
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm._internal_context import with_service_target
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd

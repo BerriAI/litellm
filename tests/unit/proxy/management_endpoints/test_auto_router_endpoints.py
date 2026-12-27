@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException, Request
@@ -1126,7 +1126,7 @@ class TestAutoRouterBenchmarks:
     async def test_an_empty_user_filter_is_rejected_before_querying_deployment_data(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import httpx
+        import httpx2 as httpx
         from fastapi import FastAPI
 
         from litellm.proxy import proxy_server
@@ -1148,7 +1148,7 @@ class TestAutoRouterBenchmarks:
     async def test_an_empty_key_filter_is_rejected_before_querying_deployment_data(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import httpx
+        import httpx2 as httpx
         from fastapi import FastAPI
 
         from litellm.proxy import proxy_server

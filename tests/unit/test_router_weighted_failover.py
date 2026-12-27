@@ -11,7 +11,7 @@ import json
 from collections import Counter
 from typing import Final, Optional
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

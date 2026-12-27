@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
 
-from httpx import Response
+from httpx2 import Response
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import assert_never
 

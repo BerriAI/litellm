@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from typing import Final, Protocol
 
-from httpx import Headers, Response
+from httpx2 import Headers, Response
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm

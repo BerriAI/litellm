@@ -52,7 +52,7 @@ async def test_mcp_server_config_auth_value_header_used(token_key, config_only_m
     httpx.Auth, so assert the header it writes onto the request rather than the (now
     credential-free) _get_auth_headers() dict.
     """
-    import httpx2
+    import httpx2 as httpx
 
     from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import (
         StaticHeaderAuth,
@@ -74,6 +74,6 @@ async def test_mcp_server_config_auth_value_header_used(token_key, config_only_m
     client = await manager._create_mcp_client(server)
 
     assert isinstance(client._resolved_auth, StaticHeaderAuth)
-    emitted = next(client._resolved_auth.auth_flow(httpx2.Request("POST", server.url)))
+    emitted = next(client._resolved_auth.auth_flow(httpx.Request("POST", server.url)))
     assert emitted.headers["Authorization"] == "Bearer example_token"
     assert client.auth_type == MCPAuth.bearer_token

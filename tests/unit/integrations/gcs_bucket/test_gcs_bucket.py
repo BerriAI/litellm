@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import google.auth
 import google.auth.credentials
 import google.auth.transport
-import httpx
+import httpx2 as httpx
 import litellm
 import pytest
 import respx

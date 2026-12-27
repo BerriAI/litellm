@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support.agent_changes import ROOT, card
 from cryptography.hazmat.primitives import serialization

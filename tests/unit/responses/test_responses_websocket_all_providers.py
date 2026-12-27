@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException
@@ -7798,7 +7798,7 @@ class TestResponsesWebSocketCredentials:
     ) -> None:
         from unittest.mock import AsyncMock, patch
 
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm

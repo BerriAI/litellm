@@ -6,7 +6,7 @@ from itertools import groupby
 from types import MappingProxyType
 from typing import ClassVar, Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 import litellm

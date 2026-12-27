@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Final, TypeVar
 
-import httpx
+import httpx2 as httpx
 import psutil
 import pytest
 

@@ -25,7 +25,7 @@ from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
 
-from httpx import Response, Timeout
+from httpx2 import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
@@ -7722,7 +7722,7 @@ class Logging(LiteLLMLoggingBaseClass):
         - For Non-streaming responses, we need to transform the response to a ModelResponse object.
         - For streaming responses, anthropic_messages handler calls success_handler with a assembled ModelResponse.
         """
-        import httpx
+        import httpx2 as httpx
 
         if self.stream and isinstance(result, ModelResponse) or isinstance(result, ModelResponse):
             return result
@@ -7873,7 +7873,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self,
         body: dict[str, object],  # mutable-ok: the Gemini transformation takes a dict
     ) -> ModelResponse:
-        import httpx
+        import httpx2 as httpx
 
         model_response: Final = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
             completion_response=body,

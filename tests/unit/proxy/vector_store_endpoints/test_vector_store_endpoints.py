@@ -3550,7 +3550,7 @@ class _PreCallBodies(CustomLogger):
 def test_proxy_vector_store_writes_send_the_provider_exactly_the_callers_metadata(
     monkeypatch, operation, model, metadata_field, expected_metadata
 ):
-    import httpx
+    import httpx2 as httpx
     import respx
     from fastapi.testclient import TestClient
 
@@ -3632,7 +3632,7 @@ def test_proxy_vector_store_writes_send_the_provider_exactly_the_callers_metadat
 def test_proxy_vector_store_writes_send_only_the_callers_metadata_when_the_raw_body_cannot_be_reparsed(
     monkeypatch, operation, request_body
 ):
-    import httpx
+    import httpx2 as httpx
     import respx
     from fastapi.testclient import TestClient
 
@@ -3845,7 +3845,7 @@ async def test_update_vector_store_persists_submitted_metadata_as_json() -> None
 async def test_search_resolution_preserves_registered_physical_ids(monkeypatch: pytest.MonkeyPatch):
     from dataclasses import replace
 
-    import httpx
+    import httpx2 as httpx
     import respx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -3901,7 +3901,7 @@ async def test_fallback_search_uses_effective_pre_call_hook_filters(
 ) -> None:
     from collections.abc import Mapping
 
-    import httpx
+    import httpx2 as httpx
     import respx
     from fastapi import FastAPI
 

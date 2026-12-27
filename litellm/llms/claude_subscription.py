@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ValidationError
 
 from litellm.exceptions import (

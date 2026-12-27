@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai import DEFAULT_MAX_RETRIES as OPENAI_SDK_DEFAULT_MAX_RETRIES
@@ -60,17 +60,17 @@ CHAT_COMPLETION_BODY: Final = {
 def mock_sdk_token_exchange_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     native_client_factory: Final = getattr(sys.modules.get("openai.auth._workload"), "DefaultHttpx2Client", None)
     if native_client_factory is not None:
-        import httpx2
+        import httpx2 as httpx
 
-        def handle_exchange(request: httpx2.Request) -> httpx2.Response:
+        def handle_exchange(request: httpx.Request) -> httpx.Response:
             response: Final = respx.mock.handler(
                 httpx.Request(request.method, str(request.url), headers=dict(request.headers), content=request.content)
             )
-            return httpx2.Response(response.status_code, headers=dict(response.headers), content=response.content)
+            return httpx.Response(response.status_code, headers=dict(response.headers), content=response.content)
 
         monkeypatch.setattr(
             "openai.auth._workload.DefaultHttpx2Client",
-            partial(native_client_factory, transport=httpx2.MockTransport(handle_exchange), trust_env=False),
+            partial(native_client_factory, transport=httpx.MockTransport(handle_exchange), trust_env=False),
         )
 
 

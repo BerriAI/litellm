@@ -3,7 +3,7 @@ from io import BufferedReader, BytesIO
 from pathlib import Path
 from typing import Dict, Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm
@@ -530,7 +530,7 @@ async def test_aimage_edit_sends_markup_as_multipart_file_not_repr() -> None:
     import io
     from queue import SimpleQueue
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -583,7 +583,7 @@ async def test_aimage_edit_sends_markup_tuple_upload() -> None:
     import base64
     from queue import SimpleQueue
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler

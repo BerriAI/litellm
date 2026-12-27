@@ -26,7 +26,7 @@ from typing import Final, NoReturn, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from jsonschema import Draft7Validator, validate
@@ -11676,7 +11676,7 @@ def test_usage_object_null_tokens():
     assert usage_obj.completion_tokens == 0
 
 
-@mock.patch("httpx.AsyncClient")
+@mock.patch("httpx2.AsyncClient")
 @mock.patch.dict(
     os.environ,
     {"SSL_VERIFY": "/certificate.pem", "SSL_CERTIFICATE": "/client.pem"},
@@ -11706,7 +11706,7 @@ def test_async_http_handler(mock_async_client):
         assert call_args["follow_redirects"] is True
 
 
-@mock.patch("httpx.AsyncClient")
+@mock.patch("httpx2.AsyncClient")
 @mock.patch.dict(os.environ, {}, clear=True)
 def test_async_http_handler_force_ipv4(mock_async_client):
     """
@@ -11716,7 +11716,7 @@ def test_async_http_handler_force_ipv4(mock_async_client):
     """
     import ssl
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
@@ -13969,7 +13969,7 @@ def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> 
 def test_get_valid_models_honors_deployment_check_provider_endpoint(
     monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.types.router import LiteLLM_Params
 

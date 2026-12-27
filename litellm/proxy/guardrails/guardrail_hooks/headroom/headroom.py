@@ -9,9 +9,9 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
-from httpx import Response as HttpxResponse
+from httpx2 import Response as HttpxResponse
 from pydantic import SecretStr, TypeAdapter
 
 import litellm

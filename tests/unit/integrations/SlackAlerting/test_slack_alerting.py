@@ -10,7 +10,7 @@ from typing import Final, Literal
 from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 from time_machine import TimeMachineFixture, travel

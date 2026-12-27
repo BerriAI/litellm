@@ -18,8 +18,8 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
 import anyio
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 import respx

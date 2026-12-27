@@ -13,7 +13,7 @@ from itertools import chain, count, repeat
 from typing import Final, TypeAlias, cast
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai import AsyncOpenAI, OpenAI

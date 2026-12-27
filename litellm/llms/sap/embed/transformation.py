@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from functools import cached_property
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 from pydantic import Field, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript

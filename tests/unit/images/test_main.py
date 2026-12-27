@@ -8,7 +8,7 @@ from queue import SimpleQueue
 from typing import Final, Literal, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai import AsyncOpenAI, OpenAI
@@ -571,7 +571,7 @@ async def test_aiml_image_generation_with_dynamic_api_key():
     """
     from unittest.mock import AsyncMock, MagicMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     # Mock AIML response
     mock_aiml_response = {

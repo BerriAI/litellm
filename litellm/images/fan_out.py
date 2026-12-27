@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial, reduce
 from typing import Final, Protocol, TypeVar, runtime_checkable
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.constants import MAX_IMAGE_FAN_OUT_REQUESTS

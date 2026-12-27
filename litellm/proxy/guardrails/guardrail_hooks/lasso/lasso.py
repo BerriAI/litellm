@@ -20,11 +20,11 @@ except ImportError:
     ULID_AVAILABLE = False
 
 try:
-    import httpx
+    import httpx2 as httpx
 
     HTTPX_AVAILABLE = True
 except ImportError:
-    httpx = None
+    httpx = None  # rebind-ok: optional dependency sentinel
     HTTPX_AVAILABLE = False
 
 from fastapi import HTTPException

@@ -21,7 +21,7 @@ from typing import (
     runtime_checkable,
 )
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm

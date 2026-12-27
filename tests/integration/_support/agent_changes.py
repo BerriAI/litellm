@@ -16,7 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import psycopg
 import yaml
 from psycopg import sql

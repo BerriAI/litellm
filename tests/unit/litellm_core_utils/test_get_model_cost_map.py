@@ -1121,7 +1121,7 @@ class _HuggingFaceConfigs:
         self.down = False
 
     def get(self, url: str, **_: object) -> object:
-        import httpx
+        import httpx2 as httpx
 
         request: Final = httpx.Request("GET", url)
         if self.down:

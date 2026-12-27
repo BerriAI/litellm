@@ -31,7 +31,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
 
-import httpx
+import httpx2 as httpx
 import meteorjson
 from fastapi import (
     APIRouter,
@@ -1971,7 +1971,7 @@ async def pass_through_request(
     #########################################################
     litellm_call_id: Final = str(uuid.uuid4())
     builtin_provider_route: Final = not request_dispatched_to_pass_through_endpoint(request)
-    url: httpx.URL | None = None
+    url: httpx.URL | None = None  # rebind-ok: parsed inside the try block
 
     # parsed request body
     _parsed_body: dict | None = None

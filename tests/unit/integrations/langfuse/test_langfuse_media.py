@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from time import monotonic, sleep
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from langfuse.api import LangfuseAPI
 

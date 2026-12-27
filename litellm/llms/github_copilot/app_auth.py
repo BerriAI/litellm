@@ -10,7 +10,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Final, NoReturn, cast  # noqa: TID251  # runtime Mapping keys and values are objects
 
-import httpx
+import httpx2 as httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, SecretStr, ValidationError
 
 from litellm.exceptions import (

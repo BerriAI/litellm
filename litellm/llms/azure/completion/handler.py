@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj

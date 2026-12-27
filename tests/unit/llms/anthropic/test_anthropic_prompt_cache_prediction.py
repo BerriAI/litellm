@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Final
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import JsonValue

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from prisma.errors import DataError
 
@@ -179,7 +179,7 @@ def test_reload_anthropic_beta_headers_fetch_error_names_its_class(client, auth_
 
 
 def test_reload_anthropic_beta_headers_db_timeout_names_the_error_without_promising_other_workers(client, auth_as, monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import LitellmUserRoles
 
@@ -207,7 +207,7 @@ _BETA_RELOAD_NOT_SAVED = (
 
 
 def test_reload_anthropic_beta_headers_failed_read_says_the_reload_was_not_saved(client, auth_as, monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import LitellmUserRoles
 
@@ -269,7 +269,7 @@ def test_anthropic_beta_headers_db_write_failure_logs_keep_their_failed_to_prefi
 ):
     import logging
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy._types import LitellmUserRoles
@@ -397,7 +397,7 @@ def test_schedule_anthropic_beta_headers_reload_no_db_returns_500(client, auth_a
 
 
 def test_schedule_anthropic_beta_headers_reload_db_timeout_names_the_error(client, auth_as, monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import LitellmUserRoles
 
@@ -468,7 +468,7 @@ def test_cancel_anthropic_beta_headers_reload_no_db_returns_500(
 
 
 def test_cancel_anthropic_beta_headers_reload_db_timeout_names_the_error(client, auth_as, monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import LitellmUserRoles
 
@@ -566,7 +566,7 @@ def test_get_anthropic_beta_headers_reload_status_no_interval_unscheduled(
 
 
 def test_get_anthropic_beta_headers_reload_status_db_timeout_names_the_error(client, auth_as, monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import LitellmUserRoles
 

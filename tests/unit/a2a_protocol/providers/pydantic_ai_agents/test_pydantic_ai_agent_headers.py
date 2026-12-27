@@ -5,7 +5,7 @@ Tests for Pydantic AI agents header forwarding via agent_extra_headers.
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

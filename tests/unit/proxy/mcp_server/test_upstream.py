@@ -4,8 +4,7 @@ from collections.abc import Set as AbstractSet
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import jwt
 import pytest
 import respx
@@ -58,7 +57,7 @@ async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
     monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
     monkeypatch.setenv("LENS_GATEWAY_SECRET", secret)
 
-    def upstream(request: httpx2.Request) -> httpx2.Response:
+    def upstream(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert request.url.path == "/lens/mcp"
         claims: Final = TypeAdapter(dict[str, object]).validate_python(
@@ -81,7 +80,7 @@ async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
         }
         rpc: Final = TypeAdapter(dict[str, object]).validate_json(request.content)
         if "id" not in rpc:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         tools: Final = [{"name": "list_traces", "inputSchema": {"type": "object"}}]
         result: Final = (
             {
@@ -92,9 +91,9 @@ async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
             if rpc["method"] == "initialize"
             else {"tools": tools}
         )
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(upstream))
     with manager.lens_server():
         server: Final = manager.get_mcp_server_by_name("lens")
         assert server is not None
@@ -131,7 +130,7 @@ async def test_saved_mcp_server_takes_precedence_over_builtin_lens_after_catalog
         url="https://manual.example.test/mcp",
     )
     requests: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(count_tool_upstream({"n": 1}, requests)))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(count_tool_upstream({"n": 1}, requests)))
     with manager.lens_server():
         await manager.add_server(manual)
         async with manager.catalog.operation():
@@ -296,7 +295,7 @@ async def test_the_setting_alone_decides_whether_a_tool_result_is_checked(
     rejected: bool,
 ) -> None:
     upstream: Final = count_tool_upstream({"n": "not-an-integer"}, queue.SimpleQueue())
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(upstream))
 
     result: Final = await _call_count_tool(
         manager,
@@ -315,7 +314,7 @@ async def test_a_skipping_server_is_never_asked_for_its_tools(
 ) -> None:
     methods_seen: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
     manager: Final = MCPServerManager(
-        upstream_transport=httpx2.MockTransport(count_tool_upstream({"n": 1}, methods_seen))
+        upstream_transport=httpx.MockTransport(count_tool_upstream({"n": 1}, methods_seen))
     )
 
     result: Final = await _call_count_tool(
@@ -342,7 +341,7 @@ async def test_a_changed_setting_applies_to_the_next_call_in_a_live_gateway_sess
     rejected_in_order: tuple[bool, bool],
 ) -> None:
     upstream: Final = count_tool_upstream({"n": "not-an-integer"}, queue.SimpleQueue())
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(upstream))
     manager.track_gateway_session("gateway-1")
     fields: Final = {"transport": MCPTransport.http, "url": _HTTP_URL}
     try:
@@ -425,7 +424,7 @@ class _ApiKeyUpstream(ProfileUpstream):
         super().__init__()
         self.api_keys: Final[list[str | None]] = []  # mutable-ok: the fake records what it was sent
 
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+    def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             self.api_keys.append(request.headers.get("x-api-key"))
         return super().__call__(request)
@@ -496,7 +495,7 @@ async def test_a_selected_api_key_profile_strips_injected_authorization_and_cook
             super().__init__()
             self.seen_headers: Final[list[dict[str, str]]] = []
 
-        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        def __call__(self, request: httpx.Request) -> httpx.Response:
             self.seen_headers.append({k.lower(): v for k, v in request.headers.items()})
             return super().__call__(request)
 

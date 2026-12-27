@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Final, TypeAlias
 
 import anyio
-import httpx
+import httpx2 as httpx
 
 
 @dataclass(frozen=True, slots=True)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 import jwt
 from fastapi import HTTPException
 from jwt.types import Options

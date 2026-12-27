@@ -3,7 +3,7 @@ import io
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, overload
 
-import httpx
+import httpx2 as httpx
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, TypeAdapter
 
@@ -140,7 +140,7 @@ class OllamaResponseIdNormalizer:
 
 
 class OllamaError(BaseLLMException):
-    def __init__(self, status_code: int, message: str, headers: dict | httpx.Headers):
+    def __init__(self, status_code: int, message: str, headers: dict | httpx.Headers) -> None:
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 

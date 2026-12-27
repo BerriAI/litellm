@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Final, Literal, Protocol, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import jwt
 from jwt import PyJWK, PyJWKClient
 from pydantic import TypeAdapter, ValidationError

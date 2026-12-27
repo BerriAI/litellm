@@ -6,7 +6,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Final, Literal, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

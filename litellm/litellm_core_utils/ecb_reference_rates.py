@@ -15,7 +15,7 @@ from http import HTTPStatus
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
-import httpx
+import httpx2 as httpx
 
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
 

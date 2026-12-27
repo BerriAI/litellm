@@ -8,7 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient

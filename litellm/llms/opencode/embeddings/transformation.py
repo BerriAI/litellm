@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json

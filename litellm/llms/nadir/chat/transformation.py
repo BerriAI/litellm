@@ -2,7 +2,7 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm

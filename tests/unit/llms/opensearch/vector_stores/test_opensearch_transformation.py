@@ -9,8 +9,8 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import MagicMock
 
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 import openai
 import pytest
 from botocore.auth import SigV4Auth

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
-import httpx
+import httpx2 as httpx
 from typing_extensions import ReadOnly, Required, TypedDict
 
 import litellm

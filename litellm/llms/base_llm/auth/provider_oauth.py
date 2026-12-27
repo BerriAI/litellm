@@ -8,12 +8,13 @@ from threading import Lock
 from time import monotonic
 from typing import Annotated, Final, Protocol, TypeVar
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from typing_extensions import assert_never
 
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import AuthenticationError
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.llms.base_llm.auth.token_exchange import (
     MAX_RESPONSE_BYTES,
     InsecureTokenUrl,
@@ -70,9 +71,8 @@ def _secure_url(value: str | None) -> bool:
         return False
     try:
         url: Final = httpx.URL(value)
-        return bool(
-            url.host and not url.userinfo and not isinstance(validate_token_endpoint_url(value), InsecureTokenUrl)
-        )
+        host: Final = validated_url_host(url)
+        return bool(host and not url.userinfo and not isinstance(validate_token_endpoint_url(value), InsecureTokenUrl))
     except (httpx.InvalidURL, ValueError):
         return False
 

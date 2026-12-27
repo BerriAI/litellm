@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iter
 from functools import cache
 from typing import TYPE_CHECKING, Final, cast
 
-import httpx
+import httpx2 as httpx
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
+from litellm.llms.openai.common_utils import openai_error_message
 from litellm.llms.openai.embedding_response import embedding_response_dict
 from litellm.types.utils import (
     EmbeddingResponse,
@@ -1208,7 +1209,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", getattr(e, "message", str(e)))
+            error_text: Final = openai_error_message(e)
             error_response: Final[object] = getattr(e, "response", None)
             error_body: Final = getattr(e, "body", None)
             if error_headers is None and error_response:
@@ -1338,7 +1339,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 error_headers = getattr(e, "headers", None)
                 if error_headers is None and exception_response:
                     error_headers = getattr(exception_response, "headers", None)
-                message = getattr(e, "message", str(e))
+                message = openai_error_message(e)
 
                 raise OpenAIError(
                     status_code=status_code,
@@ -1569,7 +1570,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     elif hasattr(e, "status_code"):
                         raise OpenAIError(
                             status_code=getattr(e, "status_code", 500),
-                            message=str(e),
+                            message=openai_error_message(e),
                             response=upstream_error_response(e),
                             headers=error_headers,
                             body=exception_body,
@@ -1577,7 +1578,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     else:
                         raise OpenAIError(
                             status_code=500,
-                            message=f"{e}",
+                            message=openai_error_message(e),
                             headers=error_headers,
                             body=exception_body,
                         )
@@ -1990,11 +1991,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if hasattr(e, "status_code"):
                 raise OpenAIError(
                     status_code=getattr(e, "status_code", 500),
-                    message=str(e),
+                    message=openai_error_message(e),
                     response=upstream_error_response(e),
                 )
             else:
-                raise OpenAIError(status_code=500, message=str(e))
+                raise OpenAIError(status_code=500, message=openai_error_message(e))
 
     def audio_speech(
         self,

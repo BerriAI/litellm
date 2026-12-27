@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from prisma.errors import DataError
 
@@ -278,7 +278,7 @@ def test_reload_model_cost_map_no_db_500(client, auth_as, monkeypatch):
 def test_reload_model_cost_map_db_write_timeout_names_the_error_and_the_pricing_this_worker_serves(
     client, auth_as, monkeypatch, mock_prisma
 ):
-    import httpx
+    import httpx2 as httpx
 
     import litellm
     from litellm.proxy import proxy_server as ps
@@ -405,7 +405,7 @@ def test_schedule_model_cost_map_reload_no_db_500(client, auth_as, monkeypatch):
 
 
 def test_schedule_model_cost_map_reload_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -473,7 +473,7 @@ def test_cancel_model_cost_map_reload_no_db_500(client, auth_as, monkeypatch):
 
 
 def test_cancel_model_cost_map_reload_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -526,7 +526,7 @@ def test_model_cost_map_db_write_failure_logs_keep_their_failed_to_prefix(
 ):
     import logging
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy._types import LitellmUserRoles
@@ -713,7 +713,7 @@ def test_get_model_cost_map_reload_status_no_config_not_scheduled(
 
 
 def test_get_model_cost_map_reload_status_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles

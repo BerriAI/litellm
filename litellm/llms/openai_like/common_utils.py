@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import Final, Literal, TypeVar
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.exceptions import AuthenticationError

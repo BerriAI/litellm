@@ -11,7 +11,7 @@ The actual message transformation reuses OpenAIGPTConfig since Gemma uses OpenAI
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypeAliasType, TypedDict
 
@@ -273,7 +273,7 @@ class VertexGemmaConfig(OpenAIGPTConfig):
         Supports both sync and async requests with fake streaming.
         """
         if acompletion:
-            async_client = client if isinstance(client, (AsyncHTTPHandler, httpx.AsyncClient)) else None
+            async_client: Final = client if isinstance(client, (AsyncHTTPHandler, httpx.AsyncClient)) else None
             return self._async_completion(
                 model=model,
                 messages=messages,
@@ -289,7 +289,7 @@ class VertexGemmaConfig(OpenAIGPTConfig):
                 encoding=encoding,
             )
         else:
-            sync_client = client if isinstance(client, (HTTPHandler, httpx.Client)) else None
+            sync_client: Final = client if isinstance(client, (HTTPHandler, httpx.Client)) else None
             return self._sync_completion(
                 model=model,
                 messages=messages,

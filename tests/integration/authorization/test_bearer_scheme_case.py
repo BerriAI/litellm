@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import websockets
 from openai import AsyncOpenAI, OpenAI

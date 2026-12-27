@@ -14,7 +14,7 @@ from litellm.constants import LOCALHOST_URL_PATTERNS
 from litellm.litellm_core_utils.core_helpers import has_attributes
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2 as httpx
     from a2a.types import AgentCard
 
 # Runtime imports with availability check

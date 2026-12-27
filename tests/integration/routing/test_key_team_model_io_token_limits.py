@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue

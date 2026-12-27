@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final, NoReturn
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import TypeAdapter

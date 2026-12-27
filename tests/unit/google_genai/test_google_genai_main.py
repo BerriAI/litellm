@@ -13,7 +13,7 @@ from threading import Event
 from types import MappingProxyType
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from google.genai import types
@@ -2349,7 +2349,7 @@ async def _generate_content_body(
     import datetime
     from unittest.mock import MagicMock
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler

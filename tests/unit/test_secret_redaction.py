@@ -734,6 +734,7 @@ THIRD_PARTY_LOGGERS = (
     "asyncio",
     "backoff",
     "httpx",
+    "httpx2",
     "uvicorn.error",
 )
 

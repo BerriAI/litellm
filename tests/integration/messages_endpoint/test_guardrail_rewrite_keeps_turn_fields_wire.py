@@ -5,7 +5,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support.anthropic_sse import message_json, message_stream, stream_reply
 from integration._support.client import Gateway, Scenario, string_value

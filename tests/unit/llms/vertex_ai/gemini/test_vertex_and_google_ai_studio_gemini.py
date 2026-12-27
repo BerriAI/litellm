@@ -20,7 +20,7 @@ from types import MappingProxyType
 from typing import Final, List, Literal, cast
 from unittest.mock import MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from google.oauth2.credentials import Credentials
@@ -11037,7 +11037,7 @@ def _generate_content_body() -> dict:
 def test_generate_content_transform_uses_reported_model_version():
     """The served modelVersion must win over the requested name so downstream
     pricing sees what actually ran."""
-    import httpx
+    import httpx2 as httpx
 
     body = {**_generate_content_body(), "modelVersion": "gemini-x-served"}
     response: Final = VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
@@ -11052,7 +11052,7 @@ def test_generate_content_transform_uses_reported_model_version():
 
 
 def test_generate_content_transform_falls_back_to_requested_model():
-    import httpx
+    import httpx2 as httpx
 
     response: Final = VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
         completion_response=_generate_content_body(),
@@ -11108,7 +11108,7 @@ def test_served_model_version_reaches_assembled_stream_through_custom_stream_wra
 
 
 def test_generate_content_transform_strips_version_suffix_from_model_version():
-    import httpx
+    import httpx2 as httpx
 
     body: Final = {**_generate_content_body(), "modelVersion": "gemini-3.8-flash-001@default"}
     response: Final = VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
@@ -12593,7 +12593,7 @@ def test_gemini_exception_message_format():
     """
     from unittest.mock import Mock
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm import BadRequestError
     from litellm.litellm_core_utils.exception_mapping_utils import exception_type
@@ -12959,7 +12959,7 @@ def test_gemini_image_size_limit_exceeded(monkeypatch):
     deterministically exercises the size-limit rejection path without any
     external network dependency.
     """
-    from httpx import Request, Response
+    from httpx2 import Request, Response
 
     from litellm.litellm_core_utils.prompt_templates import image_handling
 

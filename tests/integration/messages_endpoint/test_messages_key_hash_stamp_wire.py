@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Final
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 from integration._support.anthropic_sse import ANTHROPIC_ERROR_TYPES, message_json, message_stream

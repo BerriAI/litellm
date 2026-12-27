@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from google.auth.exceptions import DefaultCredentialsError

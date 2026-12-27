@@ -2,8 +2,8 @@ import base64
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
-import httpx
-from httpx._types import FileContent, RequestFiles
+import httpx2 as httpx
+from httpx2._types import FileContent, RequestFiles
 from pydantic import TypeAdapter
 
 import litellm

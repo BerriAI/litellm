@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.llms.custom_llm import CustomLLM
 from litellm.types.utils import ImageResponse

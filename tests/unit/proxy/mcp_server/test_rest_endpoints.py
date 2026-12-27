@@ -12,8 +12,7 @@ from litellm.proxy.mcp_server import operations as mcp_operations
 if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
@@ -5338,7 +5337,7 @@ async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_o
         transport=MCPTransport.sse,
         url="https://upstream.test/zqmarker/sse",
     )
-    failing: Final = httpx2.MockTransport(lambda request: httpx2.Response(500))
+    failing: Final = httpx.MockTransport(lambda request: httpx.Response(500))
     install_profile_manager(monkeypatch, MCPServerManager(upstream_transport=failing))
     with caplog.at_level(logging.INFO, logger="LiteLLM"), pytest.raises(HTTPException) as refused:
         await rest_endpoints.list_server_tools_for_management(

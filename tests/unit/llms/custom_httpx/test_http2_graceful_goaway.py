@@ -9,9 +9,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
-import httpcore
-import httpcore._async.http2
-import httpcore._sync.http2
+import httpcore2 as httpcore
+import httpcore2._async.http2
+import httpcore2._sync.http2
 import pytest
 from h2.config import H2Configuration
 from h2.connection import H2Connection
@@ -19,7 +19,7 @@ from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated, StreamEnded
 from h2.exceptions import NoAvailableStreamIDError
 from h2.settings import SettingCodes, Settings
-from httpcore._backends.base import SOCKET_OPTION
+from httpcore2._backends.base import SOCKET_OPTION
 from hyperframe.frame import GoAwayFrame, PingFrame, RstStreamFrame, WindowUpdateFrame
 from typing_extensions import override
 

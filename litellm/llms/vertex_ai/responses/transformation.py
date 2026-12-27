@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 

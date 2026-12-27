@@ -15,7 +15,7 @@ _ALWAYS_DECODABLE: Final = "gzip, deflate"
 
 def httpx_accept_encoding() -> str:
     try:
-        from httpx._client import ACCEPT_ENCODING
+        from httpx2._client import ACCEPT_ENCODING
     except ImportError:
         return _ALWAYS_DECODABLE
     return ACCEPT_ENCODING

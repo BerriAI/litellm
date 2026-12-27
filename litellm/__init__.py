@@ -94,7 +94,7 @@ from litellm.constants import (
     DEFAULT_SOFT_BUDGET,
     DEFAULT_ALLOWED_FAILS,
 )
-import httpx
+import httpx2 as _httpx
 from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
 
@@ -430,8 +430,8 @@ error_logs: Dict = {}
 add_function_to_prompt: bool = (
     False  # if function calling not supported by api, append function call details to system prompt
 )
-client_session: Optional[Union[httpx.Client, DefaultHttpxClient]] = None
-aclient_session: Optional[Union[httpx.AsyncClient, DefaultAsyncHttpxClient]] = None
+client_session: Optional[Union[_httpx.Client, DefaultHttpxClient]] = None
+aclient_session: Optional[Union[_httpx.AsyncClient, DefaultAsyncHttpxClient]] = None
 model_fallbacks: Optional[List] = None  # Deprecated for 'litellm.fallbacks'
 model_cost_map_url: str = os.getenv(
     "LITELLM_MODEL_COST_MAP_URL",

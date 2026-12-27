@@ -63,6 +63,7 @@ from urllib.parse import urlparse
 
 import anyio
 import anyio.lowlevel
+import httpx2 as httpx
 import websockets
 import websockets.exceptions
 from openai.types.audio import TranscriptionStreamEvent
@@ -19790,8 +19791,10 @@ async def _fetch_team_access_group_models(
     access_group_ids: Sequence[str],
     prisma_client: PrismaClient,
 ) -> tuple[str, ...]:
-    import httpx
+    import httpx2 as httpx
     from prisma.errors import PrismaError
+
+    from litellm.litellm_core_utils.third_party_httpx import THIRD_PARTY_TRANSPORT_ERROR_TYPES
 
     try:
         access_group_rows: Final = await find_many_in(
@@ -19799,7 +19802,7 @@ async def _fetch_team_access_group_models(
             "access_group_id",
             access_group_ids,
         )
-    except (PrismaError, httpx.TransportError) as e:
+    except (PrismaError, httpx.TransportError, *THIRD_PARTY_TRANSPORT_ERROR_TYPES) as e:
         verbose_proxy_logger.warning(
             "Could not read access groups %s for team %s, so their models are left out of its model info: %s",
             access_group_ids,

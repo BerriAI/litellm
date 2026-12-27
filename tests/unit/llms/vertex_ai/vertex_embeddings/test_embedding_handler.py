@@ -4,7 +4,7 @@ from typing import Final
 
 import google.auth
 import google.auth.credentials
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import ValidationError

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer

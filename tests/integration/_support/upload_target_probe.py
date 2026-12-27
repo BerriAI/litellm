@@ -3,7 +3,7 @@ import os
 from collections.abc import Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.integrations.custom_logger import CustomLogger
 

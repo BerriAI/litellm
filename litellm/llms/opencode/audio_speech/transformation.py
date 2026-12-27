@@ -2,7 +2,7 @@ import base64
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params

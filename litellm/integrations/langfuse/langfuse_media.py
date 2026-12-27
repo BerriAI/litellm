@@ -17,7 +17,7 @@ from time import monotonic, sleep
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from langfuse.api import GetMediaUploadUrlResponse, LangfuseAPI, MediaContentType
 from langfuse.api.core.api_error import ApiError
 from pydantic import JsonValue, TypeAdapter

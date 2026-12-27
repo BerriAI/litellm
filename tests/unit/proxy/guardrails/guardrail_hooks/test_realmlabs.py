@@ -13,7 +13,7 @@ from http import HTTPStatus
 from itertools import chain
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from pydantic import TypeAdapter

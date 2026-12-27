@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from openai import (
     APITimeoutError,
     AsyncAzureOpenAI,
@@ -49,6 +49,7 @@ from ..openai.common_utils import (
     build_output_token_limit_response,
     is_output_token_limit_error,
     model_dump_provider_response,
+    openai_default_sync_http_client,
     upstream_error_response,
 )
 from .common_utils import (
@@ -1286,7 +1287,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         input: Sequence[object] | None = None,
         prompt: str | None = None,
     ) -> dict[str, str]:
-        client_session: Final = litellm.client_session or httpx.Client()
+        client_session: Final = openai_default_sync_http_client(litellm.client_session)
         if api_base is not None and "gateway.ai.cloudflare.com" in api_base:
             ## build base url - assume api base includes resource name
             if not api_base.endswith("/"):

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Final, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import JsonValue
 

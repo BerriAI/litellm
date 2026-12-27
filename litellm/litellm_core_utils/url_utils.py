@@ -28,7 +28,8 @@ from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
-import httpx
+import httpx2 as httpx
+import idna
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 import litellm
@@ -699,11 +700,21 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
 
+def validated_url_host(url: httpx.URL) -> str:
+    host: Final = url.host
+    if "xn--" in host:
+        try:
+            return idna.decode(host)
+        except idna.IDNAError as error:
+            raise ValueError(str(error)) from error
+    return host
+
+
 def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int] | None:
     try:
         parsed: Final = httpx.URL(url)
-        host: Final = parsed.host
-    except (httpx.InvalidURL, UnicodeError):
+        host: Final = validated_url_host(parsed)
+    except (httpx.InvalidURL, ValueError):
         return None
     if parsed.scheme not in _DEFAULT_PORTS or not host or parsed.port == 0:
         return None

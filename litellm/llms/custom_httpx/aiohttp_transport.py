@@ -13,7 +13,7 @@ from typing import ClassVar, Final
 import aiohttp
 import aiohttp.client_exceptions
 import aiohttp.http_exceptions
-import httpx
+import httpx2 as httpx
 from aiohttp.client import ClientResponse, ClientSession
 from aiohttp.client_proto import ResponseHandler
 from pydantic import TypeAdapter

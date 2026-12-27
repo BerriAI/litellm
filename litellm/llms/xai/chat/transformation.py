@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import Buffer
 

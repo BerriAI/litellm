@@ -5,7 +5,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
-import httpx
+import httpx2 as httpx
 import openai
 import respx
 

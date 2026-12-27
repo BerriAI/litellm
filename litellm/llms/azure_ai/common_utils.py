@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import SupportsGet

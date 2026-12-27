@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.integrations.custom_logger import CustomLogger
 

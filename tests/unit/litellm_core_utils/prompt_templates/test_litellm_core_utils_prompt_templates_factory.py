@@ -17,7 +17,7 @@ from itertools import chain
 from typing import Final, List, TypeAlias, cast
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 
@@ -8762,7 +8762,7 @@ def test_convert_url(monkeypatch):
     import base64
     from unittest.mock import MagicMock
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.litellm_core_utils.prompt_templates.image_handling import (
         in_memory_cache,

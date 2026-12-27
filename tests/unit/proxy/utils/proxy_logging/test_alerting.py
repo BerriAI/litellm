@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from prisma.errors import PrismaError

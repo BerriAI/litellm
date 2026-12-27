@@ -7,7 +7,7 @@ network errors, and the full upload flow.
 
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.llms.gigachat import file_handler

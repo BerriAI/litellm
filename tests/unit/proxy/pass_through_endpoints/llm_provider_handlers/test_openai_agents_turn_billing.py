@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Final, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

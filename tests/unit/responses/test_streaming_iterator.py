@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 import websockets.exceptions

@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote, unquote, urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import SecretStr, TypeAdapter, ValidationError
 
 import litellm

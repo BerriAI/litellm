@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
-from httpx import Headers, Response
+from httpx2 import Headers, Response
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 

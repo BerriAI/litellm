@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Final
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses import ResponseReasoningItem
@@ -1547,7 +1547,7 @@ async def test_azure_responses_api_status_error():
         elif "data" in kwargs:
             captured_request_body = json.loads(kwargs["data"])
 
-        import httpx
+        import httpx2 as httpx
 
         # Create a proper httpx Response object
         response_content = json.dumps(mock_response_data).encode("utf-8")
@@ -1620,7 +1620,7 @@ async def test_azure_responses_api_headers_with_llm_provider_prefix():
     in response._hidden_params["headers"] instead of additional_headers, making them
     accessible via completion.headers in the same way as the completion API.
     """
-    import httpx
+    import httpx2 as httpx
 
     mock_response_data = {
         "id": "resp_123",

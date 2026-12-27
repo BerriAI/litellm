@@ -18,7 +18,7 @@ from itertools import chain, starmap
 from typing import Final, Protocol, TypeAlias, cast
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 import litellm

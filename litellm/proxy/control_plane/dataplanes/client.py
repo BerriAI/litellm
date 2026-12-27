@@ -11,7 +11,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Final, Literal, Protocol, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger

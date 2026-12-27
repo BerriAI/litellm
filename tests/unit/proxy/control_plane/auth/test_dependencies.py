@@ -3,7 +3,7 @@ import threading
 from datetime import timedelta
 from typing import Annotated, Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import Depends, FastAPI, Security
 from fastapi.testclient import TestClient

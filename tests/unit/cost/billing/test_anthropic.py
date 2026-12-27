@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.constants import ANTHROPIC_ADMIN_API_DEFAULT_BASE, ANTHROPIC_ANALYTICS_COST_MAX_QUERY_DAYS

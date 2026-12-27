@@ -4,7 +4,7 @@ from itertools import chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses.response_compaction_item import ResponseCompactionItem

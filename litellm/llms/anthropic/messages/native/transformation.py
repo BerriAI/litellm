@@ -2,7 +2,7 @@ from asyncio import to_thread
 from collections.abc import AsyncIterator, Mapping, MutableMapping, Sequence
 from typing import ClassVar, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 

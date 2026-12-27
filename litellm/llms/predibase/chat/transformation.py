@@ -4,7 +4,7 @@ import types
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from httpx import Headers, Response
+from httpx2 import Headers, Response
 from pydantic import TypeAdapter
 
 import litellm

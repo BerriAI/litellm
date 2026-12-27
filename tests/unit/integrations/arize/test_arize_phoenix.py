@@ -931,7 +931,7 @@ def test_arize_phoenix_client_get_prompt_version_rejects_traversal():
 
 
 def test_arize_phoenix_client_error_does_not_echo_prompt_content():
-    import httpx
+    import httpx2 as httpx
     import respx
 
     from litellm.integrations.arize.arize_phoenix_client import ArizePhoenixClient

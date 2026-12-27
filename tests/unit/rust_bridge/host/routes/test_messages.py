@@ -18,7 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from google.auth import exceptions as google_auth
 from pydantic import TypeAdapter, ValidationError
@@ -629,7 +629,7 @@ def _marked(phase: str | None = None, *args: object) -> ValueError:
 def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout(
     monkeypatch: pytest.MonkeyPatch, disabled: str | None, text: str
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
     if disabled is None:
@@ -835,7 +835,7 @@ def test_a_stream_body_cut_reaches_the_caller_as_the_transport_raised_it(
     error_class: str,
     text: str,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.rust_bridge.host import http_transport
 

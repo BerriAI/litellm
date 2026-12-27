@@ -31,7 +31,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote_plus
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx
@@ -17703,7 +17703,7 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
     A Bedrock passthrough failure reaches this branch, so the request id was gone
     before the client saw the response.
     """
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import UserAPIKeyAuth
 
@@ -17733,7 +17733,7 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
 @pytest.mark.asyncio
 async def test_an_http_status_errors_body_reaches_the_client_without_internal_addresses():
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import UserAPIKeyAuth
 
@@ -17760,7 +17760,7 @@ async def test_an_http_status_errors_body_reaches_the_client_without_internal_ad
 
 @pytest.mark.asyncio
 async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
-    import httpx
+    import httpx2 as httpx
     from starlette.requests import Request
 
     from litellm.proxy._types import UserAPIKeyAuth
@@ -17793,7 +17793,7 @@ async def test_handle_llm_api_exception_forwards_litellm_response_headers_when_r
     ``httpx.Response`` and parks the provider's real headers on ``litellm_response_headers``.
     The client must still get the provider request id, as it does on a 200.
     """
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 

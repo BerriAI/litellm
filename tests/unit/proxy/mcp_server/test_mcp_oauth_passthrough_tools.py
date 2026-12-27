@@ -13,8 +13,7 @@ from dataclasses import dataclass
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.types import ListToolsResult
@@ -617,7 +616,6 @@ async def test_scope_middleware_releases_waiting_response_on_validation_or_cance
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_send", [False, True])
 async def test_scope_transport_owns_header_send_cancellation_and_errors(fail_send: bool) -> None:
-    import httpx2
     from starlette.types import Message
 
     from litellm.proxy.mcp_server.legacy_callbacks import record_upstream_tool_authorization
@@ -644,9 +642,9 @@ async def test_scope_transport_owns_header_send_cancellation_and_errors(fail_sen
     body: Final = asyncio.create_task(gate({"type": "http.response.body", "body": b"result"}))
     await asyncio.sleep(0)
     assert not send_started.is_set()
-    response: Final = httpx2.Response(
+    response: Final = httpx.Response(
         200,
-        request=httpx2.Request(
+        request=httpx.Request(
             "POST",
             "https://upstream.example/mcp",
             json={"method": "tools/call"},
@@ -715,7 +713,6 @@ async def test_scope_response_preserves_transport_validation_errors():
 @pytest.mark.parametrize("stateless", [False, True])
 @pytest.mark.parametrize("padding_size", [0, 131072])
 async def test_streamable_sdk_relays_scope_challenge_before_committing_http_response(denied, stateless, padding_size):
-    import httpx2
     from mcp.server.lowlevel import Server
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.types import CallToolResult, TextContent
@@ -745,7 +742,7 @@ async def test_streamable_sdk_relays_scope_challenge_before_committing_http_resp
         await manager.handle_request(scope, receive, response)
 
     async with manager.run():
-        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
             headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}
             if not stateless:
                 initialized = await asyncio.wait_for(
@@ -797,7 +794,6 @@ async def test_streamable_sdk_relays_scope_challenge_before_committing_http_resp
 
 @pytest.mark.asyncio
 async def test_scope_challenges_are_isolated_between_concurrent_requests():
-    import httpx2
     from mcp.server.context import ServerRequestContext
     from starlette.requests import Request
 
@@ -824,9 +820,9 @@ async def test_scope_challenges_are_isolated_between_concurrent_requests():
                 gate.deny(MCPUpstreamAuthError(403, None, "docs", required_scope="tools.write"))
             else:
                 await record_upstream_tool_authorization(
-                    httpx2.Response(
+                    httpx.Response(
                         200,
-                        request=httpx2.Request("POST", "https://upstream.example/mcp", json={"method": "tools/call"}),
+                        request=httpx.Request("POST", "https://upstream.example/mcp", json={"method": "tools/call"}),
                     ),
                     pending=get_scope_response(),
                 )
@@ -1131,24 +1127,24 @@ def _read_upstream(monkeypatch: pytest.MonkeyPatch) -> _ReadUpstream:
     read_statuses: Final[list[int]] = []
     read_errors: Final[list[int]] = []
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if revoked.is_set():
-            return httpx2.Response(401, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+            return httpx.Response(401, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
         if request.method != "POST":
-            return httpx2.Response(405)
+            return httpx.Response(405)
         body: Final = json.loads(request.content)
         if "id" not in body:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         envelope: Final = {"jsonrpc": "2.0", "id": body["id"]}
         if body["method"] in _READS:
             await finish_read.wait()
             if read_statuses:
-                return httpx2.Response(read_statuses[0])
+                return httpx.Response(read_statuses[0])
             if read_errors:
-                return httpx2.Response(200, json={**envelope, "error": {"code": read_errors[0], "message": "refused"}})
-        return httpx2.Response(200, json={**envelope, "result": _RESULTS[body["method"]]})
+                return httpx.Response(200, json={**envelope, "error": {"code": read_errors[0], "message": "refused"}})
+        return httpx.Response(200, json={**envelope, "result": _RESULTS[body["method"]]})
 
-    monkeypatch.setattr(mcp_operations.global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(respond))
+    monkeypatch.setattr(mcp_operations.global_mcp_server_manager, "_upstream_transport", httpx.MockTransport(respond))
     url: Final = f"https://{uuid.uuid4().hex}.example/mcp"
     return _ReadUpstream(url, revoked, finish_read, read_statuses, read_errors)
 
@@ -1169,7 +1165,7 @@ def _register(monkeypatch: pytest.MonkeyPatch, auth_type: MCPAuth, **settings: o
 
 
 @contextlib.asynccontextmanager
-async def _gateway(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx2.AsyncClient]:
+async def _gateway(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx.AsyncClient]:
     """The real streamable HTTP handler, with session managers owned by this test's event loop."""
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import server as mcp_server
@@ -1182,8 +1178,8 @@ async def _gateway(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx2.Asyn
     monkeypatch.setattr(mcp_server, "session_manager_stateful", stateful)
     monkeypatch.setattr(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True)
     async with stateless.run(), stateful.run():
-        transport: Final = httpx2.ASGITransport(app=mcp_server.handle_streamable_http_mcp)
-        async with httpx2.AsyncClient(transport=transport, base_url="http://gateway.example", timeout=20) as client:
+        transport: Final = httpx.ASGITransport(app=mcp_server.handle_streamable_http_mcp)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.example", timeout=20) as client:
             yield client
 
 
@@ -1200,7 +1196,7 @@ def _read_params(method: str, server: str) -> dict[str, object]:
     return {"name": f"{server}-greet"} if method == "prompts/get" else {"uri": "test://doc"}
 
 
-async def _open_session(client: httpx2.AsyncClient, path: str, headers: dict[str, str]) -> str:
+async def _open_session(client: httpx.AsyncClient, path: str, headers: dict[str, str]) -> str:
     opened: Final = await client.post(
         path,
         headers=headers,
@@ -1222,13 +1218,13 @@ async def _open_session(client: httpx2.AsyncClient, path: str, headers: dict[str
 
 
 async def _read(
-    client: httpx2.AsyncClient,
+    client: httpx.AsyncClient,
     path: str,
     method: str,
     params: dict[str, object],
     protocol: str = _LEGACY,
     headers: dict[str, str] | None = None,
-) -> httpx2.Response:
+) -> httpx.Response:
     modern: Final = {
         "MCP-Protocol-Version": _MODERN,
         "Mcp-Method": method,
@@ -1251,14 +1247,14 @@ async def _read(
     )
 
 
-def _assert_read_challenge(response: httpx2.Response, server: str) -> None:
+def _assert_read_challenge(response: httpx.Response, server: str) -> None:
     assert response.status_code == 401, (response.status_code, response.text)
     assert response.headers["www-authenticate"] == (
         f'Bearer resource_metadata="http://gateway.example/.well-known/oauth-protected-resource/{server}/mcp"'
     )
 
 
-def _assert_error_body(response: httpx2.Response, status: int = 200) -> None:
+def _assert_error_body(response: httpx.Response, status: int = 200) -> None:
     assert response.status_code == status and '"error"' in response.text, (response.status_code, response.text)
 
 
@@ -1392,10 +1388,10 @@ async def test_an_accepted_upstream_status_releases_a_held_read(method: str) -> 
     send: Final = AsyncMock()
     gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs")
     started: Final = await _pending_listing_response(gate, send)
-    accepted: Final = httpx2.Response(
+    accepted: Final = httpx.Response(
         200,
         headers={"content-type": "text/event-stream"},
-        request=httpx2.Request("POST", "https://upstream.example/mcp", json={"method": method}),
+        request=httpx.Request("POST", "https://upstream.example/mcp", json={"method": method}),
     )
 
     await record_upstream_tool_authorization(accepted, pending=gate)

@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Final, Literal, TypeAlias, cast
 
-import httpx
+import httpx2 as httpx
 import psutil
 import pytest
 

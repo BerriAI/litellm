@@ -11,7 +11,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
@@ -808,7 +808,7 @@ REWRITTEN: Final = "[REWRITTEN]"
 _HOOKS_CODE: Final = """\
 import asyncio
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger

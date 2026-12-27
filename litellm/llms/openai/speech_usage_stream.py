@@ -6,7 +6,7 @@ from functools import reduce
 from itertools import accumulate
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils import model_cost_table

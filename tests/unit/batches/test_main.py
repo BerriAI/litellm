@@ -39,7 +39,7 @@ import datetime
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
-import httpx
+import httpx2 as httpx
 import openai
 import respx
 from pydantic import TypeAdapter, ValidationError
@@ -828,7 +828,7 @@ def test_resolve_timeout__request_timeout_kwarg_fallback():
 
 
 def test_resolve_timeout__httpx_timeout_returns_float_read():
-    import httpx
+    import httpx2 as httpx
 
     t = httpx.Timeout(99.0, connect=5.0)
     resolved = bm._resolve_timeout(_params(timeout=t), {}, "openai")
@@ -922,7 +922,7 @@ async def test_batch_logging_azure_credentials_regression():
         handle_completed_batch,
     )
     from litellm.types.llms.openai import Batch, HttpxBinaryResponseContent
-    import httpx
+    import httpx2 as httpx
 
     print("\n=== Regression Test: Azure Batch Logging Credentials ===")
 

@@ -4,7 +4,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Ma
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 import aiohttp
-import httpx
+import httpx2 as httpx
 from aiohttp import ClientSession, FormData
 
 import litellm
@@ -264,7 +264,7 @@ class BaseLLMAIOHTTPHandler:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
         max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
-        response: httpx.Response | None = None
+        response: httpx.Response | None = None  # rebind-ok: populated inside the retry loop
         request_data = data  # rebind-ok: retry transforms a copy of the request payload
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
 

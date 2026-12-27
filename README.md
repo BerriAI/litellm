@@ -228,7 +228,7 @@ response = await client.send_message(request)
 **Step 2.** Call Agent via A2A SDK (requires `a2a-sdk>=1.1.0`)
 
 ```python
-import httpx
+import httpx2
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.types import Message, Part, Role, SendMessageRequest
 from a2a.utils.constants import TransportProtocol
@@ -237,7 +237,7 @@ from uuid import uuid4
 base_url = "http://localhost:4000/a2a/my-agent"  # LiteLLM proxy + agent name
 headers = {"Authorization": "Bearer <your-master-key>"}    # LiteLLM master key or a virtual key
 
-async with httpx.AsyncClient(headers=headers, timeout=60.0) as http_client:
+async with httpx2.AsyncClient(headers=headers, timeout=60.0) as http_client:
     resolver = A2ACardResolver(httpx_client=http_client, base_url=base_url)
     agent_card = await resolver.get_agent_card()
     config = ClientConfig(

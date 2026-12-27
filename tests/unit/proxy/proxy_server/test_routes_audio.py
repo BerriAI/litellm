@@ -23,7 +23,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio.lowlevel
-import httpx
+import httpx2 as httpx
 import meteorjson
 import pytest
 import respx

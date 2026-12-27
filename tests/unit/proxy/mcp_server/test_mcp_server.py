@@ -8,8 +8,7 @@ from contextlib import asynccontextmanager, nullcontext
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
@@ -3467,20 +3466,20 @@ class _UpstreamSlowToLetGo:
         self.released: Final = asyncio.Event()
         self._on_listing: Final = on_listing
 
-    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
             await self.released.wait()
-            return httpx2.Response(200)
+            return httpx.Response(200)
         if request.method != "POST":
-            return httpx2.Response(405)
+            return httpx.Response(405)
         payload: Final = json.loads(request.content)
         if "id" not in payload:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload["method"] != "initialize":
             self.listing.set()
             self._on_listing()
             await asyncio.Event().wait()
-        return httpx2.Response(
+        return httpx.Response(
             200,
             headers={"mcp-session-id": "session-1"},
             json={
@@ -3508,7 +3507,7 @@ async def test_gateway_initialize_returns_at_the_listing_deadline_while_the_upst
     forwards_caller_authorization: Final = plain_server().model_copy(
         update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
     )
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(upstream))
     manager.config_mcp_servers = {forwards_caller_authorization.server_id: forwards_caller_authorization}
     install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.MCP_HEALTH_CHECK_TIMEOUT", listing_deadline)

@@ -23,7 +23,7 @@ from typing import (
     cast,  # noqa: TID251  # typeshed lacks proxy_bypass_environment
 )
 
-import httpx
+import httpx2 as httpx
 
 from litellm._logging import verbose_router_logger
 from litellm.constants import (
@@ -36,6 +36,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
 
@@ -409,9 +410,10 @@ class KubernetesPodDiscovery:
             return None
         try:
             url: Final = httpx.URL(raw_api_base)
-        except httpx.InvalidURL:
+            host: Final = validated_url_host(url)
+        except (httpx.InvalidURL, ValueError):
             return None
-        return (url, url.host, url.port, deployment_mapping)
+        return (url, host, url.port, deployment_mapping)
 
     def _await_lookup(self, key: _CacheKey, host: str, lookup: _SyncLookup) -> Sequence[_AddressInfo] | OSError:
         try:

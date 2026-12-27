@@ -10,7 +10,7 @@ from itertools import count
 from pathlib import Path
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 import yaml

@@ -12,9 +12,10 @@
 import datetime
 import enum
 from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import Any, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
-import httpx
+import httpx2 as httpx
 import openai
 from typing_extensions import Buffer
 
@@ -196,18 +197,13 @@ def with_provider_reply(failure: BaseException, provider_reply: object) -> BaseE
 _NO_UPSTREAM_REQUEST_URL: Final = "https://cloud.google.com/vertex-ai/"
 
 
-_MINIMAL_ERROR_RESPONSE: httpx.Response | None = None
-
-
+@cache
 def _get_minimal_error_response() -> httpx.Response:
     """Get a cached minimal httpx.Response object for error cases."""
-    global _MINIMAL_ERROR_RESPONSE
-    if _MINIMAL_ERROR_RESPONSE is None:
-        _MINIMAL_ERROR_RESPONSE = httpx.Response(
-            status_code=400,
-            request=httpx.Request(method="GET", url="https://litellm.ai"),
-        )
-    return _MINIMAL_ERROR_RESPONSE
+    return httpx.Response(
+        status_code=400,
+        request=httpx.Request(method="GET", url="https://litellm.ai"),
+    )
 
 
 class AuthenticationError(openai.AuthenticationError):

@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from integration._support.client import Gateway
@@ -578,7 +578,7 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
     from contextlib import AsyncExitStack, asynccontextmanager
     from threading import Event
 
-    import httpx2
+    import httpx2 as httpx
     from integration._support.asgi import asgi_server
     from integration._support.mcp import _acknowledge_notifications_after_dispatch, _drain_sse_streams
     from mcp import ClientSession, MCPError
@@ -804,7 +804,7 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
         headers = {"Authorization": "Bearer " + gateway.key}
         if access == "fanout":
             headers = {"x-litellm-api-key": gateway.key, "Authorization": "Bearer upstream-only-test-token"}
-        async with httpx2.AsyncClient(headers=headers, timeout=30) as client:
+        async with httpx.AsyncClient(headers=headers, timeout=30) as client:
             gateway_url = str(gateway.client.base_url).rstrip("/")
             connection = (
                 sse_client(gateway_url + "/mcp/sse", headers=headers)
@@ -832,7 +832,7 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
                     other_received = asyncio.Queue()
                     if access == "legacy-caller-isolation":
                         other_client = await additional.enter_async_context(
-                            httpx2.AsyncClient(headers={"Authorization": "Bearer sk-subscriptions-other"})
+                            httpx.AsyncClient(headers={"Authorization": "Bearer sk-subscriptions-other"})
                         )
                         other_streams = await additional.enter_async_context(
                             streamable_http_client(gateway_url + "/mcp/", http_client=other_client)
@@ -1260,7 +1260,7 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
             config.write_text(yaml.safe_dump(rolled_back))
 
             async def legacy_after_rollback(gateway: Gateway) -> None:
-                async with httpx2.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
+                async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
                     async with streamable_http_client(str(gateway.client.base_url).rstrip("/") + "/mcp/", http_client=client) as streams:
                         async with ClientSession(streams[0], streams[1]) as session:
                             await session.initialize()
@@ -1282,7 +1282,7 @@ def test_subscription_partial_setup_releases_upstream_capacity() -> None:
     from contextlib import asynccontextmanager
     from threading import Event
 
-    import httpx2
+    import httpx2 as httpx
     from integration._support.asgi import asgi_server
     from integration._support.mcp import _drain_sse_streams
     from mcp import ClientSession, MCPError
@@ -1360,7 +1360,7 @@ def test_subscription_partial_setup_releases_upstream_capacity() -> None:
             "uncredentialed",
         )
         selected.extend((target, target))
-        async with httpx2.AsyncClient(timeout=30) as http:
+        async with httpx.AsyncClient(timeout=30) as http:
             async with streamable_http_client(url + "/gateway/mcp", http_client=http) as streams:
                 async with ClientSession(streams[0], streams[1]) as session:
                     session.adopt(DiscoverResult.model_validate(await session.send_discover("2026-07-28")))
@@ -1475,7 +1475,7 @@ def test_input_interaction_pairs_preserve_consent_and_never_restart_legacy_work(
 ) -> None:
     import asyncio
 
-    import httpx2
+    import httpx2 as httpx
     from integration._support.mcp import mcp_peer, tool_calls
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
@@ -1497,7 +1497,7 @@ def test_input_interaction_pairs_preserve_consent_and_never_restart_legacy_work(
             return ElicitResult(action="accept", content=None if modern_upstream else {"confirmed": True})
 
         async def exercise(gateway):
-            async with httpx2.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
+            async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
                 async with streamable_http_client(str(gateway.client.base_url).rstrip("/") + "/mcp/", http_client=client) as streams:
                     async with ClientSession(streams[0], streams[1], elicitation_callback=consent) as session:
                         if downstream == "2026-07-28":

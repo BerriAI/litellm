@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import Final, cast
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from _openinference_support import _spans as _wire_span_attributes

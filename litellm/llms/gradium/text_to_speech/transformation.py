@@ -1,8 +1,8 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias
 
-import httpx
-from httpx import Headers
+import httpx2 as httpx
+from httpx2 import Headers
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm

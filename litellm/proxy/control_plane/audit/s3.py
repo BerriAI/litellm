@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 from urllib.parse import quote
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, get_aws_partition
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing

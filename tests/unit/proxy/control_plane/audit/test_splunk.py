@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from itertools import accumulate, chain as chain_iterables
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import SecretStr
 

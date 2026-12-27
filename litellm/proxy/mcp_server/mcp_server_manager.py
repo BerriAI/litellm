@@ -35,10 +35,9 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, Type
 from urllib.parse import ParseResult, urlparse
 
 import anyio
-import httpx
-import httpx2
+import httpx2 as httpx
 from fastapi import HTTPException
-from httpx import HTTPStatusError
+from httpx2 import HTTPStatusError
 from mcp import ReadResourceResult, Resource
 from mcp.shared.auth import OAuthMetadata
 from mcp.types import CallToolRequestParams as MCPCallToolRequestParams
@@ -76,7 +75,13 @@ from litellm.constants import (
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
-from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url, async_safe_get, validate_url
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_get_configured_url,
+    async_safe_get,
+    validate_url,
+    validated_url_host,
+)
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.mcp_client.client import (
     SESSION_CLEANUP_TIMEOUT_MESSAGE,
@@ -1200,9 +1205,10 @@ async def _mcp_server_reachability(
         return "unknown", "Server reachability requires an HTTP or SSE URL"
     try:
         url: Final = httpx.URL(server.url)
+        host: Final = validated_url_host(url)
     except (httpx.InvalidURL, ValueError):
         return "unknown", "Server reachability requires an HTTP URL without embedded credentials"
-    if url.scheme not in ("http", "https") or not url.host or url.userinfo:
+    if url.scheme not in ("http", "https") or not host or url.userinfo:
         return "unknown", "Server reachability requires an HTTP URL without embedded credentials"
 
     async def probe() -> None:
@@ -1791,7 +1797,7 @@ def client_forwarded_authorization_headers(
 _client_forwarded_authorization_headers: Final = client_forwarded_authorization_headers
 
 
-async def _materialize_auth_headers(auth: httpx2.Auth | None) -> dict[str, str] | None:
+async def _materialize_auth_headers(auth: httpx.Auth | None) -> dict[str, str] | None:
     """Extract the header a resolved ``httpx2.Auth`` would set, as a plain dict, or None.
 
     OpenAPI tool closures egress through ``AsyncHTTPHandler`` methods that accept headers but no
@@ -1807,7 +1813,7 @@ async def _materialize_auth_headers(auth: httpx2.Auth | None) -> dict[str, str] 
     header_name: Final = getattr(auth, "header_name", None)
     if not isinstance(header_name, str) or not header_name:
         return None
-    probe: Final = httpx2.Request("GET", "http://localhost/")
+    probe: Final = httpx.Request("GET", "http://localhost/")
     flow: Final = auth.async_auth_flow(probe)
     try:
         first_request: Final = await flow.__anext__()
@@ -2418,7 +2424,7 @@ class MCPServerManager:
         per_user_oauth_token_store: ReactiveOAuthTokenStore | None = None,
         per_user_token_cache: MCPPerUserTokenCache | None = None,
         discovery_clock: Callable[[], float] = time.monotonic,
-        upstream_transport: httpx2.AsyncBaseTransport | None = None,
+        upstream_transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._per_user_oauth_token_store = per_user_oauth_token_store or LazyPerUserOAuthTokenStore(
             self.get_mcp_server_by_id
@@ -2428,7 +2434,7 @@ class MCPServerManager:
             oauth_token_store=self._per_user_oauth_token_store,
             token_exchanger=build_token_exchanger(),
         )
-        self._upstream_transport: httpx2.AsyncBaseTransport | None = upstream_transport
+        self._upstream_transport: httpx.AsyncBaseTransport | None = upstream_transport
         discovery_ttl: Final = _mcp_discovery_cache_ttl()
         self._prompt_discovery_cache = _DiscoveryCache[ListPromptsResult](
             discovery_ttl, discovery_clock, TypeAdapter(ListPromptsResult)

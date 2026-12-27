@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import email_validator
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 import respx

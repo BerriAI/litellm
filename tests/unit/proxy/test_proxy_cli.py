@@ -21,7 +21,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import click
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import uvicorn
@@ -1295,7 +1295,7 @@ class TestProxyInitializationHelpers:
                 mock_uvicorn_run.assert_not_called()
 
     @patch("uvicorn.run")
-    @patch("httpx.HTTPTransport.handle_request")
+    @patch("httpx2.HTTPTransport.handle_request")
     @patch("atexit.register")
     @patch("subprocess.Popen")
     @patch(
@@ -1317,7 +1317,7 @@ class TestProxyInitializationHelpers:
         """--prometheus_metrics_port must spawn `python -m litellm.proxy.prometheus_metrics_server` on --host
         with the shared multiproc dir, wait for its /metrics response, and only then start uvicorn. It must stay off by
         default, refuse to share --port, and abort the proxy when the child dies before serving."""
-        import httpx
+        import httpx2 as httpx
         from click.testing import CliRunner
 
         from litellm.proxy.proxy_cli import run_server
@@ -3430,7 +3430,7 @@ class TestRunServerDbSetup:
     ) -> None:
         """`--health` returns before the config is read, where a server start emits the deprecation line;
         it still prints it, as it did when the notice came before that return."""
-        with patch("httpx.get", return_value=httpx.Response(200, json={})) as mock_get:
+        with patch("httpx2.get", return_value=httpx.Response(200, json={})) as mock_get:
             run_server.main(["--health", "--enforce_prisma_migration_check"], standalone_mode=False)
 
         assert mock_get.call_args.kwargs["url"] == "http://0.0.0.0:4000/health"
@@ -5528,7 +5528,7 @@ def test_utility_commands_do_not_decrypt_kms_environment(
         raise AssertionError("utility command called the decryptor")
 
     with patch(
-        "httpx.get",
+        "httpx2.get",
         return_value=httpx.Response(
             200,
             json={"status": "ok"},

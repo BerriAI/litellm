@@ -18,7 +18,7 @@ from typing import Annotated, Final, Literal, NamedTuple
 from unittest.mock import Mock
 
 import anyio
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses import ResponseFunctionWebSearch

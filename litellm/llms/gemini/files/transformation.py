@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, Protocol
 
-import httpx
+import httpx2 as httpx
 from openai.types.file_deleted import FileDeleted
 from pydantic import TypeAdapter
 

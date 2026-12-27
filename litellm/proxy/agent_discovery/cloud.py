@@ -8,7 +8,7 @@ from importlib import import_module
 from typing import Final, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
-import httpx
+import httpx2 as httpx
 
 from .agentcore import read_agentcore
 from .contracts import DiscoverySource, Page, ScopeMismatch

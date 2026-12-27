@@ -2,7 +2,7 @@ import io
 import json
 from typing import Final, Mapping, Sequence, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from respx import MockRouter

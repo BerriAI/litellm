@@ -80,7 +80,16 @@
     "webhooks-2026-10-07": "webhooks-2026-10-07",
     "afk-mode-2026-01-31": "afk-mode-2026-01-31",
     "redact-thinking-2026-02-12": "redact-thinking-2026-02-12",
-    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15"
+    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15",
+    "admin-ip-allowlist-2026-10-22": "admin-ip-allowlist-2026-10-22",
+    "admin-user-sign-out-2026-10-08": "admin-user-sign-out-2026-10-08",
+    "ce-claude-code-managed-settings-2026-10-06": "ce-claude-code-managed-settings-2026-10-06",
+    "ce-connectors-2026-09-16": "ce-connectors-2026-09-16",
+    "ce-project-tags-2026-10-09": "ce-project-tags-2026-10-09",
+    "efs-2026-10-01": "efs-2026-10-01",
+    "google-managed-data-controls-2026-09-01": "google-managed-data-controls-2026-09-01",
+    "platform-efs-attestation-2026-11-05": "platform-efs-attestation-2026-11-05",
+    "user-profiles-billing-2026-10-01": "user-profiles-billing-2026-10-01"
   },
   "azure_ai": {
     "advisor-tool-2026-03-01": null,
@@ -162,7 +171,16 @@
     "webhooks-2026-10-07": "webhooks-2026-10-07",
     "afk-mode-2026-01-31": "afk-mode-2026-01-31",
     "redact-thinking-2026-02-12": "redact-thinking-2026-02-12",
-    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15"
+    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15",
+    "admin-ip-allowlist-2026-10-22": "admin-ip-allowlist-2026-10-22",
+    "admin-user-sign-out-2026-10-08": "admin-user-sign-out-2026-10-08",
+    "ce-claude-code-managed-settings-2026-10-06": "ce-claude-code-managed-settings-2026-10-06",
+    "ce-connectors-2026-09-16": "ce-connectors-2026-09-16",
+    "ce-project-tags-2026-10-09": "ce-project-tags-2026-10-09",
+    "efs-2026-10-01": "efs-2026-10-01",
+    "google-managed-data-controls-2026-09-01": "google-managed-data-controls-2026-09-01",
+    "platform-efs-attestation-2026-11-05": "platform-efs-attestation-2026-11-05",
+    "user-profiles-billing-2026-10-01": "user-profiles-billing-2026-10-01"
   },
   "bedrock_converse": {
     "advisor-tool-2026-03-01": null,
@@ -371,7 +389,16 @@
     "webhooks-2026-10-07": null,
     "afk-mode-2026-01-31": "afk-mode-2026-01-31",
     "redact-thinking-2026-02-12": null,
-    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15"
+    "structured-outputs-2025-12-15": "structured-outputs-2025-12-15",
+    "admin-ip-allowlist-2026-10-22": null,
+    "admin-user-sign-out-2026-10-08": null,
+    "ce-claude-code-managed-settings-2026-10-06": null,
+    "ce-connectors-2026-09-16": null,
+    "ce-project-tags-2026-10-09": null,
+    "efs-2026-10-01": null,
+    "google-managed-data-controls-2026-09-01": null,
+    "platform-efs-attestation-2026-11-05": null,
+    "user-profiles-billing-2026-10-01": null
   },
   "vertex_ai_header_only": {
     "ce-plugins-2026-09-01": "ce-plugins-2026-09-01",

@@ -26,7 +26,7 @@ from typing import (
 )
 from urllib.parse import SplitResult, urlsplit
 
-import httpx
+import httpx2 as httpx
 from aiohttp import ClientPayloadError
 from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from pydantic import JsonValue, TypeAdapter, ValidationError

@@ -3,8 +3,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 
 from litellm.llms.custom_httpx.first_output_deadline import ReleasedAfter, shut_down_network_stream
 

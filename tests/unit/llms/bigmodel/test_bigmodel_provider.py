@@ -8,7 +8,7 @@ from functools import partial
 from itertools import chain
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses import Response as OpenAIResponse

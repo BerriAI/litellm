@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import TypeAdapter
 import respx

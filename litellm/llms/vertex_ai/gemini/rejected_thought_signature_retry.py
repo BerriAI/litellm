@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, TypeVar
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.prompt_templates.factory import get_dummy_thought_signature

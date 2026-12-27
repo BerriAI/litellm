@@ -80,7 +80,7 @@ from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Optional
 
-import httpx
+import httpx2 as httpx
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa

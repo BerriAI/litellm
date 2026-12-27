@@ -6,7 +6,7 @@ import os
 from collections.abc import Mapping
 from typing import Final, Literal, Protocol
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm._logging import verbose_logger
@@ -191,7 +191,7 @@ class LagoLogger(CustomLogger):
         except Exception as e:
             raise e
 
-        response: httpx.Response | None = None
+        response: httpx.Response | None = None  # rebind-ok: populated inside the request try block
         try:
             response = await self.async_http_handler.post(
                 url=_url,

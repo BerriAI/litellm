@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2 as httpx
 import yaml
 from integration._support.anthropic_sse import error_body, message_json, message_stream, stream_reply
 from integration._support.client import Gateway, JsonValue, eventually, gateway_from_environment

@@ -680,7 +680,7 @@ async def test_discovered_jwks_on_the_issuer_origin_is_fetched_like_the_issuer(
 ) -> None:
     import socket
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.litellm_core_utils import url_utils
     from litellm.litellm_core_utils.url_utils import SSRFError

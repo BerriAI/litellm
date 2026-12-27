@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Callable, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from mcp import ReadResourceResult, Resource
@@ -9615,7 +9615,7 @@ class TestMCPMetaTraceCarrier:
 async def test_stateful_mcp_tracing_follows_each_message_exclusion(
     monkeypatch: pytest.MonkeyPatch, initialized_excluded: bool
 ) -> None:
-    import httpx2
+    import httpx2 as httpx
     from fastapi import FastAPI
     from mcp.server.context import HandlerResult
     from mcp.server.lowlevel import Server
@@ -9662,7 +9662,7 @@ async def test_stateful_mcp_tracing_follows_each_message_exclusion(
     headers: Final = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}
     try:
         async with manager.run():
-            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
                 initialized: Final = await client.post(
                     initial_url,
                     headers=headers,
@@ -11779,7 +11779,7 @@ async def test_mcp_origin_admission_precedes_authentication(
     origin_headers: tuple[tuple[str, str], ...],
     expected_status: int,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy.mcp_server import server
 

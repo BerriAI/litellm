@@ -16,7 +16,7 @@ from functools import partial
 from typing import Any, Final
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException

@@ -14,7 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, NoReturn, cast
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage

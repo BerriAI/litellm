@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.constants import OPENAI_ADMIN_API_DEFAULT_BASE

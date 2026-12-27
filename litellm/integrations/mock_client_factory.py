@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, cast
 
-import httpx
-from httpx._types import RequestFiles
+import httpx2 as httpx
+from httpx2._types import RequestFiles
 
 from litellm._logging import verbose_logger
 
@@ -252,7 +252,7 @@ def create_mock_client_factory(config: MockClientConfig) -> tuple[Callable[[], N
             verbose_logger.debug("[%s MOCK] Patched AsyncHTTPHandler.post", config.name)
 
         if config.patch_sync_client and _original_sync_client_post is None:
-            _original_sync_client_post = httpx.Client.post
+            _original_sync_client_post = httpx.Client.post  # rebind-ok: module-level monkeypatch bookkeeping
             httpx.Client.post = _mock_sync_client_post
             verbose_logger.debug("[%s MOCK] Patched httpx.Client.post", config.name)
 

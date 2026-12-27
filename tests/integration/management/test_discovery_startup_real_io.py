@@ -8,7 +8,7 @@ from typing import Final
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from httpx2 import ASGITransport, AsyncClient
 from psycopg.conninfo import conninfo_to_dict
 
 from litellm._logging import verbose_proxy_logger

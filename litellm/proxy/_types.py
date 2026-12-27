@@ -7,7 +7,7 @@ from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, TypeAlias
 
-import httpx
+import httpx2 as _httpx
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -48,6 +48,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_no_callback_env_reference,
 )
 from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
+from litellm.litellm_core_utils.third_party_httpx import (
+    THIRD_PARTY_CONNECT_ERROR_TYPES,
+    THIRD_PARTY_CONNECTION_ERROR_TYPES,
+)
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -4627,10 +4631,11 @@ class ProxyErrorTypes(str, enum.Enum):
 
 
 DB_CONNECTION_ERROR_TYPES: Final = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.ReadError,
-    httpx.ReadTimeout,
+    _httpx.ConnectError,
+    _httpx.ConnectTimeout,
+    _httpx.ReadError,
+    _httpx.ReadTimeout,
+    *THIRD_PARTY_CONNECTION_ERROR_TYPES,
 )
 
 # What a NON-IDEMPOTENT write (increment upsert) may retry: only ConnectError
@@ -4638,7 +4643,7 @@ DB_CONNECTION_ERROR_TYPES: Final = (
 # ambiguous; a stalled statement can leave its transaction open on the pooled
 # connection, where a retry stacks a second increment set into the same commit.
 # Idempotent writes (create_many with skip_duplicates) may retry the full tuple.
-DB_RETRY_SAFE_ERROR_TYPES: Final = (httpx.ConnectError,)
+DB_RETRY_SAFE_ERROR_TYPES: Final = (_httpx.ConnectError, *THIRD_PARTY_CONNECT_ERROR_TYPES)
 
 
 class SSOUserDefinedValues(TypedDict):

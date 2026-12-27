@@ -8,7 +8,7 @@ from functools import reduce
 from typing import Final
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai import AsyncAzureOpenAI, AsyncOpenAI, OpenAI
 

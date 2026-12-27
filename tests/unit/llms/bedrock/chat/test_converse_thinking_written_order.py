@@ -8,7 +8,7 @@ import asyncio
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.litellm_core_utils.prompt_templates.factory import (

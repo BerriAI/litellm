@@ -4,7 +4,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # narrows untyped request dicts at the session boundary
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError

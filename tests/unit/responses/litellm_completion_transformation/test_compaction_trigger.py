@@ -3,7 +3,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import BaseModel

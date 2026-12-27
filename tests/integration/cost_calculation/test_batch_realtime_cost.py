@@ -7,7 +7,7 @@ import time
 from hashlib import sha256
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import websockets
 from _pytest.mark.structures import ParameterSet

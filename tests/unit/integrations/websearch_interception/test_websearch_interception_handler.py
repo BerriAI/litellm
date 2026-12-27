@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 
@@ -1343,7 +1343,7 @@ async def test_messages_web_search_forwards_allowed_domains_only_where_the_provi
     allowed_domains: list[str],
     expected_sent: dict[str, object],
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     import respx
     from litellm.llms.anthropic.pass_through.messages.handler import anthropic_messages
 

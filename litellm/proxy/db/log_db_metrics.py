@@ -191,12 +191,14 @@ def is_exception_related_to_db(e: Exception) -> bool:
     With allow_requests_on_db_unavailable on, the auth fallback already reports a lookup timeout as get_key_object
     """
 
-    import httpx
+    import httpx2 as httpx
     from prisma.errors import PrismaError
+
+    from litellm.litellm_core_utils.third_party_httpx import THIRD_PARTY_TRANSPORT_ERROR_TYPES
 
     if isinstance(e, DBLookupDeadlineExceeded):
         return not PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
-    return isinstance(e, (PrismaError, httpx.TransportError))
+    return isinstance(e, (PrismaError, httpx.TransportError, *THIRD_PARTY_TRANSPORT_ERROR_TYPES))
 
 
 _is_exception_related_to_db: Final = is_exception_related_to_db

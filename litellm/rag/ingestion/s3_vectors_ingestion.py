@@ -49,7 +49,7 @@ from litellm.llms.s3_vectors.vector_stores.transformation import (
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2 as httpx
 
     from litellm import Router
     from litellm.types.rag import RAGIngestOptions
@@ -299,7 +299,7 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         get_body: Final = safe_dumps({"vectorBucketName": self.vector_bucket_name})
 
         try:
-            response: httpx.Response = await self._sign_and_execute_request("POST", get_url, data=get_body)
+            response: Final[httpx.Response] = await self._sign_and_execute_request("POST", get_url, data=get_body)
             if response.status_code == 200:
                 verbose_logger.debug("Vector bucket %s exists", self.vector_bucket_name)
                 return

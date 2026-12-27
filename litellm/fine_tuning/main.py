@@ -16,7 +16,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
-import httpx
+import httpx2 as httpx
 from openai import OpenAI
 from pydantic import TypeAdapter
 

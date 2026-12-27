@@ -10,7 +10,7 @@ set. `chunk_parser` previously did `choices[0]` unconditionally, raising
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

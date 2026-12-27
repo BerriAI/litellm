@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 from typing import TYPE_CHECKING, Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 

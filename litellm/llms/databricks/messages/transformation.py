@@ -2,7 +2,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, loads_json_object

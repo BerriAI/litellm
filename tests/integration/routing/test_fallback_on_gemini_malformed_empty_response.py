@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 from urllib.parse import unquote
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support.client import Gateway
 from integration._support.vertex import service_account_json

@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 

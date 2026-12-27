@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Optional, Union
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm
