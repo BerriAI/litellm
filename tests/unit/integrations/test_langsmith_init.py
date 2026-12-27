@@ -1171,7 +1171,8 @@ async def test_runs_logged_during_an_upload_follow_it_only_when_it_was_a_full_ba
         await log("late")
         first_upload_may_finish.set()
         await asyncio.gather(*first_upload)
-        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task(), logger._flush_task}))
+        if logger._follow_up_flush is not None:
+            await logger._follow_up_flush
 
     try:
         await asyncio.wait_for(late_run_returns_before_the_upload_ends(), timeout=5)
