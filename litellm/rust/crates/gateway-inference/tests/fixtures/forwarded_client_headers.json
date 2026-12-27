@@ -1,0 +1,213 @@
+{
+  "cases": [
+    {
+      "forwarded": {
+        "anthropic-beta": "interleaved-thinking-2025-05-14",
+        "x-app": "cli",
+        "x-claude-code-session-id": "abc"
+      },
+      "name": "every_credential_and_control_header_beside_forwarded_ones",
+      "request": [
+        [
+          "x-litellm-api-key",
+          "sk-litellm-key"
+        ],
+        [
+          "authorization",
+          "Bearer sk-litellm-key"
+        ],
+        [
+          "x-api-key",
+          "sk-ant-api03-caller"
+        ],
+        [
+          "api-key",
+          "caller-azure-key"
+        ],
+        [
+          "x-goog-api-key",
+          "AIza-caller"
+        ],
+        [
+          "ocp-apim-subscription-key",
+          "caller-apim-key"
+        ],
+        [
+          "x-mcp-auth",
+          "Bearer mcp-token"
+        ],
+        [
+          "x-mcp-servers",
+          "github"
+        ],
+        [
+          "x-mcp-access-groups",
+          "dev"
+        ],
+        [
+          "x-stainless-os",
+          "Linux"
+        ],
+        [
+          "x-stainless-lang",
+          "js"
+        ],
+        [
+          "litellm-disable-message-redaction",
+          "true"
+        ],
+        [
+          "x-app",
+          "cli"
+        ],
+        [
+          "x-claude-code-session-id",
+          "abc"
+        ],
+        [
+          "anthropic-beta",
+          "interleaved-thinking-2025-05-14"
+        ],
+        [
+          "anthropic-version",
+          "2023-06-01"
+        ],
+        [
+          "user-agent",
+          "claude-cli/2.1.0"
+        ],
+        [
+          "content-type",
+          "application/json"
+        ]
+      ]
+    },
+    {
+      "forwarded": {
+        "x-app": "cli"
+      },
+      "name": "an_anthropic_oauth_token_beside_the_litellm_key",
+      "request": [
+        [
+          "x-litellm-api-key",
+          "sk-litellm-key"
+        ],
+        [
+          "authorization",
+          "Bearer sk-ant-oat01-caller"
+        ],
+        [
+          "x-app",
+          "cli"
+        ]
+      ]
+    },
+    {
+      "forwarded": {
+        "x-request-id": "req-1"
+      },
+      "name": "the_litellm_key_as_x_api_key",
+      "request": [
+        [
+          "x-api-key",
+          "sk-litellm-key"
+        ],
+        [
+          "x-request-id",
+          "req-1"
+        ]
+      ]
+    },
+    {
+      "forwarded": {
+        "x-app": "last"
+      },
+      "name": "a_repeated_header",
+      "request": [
+        [
+          "authorization",
+          "Bearer sk-litellm-key"
+        ],
+        [
+          "x-app",
+          "first"
+        ],
+        [
+          "x-app",
+          "last"
+        ]
+      ]
+    },
+    {
+      "forwarded": {
+        "anthropic-beta-extra": "on",
+        "anthropic-betas": "on",
+        "x-forwarded-for": "203.0.113.9",
+        "x-litellm-call-id": "call-1"
+      },
+      "name": "names_sharing_a_forwarded_prefix",
+      "request": [
+        [
+          "authorization",
+          "Bearer sk-litellm-key"
+        ],
+        [
+          "x-stainless",
+          "bare"
+        ],
+        [
+          "x-stainlessly",
+          "on"
+        ],
+        [
+          "anthropic-beta-extra",
+          "on"
+        ],
+        [
+          "anthropic-betas",
+          "on"
+        ],
+        [
+          "xapp",
+          "no-dash"
+        ],
+        [
+          "x-litellm-call-id",
+          "call-1"
+        ],
+        [
+          "x-forwarded-for",
+          "203.0.113.9"
+        ]
+      ]
+    },
+    {
+      "forwarded": {},
+      "name": "nothing_forwarded",
+      "request": [
+        [
+          "authorization",
+          "Bearer sk-litellm-key"
+        ],
+        [
+          "content-type",
+          "application/json"
+        ]
+      ]
+    }
+  ],
+  "special_headers": [
+    "api-key",
+    "authorization",
+    "ocp-apim-subscription-key",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-litellm-api-key",
+    "x-mcp-access-groups",
+    "x-mcp-auth",
+    "x-mcp-servers"
+  ],
+  "untrusted_request_header_controls": [
+    "litellm-disable-message-redaction"
+  ]
+}

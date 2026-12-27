@@ -102,7 +102,7 @@ export function GuardrailTestResults({ results, errors }: GuardrailTestResultsPr
                         />
                       </span>
                     </div>
-                    {!isCollapsed && (
+                    {!isCollapsed && result.response_text && (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -121,7 +121,10 @@ export function GuardrailTestResults({ results, errors }: GuardrailTestResultsPr
                     )}
                   </div>
                 </div>
-                {!isCollapsed && (
+                {!isCollapsed && !result.response_text && (
+                  <p className="text-sm text-muted-foreground">{t("guardrails.testResults.passedWithoutText")}</p>
+                )}
+                {!isCollapsed && result.response_text && (
                   <>
                     <div className="rounded-sm border border-success/20 bg-background p-3">
                       <label className="mb-2 block text-xs font-medium text-muted-foreground">

@@ -18,6 +18,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     encrypt_value_helper,
     get_salt_key,
 )
+from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import SearchToolsRepository
@@ -76,7 +77,9 @@ def _encrypted_search_tool_value(value: object) -> object:
         return value
     try:
         return encrypt_value_helper(value=value)
-    except Exception:  # noqa: BLE001  # no salt key or master key configured: store the value as written
+    except Exception:  # no salt key or master key configured: store the value as written
+        if fips_mode_active():
+            raise
         return value
 
 
@@ -172,8 +175,8 @@ def _did_not_decrypt(search_tool: Mapping[str, object]) -> bool:
     )
 
 
-_DbSearchToolT: Final = TypeVar("_DbSearchToolT", bound=Mapping[str, object])
-_LoadedSearchToolT: Final = TypeVar("_LoadedSearchToolT", bound=Mapping[str, object])
+_DbSearchToolT = TypeVar("_DbSearchToolT", bound=Mapping[str, object])
+_LoadedSearchToolT = TypeVar("_LoadedSearchToolT", bound=Mapping[str, object])
 
 
 def keep_loaded_search_tools_that_do_not_decrypt(
@@ -390,34 +393,6 @@ class SearchToolRegistry:
         try:
             search_tool: Final = await _search_tools_table(prisma_client).find_unique(
                 where={"search_tool_id": search_tool_id}
-            )
-
-            if not search_tool:
-                return None
-
-            # Convert Prisma result to dict with ISO formatted datetimes
-            search_tool_dict: Final = self._convert_prisma_to_dict(search_tool)
-            return SearchTool(**search_tool_dict)
-        except Exception as e:
-            verbose_proxy_logger.exception("Error getting search tool from DB: %s", e)
-            raise Exception(f"Error getting search tool from DB: {e}")
-
-    async def get_search_tool_by_name_from_db(
-        self, search_tool_name: str, prisma_client: PrismaClient
-    ) -> SearchTool | None:
-        """
-        Get a search tool by its name from the database.
-
-        Args:
-            search_tool_name: Name of search tool to retrieve
-            prisma_client: Prisma client instance
-
-        Returns:
-            Search tool configuration or None if not found
-        """
-        try:
-            search_tool: Final = await _search_tools_table(prisma_client).find_unique(
-                where={"search_tool_name": search_tool_name}
             )
 
             if not search_tool:

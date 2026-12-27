@@ -6,6 +6,8 @@ Tests the GET and PATCH endpoints for managing cost discount configuration.
 
 import asyncio
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -17,6 +19,7 @@ import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.proxy._types import CostEstimateRequest
 from litellm.proxy.management_endpoints.cost_tracking_settings import (
+    get_cost_margin_config,
     router,
     update_cost_discount_config,
     update_cost_margin_config,
@@ -24,6 +27,32 @@ from litellm.proxy.management_endpoints.cost_tracking_settings import (
 from litellm.proxy.proxy_server import app
 
 client = TestClient(app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_owned", (True, False))
+async def test_get_margin_reports_effective_config_ownership(config_owned: bool, tmp_path: Path) -> None:
+    from litellm.proxy import proxy_server
+
+    config: Final = proxy_server.ProxyConfig()
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "litellm_settings:\n  cost_margin_config: {openai: 0.1}\n" if config_owned else "litellm_settings: {}\n"
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.proxy_config", config),
+        patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        patch("litellm.proxy.proxy_server.user_config_file_path", str(config_file)),
+    ):
+        response: Final = await get_cost_margin_config()
+
+    assert response == {
+        "values": {"openai": 0.1} if config_owned else {},
+        "source": "config" if config_owned else "unset",
+        "editable": not config_owned,
+    }
 
 
 class TestCostTrackingSettings:
@@ -1039,6 +1068,106 @@ class TestEstimateCostPeriodTotals:
         assert response.cost_per_request == pytest.approx(0.0022)
         assert response.daily_margin_cost == pytest.approx(0.02)
         assert response.daily_cost == pytest.approx(0.22)
+
+
+A_SERVED_BEDROCK_MODEL = "anthropic.estimate-profile-test"
+A_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/estimate-profile-test"
+
+
+class TestEstimateCostBedrockProfileBaseModel:
+    @pytest.mark.asyncio
+    async def test_a_bedrock_profile_base_model_without_prices_estimates_at_the_served_model_rates(self, monkeypatch):
+        from litellm import Router
+
+        model = "anthropic.estimate-unpriced-profile-test"
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/estimate-test"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                model: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.03,
+                    "output_cost_per_token": 0.04,
+                },
+            },
+        )
+        llm_router = Router(
+            model_list=[
+                {"model_name": "by-arn", "litellm_params": {"model": f"bedrock/{profile}"}},
+                {
+                    "model_name": AN_ALIAS,
+                    "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                    "model_info": {"base_model": f"bedrock/{profile}"},
+                },
+            ]
+        )
+
+        response = await _estimate(llm_router)
+
+        assert response.input_cost_per_token == pytest.approx(0.03)
+        assert response.output_cost_per_token == pytest.approx(0.04)
+        assert response.cost_per_request == pytest.approx(INPUT_TOKENS * 0.03 + OUTPUT_TOKENS * 0.04)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("profile_row", "row_cost"),
+        (
+            ({"cache_read_input_token_cost": 0.0005}, 800 * 0.0005),
+            (
+                {"input_cost_per_token": 0.003, "output_cost_per_token": 0.015, "cache_read_input_token_cost": 0.0003},
+                (INPUT_TOKENS - 800) * 0.003 + 800 * 0.0003 + OUTPUT_TOKENS * 0.015,
+            ),
+        ),
+        ids=("cache-only-row", "full-row"),
+    )
+    async def test_a_bedrock_prefixed_profile_base_model_estimates_and_bills_at_its_row_prices(
+        self, monkeypatch: pytest.MonkeyPatch, profile_row: dict[str, float], row_cost: float
+    ) -> None:
+        from litellm.cost.entry import completion_cost
+        from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+        served: Final = f"bedrock/converse/{A_SERVED_BEDROCK_MODEL}"
+        base_model: Final = f"bedrock/{A_PROFILE_ARN}"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                A_SERVED_BEDROCK_MODEL: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "cache_read_input_token_cost": 0.0001,
+                },
+                A_PROFILE_ARN: {"litellm_provider": "bedrock", "mode": "chat", **profile_row},
+            },
+        )
+        mock_router: Final = MagicMock()
+        mock_router.registry.return_value.deployments.return_value = [
+            {
+                "model_name": AN_ALIAS,
+                "litellm_params": {"model": served, "aws_region_name": "us-east-1"},
+                "model_info": {"id": "estimate-profile-deployment", "base_model": base_model},
+            }
+        ]
+        usage: Final = Usage(
+            prompt_tokens=INPUT_TOKENS,
+            completion_tokens=OUTPUT_TOKENS,
+            total_tokens=INPUT_TOKENS + OUTPUT_TOKENS,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=800),
+        )
+        billed: Final = completion_cost(
+            completion_response=ModelResponse(model=served, usage=usage), model=served, base_model=base_model
+        )
+
+        response: Final = await _estimate(mock_router, cache_read_input_tokens=800)
+
+        assert billed == pytest.approx(row_cost)
+        assert response.cost_per_request == pytest.approx(row_cost)
 
 
 CACHE_READ_TOKENS = 800

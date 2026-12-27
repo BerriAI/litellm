@@ -11,7 +11,7 @@ use litellm_host::{
     machine::{HostFailure, Machine, MachineStep},
     protocol::{HostRequest, InterceptRequest},
 };
-use litellm_host_native::services::HostCallHandler;
+use litellm_host_rust::services::HostCallHandler;
 use litellm_inference_ocr::{
     route::{OcrCall, OcrMachine, OcrOp},
     types::OcrDocumentInput,
@@ -40,7 +40,7 @@ async fn drive_until(
             Ok(MachineStep::Complete(response)) => break Ok(completed(response)),
             Err(error) => break Err(error),
         };
-        let answer = match op {
+        let served = match op {
             HostRequest::Intercept(InterceptRequest::ResultReady { facts, reply }) => {
                 reply.send(host.result_ready(facts).await);
                 Ok(())
@@ -72,7 +72,7 @@ async fn drive_until(
                 Ok(())
             }
         };
-        if let Err(failure) = answer {
+        if let Err(failure) = served {
             break machine.interrupt(failure).await.map(completed);
         }
     };

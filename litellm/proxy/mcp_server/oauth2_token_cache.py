@@ -32,7 +32,10 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    post_mcp_oauth_endpoint,
     resolve_upstream_resource,
+    should_follow_mcp_oauth_redirects,
+    validate_mcp_oauth_endpoint,
 )
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
 from litellm.proxy.mcp_server.outbound_credentials.token_cache_codec import OAuthTokenCacheCodec
@@ -155,8 +158,17 @@ class MCPOAuth2TokenCache(InMemoryCache):
             server.server_id,
         )
 
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, server, "token")
+
         try:
-            response: Final = await client.post(token_url, data=data, headers=token_request.headers or None)
+            response: Final = await post_mcp_oauth_endpoint(
+                client,
+                token_url,
+                pinned_ips=pinned_ips,
+                data=data,
+                headers=token_request.headers or None,
+                follow_redirects=should_follow_mcp_oauth_redirects(),
+            )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise ValueError(
@@ -233,7 +245,7 @@ _compute_per_user_token_ttl: Final = compute_per_user_token_ttl
 class MCPPerUserTokenCache:
     """Redis-backed cache for per-user OAuth2 access tokens.
 
-    Uses LiteLLM's existing ``user_api_key_cache`` (DualCache with optional
+    Uses the proxy's ``mcp_state_cache`` (DualCache with optional
     Redis backend).  Tokens are NaCl-encrypted with ``encrypt_value_helper``
     before storage so they are safe at rest in Redis.
 
@@ -257,10 +269,10 @@ class MCPPerUserTokenCache:
     @with_service_target(MCP_OAUTH_TOKENS_TARGET)
     async def get_token(self, user_id: str, server_id: str) -> OAuthToken | None:
         try:
-            from litellm.proxy.proxy_server import user_api_key_cache  # noqa: PLC0415
+            from litellm.proxy.proxy_server import mcp_state_cache  # noqa: PLC0415
 
             key: Final = self._cache_key(user_id, server_id)
-            encrypted: Final = _CACHED_TOKEN.validate_python(await user_api_key_cache.async_get_cache(key))
+            encrypted: Final = _CACHED_TOKEN.validate_python(await mcp_state_cache.async_get_cache(key))
             if not isinstance(encrypted, str):
                 return None
             return self._codec().decode(encrypted)
@@ -284,13 +296,13 @@ class MCPPerUserTokenCache:
     ) -> None:
         """Store NaCl-encrypted access_token in Redis with the given TTL."""
         try:
-            from litellm.proxy.proxy_server import user_api_key_cache  # noqa: PLC0415
+            from litellm.proxy.proxy_server import mcp_state_cache  # noqa: PLC0415
 
             key: Final = self._cache_key(user_id, server_id)
             encrypted: Final = self._codec().encode(
                 OAuthToken(access_token=access_token, identity_binding_proof=identity_binding_proof)
             )
-            await user_api_key_cache.async_set_cache(key, encrypted, ttl=ttl)
+            await mcp_state_cache.async_set_cache(key, encrypted, ttl=ttl)
             verbose_logger.debug(
                 "MCPPerUserTokenCache.set: cached token for user=%s server=%s ttl=%ds",
                 user_id,
@@ -308,13 +320,13 @@ class MCPPerUserTokenCache:
     async def delete(self, user_id: str, server_id: str) -> None:
         """Invalidate the cached token in Redis, here, and in every peer worker's in-memory layer."""
         try:
-            from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (  # noqa: PLC0415  # proxy import cycle
-                evict_and_broadcast,
+            from litellm.proxy.common_utils.cache_invalidation_pubsub import (  # noqa: PLC0415  # proxy import cycle
+                evict_state_and_broadcast,
             )
-            from litellm.proxy.proxy_server import user_api_key_cache  # noqa: PLC0415
+            from litellm.proxy.proxy_server import mcp_state_cache  # noqa: PLC0415
 
             key: Final = self._cache_key(user_id, server_id)
-            await evict_and_broadcast((key,), user_api_key_cache)
+            await evict_state_and_broadcast((key,), mcp_state_cache)
         except Exception as exc:
             verbose_logger.debug(
                 "MCPPerUserTokenCache.delete failed for user=%s server=%s: %s",

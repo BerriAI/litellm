@@ -10,13 +10,13 @@ use litellm_redis_store::router_usage::{
 use pyo3::prelude::*;
 
 use super::{
-    NativePending, PyNumber, Spelled, kind_error, pending,
+    PyNumber, RustPending, Spelled, kind_error, pending,
     policy::router_tier_policies,
     redis_async, redis_sync, remote,
-    request::{NativeRequestRedis, NativeSend},
+    request::{PyRequestRedis, RustSend},
     ttl,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// `litellm.redis.stores.router_usage.UsageCounter`.
 #[derive(FromPyObject)]
@@ -78,20 +78,20 @@ fn totals(totals: Option<Vec<litellm_redis_store::Number>>) -> Option<Vec<PyNumb
 
 /// One router's global TPM/RPM counters. The `_sync` methods block with the GIL released, for the
 /// Rust router's sync calls, which have no event loop to await on.
-#[pyclass(frozen, name = "NativeRouterUsage")]
-pub(crate) struct NativeRouterUsage(Arc<RouterUsage>);
+#[pyclass(frozen, name = "RustRouterUsage")]
+pub(crate) struct RustRouterUsage(Arc<RouterUsage>);
 
 /// A usage read declared on a batch, with the refreshes it reserved, given back at most once.
-#[pyclass(frozen, name = "NativeUsageRead")]
-pub(crate) struct NativeUsageRead {
+#[pyclass(frozen, name = "RustUsageRead")]
+pub(crate) struct RustUsageRead {
     #[pyo3(get)]
-    read: Py<NativePending>,
+    read: Py<RustPending>,
     store: Arc<RouterUsage>,
     reservation: Mutex<Option<UsageReservation>>,
 }
 
 #[pymethods]
-impl NativeUsageRead {
+impl RustUsageRead {
     fn release(&self) {
         let reservation = self
             .reservation
@@ -105,16 +105,16 @@ impl NativeUsageRead {
 }
 
 #[pymethods]
-impl NativeRouterUsage {
+impl RustRouterUsage {
     #[new]
-    fn new(py: Python<'_>, client: Option<PyRef<'_, NativeRedisClient>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, client: Option<PyRef<'_, PyRedisClient>>) -> PyResult<Self> {
         let remote = client.map(|client| remote(&client));
-        let policy = router_tier_policies(py)?.usage;
+        let policy = router_tier_policies(py)?.usage();
         Ok(Self(Arc::new(RouterUsage::new(remote, policy))))
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -238,13 +238,13 @@ impl NativeRouterUsage {
         &self,
         py: Python<'_>,
         counters: Vec<PyCounter>,
-        send: &NativeSend,
-    ) -> PyResult<NativeUsageRead> {
+        send: &RustSend,
+    ) -> PyResult<RustUsageRead> {
         let declared = self
             .0
             .declare_get_many(send.send(), &self::counters(counters))
             .map_err(kind_error)?;
-        Ok(NativeUsageRead {
+        Ok(RustUsageRead {
             read: Py::new(
                 py,
                 pending("async_batch_get_cache", kind_error, declared.read, numbers),
@@ -269,7 +269,7 @@ impl NativeRouterUsage {
     /// Counts in memory now and declares the increments on the request's post-call batch.
     fn increment_post_call(
         &self,
-        request: &NativeRequestRedis,
+        request: &PyRequestRedis,
         increments: Vec<PyIncrement>,
     ) -> PyResult<()> {
         self.0
@@ -356,6 +356,10 @@ impl NativeRouterUsage {
 
     fn flush_local_counters(&self) -> PyResult<()> {
         self.0.flush_local_counters().map_err(kind_error)
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 
     fn snapshot(&self) -> PyResult<HashMap<String, PyNumber>> {

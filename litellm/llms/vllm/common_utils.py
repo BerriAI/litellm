@@ -28,7 +28,7 @@ class VLLMError(BaseLLMException):
         message: str,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
-        headers: httpx.Headers | dict | None = None,
+        headers: httpx.Headers | dict[str, str] | None = None,
     ):
         super().__init__(
             status_code=status_code,
@@ -59,8 +59,8 @@ class VLLMModelInfo(BaseLLMModelInfo):
         headers: dict[str, str],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, str]:
@@ -95,7 +95,9 @@ class VLLMModelInfo(BaseLLMModelInfo):
     ) -> list[str]:  # mutable-ok: mirrors override contract
         return []
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, str] | httpx.Headers
+    ) -> BaseLLMException:
         return VLLMError(status_code=status_code, message=error_message, headers=headers)
 
 
@@ -113,6 +115,12 @@ class HostedVLLMModelInfo(VLLMModelInfo):
 
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         return self._list_models(api_key=api_key, api_base=api_base, extra_headers={}, ssl_verify=None)
+
+    def lists_served_model_ids(self) -> bool:
+        return (
+            type(self).get_models is HostedVLLMModelInfo.get_models
+            and type(self).discover_models is HostedVLLMModelInfo.discover_models
+        )
 
     def discover_models(
         self, litellm_params: Mapping[str, object] | None = None

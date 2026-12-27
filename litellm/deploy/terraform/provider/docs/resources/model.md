@@ -130,6 +130,8 @@ The following arguments are supported:
 
 * `display_name` - (Optional) string. Human-readable name stored in `model_info.display_name` and returned as `display_name` by `/v1/models`, so clients such as Claude Code and Claude Desktop show it in their model picker instead of `model_name`. When unset, clients fall back to `model_name`.
 
+* `access_groups` - (Optional, Computed) set of strings. Model access groups stored in `model_info.access_groups`. A key or team whose `models` list contains a group name can use every model tagged with it. When set, it is the model's full list of groups, so groups added to the model any other way are removed on the next apply, and `[]` removes them all. When omitted, Terraform leaves the model's groups alone and shows no diff for them, so removing the attribute from configuration does not remove the groups from the model. Do not combine this attribute with a `litellm_access_group` that targets this model or manages a group named here. Each resource treats its own list as complete, so the access group removes the model from the group on its apply, the model adds itself back on its own apply, and keys scoped to that group lose access in between. A `litellm_access_group` created after the model also fails with 409 when its name is already on a model.
+
 * `mode` - (Optional) string. The intended use of the model. Valid values are:
   * `completion`
   * `embedding`
@@ -139,6 +141,14 @@ The following arguments are supported:
   * `audio_transcription`
   * `audio_speech`
   * `rerank`
+  * `responses`
+  * `realtime`
+  * `image_edit`
+  * `ocr`
+  * `search`
+  * `video_generation`
+  * `decisions`
+  * `extraction`
 
 * `tpm` - (Optional) integer. Tokens per minute limit for this model.
 
@@ -155,9 +165,13 @@ The following arguments are supported:
 
 * `merge_reasoning_content_in_choices` - (Optional) boolean. When set to `true`, merges reasoning content into the model's choices.
 
-* `input_cost_per_million_tokens` - (Optional) float. Cost per million input tokens. The provider converts this to a per-token cost sent to the API.
+* `input_cost_per_million_tokens` - (Optional) float. Cost per million input tokens. The provider converts this to a per-token cost (`input_cost_per_token`) sent to the API and reads it back for drift detection. Supports explicit `0`.
 
-* `output_cost_per_million_tokens` - (Optional) float. Cost per million output tokens. The provider converts this to a per-token cost sent to the API.
+* `output_cost_per_million_tokens` - (Optional) float. Cost per million output tokens. The provider converts this to a per-token cost (`output_cost_per_token`) sent to the API and reads it back for drift detection. Supports explicit `0`.
+
+* `cache_read_input_cost_per_million_tokens` - (Optional) float. Cost per million cache-read input tokens. The provider converts this to a per-token cost (`cache_read_input_token_cost`) sent to the API and reads it back for drift detection. Supports explicit `0`.
+
+* `cache_creation_input_cost_per_million_tokens` - (Optional) float. Cost per million cache-creation input tokens. The provider converts this to a per-token cost (`cache_creation_input_token_cost`) sent to the API and reads it back for drift detection. Supports explicit `0`.
 
 * `input_cost_per_pixel` - (Optional) float. Cost applied per input pixel for models that charge by image size.
 

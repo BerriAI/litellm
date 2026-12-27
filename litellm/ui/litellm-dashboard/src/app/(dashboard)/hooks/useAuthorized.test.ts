@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import useAuthorized from "./useAuthorized";
 import { useUIConfig } from "./uiConfig/useUIConfig";
-import { useCurrentUser } from "./currentUser/useCurrentUser";
+import { useCurrentUser, useRefreshCurrentUser } from "./currentUser/useCurrentUser";
 
 // Unmock useAuthorized to test the actual implementation
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
@@ -71,7 +71,12 @@ const currentUserRequests = () =>
     .map(([request]) => request)
     .filter((request) => new URL(request.url).pathname === CURRENT_USER_PATH);
 
-type CurrentUserBody = { user_id: string; user_email: string | null; user_role: string | null };
+type CurrentUserBody = {
+  user_id: string;
+  user_email: string | null;
+  user_role: string | null;
+  user_alias?: string | null;
+};
 
 const serveCurrentUser = (reply: CurrentUserBody | ((request: Request) => CurrentUserBody)) => {
   fetchMock.mockImplementation(async (request) => Response.json(typeof reply === "function" ? reply(request) : reply));
@@ -266,7 +271,7 @@ describe("useAuthorized", () => {
     });
 
     expect(result.current.userRole).toBe("Admin");
-    expect(result.current.userRoleLabel).toBe("Admin Viewer");
+    expect(result.current.userRoleLabel).toBe("Proxy Admin Viewer");
     expect(result.current.isViewOnly).toBe(true);
     expect(replaceMock).not.toHaveBeenCalled();
     expect(clearTokenCookiesMock).not.toHaveBeenCalled();
@@ -426,6 +431,26 @@ describe("useAuthorized", () => {
       expect(replaceMock).not.toHaveBeenCalled();
     });
 
+    it("loads the signed-in user's alias when SSO has no email", async () => {
+      const userId = "abc301ea-49c0-47c9-aee2-53b86a550582";
+      getUiConfigMock.mockResolvedValue(uiConfig);
+      setSessionCookie({ key: "sso-key", login_method: "sso" });
+      const currentUser = {
+        user_id: userId,
+        user_email: null,
+        user_role: "internal_user",
+        user_alias: "Acme Developer",
+      };
+      serveCurrentUser(currentUser);
+
+      const { result } = renderHook(() => useAuthorized(), { wrapper });
+
+      await waitFor(() => expect(result.current.userAlias).toBe("Acme Developer"));
+      expect(result.current.userId).toBe(userId);
+      expect(result.current.userEmail).toBeNull();
+      expect(result.current.isAuthorized).toBe(true);
+    });
+
     it("stays loading with no role until the server answers", async () => {
       getUiConfigMock.mockResolvedValue(uiConfig);
       setSessionCookie({ key: "admin-claim-key", user_id: "u-1", user_role: "proxy_admin" });
@@ -477,6 +502,21 @@ describe("useAuthorized", () => {
       expect(result.current.userId).toBe("u-7");
       expect(result.current.userRole).toBe("Internal User");
       expect(currentUserRequests()).toHaveLength(1);
+    });
+
+    it("picks up a role granted after the page loaded once the identity is refreshed", async () => {
+      getUiConfigMock.mockResolvedValue(uiConfig);
+      setSessionCookie({ key: "promoted-key", user_id: "u-3", user_role: "internal_user" });
+      serveCurrentUser({ user_id: "u-3", user_email: null, user_role: "internal_user" });
+
+      const { result } = renderHook(() => ({ auth: useAuthorized(), refresh: useRefreshCurrentUser() }), { wrapper });
+      await waitFor(() => expect(result.current.auth.userRole).toBe("Internal User"));
+
+      serveCurrentUser({ user_id: "u-3", user_email: null, user_role: "proxy_admin" });
+      await act(() => result.current.refresh());
+
+      await waitFor(() => expect(result.current.auth.userRole).toBe("Admin"));
+      expect(replaceMock).not.toHaveBeenCalled();
     });
 
     it("clears the cookie and redirects to login when the current user cannot be loaded", async () => {

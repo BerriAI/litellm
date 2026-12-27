@@ -1,3 +1,4 @@
+import hashlib
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -6,7 +7,8 @@ from typing import Final
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.accounting.delivery_projection import project_deliveries
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
+from litellm.accounting.application import _window
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
@@ -105,6 +107,9 @@ def test_customer_usage_survives_logging_and_accounting_with_correct_request_cou
         "gateway_injected_caching_savings_spend": 0,
         "autorouter_savings_spend": 0,
         "guardrail_spend": 0,
+        "customer_margin_spend": 0,
+        "cache_cost": 0,
+        "priced_cache_tokens": 0,
         "total_response_time_ms": 0,
         "timed_requests": 1,
     }
@@ -182,6 +187,59 @@ async def test_daily_projection_matches_legacy_writer(
     assert not {"messages", "response", "proxy_server_request", "requester_ip_address"}.intersection(accounting)
 
 
+@pytest.mark.parametrize(
+    ("call_type", "route", "endpoint"),
+    [
+        ("acompletion", "/v1beta/models/projection-test:generateContent", "/models/{model}:generateContent"),
+        ("acompletion", "/models/projection-test:streamGenerateContent", "/models/{model}:streamGenerateContent"),
+        ("agenerate_content", "/models/projection-test:generateContent", "/models/{model}:generateContent"),
+        (
+            "agenerate_content_stream",
+            "/v1beta/models/projection-test:streamGenerateContent",
+            "/models/{model}:streamGenerateContent",
+        ),
+        ("acompletion", "/chat/completions", "/chat/completions"),
+        ("aembedding", "/models/projection-test:generateContent", "/embeddings"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rollup_and_ledger_count_a_request_under_the_endpoint_it_came_in_on(
+    call_type: str, route: str, endpoint: str
+) -> None:
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "projection-test",
+            "custom_llm_provider": "openai",
+            "call_type": call_type,
+            "litellm_call_id": "endpoint-request",
+            "litellm_params": {
+                "metadata": {"user_api_key": "key", "user_api_key_user_id": "user", "user_api_key_request_route": route}
+            },
+        },
+        response_obj=ModelResponse(
+            id="endpoint-request", model="projection-test", usage=Usage(prompt_tokens=10, completion_tokens=5)
+        ),
+        start_time=_NOW,
+        end_time=_NOW,
+    )
+    legacy: Final = await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+        payload, PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging_obj), "user"
+    )
+    accounting: Final = build_accounting_payload(
+        payload,
+        entities={"api_key": payload["api_key"], "user": payload["user"]},
+        model_access_groups=(),
+        windows=(),
+        router=lambda: None,
+    )
+    restored: Final = _FIELDS.validate_json(json.dumps(accounting, default=str))
+    stored_daily: Final = next(item for item in project(restored) if item.table == "LiteLLM_DailyUserSpend")
+    assert payload["call_type"] == call_type
+    assert legacy is not None
+    assert legacy["endpoint"] == endpoint
+    assert dict(stored_daily.key)["endpoint"] == endpoint
+
+
 def test_projection_uses_frozen_savings_and_keeps_duplicate_entity_tags() -> None:
     row: Final[Mapping[str, object]] = {
         "request_id": "saved",
@@ -232,6 +290,7 @@ def test_projection_carries_windows_and_does_not_reprice_guardrails() -> None:
                         "entity_id": "key",
                         "window_duration": "1d",
                         "window_start": _NOW.isoformat(),
+                        "reset_at": _NOW.replace(day=3).isoformat(),
                     }
                 ],
                 "guardrail_information": [
@@ -253,6 +312,8 @@ def test_projection_carries_windows_and_does_not_reprice_guardrails() -> None:
     }
     assert dict(window.increments) == {"spend": 0.75}
     assert dict(window.values)["window_start"] == _NOW.isoformat()
+    assert _window(window)["reset_at"] == _NOW.replace(day=3).isoformat()
+    assert _window(window)["window_start"] == _NOW.replace(tzinfo=None).isoformat(timespec="microseconds")
     assert units == {
         "text": {"units": 3, "cost": 0.3, "untracked_units": 0},
         "images": {"units": 2, "cost": 0.0, "untracked_units": 2},
@@ -293,9 +354,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
                     "user_api_key_org_id": "org",
                     "user_api_key_project_id": "project",
                     "user_api_key_end_user_id": "end-user",
-                    "user_api_key_customer_member_id": "member",
-                    "user_api_key_customer_team_id": "customer-team",
-                    "user_api_key_customer_org_id": "customer-org",
                     "tags": ["tag", "tag"],
                 },
                 "user": "end-user",
@@ -325,9 +383,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
                         "team_id": "team",
                         "organization_id": "org",
                         "project_id": "project",
-                        "customer_member_id": "member",
-                        "customer_team_id": "customer-team",
-                        "customer_org_id": "customer-org",
                         "agent_id": "agent",
                     },
                     model_access_groups=(),
@@ -349,9 +404,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
         ("LiteLLM_EndUserTable", "end_user", "end-user"),
         ("LiteLLM_AgentsTable", "agent", "agent"),
         ("LiteLLM_ProjectTable", "project", "project"),
-        ("LiteLLM_CustomerMemberTable", "customer_member", "member"),
-        ("LiteLLM_CustomerTeamTable", "customer_team", "customer-team"),
-        ("LiteLLM_CustomerOrganizationTable", "customer_org", "customer-org"),
     ):
         assert legacy[(entity, identity)] == next(
             dict(item.increments)["spend"] for item in projected if item.table == table
@@ -459,6 +511,50 @@ def test_lean_row_without_model_does_not_fabricate_daily_entity_usage() -> None:
         }
     )
     assert tuple(item.table for item in projected) == ("LiteLLM_VerificationToken", "LiteLLM_DailyModelUsage")
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("logged_key", "key_spend"),
+    [
+        pytest.param("jwt-session-alice", {}, id="jwt_session_charges_no_key_row"),
+        pytest.param("cli-session-alice", {"cli-session-alice": 0.5}, id="cli_session_still_charges_its_key"),
+        pytest.param(_VIRTUAL_KEY_HASH, {_VIRTUAL_KEY_HASH: 0.5}, id="virtual_key_still_charges_its_key"),
+    ],
+)
+def test_a_jwt_session_key_adds_no_key_spend_and_every_other_charge_stays(
+    logged_key: str, key_spend: Mapping[str, float]
+) -> None:
+    row: Final[Mapping[str, object]] = {
+        "request_id": "jwt-session-charge",
+        "startTime": _NOW,
+        "api_key": logged_key,
+        "user": "alice",
+        "team_id": "team",
+        "organization_id": "org",
+        "model": "unpriced-projection-test",
+        "model_group": "group",
+        "custom_llm_provider": "openai",
+        "request_tags": '["tag"]',
+        "spend": 0.5,
+    }
+    charged_entities: Final = {"user": "alice", "team_id": "team", "organization_id": "org"}
+
+    contributions: Final = project(
+        {**row, "metadata": {"accounting_entities": {**charged_entities, "api_key": logged_key}}}
+    )
+    charged_without_a_key: Final = project({**row, "metadata": {"accounting_entities": charged_entities}})
+
+    transactions: Final = entity_transactions(contributions)
+    assert transactions["key_list_transactions"] == key_spend
+    assert transactions["user_list_transactions"] == {"alice": 0.5}
+    assert transactions["team_list_transactions"] == {"team": 0.5}
+    assert tuple(item for item in contributions if item.table != "LiteLLM_VerificationToken") == charged_without_a_key
+    assert {dict(item.key)["api_key"] for item in contributions if item.table == "LiteLLM_DailyTeamSpend"} == {
+        logged_key
+    }
 
 
 @pytest.mark.parametrize(
@@ -709,7 +805,11 @@ async def test_customer_daily_usage_matches_ledger_and_legacy_with_utc_date(stat
                 "litellm_params": {"metadata": {"user_api_key": "key", "status": status, **identities}},
             },
             response_obj=ModelResponse(
-                id="customer-request", model="projection-test", usage=Usage(prompt_tokens=10, completion_tokens=5)
+                id="customer-request",
+                model="projection-test",
+                usage=Usage(
+                    prompt_tokens=10, completion_tokens=5, cache_read_input_tokens=4, cache_creation_input_tokens=2
+                ),
             ),
             start_time=start,
             end_time=start,
@@ -717,8 +817,18 @@ async def test_customer_daily_usage_matches_ledger_and_legacy_with_utc_date(stat
         "spend": cost,
         "startTime": start,
     }
+    recorded: Final[SpendLogsPayload] = {
+        **payload,
+        "metadata": json.dumps(
+            {
+                **_FIELDS.validate_json(payload["metadata"]),
+                "usage_object": {"cache_read_input_tokens": 4, "cache_creation_input_tokens": 2},
+                "cost_breakdown": {"cache_read_cost": 0.005, "cache_creation_cost": 0.02} if cost else None,
+            }
+        ),
+    }
     accounting: Final = build_accounting_payload(
-        payload,
+        recorded,
         entities={"api_key": "key", "team_id": "internal-team", **identities},
         model_access_groups=(),
         windows=(),
@@ -735,7 +845,7 @@ async def test_customer_daily_usage_matches_ledger_and_legacy_with_utc_date(stat
     hierarchy: Final = customer_hierarchy_ids_from_request(
         {"litellm_params": {"metadata": {f"user_api_key_{key}": value for key, value in identities.items()}}}
     )
-    await writer.add_spend_log_transaction_to_daily_customer_member_transaction(payload, hierarchy, client)
+    await writer.add_spend_log_transaction_to_daily_customer_member_transaction(recorded, hierarchy, client)
     rows: Final = (
         await writer.daily_customer_member_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
     )
@@ -745,6 +855,8 @@ async def test_customer_daily_usage_matches_ledger_and_legacy_with_utc_date(stat
     assert legacy["api_requests"] == 1
     assert legacy["successful_requests"] == int(status == "success")
     assert legacy["failed_requests"] == int(status == "failure")
+    assert legacy["cache_cost"] == pytest.approx(0.025 if cost else 0)
+    assert legacy["priced_cache_tokens"] == (6 if cost else 0)
 
 
 def test_receipts_without_customer_identity_do_not_create_customer_daily_rows() -> None:

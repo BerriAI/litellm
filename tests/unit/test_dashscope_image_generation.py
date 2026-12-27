@@ -5,6 +5,7 @@ qwen-image-3.0, qwen-image-3.0-pro).
 Run in docker: pytest tests/unit/test_dashscope_image_generation.py -v
 """
 
+import json
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,8 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.cost_calculator import default_image_cost_calculator
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.dashscope.common_utils import (
     DASHSCOPE_DEFAULT_ORIGIN,
@@ -24,7 +26,6 @@ from litellm.llms.dashscope.image_generation.transformation import (
     DEFAULT_API_BASE,
     DashScopeImageGenerationConfig,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
 from litellm.types.utils import ImageResponse, ModelInfo
 from litellm.utils import get_llm_provider
 
@@ -579,6 +580,36 @@ def test_image_generation_resolves_from_the_configured_base_not_the_chat_default
         )
 
     assert response.data[0].url == image_url
+
+
+@pytest.mark.parametrize(
+    ("request_params", "expected_parameters"),
+    [
+        (
+            {"watermark": False, "negative_prompt": "text, logo", "seed": 42, "prompt_extend": False},
+            {"size": "1024*1024", "watermark": False, "negative_prompt": "text, logo", "seed": 42, "prompt_extend": False},
+        ),
+        ({"extra_body": {"watermark": False}}, {"size": "1024*1024", "watermark": False}),
+        ({"extra_body": {"size": "512*512", "watermark": False}}, {"size": "1024*1024", "watermark": False}),
+        ({}, {"size": "1024*1024"}),
+    ],
+)
+def test_image_generation_sends_provider_params_at_the_top_level_of_parameters(
+    request_params: dict[str, object], expected_parameters: dict[str, object]
+):
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(DEFAULT_API_BASE).respond(
+            200, json={"output": {"choices": [{"message": {"content": [{"image": "https://example.com/t.png"}]}}]}}
+        )
+        litellm.image_generation(
+            model="dashscope/qwen-image-2.0-pro",
+            prompt="a red bicycle",
+            api_key="test-key",
+            size="1024x1024",
+            **request_params,
+        )
+
+    assert json.loads(route.calls.last.request.content)["parameters"] == expected_parameters
 
 
 def _transform_response(payload: object) -> ImageResponse:

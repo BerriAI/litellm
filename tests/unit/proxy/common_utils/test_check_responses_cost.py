@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -77,6 +77,7 @@ class _StoredResponse:
     org_id: str | None = None
     request_tags: object = None
     end_user_id: str | None = None
+    creator_billing_context: Mapping[str, object] | None = None
 
 
 class _InMemoryManagedObjectTable:
@@ -1564,6 +1565,71 @@ async def test_the_billing_event_carries_the_creating_keys_project_and_every_cre
     }
 
 
+@pytest.mark.asyncio
+async def test_the_billing_event_carries_the_organization_project_and_tag_model_budgets():
+    organization_budget: Final = {"gpt-5": {"budget_limit": 1.0, "time_period": "1d"}}
+    project_budget: Final = {"gpt-5": {"budget_limit": 2.0, "time_period": "7d"}}
+    tag_budget: Final = {"gpt-5": {"budget_limit": 3.0, "time_period": "30d"}}
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(
+            _StoredResponse(
+                id="job-scope-budgets",
+                unified_object_id="resp_scope_budgets",
+                status="queued",
+                created_by="alice",
+                api_key="hash-alice",
+                team_id="team-alpha",
+                request_tags=["capped-tag", "uncapped-tag"],
+            ),
+        )
+    )
+    billed_logger: Final = _RecordingBilledLogger()
+    poller: Final = _poller_over(table, billed_logger)
+    poller.prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            key_alias=None,
+            organization_id=None,
+            spend=0.0,
+            max_budget=None,
+            project_id="project-1",
+            litellm_project_table=SimpleNamespace(
+                project_alias="project-one", litellm_budget_table=SimpleNamespace(model_max_budget=project_budget)
+            ),
+            model_max_budget=None,
+        )
+    )
+    poller.prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            team_alias=None, organization_id="org-1", spend=0.0, max_budget=None, model_max_budget=None
+        )
+    )
+    poller.prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(litellm_budget_table=SimpleNamespace(model_max_budget=organization_budget))
+    )
+    poller.prisma_client.db.litellm_tagtable.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(tag_name="capped-tag", litellm_budget_table=SimpleNamespace(model_max_budget=tag_budget)),
+            SimpleNamespace(tag_name="uncapped-tag", litellm_budget_table=None),
+        ]
+    )
+
+    await poller.bill_if_finished(response_id="resp_scope_budgets", response=_terminal_response())
+
+    (billed,) = billed_logger.billed
+    assert {
+        field: billed.metadata.get(field)
+        for field in (
+            "user_api_key_organization_model_max_budgets",
+            "user_api_key_project_model_max_budgets",
+            "user_api_key_tag_model_max_budgets",
+        )
+    } == {
+        "user_api_key_organization_model_max_budgets": {"org-1": organization_budget},
+        "user_api_key_project_model_max_budgets": {"project-1": project_budget},
+        "user_api_key_tag_model_max_budgets": {"capped-tag": tag_budget},
+    }
+
+
 _TIER_MODEL_BUDGET: Final = {"gpt-5": {"max_budget": 4.0, "budget_duration": "1d"}}
 _KEY_MODEL_BUDGET: Final = {"gpt-5": {"max_budget": 1.0, "budget_duration": "1d"}}
 
@@ -1760,6 +1826,8 @@ def _priced_poller(
     requested_model: str = "priced-gpt",
     model_group_alias: Mapping[str, str] = MappingProxyType({}),
     team_id: str | None = None,
+    creator_billing_context: Mapping[str, object] | None = None,
+    stored_background_options: Mapping[str, object] | None = None,
 ) -> _PricedPoller:
     from types import SimpleNamespace
 
@@ -1778,7 +1846,15 @@ def _priced_poller(
                 unified_object_id=response_id,
                 status="queued",
                 api_key=api_key,
-                file_object={"model": requested_model},
+                file_object={
+                    "model": requested_model,
+                    **(
+                        {"background_options": dict(stored_background_options)}
+                        if stored_background_options is not None
+                        else {}
+                    ),
+                },
+                creator_billing_context=creator_billing_context,
                 team_id=team_id or _team_alpha_when_its_rows_exist(team_row, deleted_team_row, default_team_settings),
             ),
         )
@@ -1841,6 +1917,7 @@ async def _bill_through_a_priced_deployment(
     requested_model: str = "priced-gpt",
     model_group_alias: Mapping[str, str] = MappingProxyType({}),
     team_id: str | None = None,
+    stored_background_options: Mapping[str, object] | None = None,
 ) -> _PricedBilling:
     priced: Final = _priced_poller(
         litellm_params=litellm_params,
@@ -1857,6 +1934,7 @@ async def _bill_through_a_priced_deployment(
         requested_model=requested_model,
         model_group_alias=model_group_alias,
         team_id=team_id,
+        stored_background_options=stored_background_options,
     )
     charge: Final = await priced.bill(read)
     return _PricedBilling(
@@ -2008,6 +2086,50 @@ async def test_the_billing_event_prices_the_usage_at_the_deployments_base_model(
     (payload,) = capture.payloads
     assert payload["response_cost"] == pytest.approx(_PRICED_COST)
     assert billing.cost == pytest.approx(_PRICED_COST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_background_options", "discount"),
+    [
+        pytest.param({"completion_window": "2h"}, 0.75, id="2h"),
+        pytest.param({"completion_window": "8h"}, 0.5, id="8h"),
+        pytest.param({"completion_window": "soonest"}, 1.0, id="soonest"),
+        pytest.param({"continuation_id": "bgc_1"}, 1.0, id="options_without_a_window"),
+        pytest.param(None, 1.0, id="no_options"),
+    ],
+)
+async def test_the_billing_event_prices_the_usage_at_the_completion_window_the_create_asked_for(
+    monkeypatch: pytest.MonkeyPatch, stored_background_options: Mapping[str, object] | None, discount: float
+):
+    """The provider's finished response never names the completion window, so the charge must take it from the
+    `background_options` stored at create and apply that window's discount from the model's row."""
+    import litellm
+
+    capture: Final = _spend_capture_logger()
+    monkeypatch.setattr(litellm, "_async_success_callback", [capture])
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "qa-windowed-base-model",
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "background_completion_window_discount_multiplier_2h": 0.75,
+            "background_completion_window_discount_multiplier_8h": 0.5,
+        },
+    )
+
+    billing: Final = await _bill_through_a_priced_deployment(
+        _terminal_response(),
+        litellm_params={"model": "openai/gpt-5.6", "api_key": "sk-unused", "base_model": "qa-windowed-base-model"},
+        stored_background_options=stored_background_options,
+    )
+
+    (payload,) = capture.payloads
+    assert payload["response_cost"] == pytest.approx(_PRICED_COST * discount)
+    assert billing.cost == pytest.approx(_PRICED_COST * discount)
 
 
 @pytest.mark.asyncio
@@ -2495,3 +2617,54 @@ async def test_a_key_that_disabled_a_callback_has_its_charge_logged_wherever_its
 
     assert len(billed_events) == len(request_events)
     assert all(cost == pytest.approx(_PRICED_COST) for cost, _ in billed_events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_context", (True, False))
+async def test_background_settlement_keeps_the_admitted_app_customer_and_request_period_once(
+    monkeypatch: pytest.MonkeyPatch, with_context: bool
+) -> None:
+    import litellm
+    from litellm_enterprise.proxy.common_utils.check_responses_cost import BilledCharge
+
+    started_at: Final = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    scope: Final = {
+        "key": "app_customer_org",
+        "entity_id": "app-created:customer-created",
+        "budget_limits": [{"budget_duration": "1mo", "max_budget": 20, "reset_at": "2026-01-01T00:00:00Z"}],
+    }
+    context: Final = {
+        "hierarchy": {
+            "app_id": "app-created",
+            "app_alias": "Created app",
+            "customer_org_id": "customer-created",
+            "customer_member_id": "member-created",
+            "scopes": [scope],
+        },
+        "started_at": started_at.isoformat(),
+    }
+    capture: Final = _spend_capture_logger()
+    monkeypatch.setattr(litellm, "_async_success_callback", [capture])
+    priced: Final = _priced_poller(creator_billing_context=context if with_context else None)
+    charge: Final = await priced.bill(_terminal_response())
+    repeated: Final = await priced.bill(_terminal_response())
+
+    assert isinstance(charge, BilledCharge)
+    assert charge.cost == pytest.approx(_PRICED_COST)
+    assert repeated is None
+    (payload,) = capture.payloads
+    assert payload["response_cost"] == pytest.approx(_PRICED_COST)
+    metadata: Final = payload["metadata"]
+    assert metadata["user_api_key_hash"] == _CREATING_KEY_HASH
+    if with_context:
+        assert charge.logging_obj.start_time == started_at
+        assert metadata["user_api_key_app_id"] == "app-created"
+        assert metadata["user_api_key_customer_org_id"] == "customer-created"
+        assert metadata["user_api_key_customer_member_id"] == "member-created"
+        assert json.loads(metadata["user_api_key_customer_budget_scopes"]) == [
+            {**scope, "soft_budget_duration": None}
+        ]
+    else:
+        assert metadata.get("user_api_key_app_id") is None
+        assert metadata.get("user_api_key_customer_org_id") is None
+        assert metadata.get("user_api_key_customer_budget_scopes") is None

@@ -7,6 +7,7 @@ confidence scoring and a tunable threshold (only block when confidence >= thresh
 """
 
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, Optional, cast
 
@@ -19,7 +20,6 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 from litellm.types.proxy.guardrails.guardrail_hooks.block_code_execution import (
     CodeBlockActionTaken,
     CodeBlockDetection,
@@ -32,6 +32,9 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.proxy.guardrails.guardrail_hooks.block_code_execution import (
+        BlockCodeExecutionGuardrailConfigModel,
+    )
 
 # Language tag aliases (normalize to canonical for comparison)
 LANGUAGE_ALIASES: Final[dict[str, str]] = {
@@ -49,6 +52,7 @@ NON_EXECUTABLE_TAGS: Final[frozenset[str]] = frozenset(
 # Regex: fenced code block with optional language tag. Handles ```lang\n...\n```
 # Content between fences; does not handle nested ``` inside body (documented edge case).
 FENCED_BLOCK_RE: Final = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
+ESCAPED_FENCED_BLOCK_RE: Final = re.compile(r"```(\w*)\\[nr](.*?)```", re.DOTALL)
 
 # Execution intent: phrases that mean "do NOT run/execute" (allow even if code block present).
 # Checked first; if any match, we do not block on code execution request.
@@ -282,7 +286,7 @@ def _normalize_language(tag: str) -> str:
 
 def _is_blocked_language(
     tag: str,
-    blocked_languages: list[str] | None,
+    blocked_languages: Sequence[str] | None,
     block_all: bool,
 ) -> bool:
     """True if this language tag should be considered blocked."""
@@ -364,7 +368,7 @@ class BlockCodeExecutionGuardrail(CustomGuardrail):
         self.detect_execution_intent = detect_execution_intent
 
     @staticmethod
-    def get_config_model() -> type[GuardrailConfigModel] | None:
+    def get_config_model() -> "type[BlockCodeExecutionGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.block_code_execution import (
             BlockCodeExecutionGuardrailConfigModel,
         )
@@ -385,7 +389,8 @@ class BlockCodeExecutionGuardrail(CustomGuardrail):
         (start, end, language_tag, block_content, confidence, action_taken).
         """
         results: Final[list[tuple[int, int, str, str, float, CodeBlockActionTaken]]] = []
-        for m in FENCED_BLOCK_RE.finditer(text):
+        block_re: Final = FENCED_BLOCK_RE if "\n" in text or "\r" in text else ESCAPED_FENCED_BLOCK_RE
+        for m in block_re.finditer(text):
             tag = (m.group(1) or "").strip()
             body = m.group(2)
             tag_in_list = not self.block_all and _normalize_language(tag) in [
@@ -418,7 +423,7 @@ class BlockCodeExecutionGuardrail(CustomGuardrail):
         """
         if not text:
             return text, False
-        text = _normalize_escaped_newlines(text)
+        intent_text: Final = _normalize_escaped_newlines(text)
 
         is_response: Final = input_type == "response"
 
@@ -431,15 +436,17 @@ class BlockCodeExecutionGuardrail(CustomGuardrail):
         if (
             not is_response
             and self.detect_execution_intent
-            and _has_no_execution_intent(text)
-            and not _has_execution_intent(text)
+            and _has_no_execution_intent(intent_text)
+            and not _has_execution_intent(intent_text)
         ):
             return text, False
 
         blocks: Final = self._find_blocks(text)
 
         # For requests, check execution intent; for responses, skip this check
-        has_execution_intent: Final = not is_response and self.detect_execution_intent and _has_execution_intent(text)
+        has_execution_intent: Final = (
+            not is_response and self.detect_execution_intent and _has_execution_intent(intent_text)
+        )
 
         if not blocks:
             if has_execution_intent and self.action == "block":
