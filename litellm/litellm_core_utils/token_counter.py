@@ -2665,10 +2665,12 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
 
 
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """A Responses API reasoning item replayed in chat message content counts nothing. Chat providers such as
-    Mistral, Gemini and Anthropic are sent the turn without it, and its ``encrypted_content`` alone is thousands of
-    tokens, so counting it refused, trimmed, rate limited and billed chats for a prompt the provider never got."""
-    return 0
+    """A Responses API reasoning item replayed in chat message content counts only its own ``text``, which no real
+    item has. Chat providers such as Mistral, Gemini and Anthropic are sent the turn without the item's summary, id
+    and ``encrypted_content``, which alone is thousands of tokens, so counting them refused, trimmed, rate limited
+    and billed chats for a prompt the provider never got. A ``text`` is counted because Mistral is sent it."""
+    text: Final = item.get("text")
+    return count_function(text) if isinstance(text, str) and text else 0
 
 
 _TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (

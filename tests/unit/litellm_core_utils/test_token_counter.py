@@ -2668,7 +2668,8 @@ _REASONING_CONTENT: Final = "The second option costs less per unit."
             "status": "completed",
         },
         {"summary": [], "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000},
-        {"text": _REASONING_SUMMARY, "summary": []},
+        {"text": "", "summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
+        {"text": None, "encrypted_content": _REASONING_CONTENT},
         {},
     ],
 )
@@ -2681,6 +2682,26 @@ def test_reasoning_item_adds_no_tokens_to_the_turn_it_is_replayed_in(
     assert token_counter_new(model=model, messages=with_reasoning) == without
     assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=without)
     assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=without + 1)
+
+
+@pytest.mark.parametrize("model", ["mistral/mistral-small-latest", "gpt-4o", "anthropic/claude-sonnet-4-5", ""])
+def test_reasoning_item_with_a_text_counts_only_that_text(model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts(
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "text": _REASONING_SUMMARY,
+            "summary": [{"type": "summary_text", "text": "Unsent."}],
+            "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000,
+        }
+    )
+    as_text: Final = token_counter_new(
+        model=model, messages=_history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
+    )
+
+    assert token_counter_new(model=model, messages=with_reasoning) == as_text
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text + 1)
 
 
 def test_count_content_list_rejects_unknown_type():
