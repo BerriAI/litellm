@@ -1774,7 +1774,10 @@ MIXED_TEAM_DEPLOYMENT: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("pinned", "failover"), [("team", "shared"), ("shared", "team")])
-async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(pinned: str, failover: str):
+@pytest.mark.parametrize("requested", ["g", "an-alias-of-g"])
+async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(
+    pinned: str, failover: str, requested: str
+):
     deployments: Final = {"shared": _mock_deployment("shared"), "team": MIXED_TEAM_DEPLOYMENT}
     callback: Final = DeploymentAffinityCheck(
         pins=memory_pins(),
@@ -1788,7 +1791,7 @@ async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(p
         "user_api_key_hash": "caller-1",
         "user_api_key_team_id": "team-1",
         "deployment_model_name": "g",
-        "model_group": "g",
+        "model_group": requested,
     }
     for served in (pinned, failover):
         await callback.async_pre_call_deployment_hook(
