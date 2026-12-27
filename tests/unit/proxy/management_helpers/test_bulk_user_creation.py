@@ -19,6 +19,8 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
 )
 from litellm.types.utils import CredentialItem
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 ORG_ADMIN: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
 INTERNAL: Final = UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)

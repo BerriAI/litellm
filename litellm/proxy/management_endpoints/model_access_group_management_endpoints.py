@@ -32,7 +32,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient, writer_wrapper
+from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
 
 # Clear cache and reload models to pick up the access group changes
@@ -46,9 +46,8 @@ from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
-from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
@@ -124,12 +123,6 @@ class _DeploymentRow(Protocol):
     def model_info(self) -> object: ...
 
 
-class _ModelTableClient(Protocol):
-    async def find_many(self, *, where: Mapping[str, object] | None = None) -> Sequence[_DeploymentRow]: ...
-
-    async def find_unique(self, *, where: Mapping[str, object]) -> _DeploymentRow | None: ...
-
-
 class _ModelTableBatchActions(Protocol):
     def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
@@ -201,10 +194,6 @@ class _ModelAccessGroupBudgetTableClient(Protocol):
     ) -> Sequence[_ModelAccessGroupBudgetRow]: ...
 
     async def delete(self, *, where: Mapping[str, object]) -> _ModelAccessGroupBudgetRow | None: ...
-
-
-def _model_table(prisma_client: PrismaClient) -> _ModelTableClient:
-    return ModelRepository(WriterPinnedClient(prisma_client.db)).table
 
 
 _TRY_LOCK_ACCESS_GROUP: Final = (
@@ -907,7 +896,16 @@ async def create_model_group(
             )
 
         applied_model_names: Final = (
-            list(_model_names_of(await find_many_in(_model_table(prisma_client), "model_id", data.model_ids)))
+            list(
+                _model_names_of(
+                    await fetch_in_chunks(
+                        data.model_ids,
+                        lambda chunk: database_rows.ProxyModelRowsRepository(prisma_client).records_by_model_id_in(
+                            chunk, prefer_writer=True
+                        ),
+                    )
+                )
+            )
             if data.model_ids
             else data.model_names
         )

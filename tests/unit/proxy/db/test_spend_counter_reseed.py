@@ -31,6 +31,8 @@ from litellm.redis.stores.spend_counters import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 WINDOW_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
 

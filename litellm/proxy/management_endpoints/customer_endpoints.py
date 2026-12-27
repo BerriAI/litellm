@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, TypeAdapter
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetTable as PrismaBudgetRow
@@ -47,7 +48,7 @@ from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import end_user_counter
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import find_many_in, update_many_in
+from litellm.repositories.chunked_in import update_many_in
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
@@ -538,9 +539,10 @@ async def resolve_customer_daily_activity_scope(
     end_user_ids: tuple[str, ...] | None,
     prisma_client: "PrismaClient",
 ) -> _CustomerDailyActivityScope:
-    end_user_table: Final = _typed_table(EndUserRepository(prisma_client))
     end_user_aliases: Final = await unless_database_fails(
-        find_many_in(end_user_table, "user_id", end_user_ids)
+        fetch_in_chunks(
+            end_user_ids, lambda chunk: database_rows.EndUserRowsRepository(prisma_client).records_by_user_id_in(chunk)
+        )
         if end_user_ids is not None
         else database_rows.EndUserRowsRepository(prisma_client).records(),
         (),

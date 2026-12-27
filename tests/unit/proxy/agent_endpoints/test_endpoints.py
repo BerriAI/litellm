@@ -34,6 +34,8 @@ from litellm.proxy.agent_endpoints.endpoints import (
 from litellm.types.agents import AgentResponse, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AgentIdentityBinding
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _sample_agent_card_params() -> dict:
     return {

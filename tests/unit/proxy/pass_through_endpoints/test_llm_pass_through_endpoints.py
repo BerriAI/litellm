@@ -109,6 +109,8 @@ from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe, host_in_loop_probing_vault
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _assert_bedrock_processing_data_classification(data: dict[str, object], is_streaming: bool) -> None:
     streaming_guardrail: Final = CustomGuardrail(

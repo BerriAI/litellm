@@ -28,6 +28,8 @@ from litellm.proxy.guardrails.usage_endpoints import (
 )
 from litellm.types.guardrails import Guardrail, LitellmParams
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ADMIN = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 # Query() defaults don't resolve to None when the handler is called directly.
 START, END = "2026-04-20", "2026-04-27"

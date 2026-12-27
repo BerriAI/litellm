@@ -35,6 +35,8 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
 )
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 app = FastAPI()
 
 

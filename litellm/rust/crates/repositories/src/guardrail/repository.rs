@@ -88,4 +88,30 @@ impl GuardrailRepository {
             })
             .await
     }
+
+    pub async fn records_by_guardrail_name_in_and_status(
+        &self,
+        guardrail_name_in: &[String],
+        status: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_guardrail_name_in_and_status(
+                            db,
+                            guardrail_name_in,
+                            status,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

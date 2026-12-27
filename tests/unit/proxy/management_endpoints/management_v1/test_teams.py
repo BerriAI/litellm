@@ -35,6 +35,8 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
     TeamMemberBudgetUpdateResult,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin")
 OUTSIDER: Final = UserAPIKeyAuth(user_id="outsider", user_role=LitellmUserRoles.INTERNAL_USER)
 TEAM_ID: Final = "t1"

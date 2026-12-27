@@ -54,7 +54,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     MCPServerOAuthClientRepository,
@@ -1743,8 +1743,12 @@ async def get_mcp_server_oauth_client_credentials_by_id(
     prisma_client: PrismaClient, server_ids: Sequence[str]
 ) -> Mapping[str, object]:
     """Read credentials from the writer so hydration sees the catalog revision's writes."""
-    table: Final = MCPServerOAuthClientRepository(prisma_client, use_writer=True).table
-    rows: Final = await find_many_in(table, "server_id", server_ids)
+    rows: Final = await fetch_in_chunks(
+        server_ids,
+        lambda chunk: database_rows.McpServerOauthClientRowsRepository(prisma_client).records_by_server_id_in(
+            chunk, use_writer=True
+        ),
+    )
     return {row.server_id: row.credentials for row in rows}
 
 

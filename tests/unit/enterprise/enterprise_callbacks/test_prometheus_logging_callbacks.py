@@ -25,6 +25,8 @@ except Exception:
     PrometheusLogger = None
 from litellm.proxy._types import UserAPIKeyAuth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def prometheus_logger() -> PrometheusLogger:

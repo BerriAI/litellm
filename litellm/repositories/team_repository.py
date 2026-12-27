@@ -3,7 +3,7 @@ Team repository for database operations on LiteLLM_TeamTable.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -19,6 +19,7 @@ from litellm.repositories.base_repository import (
     DbRecord,
     record_to_dict,
 )
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.rust_bridge._rust import RustTeamRepository
 
@@ -117,6 +118,12 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     @property
     def model_class(self) -> type[LiteLLM_TeamTable]:
         return LiteLLM_TeamTable
+
+    async def find_by_ids(self, ids: Iterable[str]) -> list[LiteLLM_TeamTable]:
+        rows: Final = await fetch_in_chunks(
+            ids, lambda chunk: database_rows.TeamRowsRepository(self.prisma_client).records_by_team_id_in(chunk)
+        )
+        return self._to_model_list(rows)
 
     def _to_model(self, record: DbRecord | None) -> LiteLLM_TeamTable | None:
         """Convert a database record to a Team model."""

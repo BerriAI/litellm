@@ -62,6 +62,17 @@ pub(super) async fn records_by_tag_name_in_with_budget(
     .await?)
 }
 
+pub(super) async fn records_by_tag_name_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_name_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/tag/queries/records_by_tag_name_in.sql", tag_name_in)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -213,6 +224,11 @@ mod record_reads {
                 .await?
                 .is_empty()
         );
+        projected_record(
+            super::records_by_tag_name_in(&mut *tx, &[key.clone()]).await?,
+            "tag_name",
+            &id,
+        )?;
         Ok(())
     }
 }

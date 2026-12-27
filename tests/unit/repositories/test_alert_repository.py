@@ -9,6 +9,8 @@ import pytest
 from litellm.models.alert import Alert, AlertBulkUpdate, AlertDetection, MetricEvidence
 from litellm.repositories.alert_repository import AlertRepository
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _START: Final = datetime(2026, 1, 8, tzinfo=timezone.utc)
 _DETECTION: Final = AlertDetection.model_validate(
     {

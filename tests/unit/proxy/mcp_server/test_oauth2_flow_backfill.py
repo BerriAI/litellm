@@ -22,6 +22,8 @@ from litellm.proxy.mcp_server.oauth2_flow_backfill import (
     classify_null_flow_row,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_classify_per_user_tokens_beat_m2m_shape():
     """The DCR trap row: creds + token_url, no authorization_url, but a user has

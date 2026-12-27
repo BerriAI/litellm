@@ -22,6 +22,18 @@ pub(super) async fn first_record_by_key_id_by_deleted_at_asc(
     .await?)
 }
 
+pub(super) async fn records_by_token_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    token_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_verification_token/queries/records_by_token_in.sql",
+        token_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -70,6 +82,12 @@ mod record_reads {
                 .await?
                 .is_none()
         );
+        projected_record(
+            super::records_by_token_in(&mut *tx, &[key.clone()]).await?,
+            "id",
+            &id,
+        )?;
+        assert!(super::records_by_token_in(&mut *tx, &[]).await?.is_empty());
         Ok(())
     }
 }

@@ -40,6 +40,8 @@ from litellm.proxy.utils import InternalUsageCache, handle_exception_on_proxy
 from litellm.types.utils import LiteLLMBatch
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _RAW_MODEL_WITH_PROMPT: Final = "opus-4.6 Please summarize my medical records\nPatient has diabetes"
 
 

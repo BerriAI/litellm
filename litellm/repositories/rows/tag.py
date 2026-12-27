@@ -21,3 +21,11 @@ class TagRowsRepository:
             list(tag_name_in), use_writer=use_writer
         )
         return [LiteLLM_TagTable.model_validate_json(row) for row in rows]
+
+    async def records_by_tag_name_in(
+        self, tag_name_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_TagTable"]:
+        from prisma.models import LiteLLM_TagTable
+
+        rows: Final = await self._repository.records_by_tag_name_in(list(tag_name_in), use_writer=use_writer)
+        return [LiteLLM_TagTable.model_validate_json(row) for row in rows]

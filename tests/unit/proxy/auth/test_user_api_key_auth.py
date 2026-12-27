@@ -66,6 +66,8 @@ from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:

@@ -35,6 +35,7 @@ from typing import (
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 if TYPE_CHECKING:
     import httpx
@@ -167,9 +168,7 @@ from litellm.proxy.utils import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.base_repository import is_unique_violation
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
 from litellm.secret_managers.main import async_get_secret_str_with_env_fallback, get_secret_bool, get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -2081,7 +2080,10 @@ async def find_existing_team_ids(team_ids: Sequence[str]) -> frozenset[str] | No
     if prisma_client is None:
         return None
     try:
-        rows: Final = await find_many_in(TeamRepository(prisma_client, use_writer=True).table, "team_id", team_ids)
+        rows: Final = await fetch_in_chunks(
+            team_ids,
+            lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk, use_writer=True),
+        )
     except Exception as e:
         verbose_proxy_logger.debug("[Non-Blocking] Error looking up SSO teams: %s", e)
         return None

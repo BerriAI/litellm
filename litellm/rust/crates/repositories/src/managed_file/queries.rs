@@ -46,6 +46,18 @@ pub(super) async fn records_by_flat_model_file_ids_has_by_created_at_asc(
     .await?)
 }
 
+pub(super) async fn records_by_unified_file_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_file_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/records_by_unified_file_id_in.sql",
+        unified_file_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -108,6 +120,16 @@ mod record_reads {
             "id",
             &id,
         )?;
+        projected_record(
+            super::records_by_unified_file_id_in(&mut *tx, &[key.clone()]).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_unified_file_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

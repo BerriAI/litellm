@@ -16,6 +16,8 @@ from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_o
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 HOLDER: Final = UserAPIKeyAuth(user_id="u", user_role=LitellmUserRoles.INTERNAL_USER)
 ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 URL: Final = "https://example.com/mcp"

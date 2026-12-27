@@ -20,6 +20,8 @@ from litellm.proxy.agent_endpoints.agent_registry import (
 )
 from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # Obviously-fake stand-ins for a real AWS credential pair (LIT-6736 regression
 # fixtures) -- never a real key shape, and must never appear in any response.
 SENTINEL_AWS_ACCESS_KEY_ID: Final = "AKIATESTSENTINEL0000"

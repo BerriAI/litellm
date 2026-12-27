@@ -29,6 +29,8 @@ from litellm.proxy.db.tool_registry_writer import (
     update_tool_policy,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _mock_row(**kwargs):
     """Build a row-like object with real attributes (no MagicMock) for _row_to_model."""

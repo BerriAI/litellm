@@ -31,6 +31,8 @@ from tests.unit.proxy.vector_store_access_group_state import (
     team_owned_store,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 Layer = Literal["key", "team"]
 _KEY: Final = "sk-group-store"
 _STORES: Final = (

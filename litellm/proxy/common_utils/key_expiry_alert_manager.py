@@ -16,8 +16,8 @@ from litellm.constants import (
 from litellm.proxy.common_utils.key_expiry_alerts import key_expiry_alert_days
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET, PodLockManager
 from litellm.proxy.utils import PrismaClient, query_raw_rows
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.user_repository import UserRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.types.integrations.key_expiring_email import VIRTUAL_KEY_EXPIRING_EMAIL_EVENT
 
 _METADATA: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -175,7 +175,9 @@ class KeyExpiryAlertManager:
         user_ids: Final = sorted(frozenset(key.user_id for key in keys if key.user_id))
         if not user_ids:
             return
-        owners: Final = await find_many_in(UserRepository(self.prisma_client).table, "user_id", user_ids)
+        owners: Final = await fetch_in_chunks(
+            user_ids, lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(chunk)
+        )
         owner_emails: Final = {owner.user_id: owner.user_email for owner in owners if owner.user_email}
         for key in keys:
             try:

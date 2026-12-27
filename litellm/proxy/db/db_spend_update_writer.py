@@ -88,7 +88,6 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_writ
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
-from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
@@ -117,7 +116,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories import rows as database_rows
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -911,7 +910,10 @@ def _tag_creation_times_reader(prisma_client: PrismaClient) -> ReadTagCreationTi
     """Reads from the writer, since a tag missing on a lagging replica would have its spend dropped."""
 
     async def read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
-        rows: Final = await find_many_in(writer_wrapper(prisma_client.db).litellm_tagtable, "tag_name", tag_names)
+        rows: Final = await fetch_in_chunks(
+            tag_names,
+            lambda chunk: database_rows.TagRowsRepository(prisma_client).records_by_tag_name_in(chunk, use_writer=True),
+        )
         return {row.tag_name: row.created_at for row in rows}
 
     return read

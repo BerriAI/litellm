@@ -30,6 +30,8 @@ from litellm.redis.stores.cache_invalidation import CacheInvalidation
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin")
 TEAM: Final = "t1"
 READS: Final = ("query_raw", "teamtable.find_unique", "usertable.find_many", "budgettable.find_unique")

@@ -19,6 +19,7 @@ class _Read:
     page: tuple[str, ...] = ()
     include: tuple[str, ...] = ()
     settings: bool = False
+    membership: bool = False
 
     async def answer(
         self,
@@ -40,8 +41,14 @@ class _Read:
             earlier: Final = where.get(field)
             operands: Final = earlier if isinstance(earlier, dict) else {}
             where[field] = {**operands, operator: value} if operator else value
+        first: Final = self.fields[0].split(".")[0] if self.membership else None
+        filters: Final = (
+            {"AND": ({key: value for key, value in where.items() if key != first}, {first: where[first]})}
+            if first is not None
+            else where
+        )
         options: Final = {
-            **({"where": where} if where else {}),
+            **({"where": filters} if filters else {}),
             **({"include": dict.fromkeys(self.include, True)} if self.include else {}),
             **({"order": dict(self.order)} if self.order else {}),
             **dict(zip(self.page, values, strict=True)),
@@ -251,6 +258,7 @@ _STORES: Final = MappingProxyType(
             "litellm_deletedverificationtoken",
             MappingProxyType(
                 {
+                    "records_by_token_in": _Read("find_many", ("token.in",)),
                     "first_record_by_key_id_by_deleted_at_asc": _Read(
                         "find_first", ("key_id",), order=(("deleted_at", "asc"),)
                     ),
@@ -289,6 +297,9 @@ _STORES: Final = MappingProxyType(
             "litellm_guardrailstable",
             MappingProxyType(
                 {
+                    "records_by_guardrail_name_in_and_status": _Read(
+                        "find_many", ("guardrail_name.in", "status"), membership=True
+                    ),
                     "record_by_guardrail_id": _Read("find_unique", ("guardrail_id",)),
                     "record_by_guardrail_name": _Read("find_unique", ("guardrail_name",)),
                     "records": _Read("find_many"),
@@ -377,6 +388,7 @@ _STORES: Final = MappingProxyType(
             "litellm_managedfiletable",
             MappingProxyType(
                 {
+                    "records_by_unified_file_id_in": _Read("find_many", ("unified_file_id.in",)),
                     "first_record_by_flat_model_file_ids_has": _Read("find_first", ("flat_model_file_ids.has",)),
                     "first_record_by_unified_file_id": _Read("find_first", ("unified_file_id",)),
                     "records_by_flat_model_file_ids_has": _Read("find_many", ("flat_model_file_ids.has",)),
@@ -429,6 +441,7 @@ _STORES: Final = MappingProxyType(
             "litellm_managedvectorstorestable",
             MappingProxyType(
                 {
+                    "records_by_vector_store_id_in": _Read("find_many", ("vector_store_id.in",)),
                     "record_by_vector_store_id": _Read("find_unique", ("vector_store_id",)),
                     "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
                     "records_by_vector_store_id_in_take": _Read("find_many", ("vector_store_id.in",), page=("take",)),
@@ -442,6 +455,7 @@ _STORES: Final = MappingProxyType(
             "litellm_mcpserveroauthclient",
             MappingProxyType(
                 {
+                    "records_by_server_id_in": _Read("find_many", ("server_id.in",)),
                     "record_by_server_id": _Read("find_unique", ("server_id",)),
                     "records": _Read("find_many"),
                 }
@@ -519,6 +533,7 @@ _STORES: Final = MappingProxyType(
             "litellm_organizationtable",
             MappingProxyType(
                 {
+                    "records_by_organization_id_in": _Read("find_many", ("organization_id.in",)),
                     "count_records": _Read("count"),
                     "record_by_organization_id": _Read("find_unique", ("organization_id",)),
                     "record_by_organization_id_with_budget": _Read(
@@ -672,6 +687,7 @@ _STORES: Final = MappingProxyType(
             "litellm_tagtable",
             MappingProxyType(
                 {
+                    "records_by_tag_name_in": _Read("find_many", ("tag_name.in",)),
                     "records_by_tag_name_in_with_budget": _Read(
                         "find_many", ("tag_name.in",), include=("litellm_budget_table",)
                     ),
@@ -696,6 +712,7 @@ _STORES: Final = MappingProxyType(
             "litellm_teamtable",
             MappingProxyType(
                 {
+                    "records_by_organization_id_in": _Read("find_many", ("organization_id.in",)),
                     "count_records": _Read("count"),
                     "first_record_by_team_id": _Read("find_first", ("team_id",)),
                     "record_by_team_id": _Read("find_unique", ("team_id",)),
@@ -758,6 +775,9 @@ _STORES: Final = MappingProxyType(
             "litellm_userprovidercredentials",
             MappingProxyType(
                 {
+                    "records_by_credential_name_in_and_user_id": _Read(
+                        "find_many", ("credential_name.in", "user_id"), membership=True
+                    ),
                     "records_by_credential_name": _Read("find_many", ("credential_name",)),
                     "records_by_user_id": _Read("find_many", ("user_id",)),
                 }
@@ -767,6 +787,9 @@ _STORES: Final = MappingProxyType(
             "litellm_usertable",
             MappingProxyType(
                 {
+                    "records_by_user_id_in_and_user_email": _Read(
+                        "find_many", ("user_id.in", "user_email"), membership=True
+                    ),
                     "count_records": _Read("count"),
                     "first_record_by_user_email": _Read("find_first", ("user_email",)),
                     "first_record_by_user_id": _Read("find_first", ("user_id",)),

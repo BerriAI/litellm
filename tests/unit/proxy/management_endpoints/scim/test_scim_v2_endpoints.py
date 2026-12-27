@@ -92,6 +92,8 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _SYNC_GROUP_ROSTER: Final = "litellm.proxy.management_endpoints.scim.scim_v2._sync_group_roster"
 
 

@@ -21,6 +21,8 @@ from litellm.proxy.management.roles.authorize import opened_by_role, widened_by_
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.redis.stores.auth_cache import AuthObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 SECRET: Final = "zqhidden"
 CREATED: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
 

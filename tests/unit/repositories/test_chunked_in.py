@@ -13,6 +13,7 @@ from litellm.repositories.chunked_in import (
     SameFieldFilterError,
     count_in,
     delete_many_in,
+    fetch_in_chunks,
     find_many_in,
     update_many_in,
 )
@@ -79,6 +80,16 @@ def _ids(size: int) -> list[str]:
 
 def _expected_chunks(size: int, chunk_size: int = IN_LIST_CHUNK_SIZE) -> list[int]:
     return [min(chunk_size, size - start) for start in range(0, size, chunk_size)]
+
+
+async def test_array_queries_skip_empty_input_and_deduplicate_across_batches_in_first_seen_order() -> None:
+    async def lookup(keys: list[str]) -> tuple[str, ...]:
+        return ("|".join(keys),)
+
+    assert await fetch_in_chunks((), lookup) == ()
+    assert await fetch_in_chunks(iter(("b", "a", "b", "c", "a")), lookup, chunk_size=2) == ("b|a", "c")
+    with pytest.raises(ValueError, match="chunk_size"):
+        await fetch_in_chunks(("one",), lookup, chunk_size=0)
 
 
 @pytest.mark.parametrize("size", SIZES)

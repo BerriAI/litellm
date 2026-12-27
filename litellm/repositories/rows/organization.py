@@ -52,3 +52,13 @@ class OrganizationRowsRepository:
             organization_id, use_writer=use_writer
         )
         return rust_database.decode(LiteLLM_OrganizationTable, row)
+
+    async def records_by_organization_id_in(
+        self, organization_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_OrganizationTable"]:
+        from prisma.models import LiteLLM_OrganizationTable
+
+        rows: Final = await self._repository.records_by_organization_id_in(
+            list(organization_id_in), use_writer=use_writer
+        )
+        return [LiteLLM_OrganizationTable.model_validate_json(row) for row in rows]

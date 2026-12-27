@@ -26,6 +26,8 @@ from litellm.types.router import (
     RequestType,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_router(
     available=("gpt-4o-mini", "gpt-4o"),

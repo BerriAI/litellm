@@ -8,6 +8,8 @@ from litellm.integrations.email_alerting import get_all_team_member_emails, rend
 from litellm.proxy import proxy_server
 from litellm.proxy._types import CallInfo, Litellm_EntityType, WebhookEvent
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_team_member_emails_are_the_set_emails_of_the_members_with_a_user_id(

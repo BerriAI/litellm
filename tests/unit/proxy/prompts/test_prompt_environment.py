@@ -7,6 +7,8 @@ from litellm.types.prompts.init_prompts import (
     PromptLiteLLMParams,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_prompt_info_default_environment():
     """PromptInfo should default environment to 'development'."""

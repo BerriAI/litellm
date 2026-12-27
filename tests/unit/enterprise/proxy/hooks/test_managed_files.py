@@ -48,6 +48,8 @@ from litellm.types.llms.openai import OpenAIFileObject
 from litellm.types.utils import CallTypesLiteral
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _InMemoryManagedFileTable:
     def __init__(self, *rows: LiteLLM_ManagedFileTable) -> None:

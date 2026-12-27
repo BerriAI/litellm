@@ -68,6 +68,8 @@ from tests._master_key import MASTER_KEY
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row, user_store_over
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

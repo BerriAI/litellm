@@ -458,6 +458,20 @@ pub(super) async fn records_by_password_set(
     )
 }
 
+pub(super) async fn records_by_user_id_in_and_user_email(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id_in: &[String],
+    user_email: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/records_by_user_id_in_and_user_email.sql",
+        user_id_in,
+        user_email
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -1804,6 +1818,16 @@ mod record_reads {
             "user_id",
             &id,
         )?;
+        projected_record(
+            super::records_by_user_id_in_and_user_email(&mut *tx, &[key.clone()], &key).await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_in_and_user_email(&mut *tx, &[], &key)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

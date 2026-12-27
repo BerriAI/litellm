@@ -52,6 +52,8 @@ from litellm.proxy.management.users.service import PrismaOrgRoles
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 proxy_logging_obj = ProxyLogging(user_api_key_cache=UserApiKeyCache())
 
 

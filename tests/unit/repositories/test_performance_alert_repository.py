@@ -10,6 +10,8 @@ from litellm.models.performance_alert import ResourceUnreadableError, SweepOwner
 from litellm.proxy.spend_tracking.performance_alerts import run_performance_alerts
 from litellm.repositories.performance_alert_repository import PerformanceAlertRepository
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _raw_query_error(message: str, code: str = "") -> Exception:
     from prisma.errors import RawQueryError

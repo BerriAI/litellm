@@ -29,6 +29,8 @@ from litellm.types.agents import AgentResponse
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 _ClientAndMocks: TypeAlias = tuple[TestClient, MagicMock, MagicMock, MagicMock, MagicMock]
 

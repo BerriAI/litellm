@@ -17,6 +17,8 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TestTeamModelAddAtomicAppend:
     """Verify team_model_add uses atomic SQL for the models array append."""

@@ -21,6 +21,8 @@ from litellm.constants import MAX_OBJECTS_PER_POLL_CYCLE
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _RecordingBilledLogger:
     """Stands in for the spend logger so a test reads the billing events a poller wrote, and can

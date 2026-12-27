@@ -20,6 +20,8 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
     write_reload_interval,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 LAST_RUN = datetime(2024, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
 NOW = datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)
 

@@ -30,6 +30,8 @@ from litellm.proxy.management_endpoints.jwt_key_mapping_endpoints import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # ──────────────────────────────────────────────
 # Tests: _resolve_jwt_to_virtual_key
 # ──────────────────────────────────────────────

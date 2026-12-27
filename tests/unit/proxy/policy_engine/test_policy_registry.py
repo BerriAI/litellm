@@ -8,6 +8,8 @@ import pytest
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 from litellm.types.proxy.policy_engine import PolicyCreateRequest, PolicyUpdateRequest
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 _REQUESTED_PIPELINE = {"mode": "pre_call", "steps": [{"guardrail": "pii-guard", "on_fail": "next"}]}

@@ -27,6 +27,8 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm.proxy._types import LiteLLM_VerificationToken
 

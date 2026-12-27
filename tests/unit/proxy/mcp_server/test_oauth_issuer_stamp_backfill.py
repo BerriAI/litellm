@@ -14,6 +14,8 @@ from litellm.proxy.mcp_server.oauth_issuer_stamp_backfill import (
 )
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _row(**overrides):
     fields = {

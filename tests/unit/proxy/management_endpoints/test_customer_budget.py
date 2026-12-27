@@ -26,6 +26,8 @@ from litellm.proxy.management_endpoints.customer_endpoints import (
     update_end_user,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def mock_user_api_key_dict():

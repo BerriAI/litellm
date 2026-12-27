@@ -3,7 +3,7 @@ VerificationToken repository for database operations on LiteLLM_VerificationToke
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -21,6 +21,7 @@ from litellm.repositories.base_repository import (
     DbRecord,
     record_to_dict,
 )
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.rust_bridge._rust import RustKeyLookupRepository, RustKeyRepository
 
@@ -106,6 +107,12 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         return _CACHED_KEY.validate_python(
             await rust_database.required_repository(RustKeyRepository).find(hashed_token, use_writer=use_writer)
         )
+
+    async def find_by_tokens(self, tokens: Iterable[str]) -> list[LiteLLM_VerificationToken]:
+        rows: Final = await fetch_in_chunks(
+            tokens, lambda chunk: database_rows.KeyLookupRowsRepository(self.prisma_client).records_by_token_in(chunk)
+        )
+        return self._to_model_list(rows)
 
     def _to_model(self, record: DbRecord | None) -> LiteLLM_VerificationToken | None:
         """Convert a database record to a VerificationToken model."""

@@ -25,9 +25,9 @@ from litellm.constants import (
 from litellm.litellm_core_utils.litellm_logging import is_valid_sha256_hash
 from litellm.proxy.db.db_span import db_span, db_spanned
 from litellm.proxy.utils import PrismaClient, query_raw_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.key_metadata_sql import ACTIVE_TOKEN_DIGEST_SQL, DELETED_TOKEN_DIGEST_SQL
-from litellm.repositories.user_repository import UserRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
 _T = TypeVar("_T")
@@ -270,7 +270,9 @@ async def _details_for_user_ids(
         lambda: db_spanned(
             "recover_user_details",
             "LiteLLM_UserTable",
-            lambda: find_many_in(UserRepository(prisma_client).table, "user_id", user_ids),
+            lambda: fetch_in_chunks(
+                user_ids, lambda chunk: database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(chunk)
+            ),
         ),
         "Failed user detail recovery for %d user ids: %s",
         len(user_ids),

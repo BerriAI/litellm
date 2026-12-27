@@ -395,6 +395,8 @@ from litellm.proxy.utils import PrismaClient
 from litellm.router import Router
 from litellm.types.utils import BudgetConfig
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_is_admin_view_safe_true():

@@ -112,3 +112,13 @@ class TeamRowsRepository:
 
         rows: Final = await self._repository.records_by_team_alias(team_alias, use_writer=use_writer)
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
+
+    async def records_by_organization_id_in(
+        self, organization_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_TeamTable"]:
+        from prisma.models import LiteLLM_TeamTable
+
+        rows: Final = await self._repository.records_by_organization_id_in(
+            list(organization_id_in), use_writer=use_writer
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]

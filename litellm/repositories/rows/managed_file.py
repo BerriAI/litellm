@@ -49,3 +49,13 @@ class ManagedFileRowsRepository:
             flat_model_file_ids_has, use_writer=use_writer
         )
         return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]
+
+    async def records_by_unified_file_id_in(
+        self, unified_file_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_ManagedFileTable"]:
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        rows: Final = await self._repository.records_by_unified_file_id_in(
+            list(unified_file_id_in), use_writer=use_writer
+        )
+        return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]

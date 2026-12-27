@@ -51,6 +51,8 @@ from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding,
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 
 

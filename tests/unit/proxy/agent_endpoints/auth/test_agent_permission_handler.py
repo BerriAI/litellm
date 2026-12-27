@@ -26,6 +26,8 @@ from litellm.types.agents import AgentCaller
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _key_row(auth: UserAPIKeyAuth) -> dict[str, object]:
     """The combined_view row the key store answers with for ``auth``."""

@@ -8,6 +8,8 @@ from litellm_enterprise.types.enterprise_callbacks.send_emails import SendKeyCre
 
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_UserTable
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _UserTable:
     async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:

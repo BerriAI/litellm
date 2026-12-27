@@ -13,6 +13,8 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.containers.main import ContainerListResponse, ContainerObject
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def clear_container_owner_cache():

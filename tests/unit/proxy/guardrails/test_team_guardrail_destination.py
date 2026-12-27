@@ -12,6 +12,8 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_endpoints import RegisterGuardrailRequest, register_guardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PUBLIC_IP: Final = "93.184.216.34"
 CALLBACK_URL: Final = "https://callback.example.com"
 

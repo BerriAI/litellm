@@ -21,6 +21,8 @@ from litellm.proxy.vector_store_endpoints.management_endpoints import (
 )
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_check_vector_store_access():

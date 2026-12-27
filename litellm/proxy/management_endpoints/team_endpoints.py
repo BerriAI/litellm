@@ -267,7 +267,7 @@ from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import SupportsDict, SupportsModelDump
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
+from litellm.repositories.chunked_in import delete_many_in, fetch_in_chunks, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.prisma_protocols import DatabaseClient, TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import (
@@ -467,12 +467,6 @@ class _RawTeamRow(_TeamIdRow, _ModelDumpRow, _ObjectPermissionRow, _TeamBudgetRo
 
     @property
     def model_id(self) -> int | None: ...
-
-
-def _raw_team_db(repo: TeamRepository) -> "TableActions[_RawTeamRow]":
-    return cast(  # cast-ok: prisma types Json columns as str; the client hands back the deserialized value
-        "TableActions[_RawTeamRow]", repo.table
-    )
 
 
 class _BudgetIdRow(Protocol):
@@ -4611,11 +4605,11 @@ async def _roster_user_ids_for_email(
     if not user_email:
         return ()
     no_roster_email_ids: Final = tuple(m.user_id for m in roster if not m.user_email and m.user_id is not None)
-    users_with_email: Final = await find_many_in(
-        UserRepository(prisma_client, use_writer=True).table,
-        "user_id",
+    users_with_email: Final = await fetch_in_chunks(
         no_roster_email_ids,
-        where={"user_email": user_email},
+        lambda chunk: database_rows.UserRowsRepository(prisma_client).records_by_user_id_in_and_user_email(
+            chunk, user_email, use_writer=True
+        ),
     )
     user_ids_with_email: Final = frozenset(user.user_id for user in users_with_email)
     return tuple(
@@ -7084,14 +7078,6 @@ async def list_team_v2(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _TeamsWithModelTable:
-    table: "TableActions[_RawTeamRow]"
-
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_RawTeamRow]:
-        return await self.table.find_many(where=where, include={"litellm_model_table": True})
-
-
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
  WHERE members_with_roles @> $1::text::jsonb
  ORDER BY ctid"""
@@ -7167,9 +7153,10 @@ async def _authorize_and_filter_teams(
         str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
     teams_by_id: Final = {
-        team.team_id: team
-        for team in await find_many_in(
-            _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
+        team.team_id: cast("_RawTeamRow", team)  # cast-ok: Prisma decodes Json members into dictionaries
+        for team in await fetch_in_chunks(
+            member_team_ids,
+            lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in_with_model(chunk),
         )
     }
     return [
@@ -7853,7 +7840,9 @@ async def _teams_named(
     prisma_client: PrismaClient, team_ids: Sequence[str] | None, *, tolerate_database_outage: bool
 ) -> Sequence["prisma_models.LiteLLM_TeamTable"]:
     lookup: Final = (
-        find_many_in(_team_db(prisma_client), "team_id", team_ids)
+        fetch_in_chunks(
+            team_ids, lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk)
+        )
         if team_ids
         else database_rows.TeamRowsRepository(prisma_client).records()
     )

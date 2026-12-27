@@ -121,9 +121,8 @@ from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
     rebase_budget_limits_update,
 )
-from litellm.repositories.chunked_in import find_many_in, update_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks, update_many_in
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
@@ -192,13 +191,6 @@ def _user_table(
 ) -> "TableActions[prisma_models.LiteLLM_UserTable]":
     user_table: Final[TableActions[prisma_models.LiteLLM_UserTable]] = UserRepository(prisma_client).table
     return user_table
-
-
-def _team_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_TeamTable]":
-    team_table: Final[TableActions[prisma_models.LiteLLM_TeamTable]] = TeamRepository(prisma_client).table
-    return team_table
 
 
 def _verification_token_table(
@@ -516,7 +508,9 @@ async def _memberships_on_team_member_budget(
     capped_team_ids: Final = [m.team_id for m in memberships if m.max_budget_in_team is not None]
     if not capped_team_ids:
         return memberships
-    team_rows: Final = await find_many_in(_team_table(prisma_client), "team_id", capped_team_ids)
+    team_rows: Final = await fetch_in_chunks(
+        capped_team_ids, lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk)
+    )
     budgeted_team_ids: Final = frozenset(
         row.team_id
         for row in team_rows

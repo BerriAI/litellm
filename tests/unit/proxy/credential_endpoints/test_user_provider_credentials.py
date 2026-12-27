@@ -25,6 +25,8 @@ from litellm.proxy.credential_endpoints.user_provider_credentials import (
 )
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _auth_cache(redis: RedisCache) -> UserApiKeyCache:
     """A worker's auth cache with ``enable_redis_auth_cache`` on, whose connection the credential cache shares."""

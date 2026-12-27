@@ -11,6 +11,8 @@ from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _admin() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)

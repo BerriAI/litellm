@@ -46,6 +46,8 @@ from litellm.types.utils import (
     ModelResponse,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_guardrail_fingerprint_excludes_auth_metadata() -> None:
     history: Final = [{"guardrail_name": "mask", "guardrail_mode": "pre_call"}]

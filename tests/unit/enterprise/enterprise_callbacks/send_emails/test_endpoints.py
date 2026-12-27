@@ -23,6 +23,8 @@ from litellm_enterprise.types.enterprise_callbacks.send_emails import (
 from litellm._service_logger import ServiceTypes
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 # Mock user_api_key_auth dependency
 @pytest.fixture

@@ -32,6 +32,8 @@ from litellm.proxy._types import (
 )
 from litellm.constants import EMAIL_BUDGET_ALERT_TTL
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def no_invitation_wait(monkeypatch):

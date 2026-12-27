@@ -38,6 +38,8 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
 )
 from litellm.types.mcp import MCPAuth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 SALT_KEY = "test-salt-key-for-sso-assertion-tests-1234"
 SIGNING_KEY = "test-idp-signing-key-32-bytes-long-xxxx"
 ISSUER = "https://idp.example.com"

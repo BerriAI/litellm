@@ -41,3 +41,13 @@ class GuardrailRowsRepository:
 
         rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]
+
+    async def records_by_guardrail_name_in_and_status(
+        self, guardrail_name_in: Sequence[str], status: str, *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_GuardrailsTable"]:
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        rows: Final = await self._repository.records_by_guardrail_name_in_and_status(
+            list(guardrail_name_in), status, use_writer=use_writer
+        )
+        return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]

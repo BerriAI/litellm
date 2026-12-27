@@ -15,7 +15,8 @@ from litellm import constants
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.daily_activity_sql import (
     EXPORT_METADATA_DROPPED_KEYS,
     ExportCursor,
@@ -62,13 +63,7 @@ from litellm.types.repositories.daily_activity import (
 )
 
 
-class _UserTableRow(Protocol):
-    user_id: str
-    user_email: str | None
-    user_alias: str | None
-
-
-class _VerificationTokenRow(Protocol):
+class _VerificationTokenRow(BaseModel, frozen=True, from_attributes=True):
     token: str
     key_alias: str | None
     team_id: str | None
@@ -76,8 +71,12 @@ class _VerificationTokenRow(Protocol):
     metadata: Mapping[str, object] | None
 
 
-class _DeletedVerificationTokenRow(_VerificationTokenRow, Protocol):
+class _DeletedVerificationTokenRow(_VerificationTokenRow):
     deleted_at: datetime
+
+
+_ACTIVE_TOKENS: Final = TypeAdapter(tuple[_VerificationTokenRow, ...])
+_DELETED_TOKENS: Final = TypeAdapter(tuple[_DeletedVerificationTokenRow, ...])
 
 
 class _QueryRaw(Protocol):
@@ -86,9 +85,6 @@ class _QueryRaw(Protocol):
 
 class _DailyActivityDatabase(Protocol):
     query_raw: _QueryRaw
-    litellm_usertable: TableActions[_UserTableRow]
-    litellm_verificationtoken: TableActions[_VerificationTokenRow]
-    litellm_deletedverificationtoken: TableActions[_DeletedVerificationTokenRow]
 
     @property
     def litellm_dailyuserspend(self) -> TableActions[DailyActivityRow]: ...
@@ -515,7 +511,10 @@ class DailyActivityRepository:
     async def user_metadata(self, user_ids: frozenset[str]) -> Mapping[str, UserMetadataRow]:
         if not user_ids:
             return {}
-        rows: Final = await find_many_in(self._prisma_client.db.litellm_usertable, "user_id", tuple(user_ids))
+        rows: Final = await fetch_in_chunks(
+            tuple(user_ids),
+            lambda chunk: database_rows.UserRowsRepository(self._prisma_client).records_by_user_id_in(chunk),
+        )
         return MappingProxyType(
             {row.user_id: UserMetadataRow(user_email=row.user_email, user_alias=row.user_alias) for row in rows}
         )
@@ -563,11 +562,23 @@ class DailyActivityRepository:
             cursor = _next_export_cursor(batch, export_type)
 
     async def _active_token_rows(self, values: tuple[str, ...]) -> tuple[_VerificationTokenRow, ...]:
-        return await find_many_in(self._prisma_client.db.litellm_verificationtoken, "token", values)
+        return _ACTIVE_TOKENS.validate_python(
+            await fetch_in_chunks(
+                values,
+                lambda chunk: database_rows.KeyLookupRowsRepository(self._prisma_client).records_by_token_in(chunk),
+            ),
+        )
 
     async def _deleted_token_rows(self, values: tuple[str, ...]) -> tuple[_DeletedVerificationTokenRow, ...]:
         try:
-            return await find_many_in(self._prisma_client.db.litellm_deletedverificationtoken, "token", values)
+            return _DELETED_TOKENS.validate_python(
+                await fetch_in_chunks(
+                    values,
+                    lambda chunk: database_rows.DeletedVerificationTokenRowsRepository(
+                        self._prisma_client
+                    ).records_by_token_in(chunk),
+                ),
+            )
         except Exception as exc:
             verbose_proxy_logger.warning("Could not read deleted verification token metadata: %s", exc)
             return ()

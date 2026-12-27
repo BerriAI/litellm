@@ -20,6 +20,8 @@ from litellm.proxy.guardrails.guardrail_registry import (
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, LoggingOnlyScope, Mode
 from litellm.types.utils import GenericGuardrailAPIInputs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_get_guardrail_initializer_from_hooks():
     initializers = get_guardrail_initializer_from_hooks()

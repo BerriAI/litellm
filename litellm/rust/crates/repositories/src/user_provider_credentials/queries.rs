@@ -22,6 +22,20 @@ pub(super) async fn records_by_user_id(
     .await?)
 }
 
+pub(super) async fn records_by_credential_name_in_and_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    credential_name_in: &[String],
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user_provider_credentials/queries/records_by_credential_name_in_and_user_id.sql",
+        credential_name_in,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -55,6 +69,17 @@ mod record_reads {
         projected_record(super::records_by_user_id(&mut *tx, &key).await?, "id", &id)?;
         assert!(
             super::records_by_user_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_credential_name_in_and_user_id(&mut *tx, &[key.clone()], &key)
+                .await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_credential_name_in_and_user_id(&mut *tx, &[], &key)
                 .await?
                 .is_empty()
         );

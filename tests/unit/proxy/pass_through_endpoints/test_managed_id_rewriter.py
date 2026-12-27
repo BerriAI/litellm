@@ -32,6 +32,8 @@ from litellm.llms.base_llm.managed_resources.utils import(
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from typing import Any, Final
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _user() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(user_id="user-1", team_id="team-1")

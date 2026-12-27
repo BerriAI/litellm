@@ -37,6 +37,8 @@ from tests._support.rust_parallel_request_limiter import RustParallelRequestLimi
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 from tests.unit.proxy.rust_auth_stores import FakeTeamMembershipStore, RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 CLASSIFIER: Final = "classifier"
 CLASSIFIER_BUDGET: Final = {CLASSIFIER: {"max_budget": 0.1, "budget_duration": "1d"}}
 

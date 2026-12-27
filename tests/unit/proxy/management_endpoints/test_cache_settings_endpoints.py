@@ -30,6 +30,8 @@ from litellm.types.management_endpoints.cache_settings_endpoints import (
     CACHE_SETTINGS_FIELDS,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_test_cache_connection_calls_cache_test_connection_with_params():

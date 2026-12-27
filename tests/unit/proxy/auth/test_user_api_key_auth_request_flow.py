@@ -115,6 +115,8 @@ from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:

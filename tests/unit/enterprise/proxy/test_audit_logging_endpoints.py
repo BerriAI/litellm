@@ -13,6 +13,8 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import AuditLogRespo
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # Create an app with just the audit router for testing
 app = FastAPI()
 app.include_router(audit_router)

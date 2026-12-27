@@ -7,10 +7,10 @@ from typing import Final
 
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.table_repositories import (
     AgentsRepository,
-    ManagedVectorStoresRepository,
     MCPServerRepository,
 )
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -66,7 +66,12 @@ async def vector_store_display_names(
 ) -> Mapping[str, str]:
     """vector_store_id -> vector_store_name for the stores that have one."""
     wanted: Final = frozenset(vector_store_ids)
-    rows: Final = await find_many_in(ManagedVectorStoresRepository(prisma_client).table, "vector_store_id", wanted)
+    rows: Final = await fetch_in_chunks(
+        wanted,
+        lambda chunk: database_rows.ManagedVectorStoresRowsRepository(prisma_client).records_by_vector_store_id_in(
+            chunk
+        ),
+    )
     from_db: Final = {row.vector_store_id: row.vector_store_name for row in rows}
     from_config: Final = {
         store_id: store.get("vector_store_name")

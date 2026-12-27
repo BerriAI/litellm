@@ -33,6 +33,8 @@ from litellm.types.utils import SpecialEnums
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _TEAM_PROVIDER_KEY: Final = "team-openai-key"
 _REGISTRY_PROVIDER_KEY: Final = "registry-openai-key"
 _ENVIRONMENT_OPENAI_KEY: Final = "environment-openai-key"

@@ -76,6 +76,8 @@ from litellm.types.guardrails import (
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def _hostnames_resolve_to_a_public_address(monkeypatch: pytest.MonkeyPatch) -> None:

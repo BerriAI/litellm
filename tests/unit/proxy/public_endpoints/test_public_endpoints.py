@@ -29,6 +29,8 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
 from litellm.types.proxy.public_endpoints.public_endpoints import ProviderCreateInfo, ProviderCredentialField
 from litellm.types.utils import LlmProviders
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_meta_model_api_fields_are_separate_from_meta_llama() -> None:
     app: Final = FastAPI()

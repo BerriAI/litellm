@@ -87,6 +87,8 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reserv
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PUBLICLY_KNOWN_KEY: Final = "sk-" + "1234"
 
 example_embedding_result = {

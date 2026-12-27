@@ -12,6 +12,8 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.list_api.common import ManagementProblem, problem_response
 from litellm.proxy.management_endpoints.management_v1 import router
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 app: Final = FastAPI()
 
 

@@ -17,7 +17,8 @@ from litellm.proxy.roi_calculator.estimator import CompletionCaller, Estimator, 
 from litellm.proxy.roi_calculator.github import GitHubPullListItem, SourceError
 from litellm.proxy.roi_calculator.pull_cache import cache_key, settings_fingerprint
 from litellm.proxy.roi_calculator.source import RepositorySource, create_source, repository_tag
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.roi_calculator import (
     ROIBranchSpend,
@@ -152,8 +153,11 @@ async def read_spend(
         )
     )
     user_ids: Final = tuple(sorted(frozenset(group.user_id for group in groups if group.user_id)))
-    user_table: Final = database.litellm_usertable
-    users: Final = _USER_EMAILS.validate_python(await find_many_in(user_table, "user_id", user_ids))
+    users: Final = _USER_EMAILS.validate_python(
+        await fetch_in_chunks(
+            user_ids, lambda chunk: database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(chunk)
+        )
+    )
     emails: Final[Mapping[str, str]] = MappingProxyType(
         {user.user_id: normalize_email(user.user_email) for user in users if normalize_email(user.user_email)}
     )

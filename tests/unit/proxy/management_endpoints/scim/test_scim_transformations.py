@@ -14,6 +14,8 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIMUser,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 # Mock data
 @pytest.fixture

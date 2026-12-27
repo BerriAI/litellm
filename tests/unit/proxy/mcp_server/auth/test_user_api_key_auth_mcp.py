@@ -48,6 +48,8 @@ from litellm.types.agents import AgentCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("server_count", [1, 10])

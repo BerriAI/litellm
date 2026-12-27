@@ -21,6 +21,8 @@ from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import CallTypes, UserAPIKeyAuth
 from litellm.types.utils import LiteLLMBatch
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_user_api_key_dict(user_id: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(

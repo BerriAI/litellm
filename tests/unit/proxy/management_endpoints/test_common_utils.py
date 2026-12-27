@@ -41,6 +41,8 @@ from litellm.proxy.management_endpoints.common_utils import (
 )
 from litellm.types.utils import BudgetConfig
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

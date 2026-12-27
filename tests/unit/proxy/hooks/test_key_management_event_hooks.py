@@ -32,6 +32,8 @@ from litellm.proxy.utils import hash_token
 from litellm.secret_managers.google_secret_manager import GoogleSecretManager
 from litellm.types.secret_managers.main import KeyManagementSettings
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _GoogleTestCredentials(Credentials):
     def refresh(self, request: object) -> None:

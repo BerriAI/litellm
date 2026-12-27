@@ -142,6 +142,8 @@ from tests.unit.proxy.rust_auth_stores import (
     native_database_failure,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
@@ -11212,6 +11214,24 @@ async def test_permission_read_finishing_after_eviction_leaves_the_cache_empty(m
     row: Final = await auth_checks.get_object_permission("fixture", MagicMock(), cache, require_profile_grants=True)
     assert row is not None and row.object_permission_id == "fixture"
     assert cache.get_local(key) is None
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_vector_store_lookup_expires_without_caching_a_denial(
+    _clear_db_lookup_stall: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.db import db_lookup_gate
+
+    async def stalled(**options: object) -> None:
+        await asyncio.Event().wait()
+
+    client: Final = MagicMock()
+    client.db.litellm_managedvectorstorestable.find_many = stalled
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(db_lookup_gate, "PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05)
+    with pytest.raises(db_lookup_gate.DBLookupDeadlineExceeded, match="vector_store lookup"):
+        await asyncio.wait_for(auth_checks.get_managed_vector_store_rows_by_uuids(["store"], client, cache), timeout=2)
+    assert cache.get_local(AuthObject.managed_vector_store("store")) is None
 
 
 @pytest.mark.asyncio

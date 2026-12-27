@@ -22,6 +22,8 @@ from litellm.types.proxy.management_endpoints.config_overrides import (
     HashicorpVaultConfig,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 VAULT_URL = "/config_overrides/hashicorp_vault"
 CYBERARK_URL = "/config_overrides/cyberark"
 

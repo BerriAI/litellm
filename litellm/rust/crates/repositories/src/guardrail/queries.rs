@@ -44,6 +44,20 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn records_by_guardrail_name_in_and_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_name_in: &[String],
+    status: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/records_by_guardrail_name_in_and_status.sql",
+        guardrail_name_in,
+        status
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -107,6 +121,16 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(super::records(&mut *tx).await?, "guardrail_id", &id)?;
+        projected_record(
+            super::records_by_guardrail_name_in_and_status(&mut *tx, &[key.clone()], &key).await?,
+            "guardrail_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_guardrail_name_in_and_status(&mut *tx, &[], &key)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

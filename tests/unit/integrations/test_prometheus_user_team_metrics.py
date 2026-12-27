@@ -14,6 +14,8 @@ from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy._types import UserAPIKeyAuth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def cleanup_prometheus_registry():

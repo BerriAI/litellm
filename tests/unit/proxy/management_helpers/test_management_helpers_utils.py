@@ -25,6 +25,8 @@ from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_helpers.utils import add_new_member, reject_budget_windows, validate_budget_windows_update
 from litellm.proxy.utils import PrismaClient
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class BudgetReferenceDatabase:
     def __init__(self, connection: sqlite3.Connection) -> None:

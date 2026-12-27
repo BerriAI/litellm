@@ -125,6 +125,18 @@ pub(super) async fn record_by_organization_id_with_budget_and_members_and_teams(
     .await?)
 }
 
+pub(super) async fn records_by_organization_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/records_by_organization_id_in.sql",
+        organization_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -332,6 +344,16 @@ mod record_reads {
             super::record_by_organization_id_with_budget_and_members_and_teams(&mut *tx, "missing")
                 .await?
                 .is_none()
+        );
+        projected_record(
+            super::records_by_organization_id_in(&mut *tx, &[key.clone()]).await?,
+            "organization_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_organization_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
         );
         Ok(())
     }

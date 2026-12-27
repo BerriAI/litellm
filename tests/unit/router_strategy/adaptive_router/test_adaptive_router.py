@@ -15,6 +15,8 @@ from litellm.types.router import (
     RequestType,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_router() -> AdaptiveRouter:
     cfg = AdaptiveRouterConfig(available_models=["fast", "smart"])

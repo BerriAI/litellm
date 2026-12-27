@@ -20,6 +20,8 @@ from litellm.proxy.management.roles.authorize import widened_by_roles
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.types.guardrails import SupportedGuardrailIntegrations
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 SECRET: Final = "zqhidden"
 SAVED: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
 ADMIN_CAN_SEE: Final = "a proxy admin can see why"

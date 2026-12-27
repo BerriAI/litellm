@@ -75,8 +75,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
 from litellm.repositories import rows as database_rows
-from litellm.repositories.access_group_repository import AccessGroupRepository
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -1297,8 +1296,11 @@ async def _validate_default_access_groups_exist(access_group_ids: Sequence[str])
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    existing_groups: Final = await find_many_in(
-        AccessGroupRepository(prisma_client, use_writer=True).table, "access_group_id", dict.fromkeys(access_group_ids)
+    existing_groups: Final = await fetch_in_chunks(
+        dict.fromkeys(access_group_ids),
+        lambda chunk: database_rows.AccessGroupRowsRepository(prisma_client).records_by_access_group_id_in(
+            chunk, use_writer=True
+        ),
     )
     existing_ids: Final = {group.access_group_id for group in existing_groups}
     missing_ids: Final = tuple(dict.fromkeys(ag_id for ag_id in access_group_ids if ag_id not in existing_ids))

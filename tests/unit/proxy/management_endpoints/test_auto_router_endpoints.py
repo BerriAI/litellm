@@ -42,6 +42,8 @@ from litellm.types.router import Deployment
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ROUTING_HTTP_REQUEST: Final = Request(
     {"type": "http", "method": "POST", "path": "/auto_router/test_routing", "headers": []}
 )

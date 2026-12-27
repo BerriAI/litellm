@@ -25,9 +25,7 @@ from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import DailyUserSpendRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
+from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.integrations.model_deprecation_email import (
     MODEL_DEPRECATION_EMAIL_EVENT,
     DeprecationEmailMilestone,
@@ -157,15 +155,13 @@ class ModelDeprecationEmailSender:
             usage = _USED_KEYS.validate_python(raw)
             if not usage:
                 return MappingProxyType(impacts)
-            keys = await VerificationTokenRepository(self.prisma).find_many_in("token", (row.api_key for row in usage))
-            teams = await TeamRepository(self.prisma).find_many_in(
-                "team_id", frozenset(key.team_id for key in keys if key.team_id)
-            )
+            keys = await VerificationTokenRepository(self.prisma).find_by_tokens(row.api_key for row in usage)
+            teams = await TeamRepository(self.prisma).find_by_ids(key.team_id for key in keys if key.team_id)
             team_by_id = {team.team_id: team for team in teams}
             ids = frozenset(key.user_id for key in keys if key.user_id) | frozenset(
                 chain.from_iterable(_admin_ids(team) for team in teams)
             )
-            users = await UserRepository(self.prisma).find_many_in("user_id", ids)
+            users = await UserRepository(self.prisma).find_by_ids(ids)
             addresses = {
                 user.user_id: user.user_email.strip() for user in users if user.user_email and user.user_email.strip()
             }

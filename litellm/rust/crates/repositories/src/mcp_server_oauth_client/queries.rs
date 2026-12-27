@@ -20,6 +20,18 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn records_by_server_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server_oauth_client/queries/records_by_server_id_in.sql",
+        server_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -62,6 +74,16 @@ mod record_reads {
                 .is_none()
         );
         projected_record(super::records(&mut *tx).await?, "server_id", &id)?;
+        projected_record(
+            super::records_by_server_id_in(&mut *tx, &[key.clone()]).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_server_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

@@ -22,6 +22,8 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.repositories.model_repository import ModelRepository
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _StoredModels:
     """Answers the Rust model reads from the Prisma double a test gives the proxy, on the side the caller asked for,

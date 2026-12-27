@@ -80,3 +80,13 @@ class UserRowsRepository:
 
         rows: Final = await self._repository.records_by_password_set(use_writer=use_writer)
         return [LiteLLM_UserTable.model_validate_json(row) for row in rows]
+
+    async def records_by_user_id_in_and_user_email(
+        self, user_id_in: Sequence[str], user_email: str, *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_UserTable"]:
+        from prisma.models import LiteLLM_UserTable
+
+        rows: Final = await self._repository.records_by_user_id_in_and_user_email(
+            list(user_id_in), user_email, use_writer=use_writer
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in rows]

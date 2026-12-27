@@ -16,6 +16,8 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 )
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 client = TestClient(app)
 
 

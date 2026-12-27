@@ -20,6 +20,8 @@ from litellm.proxy.policy_engine.attachment_registry import (
 from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 from litellm.types.proxy.policy_engine import Policy, PolicyCondition, PolicyGuardrails, PolicyMatchContext
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _TraceFunction(Protocol):
     def __call__(self, frame: FrameType, event: str, arg: object) -> "_TraceFunction | None": ...

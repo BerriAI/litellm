@@ -16,6 +16,8 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils import resource_ownership
 from litellm.skills import main as skills_main
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def clear_skill_cache():

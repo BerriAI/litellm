@@ -48,6 +48,18 @@ pub(super) async fn records_by_created_at_desc(
     )
 }
 
+pub(super) async fn records_by_vector_store_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    vector_store_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_stores/queries/records_by_vector_store_id_in.sql",
+        vector_store_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
@@ -112,6 +124,11 @@ mod record_reads {
         );
         projected_record(
             super::records_by_created_at_desc(&mut *tx).await?,
+            "vector_store_id",
+            &id,
+        )?;
+        projected_record(
+            super::records_by_vector_store_id_in(&mut *tx, &[key.clone()]).await?,
             "vector_store_id",
             &id,
         )?;

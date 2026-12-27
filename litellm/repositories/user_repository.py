@@ -4,7 +4,7 @@ User repository for database operations on LiteLLM_UserTable.
 
 import asyncio
 import json
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -16,9 +16,10 @@ from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
@@ -152,6 +153,12 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     @property
     def model_class(self) -> type[LiteLLM_UserTable]:
         return LiteLLM_UserTable
+
+    async def find_by_ids(self, ids: Iterable[str]) -> list[LiteLLM_UserTable]:
+        rows: Final = await fetch_in_chunks(
+            ids, lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(chunk)
+        )
+        return self._to_model_list(rows)
 
     def _to_model(self, record: DbRecord | None) -> LiteLLM_UserTable | None:
         """Convert a database record to a User model."""

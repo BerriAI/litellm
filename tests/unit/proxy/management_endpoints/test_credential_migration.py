@@ -28,6 +28,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.management_endpoints import credential_migration as cm
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def salt_key(monkeypatch):

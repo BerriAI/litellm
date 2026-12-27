@@ -18,6 +18,8 @@ from litellm.types.tag_management import TagNewRequest
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 client = TestClient(app)
 
 

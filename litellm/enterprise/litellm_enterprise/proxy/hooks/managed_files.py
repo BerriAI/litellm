@@ -115,7 +115,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     request_tags_from_metadata,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -1683,7 +1683,12 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         spellings: Final = sorted(frozenset(chain.from_iterable(spellings_by_id.values())))
         table: Final = _managed_file_table(self.prisma_client)
         managed_files: Final = (
-            *await find_many_in(table, "unified_file_id", spellings),
+            *await fetch_in_chunks(
+                spellings,
+                lambda chunk: database_rows.ManagedFileRowsRepository(self.prisma_client).records_by_unified_file_id_in(
+                    chunk
+                ),
+            ),
             *chain.from_iterable(
                 [
                     await table.find_many(

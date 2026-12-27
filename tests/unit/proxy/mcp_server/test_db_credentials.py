@@ -58,6 +58,8 @@ from litellm.proxy.mcp_server.db import (
 )
 from litellm.types.mcp import MCPAuth, MCPTransport
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from respx import MockRouter
 

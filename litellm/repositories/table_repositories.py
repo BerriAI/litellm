@@ -12,8 +12,9 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, Generic, NamedTuple, Protocol
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import RowT_co, TableActions
 from litellm.rust_bridge._rust import RustAgentIdentityRepository, RustAuditLogRepository
 
@@ -116,7 +117,12 @@ class GuardrailsRepository(PrismaTableRepository["prisma_models.LiteLLM_Guardrai
     table_name = "litellm_guardrailstable"
 
     async def find_active_guardrail_names(self, names: frozenset[str]) -> frozenset[str]:
-        rows: Final = await find_many_in(self.table, "guardrail_name", sorted(names), where={"status": "active"})
+        rows: Final = await fetch_in_chunks(
+            sorted(names),
+            lambda chunk: database_rows.GuardrailRowsRepository(
+                self._prisma_client
+            ).records_by_guardrail_name_in_and_status(chunk, "active", use_writer=self._use_writer),
+        )
         return frozenset(row.guardrail_name for row in rows)
 
 

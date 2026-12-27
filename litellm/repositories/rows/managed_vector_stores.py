@@ -47,3 +47,13 @@ class ManagedVectorStoresRowsRepository:
 
         rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
+
+    async def records_by_vector_store_id_in(
+        self, vector_store_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_ManagedVectorStoresTable"]:
+        from prisma.models import LiteLLM_ManagedVectorStoresTable
+
+        rows: Final = await self._repository.records_by_vector_store_id_in(
+            list(vector_store_id_in), use_writer=use_writer
+        )
+        return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]

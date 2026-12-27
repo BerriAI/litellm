@@ -25,6 +25,8 @@ from litellm.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.proxy.proxy_server import ProxyConfig
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TestDefaultTeamParamsFromSettingsStore:
 

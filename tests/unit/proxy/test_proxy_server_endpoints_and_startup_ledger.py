@@ -10,6 +10,8 @@ from tests.unit.proxy import test_proxy_server_endpoints_and_startup as scenario
 from tests.unit.proxy.spend_counters_ledger_twin import force_ledger_windows, ledger_scenarios, rust_memory_store
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _WINDOW_ROW_QUEUE_SCENARIOS: Final = frozenset({"test_a_slow_window_row_read_does_not_hold_back_the_key_spend_counter"})
 
 

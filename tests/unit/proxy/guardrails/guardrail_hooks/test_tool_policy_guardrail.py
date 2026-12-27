@@ -18,6 +18,8 @@ from litellm.proxy.guardrails.guardrail_hooks.tool_policy.tool_policy_guardrail 
 )
 from litellm.types.guardrails import GuardrailEventHooks
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def guardrail():

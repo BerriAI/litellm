@@ -237,6 +237,7 @@ from litellm.proxy.management_helpers.model_runtime_pricing import (
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
@@ -16422,8 +16423,6 @@ from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cl
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
-from litellm.repositories.access_group_repository import AccessGroupRepository
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
@@ -19800,10 +19799,9 @@ async def _fetch_team_access_group_models(
     from prisma.errors import PrismaError
 
     try:
-        access_group_rows: Final = await find_many_in(
-            AccessGroupRepository(prisma_client).table,
-            "access_group_id",
+        access_group_rows: Final = await fetch_in_chunks(
             access_group_ids,
+            lambda chunk: database_rows.AccessGroupRowsRepository(prisma_client).records_by_access_group_id_in(chunk),
         )
     except (PrismaError, httpx.TransportError) as e:
         verbose_proxy_logger.warning(
@@ -19862,10 +19860,9 @@ async def _gather_team_accessible_model_ids(
                         team_accessible_model_ids.add(model_id)
 
         try:
-            db_models: Final[Sequence[_ProxyModelRow]] = await find_many_in(
-                ModelRepository(prisma_client).table,
-                "model_name",
+            db_models: Final[Sequence[_ProxyModelRow]] = await fetch_in_chunks(
                 resolved_model_names,
+                lambda chunk: database_rows.ProxyModelRowsRepository(prisma_client).records_by_model_name_in(chunk),
             )
             for db_model in db_models:
                 if db_model.model_id:

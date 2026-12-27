@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
@@ -36,7 +37,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 
@@ -367,11 +367,11 @@ async def aget_user_provider_credentials(
             if (connection := _connection_from_ciphertext(ciphertext)) is not None
         }
 
-    rows: Final = await find_many_in(
-        _table(prisma_client),
-        "credential_name",
+    rows: Final = await fetch_in_chunks(
         misses,
-        where={"user_id": user_id},
+        lambda chunk: database_rows.UserProviderCredentialsRowsRepository(
+            prisma_client
+        ).records_by_credential_name_in_and_user_id(chunk, user_id, use_writer=True),
     )
     found: Final = {row.credential_name: row.credential_b64 for row in rows}
     for name in misses:

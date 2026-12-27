@@ -42,6 +42,8 @@ from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
 from litellm.vector_stores.main import _direct_vector_store_embedding_executor
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _serialize_litellm_params(litellm_params):
     """Serialize ``litellm_params`` to a string for substring assertions.

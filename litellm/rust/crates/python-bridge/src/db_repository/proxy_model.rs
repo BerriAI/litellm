@@ -153,11 +153,12 @@ impl RustProxyModelRepository {
         )
     }
 
-    #[pyo3(signature = (model_id_in, *, use_writer=false))]
+    #[pyo3(signature = (model_id_in, *, prefer_writer=false, use_writer=false))]
     fn records_by_model_id_in<'py>(
         &self,
         py: Python<'py>,
         model_id_in: Vec<String>,
+        prefer_writer: bool,
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
@@ -166,7 +167,10 @@ impl RustProxyModelRepository {
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .records_by_model_id_in(&model_id_in, super::side(use_writer))
+                    .records_by_model_id_in(
+                        &model_id_in,
+                        super::read_side(use_writer, prefer_writer),
+                    )
                     .await
                     .map_err(map_error)?;
                 Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())

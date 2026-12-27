@@ -75,7 +75,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import get_daily_a
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.types.agents import (
     AgentCard,
     AgentConfig,
@@ -401,7 +401,10 @@ async def resolve_agent_daily_activity_scope(
     agent_records: Final = await unless_database_fails(
         database_rows.AgentRowsRepository(prisma_client).records()
         if resolved_agent_ids is None
-        else find_many_in(agents_table(prisma_client), "agent_id", resolved_agent_ids),
+        else fetch_in_chunks(
+            resolved_agent_ids,
+            lambda chunk: database_rows.AgentRowsRepository(prisma_client).records_by_agent_id_in(chunk),
+        ),
         (),
         "its agent names",
     )

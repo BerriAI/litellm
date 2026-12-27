@@ -25,6 +25,8 @@ from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.llms.openai import FileListPage, OpenAIFileObject
 from litellm.types.utils import LiteLLMBatch
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 

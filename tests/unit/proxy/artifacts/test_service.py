@@ -35,6 +35,8 @@ from tests.unit.proxy.artifacts.fakes import (
     stored_pages,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a", "team-b"}), key_team_id="team-a")
 TEAMMATE = Viewer(user_id="mate", team_ids=frozenset({"team-a"}))
 OUTSIDER = Viewer(user_id="out")

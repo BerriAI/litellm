@@ -47,6 +47,8 @@ from litellm.router_api import RouterSettings as RouterSettingsSnapshot
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from tests._support.native_database import native_database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 async def empty_config_cache() -> AsyncIterator[None]:

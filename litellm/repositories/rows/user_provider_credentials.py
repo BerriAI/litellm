@@ -27,3 +27,13 @@ class UserProviderCredentialsRowsRepository:
 
         rows: Final = await self._repository.records_by_user_id(user_id, use_writer=use_writer)
         return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
+
+    async def records_by_credential_name_in_and_user_id(
+        self, credential_name_in: Sequence[str], user_id: str, *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_UserProviderCredentials"]:
+        from prisma.models import LiteLLM_UserProviderCredentials
+
+        rows: Final = await self._repository.records_by_credential_name_in_and_user_id(
+            list(credential_name_in), user_id, use_writer=use_writer
+        )
+        return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]

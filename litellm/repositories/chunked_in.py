@@ -11,7 +11,7 @@ keeps headroom under the cap), runs them one after another (a transaction handle
 `<> ALL($1::text[])` in raw SQL or a relation filter instead.
 """
 
-from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from itertools import accumulate, chain, repeat, takewhile
 from typing import Final, Literal, TypeAlias, TypeVar
 
@@ -87,6 +87,21 @@ async def _each_chunk(
     unique: Final = tuple(dict.fromkeys(values))
     starts: Final = range(0, len(unique), chunk_size)
     return tuple([await run(_chunk_filter(field, unique[start : start + chunk_size], where)) for start in starts])
+
+
+async def fetch_in_chunks(
+    values: Iterable[str],
+    fetch: Callable[[list[str]], Awaitable[Sequence[RowT]]],
+    *,
+    chunk_size: int = IN_LIST_CHUNK_SIZE,
+) -> tuple[RowT, ...]:
+    if not 1 <= chunk_size <= MAX_IN_LIST_CHUNK_SIZE:
+        raise ValueError(f"chunk_size must be between 1 and {MAX_IN_LIST_CHUNK_SIZE:,}, got {chunk_size}")
+    unique: Final = tuple(dict.fromkeys(values))
+    pages: Final = tuple(
+        [await fetch(list(unique[start : start + chunk_size])) for start in range(0, len(unique), chunk_size)]
+    )
+    return tuple(chain.from_iterable(pages))
 
 
 async def find_many_in(

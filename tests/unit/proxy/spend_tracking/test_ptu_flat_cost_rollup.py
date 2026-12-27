@@ -22,6 +22,8 @@ from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     run_scheduled_ptu_rollup,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 DAY = date(2026, 7, 30)
 TODAY = date(2026, 7, 31)
 _SCHEDULED_NOW: Final = datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)

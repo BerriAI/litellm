@@ -108,7 +108,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     premium_user_check,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks, find_many_in
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -774,10 +774,9 @@ async def _scim_team_ids_among(values: Sequence[str], prisma_client: PrismaClien
     if not unique_values:
         return frozenset()
 
-    teams: Final = await find_many_in(
-        _table(TeamRepository(prisma_client)),
-        "team_id",
+    teams: Final = await fetch_in_chunks(
         unique_values,
+        lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk),
         chunk_size=SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE,
     )
     return frozenset(team.team_id for team in teams if _team_metadata_has_scim_provenance(team.metadata))
@@ -1155,7 +1154,9 @@ async def _get_team_members_display(member_ids: list[str]) -> list[SCIMMember]:
     prisma_client: Final = await _get_prisma_client_or_raise_exception()
     if not member_ids:
         return []
-    rows: Final = await find_many_in(_table(UserRepository(prisma_client)), "user_id", member_ids)
+    rows: Final = await fetch_in_chunks(
+        member_ids, lambda chunk: database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(chunk)
+    )
     user_of: Final = MappingProxyType({row.user_id: row for row in rows})
     return [
         SCIMMember(value=user.user_id, display=user.user_email or user.user_id, type="User")
@@ -1201,10 +1202,9 @@ async def _sync_requested_teams(
     request, since that same request may be the one that deactivates the user.
     """
     changed: Final = frozenset(record_teams) ^ frozenset(requested_teams)
-    rows: Final = await find_many_in(
-        _table(TeamRepository(prisma_client, use_writer=True)),
-        "team_id",
+    rows: Final = await fetch_in_chunks(
         changed,
+        lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(chunk, use_writer=True),
         chunk_size=SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE,
     )
     teamless: Final = changed - frozenset(team.team_id for team in rows)

@@ -31,11 +31,13 @@ class ProxyModelRowsRepository:
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records_by_model_id_in(
-        self, model_id_in: Sequence[str], *, use_writer: bool = False
+        self, model_id_in: Sequence[str], *, prefer_writer: bool = False, use_writer: bool = False
     ) -> Sequence["LiteLLM_ProxyModelTable"]:
         from prisma.models import LiteLLM_ProxyModelTable
 
-        rows: Final = await self._repository.records_by_model_id_in(list(model_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_model_id_in(
+            list(model_id_in), prefer_writer=prefer_writer, use_writer=use_writer
+        )
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ProxyModelTable"]:

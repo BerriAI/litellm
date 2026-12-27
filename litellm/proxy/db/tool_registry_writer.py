@@ -219,11 +219,11 @@ async def _key_owners(prisma_client: "PrismaClient", key_hashes: frozenset[str])
     """Map each key hash to the user that owns the key, skipping keys without an owner or an unknown owner."""
     if not key_hashes:
         return _NO_OWNERS
-    keys: Final = await VerificationTokenRepository(prisma_client).find_many_in("token", sorted(key_hashes))
+    keys: Final = await VerificationTokenRepository(prisma_client).find_by_tokens(sorted(key_hashes))
     owner_ids: Final = frozenset(key.user_id for key in keys if key.user_id)
     if not owner_ids:
         return _NO_OWNERS
-    users: Final = await UserRepository(prisma_client).find_many_in("user_id", sorted(owner_ids))
+    users: Final = await UserRepository(prisma_client).find_by_ids(sorted(owner_ids))
     users_by_id: Final = MappingProxyType(
         {
             user.user_id: ToolDiscoveryUser(

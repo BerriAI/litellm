@@ -1,6 +1,7 @@
 import math
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 """
 Endpoints for /organization operations
@@ -80,7 +81,6 @@ from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
@@ -700,7 +700,10 @@ async def resolve_organization_daily_activity_scope(
 
     organization_table: Final = _table(OrganizationRepository(prisma_client))
     organization_rows: Final = await unless_database_fails(
-        find_many_in(organization_table, "organization_id", resolved_organization_ids)
+        fetch_in_chunks(
+            resolved_organization_ids,
+            lambda chunk: database_rows.OrganizationRowsRepository(prisma_client).records_by_organization_id_in(chunk),
+        )
         if resolved_organization_ids is not None
         else organization_table.find_many(where={}),
         (),
@@ -1130,8 +1133,9 @@ async def delete_organization(
             detail={"error": "Only proxy admins can delete organizations"},
         )
 
-    teams_in_deleted_orgs: Final = await find_many_in(
-        _table(TeamRepository(prisma_client)), "organization_id", data.organization_ids
+    teams_in_deleted_orgs: Final = await fetch_in_chunks(
+        data.organization_ids,
+        lambda chunk: database_rows.TeamRowsRepository(prisma_client).records_by_organization_id_in(chunk),
     )
     team_ids_in_deleted_orgs: Final = tuple(team.team_id for team in teams_in_deleted_orgs)
     raise_if_teams_hold_ptu_shares(team_ids_in_deleted_orgs, llm_router)

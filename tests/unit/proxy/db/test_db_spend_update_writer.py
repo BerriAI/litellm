@@ -67,6 +67,8 @@ from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpush
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def legacy_spend_writers(monkeypatch: pytest.MonkeyPatch) -> None:

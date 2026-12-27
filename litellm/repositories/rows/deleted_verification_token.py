@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -26,3 +27,11 @@ class DeletedVerificationTokenRowsRepository:
 
         row: Final = await self._repository.first_record_by_key_id_by_deleted_at_asc(key_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_DeletedVerificationToken, row)
+
+    async def records_by_token_in(
+        self, token_in: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_DeletedVerificationToken"]:
+        from prisma.models import LiteLLM_DeletedVerificationToken
+
+        rows: Final = await self._repository.records_by_token_in(list(token_in), use_writer=use_writer)
+        return [LiteLLM_DeletedVerificationToken.model_validate_json(row) for row in rows]

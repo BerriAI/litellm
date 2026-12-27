@@ -20,6 +20,8 @@ from litellm.proxy.common_utils.expired_ui_session_key_cleanup_manager import (
     ExpiredUISessionKeyCleanupManager,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TestExpiredUISessionKeyCleanupManager:
     """Test the ExpiredUISessionKeyCleanupManager class functionality."""
