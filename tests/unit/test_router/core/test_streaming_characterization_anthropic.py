@@ -1249,6 +1249,22 @@ async def test_a_context_window_fallback_that_sends_an_error_frame_before_conten
     assert recorder.outcomes == ["failure"]
 
 
+async def test_every_retry_of_a_failed_context_window_fallback_is_closed_before_the_error_reaches_the_caller(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    attempts: Final[list[ByteStream]] = []
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame(), opened=attempts))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=2)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    assert [attempt.closed for attempt in attempts] == [True, True, True], (
+        "a stream attempt records the tokens it used when it is closed, so one still open when the"
+        " request's failure is billed is left off the bill"
+    )
+
+
 async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the_context_window_fallback_fails(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
