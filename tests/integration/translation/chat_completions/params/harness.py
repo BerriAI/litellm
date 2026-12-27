@@ -40,9 +40,11 @@ def assert_param_contract(
     provider: SharedProvider,
 ) -> None:
     outcome: Final = contract.drop_params_on if drop_params else contract.drop_params_off
-    litellm_request: Final[dict[str, JsonValue]] = {**base.litellm_request, **CHAT_COMPLETIONS_PARAMS[param]}
-    if drop_params is not None:
-        litellm_request["drop_params"] = drop_params
+    litellm_request: Final[Mapping[str, JsonValue]] = {
+        **base.litellm_request,
+        **CHAT_COMPLETIONS_PARAMS[param],
+        **({} if drop_params is None else {"drop_params": drop_params}),
+    }
     if isinstance(outcome, Forwarded):
         assert_translation(
             replace(
