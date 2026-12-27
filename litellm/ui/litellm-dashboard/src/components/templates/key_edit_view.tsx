@@ -135,7 +135,8 @@ function KeyEditSession({
     values: toKeyEditFormValues(keyData),
     resetOptions: { keepDirtyValues: true },
   });
-  const { dirtyFields } = form.formState;
+  const { dirtyFields, defaultValues } = form.formState;
+  const promptCachingOffValue = defaultValues?.enable_prompt_caching == null ? null : false;
   const [promptsList, setPromptsList] = useState<string[]>([]);
   const [tagsList, setTagsList] = useState<Record<string, Tag>>({});
   const team = teams?.find((team) => team.team_id === keyData.team_id);
@@ -655,7 +656,11 @@ function KeyEditSession({
             )}
           >
             {({ value, onChange, ref: _ref, ...field }) => (
-              <Switch {...field} checked={Boolean(value)} onCheckedChange={onChange} />
+              <Switch
+                {...field}
+                checked={Boolean(value)}
+                onCheckedChange={(checked) => onChange(checked || promptCachingOffValue)}
+              />
             )}
           </FormField>
 

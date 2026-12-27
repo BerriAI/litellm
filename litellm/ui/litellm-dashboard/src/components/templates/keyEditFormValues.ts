@@ -41,7 +41,7 @@ export interface KeyEditFormValues {
   rpm_limit_type?: string | null;
   tpd_limit?: number | string | null;
   throttle_on_budget_exceeded?: boolean;
-  enable_prompt_caching?: boolean;
+  enable_prompt_caching?: boolean | null;
   max_parallel_requests?: number | string | null;
   default_estimated_output_tokens?: number | string | null;
   default_estimated_output_tokens_per_model?: string;
@@ -74,6 +74,11 @@ const readMetadata = (keyData: KeyResponse, key: string): unknown =>
     ? (keyData.metadata as Record<string, unknown>)[key]
     : undefined;
 
+const readStoredSwitch = (keyData: KeyResponse, key: string): boolean | null => {
+  const stored = readMetadata(keyData, key);
+  return stored == null ? null : Boolean(stored);
+};
+
 export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => ({
   key_alias: keyData.key_alias,
   models: keyData.models,
@@ -91,7 +96,7 @@ export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => 
   rpm_limit_type: (keyData as { rpm_limit_type?: string | null }).rpm_limit_type ?? null,
   tpd_limit: keyData.tpd_limit,
   throttle_on_budget_exceeded: Boolean(readMetadata(keyData, "throttle_on_budget_exceeded")),
-  enable_prompt_caching: Boolean(readMetadata(keyData, "enable_prompt_caching")),
+  enable_prompt_caching: readStoredSwitch(keyData, "enable_prompt_caching"),
   max_parallel_requests: keyData.max_parallel_requests,
   ...(estimateFields(keyData.metadata as Record<string, unknown> | null | undefined) as {
     default_estimated_output_tokens?: number | string | null;
@@ -149,7 +154,7 @@ export const keyEditFormSchema = z.object({
   rpm_limit_type: z.custom<string | null | undefined>().optional(),
   tpd_limit: z.custom<number | string | null | undefined>().optional(),
   throttle_on_budget_exceeded: z.custom<boolean | undefined>().optional(),
-  enable_prompt_caching: z.custom<boolean | undefined>().optional(),
+  enable_prompt_caching: z.custom<boolean | null | undefined>().optional(),
   max_parallel_requests: z.custom<number | string | null | undefined>().optional(),
   default_estimated_output_tokens: z
     .custom<number | string | null | undefined>()
@@ -213,7 +218,7 @@ export const toSubmittedValues = (
   rpm_limit_type: values.rpm_limit_type,
   tpd_limit: values.tpd_limit,
   throttle_on_budget_exceeded: values.throttle_on_budget_exceeded,
-  enable_prompt_caching: values.enable_prompt_caching,
+  ...(values.enable_prompt_caching == null ? {} : { enable_prompt_caching: values.enable_prompt_caching }),
   max_parallel_requests: values.max_parallel_requests,
   default_estimated_output_tokens: values.default_estimated_output_tokens,
   default_estimated_output_tokens_per_model: values.default_estimated_output_tokens_per_model,
