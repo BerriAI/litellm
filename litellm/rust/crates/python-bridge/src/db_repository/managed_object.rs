@@ -470,4 +470,348 @@ impl RustManagedObjectRepository {
             })?,
         )
     }
+    #[pyo3(signature = (all_owners, creator, team, cursor, *, use_writer=false))]
+    fn batch_cursor<'py>(
+        &self,
+        py: Python<'py>,
+        all_owners: bool,
+        creator: Option<String>,
+        team: Option<String>,
+        cursor: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .batch_cursor(
+                        all_owners,
+                        creator.as_deref(),
+                        team.as_deref(),
+                        &cursor,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (owner, cursor, take, *, use_writer=false))]
+    fn visible_batch_page<'py>(
+        &self,
+        py: Python<'py>,
+        owner: (bool, Option<String>, Option<String>),
+        cursor: Option<String>,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (all_owners, creator, team) = owner;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .visible_batch_page(
+                        litellm_repositories::VisibleBatchPageParams {
+                            all_owners,
+                            creator: creator.as_deref(),
+                            team: team.as_deref(),
+                            cursor: cursor.as_deref(),
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (object_id, *, use_writer=false))]
+    fn first_by_either_object_id<'py>(
+        &self,
+        py: Python<'py>,
+        object_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .first_by_either_object_id(&object_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn refresh_stored_object<'py>(
+        &self,
+        py: Python<'py>,
+        unified_object_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .refresh_stored_object(&unified_object_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn store_object<'py>(
+        &self,
+        py: Python<'py>,
+        insert_values: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let insert_values = super::json_document("insert_values", insert_values)?;
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .store_object(&insert_values, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn track_background_response<'py>(
+        &self,
+        py: Python<'py>,
+        values: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .track_background_response(&values)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, window, cursor, take, *, use_writer=false))]
+    fn legacy_polling_batches<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: (Vec<String>, Option<String>),
+        window: (
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        cursor: (Option<chrono::DateTime<chrono::Utc>>, Option<String>),
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (excluded_statuses, prefix) = criteria;
+        let (through, since) = window;
+        let (after_time, after_id) = cursor;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_polling_batches(
+                        litellm_repositories::LegacyPollingBatchesParams {
+                            excluded_statuses: &excluded_statuses,
+                            prefix: prefix.as_deref(),
+                            through,
+                            since,
+                            after_time,
+                            after_id: after_id.as_deref(),
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn legacy_expire_unfinished_batch<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        terminal: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_expire_unfinished_batch(&record_id, updated_at, &terminal)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn legacy_finalize_unbilled_batch<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        status: String,
+        file_object: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_finalize_unbilled_batch(&record_id, updated_at, &status, &file_object)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn legacy_retire_batch<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_retire_batch(&record_id, updated_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, window, cursor, take, *, use_writer=false))]
+    fn polling_batches<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: (Vec<String>, Option<String>),
+        window: (
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        cursor: (Option<chrono::DateTime<chrono::Utc>>, Option<String>),
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (excluded_statuses, prefix) = criteria;
+        let (through, since) = window;
+        let (after_time, after_id) = cursor;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .polling_batches(
+                        litellm_repositories::PollingBatchesParams {
+                            excluded_statuses: &excluded_statuses,
+                            prefix: prefix.as_deref(),
+                            through,
+                            since,
+                            after_time,
+                            after_id: after_id.as_deref(),
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn expire_unfinished_batch<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        terminal: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .expire_unfinished_batch(&record_id, &terminal)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn finalize_unbilled_batch<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        status: String,
+        file_object: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .finalize_unbilled_batch(&record_id, &status, &file_object)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn retire_batch<'py>(&self, py: Python<'py>, record_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .retire_batch(&record_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

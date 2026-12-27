@@ -514,3 +514,206 @@ async def test_customer_spend_uses_the_active_override_clock_and_skips_already_c
         (parent,),
         database_url=writer,
     ) == [{"spend": 7}, {"spend": 17}]
+
+
+@pytest.mark.asyncio
+async def test_tracking_a_background_response_rejects_duplicates_on_either_identifier(writer: str) -> None:
+    from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.repositories.rows import ManagedObjectRowsRepository
+    from litellm.responses.utils import ResponsesAPIRequestUtils
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    first, second, third = (
+        ResponsesAPIRequestUtils._build_responses_api_response_id("openai", uuid.uuid4().hex, uuid.uuid4().hex)
+        for _ in range(3)
+    )
+    owner: Final = UserAPIKeyAuth(user_id=uuid.uuid4().hex)
+    async with connected_proxy_database(writer) as client:
+        hook: Final = PROXY_LiteLLMManagedFiles(InternalUsageCache(DualCache()), client)
+        objects: Final = ManagedObjectRowsRepository(client)
+
+        async def track(identity: str) -> bool:
+            response: Final = ResponsesAPIResponse(id=identity, created_at=1, output=[], status="queued")
+            return await hook.track_untracked_background_response(identity, response, owner, ["original"])
+
+        assert await track(first)
+        assert not await track(first)
+        original: Final = await objects.first_record_by_unified_object_id(first)
+        assert original is not None
+        assert await objects.update_rows_model_object_id_by_id(original.id, second) == 1
+        assert not await track(first)
+        assert not await track(second)
+        assert await track(third)
+        saved: Final = await objects.first_record_by_unified_object_id(first)
+        assert saved is not None and saved.model_object_id == second
+        assert saved.request_tags == ["original"] and saved.created_by == owner.user_id
+        assert await objects.first_record_by_unified_object_id(second) is None
+
+
+@pytest.mark.asyncio
+async def test_managed_file_visibility_checks_ownership_and_model_on_both_sides_of_a_cursor(writer: str) -> None:
+    from litellm.repositories.rows import ManagedFileRowsRepository
+
+    owner, team, other = (uuid.uuid4().hex for _ in range(3))
+    async with connected_proxy_database(writer) as client:
+        files: Final = ManagedFileRowsRepository(client)
+
+        async def store(suffix: str, creator: str, team_id: str | None, model: str, storage: str | None = None) -> str:
+            identifier: Final = owner + suffix
+            changes: Final = {"model_mappings": {model: suffix}, "flat_model_file_ids": [identifier]}
+            result: Final = await files.store_file(
+                {
+                    "unified_file_id": identifier,
+                    "created_by": creator,
+                    "team_id": team_id,
+                    "storage_backend": storage,
+                    **changes,
+                },
+                changes,
+            )
+            return result.unified_file_id
+
+        first: Final = await store("1", owner, None, "allowed")
+        await store("2", owner, None, "unavailable")
+        stored: Final = await store("3", other, team, "unavailable", "storage")
+        forbidden: Final = await store("4", other, None, "allowed")
+        last: Final = await store("5", other, team, "allowed")
+        await store("1", other, None, "allowed")
+        write_rows(
+            'UPDATE "LiteLLM_ManagedFileTable" SET created_at=statement_timestamp() WHERE starts_with(unified_file_id,%s)',
+            (owner,),
+            database_url=writer,
+        )
+        assert await files.file_cursor(False, owner, team, forbidden) is None
+        assert await files.visible_file_page(False, None, None, None, None, False, 20) == []
+        assert [
+            row.unified_file_id
+            for row in await files.visible_file_page(False, owner, team, ["allowed"], None, False, 2)
+        ] == [last, stored]
+        assert [
+            row.unified_file_id
+            for row in await files.visible_file_page(False, owner, team, ["allowed"], stored, False, 2)
+        ] == [first]
+        assert [
+            row.unified_file_id
+            for row in await files.visible_file_page(False, owner, team, ["allowed"], stored, True, 2)
+        ] == [last]
+        assert [
+            row.unified_file_id for row in await files.owned_provider_files(False, owner, None, [first, forbidden])
+        ] == [first]
+
+
+@pytest.mark.asyncio
+async def test_batch_polling_respects_the_window_and_never_finalizes_a_lost_claim(writer: str) -> None:
+    from litellm.repositories.rows import ManagedObjectRowsRepository
+
+    prefix: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        jobs: Final = ManagedObjectRowsRepository(client)
+        first: Final = await jobs.store_object(
+            {
+                "file_purpose": "batch",
+                "unified_object_id": prefix,
+                "model_object_id": uuid.uuid4().hex,
+                "status": "running",
+                "file_object": {},
+            },
+            {},
+        )
+        assert [
+            row.id for row in await jobs.polling_batches(["cancelled"], prefix, first.created_at, None, None, None, 2)
+        ] == [first.id]
+        assert not await jobs.polling_batches([], prefix, first.created_at, first.created_at, None, None, 2)
+        assert not await jobs.polling_batches([], prefix, first.created_at, None, first.created_at, first.id, 2)
+        assert await jobs.legacy_retire_batch(first.id, first.updated_at - timedelta(seconds=1)) == 0
+        assert await jobs.expire_unfinished_batch(first.id, ["running"]) == 0
+        assert await jobs.finalize_unbilled_batch(first.id, "completed", json.dumps({"finished": True})) == 1
+        assert await jobs.finalize_unbilled_batch(first.id, "cancelled", "{}") == 0
+        assert not await jobs.polling_batches([], prefix, first.created_at, None, None, None, 2)
+        current: Final = await jobs.first_record_by_unified_object_id(prefix)
+        assert current is not None and current.status == "completed" and current.file_object == {"finished": True}
+
+
+@pytest.mark.asyncio
+async def test_skill_file_content_round_trips_binary_data_across_owner_scopes(writer: str) -> None:
+    from litellm.llms.litellm_proxy.skills.handler import _prisma_skill_to_litellm
+    from litellm.repositories.rows import SkillsRowsRepository
+
+    owner: Final = uuid.uuid4().hex
+    payload: Final = bytes(range(256))
+    async with connected_proxy_database(writer) as client:
+        skills: Final = SkillsRowsRepository(client)
+        saved: Final = await skills.create_skill(
+            {"skill_id": uuid.uuid4().hex, "source": "custom", "created_by": owner, "metadata": {"content": "binary"}},
+            payload,
+        )
+        assert _prisma_skill_to_litellm(saved).file_content == payload
+        assert not await skills.skills_by_creators([], 0, 10)
+        (listed,) = await skills.skills_by_creators([owner], 0, 10)
+        assert listed.skill_id == saved.skill_id and _prisma_skill_to_litellm(listed).file_content == payload
+
+
+@pytest.mark.asyncio
+async def test_attempt_totals_only_count_the_requested_jobs(writer: str) -> None:
+    from litellm.repositories.rows import ShadowEvalAttemptRowsRepository
+
+    job: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        attempts: Final = ShadowEvalAttemptRowsRepository(client)
+        identities: Final = {
+            (
+                await attempts.record_attempt(
+                    {
+                        "job_id": identity,
+                        "request_id": uuid.uuid4().hex,
+                        "outcome": "tie",
+                        "judge_cost": price,
+                        "shadow_classifier_cost": price * 2,
+                    }
+                )
+            ).id
+            for identity, price in ((job, 1), (job, 2), (uuid.uuid4().hex, 9))
+        }
+        assert len(identities) == 3
+        (summary,) = await attempts.attempts_by_job([job])
+        assert summary == {
+            "job_id": job,
+            "_count": {"_all": 2},
+            "_sum": {"judge_cost": 3, "shadow_classifier_cost": 6, "shadow_cost": 0},
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_batch_without_the_processed_column_uses_the_original_timestamp_guard() -> None:
+    from litellm.repositories.rows import ManagedObjectRowsRepository
+
+    prefix: Final = uuid.uuid4().hex
+    with migrated_database() as legacy:
+        write_rows(
+            'ALTER TABLE "LiteLLM_ManagedObjectTable" RENAME COLUMN batch_processed TO unused_flag',
+            (),
+            database_url=legacy,
+        )
+        write_rows(
+            'INSERT INTO "LiteLLM_ManagedObjectTable" '
+            "(id, model_object_id, unified_object_id, file_object, status, file_purpose, created_at, updated_at) "
+            "VALUES (%s, %s, %s, '{}', 'running', 'batch', now() AT TIME ZONE 'UTC', "
+            "(now() AT TIME ZONE 'UTC') - interval '1 day')",
+            (uuid.uuid4().hex, uuid.uuid4().hex, prefix),
+            database_url=legacy,
+        )
+        async with connected_proxy_database(legacy) as client:
+            jobs: Final = ManagedObjectRowsRepository(client)
+            with pytest.raises(transactions.QueryFailure) as missing:
+                await jobs.first_record_by_file_purpose_and_batch_processed("batch", False)
+            assert missing.value.sqlstate == "42703"
+            through: Final = datetime.now(timezone.utc) + timedelta(hours=1)
+            (job,) = await jobs.legacy_polling_batches(["completed"], prefix, through, None, None, None, 5)
+            assert not job.batch_processed
+            assert await jobs.legacy_finalize_unbilled_batch(job.id, job.updated_at, "completed", "{}") == 1
+            assert await jobs.legacy_retire_batch(job.id, job.updated_at) == 0
+            assert not await jobs.legacy_polling_batches(["completed"], prefix, through, None, None, None, 5)

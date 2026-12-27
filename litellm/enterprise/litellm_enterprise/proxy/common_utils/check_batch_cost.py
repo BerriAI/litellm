@@ -33,18 +33,14 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import ManagedObjectRepository
-from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.repositories import transactions as database_transactions
 from litellm.types.utils import SpecialEnums
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
     from litellm.batches.batch_line_items import BatchFileProvider
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.utils import PrismaClient, ProxyLogging
-    from litellm.repositories.prisma_protocols import TableActions
     from litellm.router import Router
     from litellm.types.router import Deployment
     from litellm.types.utils import LiteLLMBatch
@@ -96,14 +92,6 @@ async def _file_content_bytes(file_content: object) -> bytes:
     return cast(bytes, file_content)
 
 
-def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[ManagedObjectRow]":
-    return ManagedObjectRepository(prisma_client).table
-
-
-def _token_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return VerificationTokenRepository(prisma_client).table
-
-
 @dataclass(frozen=True, slots=True)
 class _UnmanagedBatchModel:
     llm_provider: str
@@ -148,8 +136,7 @@ class CheckBatchCost:
 
     @staticmethod
     def _is_missing_batch_processed_column_error(err: Exception) -> bool:
-        message: Final = str(err).lower()
-        return "batch_processed" in message or "unknown column" in message or "does not exist" in message
+        return isinstance(err, database_transactions.QueryFailure) and err.sqlstate == "42703"
 
     async def confirm_batch_processed_support(self) -> None:
         """
@@ -172,61 +159,38 @@ class CheckBatchCost:
             return
         self.batch_processed_support_confirmed = True
 
-    def _polled_unified_ids(self) -> Mapping[str, object]:
-        if self.tracks_unmanaged_batch_cost:
-            return {}
-        return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
+    async def _fallback_find_jobs(self) -> Sequence[ManagedObjectRow]:
+        return await self._find_jobs(("failed", "expired", "cancelled", "complete", "completed", "stale_expired"))
 
-    async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
-        """Query batch jobs without the batch_processed filter (for older schemas)."""
-        return await self._find_jobs(
-            where={
-                **self._polled_unified_ids(),
-                "file_purpose": "batch",
-                "status": {
-                    "not_in": [
-                        "failed",
-                        "expired",
-                        "cancelled",
-                        "complete",
-                        "completed",
-                        "stale_expired",
-                    ]
-                },
-            },
-        )
-
-    async def _find_jobs(self, where: Mapping[str, object]) -> Sequence[ManagedObjectRow]:
+    async def _find_jobs(self, excluded: Sequence[str]) -> Sequence[ManagedObjectRow]:
         lead_arrivals: Final = self._poll_arrivals
         self._poll_arrivals = not lead_arrivals
         lead_share: Final = MAX_OBJECTS_PER_POLL_CYCLE - MAX_OBJECTS_PER_POLL_CYCLE // 2
-        lead: Final = await self._find_job_page(where, arrivals=lead_arrivals, take=lead_share)
+        lead: Final = await self._find_job_page(excluded, arrivals=lead_arrivals, take=lead_share)
         trail: Final = await self._find_job_page(
-            where, arrivals=not lead_arrivals, take=MAX_OBJECTS_PER_POLL_CYCLE - len(lead)
+            excluded, arrivals=not lead_arrivals, take=MAX_OBJECTS_PER_POLL_CYCLE - len(lead)
         )
         spill: Final = (
             await self._find_job_page(
-                where, arrivals=lead_arrivals, take=MAX_OBJECTS_PER_POLL_CYCLE - len(lead) - len(trail)
+                excluded, arrivals=lead_arrivals, take=MAX_OBJECTS_PER_POLL_CYCLE - len(lead) - len(trail)
             )
             if len(lead) == lead_share
             else ()
         )
         return _unique_jobs((*lead, *trail, *spill))
 
-    async def _find_job_page(
-        self, where: Mapping[str, object], *, arrivals: bool, take: int
-    ) -> Sequence[ManagedObjectRow]:
+    async def _find_job_page(self, excluded: Sequence[str], *, arrivals: bool, take: int) -> Sequence[ManagedObjectRow]:
         if take == 0:
             return ()
         resumed_mid_lane: Final = (self._arrival_cursor if arrivals else self._poll_cursor) is not None
-        page: Final = await self._find_job_page_from_cursor(where, arrivals=arrivals, take=take)
+        page: Final = await self._find_job_page_from_cursor(excluded, arrivals=arrivals, take=take)
         if len(page) == take or not resumed_mid_lane:
             return page
-        wrapped: Final = await self._find_job_page_from_cursor(where, arrivals=arrivals, take=take - len(page))
+        wrapped: Final = await self._find_job_page_from_cursor(excluded, arrivals=arrivals, take=take - len(page))
         return _unique_jobs((*page, *wrapped))
 
     async def _find_job_page_from_cursor(
-        self, where: Mapping[str, object], *, arrivals: bool, take: int
+        self, excluded: Sequence[str], *, arrivals: bool, take: int
     ) -> Sequence[ManagedObjectRow]:
         cursor: Final = self._arrival_cursor if arrivals else self._poll_cursor
         if cursor is None:
@@ -235,26 +199,26 @@ class CheckBatchCost:
             else:
                 self._poll_before = self._clock() - RECENT_BATCH_POLL_WINDOW
         before: Final = self._arrival_before if arrivals else self._poll_before
-        page: Final = await _managed_object_table(self.prisma_client).find_many(
-            where={
-                **where,
-                "created_at": {
-                    "lte": before,
-                    **({"gt": before - RECENT_BATCH_POLL_WINDOW} if arrivals else {}),
-                },
-                **(
-                    {
-                        "OR": [
-                            {"created_at": {"gt": cursor[0]}},
-                            {"created_at": cursor[0], "id": {"gt": cursor[1]}},
-                        ]
-                    }
-                    if cursor is not None
-                    else {}
-                ),
-            },
-            take=take,
-            order=[{"created_at": "asc"}, {"id": "asc"}],
+        page: Final = (
+            await database_rows.ManagedObjectRowsRepository(self.prisma_client).polling_batches(
+                excluded,
+                None if self.tracks_unmanaged_batch_cost else MANAGED_UNIFIED_ID_B64_PREFIX,
+                before,
+                before - RECENT_BATCH_POLL_WINDOW if arrivals else None,
+                cursor[0] if cursor else None,
+                cursor[1] if cursor else None,
+                take,
+            )
+            if self._has_batch_processed_column
+            else await database_rows.ManagedObjectRowsRepository(self.prisma_client).legacy_polling_batches(
+                excluded,
+                None if self.tracks_unmanaged_batch_cost else MANAGED_UNIFIED_ID_B64_PREFIX,
+                before,
+                before - RECENT_BATCH_POLL_WINDOW if arrivals else None,
+                cursor[0] if cursor else None,
+                cursor[1] if cursor else None,
+                take,
+            )
         )
         next_cursor: Final = (page[-1].created_at, page[-1].id) if len(page) == take else None
         if arrivals:
@@ -262,11 +226,6 @@ class CheckBatchCost:
         else:
             self._poll_cursor = next_cursor
         return page
-
-    def _unprocessed_snapshot(self, job: ManagedObjectRow) -> Mapping[str, object]:
-        if self._has_batch_processed_column:
-            return {"id": job.id, "batch_processed": False}
-        return {"id": job.id, "updated_at": job.updated_at}
 
     def _is_past_give_up_age(self, job: ManagedObjectRow) -> bool:
         return job.created_at < self._clock() - GIVE_UP_POLLING_AFTER
@@ -293,12 +252,14 @@ class CheckBatchCost:
 
     async def _expire_unfinished(self, job: ManagedObjectRow) -> None:
         try:
-            expired: Final = await _managed_object_table(self.prisma_client).update_many(
-                where={
-                    **self._unprocessed_snapshot(job),
-                    "status": {"not_in": list(TERMINAL_MANAGED_OBJECT_STATUSES)},
-                },
-                data={"status": "stale_expired"},
+            expired: Final = (
+                await database_rows.ManagedObjectRowsRepository(self.prisma_client).expire_unfinished_batch(
+                    job.id, tuple(TERMINAL_MANAGED_OBJECT_STATUSES)
+                )
+                if self._has_batch_processed_column
+                else await database_rows.ManagedObjectRowsRepository(self.prisma_client).legacy_expire_unfinished_batch(
+                    job.id, job.updated_at, tuple(TERMINAL_MANAGED_OBJECT_STATUSES)
+                )
             )
         except Exception as db_err:
             verbose_proxy_logger.error(f"CheckBatchCost: failed to mark stale job {job.id} as stale_expired: {db_err}")
@@ -325,11 +286,13 @@ class CheckBatchCost:
         once enough such rows accumulate no newer batch is ever reached. Older schemas
         without batch_processed can only be excluded through the status filter.
         """
-        data: Final = {"batch_processed": True} if self._has_batch_processed_column else {"status": "stale_expired"}
         try:
-            retired: Final = await _managed_object_table(self.prisma_client).update_many(
-                where=self._unprocessed_snapshot(job),
-                data=data,
+            retired: Final = (
+                await database_rows.ManagedObjectRowsRepository(self.prisma_client).retire_batch(job.id)
+                if self._has_batch_processed_column
+                else await database_rows.ManagedObjectRowsRepository(self.prisma_client).legacy_retire_batch(
+                    job.id, job.updated_at
+                )
             )
         except Exception as db_err:
             verbose_proxy_logger.error(f"CheckBatchCost: failed to retire uncostable job {job.id} ({reason}): {db_err}")
@@ -462,14 +425,14 @@ class CheckBatchCost:
                 db_batch_object=job,
                 unified_batch_id=_is_base64_encoded_unified_file_id(job.unified_object_id),
             )
-            update_data: Final[dict[str, object]] = {
-                "status": response.status,
-                "file_object": response.model_dump_json(),
-                **({"batch_processed": True} if self._has_batch_processed_column else {}),
-            }
-            finalized: Final = await _managed_object_table(self.prisma_client).update_many(
-                where=self._unprocessed_snapshot(job),
-                data=update_data,
+            finalized: Final = (
+                await database_rows.ManagedObjectRowsRepository(self.prisma_client).finalize_unbilled_batch(
+                    job.id, response.status, response.model_dump_json()
+                )
+                if self._has_batch_processed_column
+                else await database_rows.ManagedObjectRowsRepository(self.prisma_client).legacy_finalize_unbilled_batch(
+                    job.id, job.updated_at, response.status, response.model_dump_json()
+                )
             )
             if finalized == 0:
                 return False
@@ -1198,14 +1161,7 @@ class CheckBatchCost:
                 # endpoint may transition a batch to "complete" before
                 # CheckBatchCost runs.  The batch_processed=False filter
                 # already prevents reprocessing finished batches.
-                jobs = await self._find_jobs(
-                    where={
-                        **self._polled_unified_ids(),
-                        "file_purpose": "batch",
-                        "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},  # bounded-ok: four fixed statuses
-                    },
-                )
+                jobs = await self._find_jobs(tuple(UNPOLLED_BATCH_STATUSES))
                 self.batch_processed_support_confirmed = True
             except Exception as query_err:
                 if not self._is_missing_batch_processed_column_error(query_err):

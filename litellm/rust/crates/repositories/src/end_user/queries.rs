@@ -198,6 +198,34 @@ pub(super) async fn end_user_reset_page(
     .await?)
 }
 
+pub(super) async fn budget_metrics_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    include_default: bool,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/budget_metrics_page.sql",
+        include_default,
+        skip,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn budget_metrics_count(
+    executor: impl sqlx::PgExecutor<'_>,
+    include_default: bool,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/budget_metrics_count.sql",
+        include_default
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

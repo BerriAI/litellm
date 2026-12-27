@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\"\nSET status = 'stale_expired', updated_at = (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nWHERE id = $1 AND updated_at = ($2::timestamptz AT TIME ZONE 'UTC')\n  AND status <> ALL($3::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ec065a96055f905f4e834262f7876bb1d454639389695424b47a4e1dbac19ef"
+}

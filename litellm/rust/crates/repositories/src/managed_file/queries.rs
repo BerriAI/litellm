@@ -83,6 +83,105 @@ pub(super) async fn delete_rows_by_unified_file_id_in(
     .rows_affected())
 }
 
+pub(super) async fn file_cursor(
+    executor: impl sqlx::PgExecutor<'_>,
+    all_owners: bool,
+    creator: Option<&str>,
+    team: Option<&str>,
+    cursor: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/file_cursor.sql",
+        all_owners,
+        creator,
+        team,
+        cursor
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn visible_file_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::VisibleFilePageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::VisibleFilePageParams {
+        all_owners,
+        creator,
+        team,
+        model_keys,
+        cursor,
+        ascending,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/visible_file_page.sql",
+        all_owners,
+        creator,
+        team,
+        model_keys,
+        cursor,
+        ascending,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn by_any_file_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    spellings: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/managed_file/queries/by_any_file_id.sql", spellings)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn owned_provider_files(
+    executor: impl sqlx::PgExecutor<'_>,
+    all_owners: bool,
+    creator: Option<&str>,
+    team: Option<&str>,
+    provider_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/owned_provider_files.sql",
+        all_owners,
+        creator,
+        team,
+        provider_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn provider_files(
+    executor: impl sqlx::PgExecutor<'_>,
+    spellings: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/managed_file/queries/provider_files.sql", spellings)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn store_file(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/store_file.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -102,3 +102,18 @@ class EndUserRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_EndUserTable.model_validate_json(row) for row in stored]
+
+    async def budget_metrics_page(
+        self, include_default: bool, skip: int, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_EndUserTable]":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.budget_metrics_page(
+            include_default, skip, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_EndUserTable.model_validate_json(row) for row in stored]
+
+    async def budget_metrics_count(self, include_default: bool, *, use_writer: bool = False) -> int:
+        return await self._repository.budget_metrics_count(
+            include_default, use_writer=rust_database.read_from_writer(use_writer)
+        )

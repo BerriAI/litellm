@@ -274,6 +274,249 @@ pub(super) async fn expire_stale_responses(
     .rows_affected())
 }
 
+pub(super) async fn batch_cursor(
+    executor: impl sqlx::PgExecutor<'_>,
+    all_owners: bool,
+    creator: Option<&str>,
+    team: Option<&str>,
+    cursor: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/batch_cursor.sql",
+        all_owners,
+        creator,
+        team,
+        cursor
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn visible_batch_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::VisibleBatchPageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::VisibleBatchPageParams {
+        all_owners,
+        creator,
+        team,
+        cursor,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/visible_batch_page.sql",
+        all_owners,
+        creator,
+        team,
+        cursor,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn first_by_either_object_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/first_by_either_object_id.sql",
+        object_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn refresh_stored_object(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_object_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/refresh_stored_object.sql",
+        unified_object_id,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn store_object(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/store_object.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn track_background_response(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/track_background_response.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn legacy_polling_batches(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::LegacyPollingBatchesParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::LegacyPollingBatchesParams {
+        excluded_statuses,
+        prefix,
+        through,
+        since,
+        after_time,
+        after_id,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/legacy_polling_batches.sql",
+        excluded_statuses,
+        prefix,
+        through,
+        since,
+        after_time,
+        after_id,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn legacy_expire_unfinished_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    terminal: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/legacy_expire_unfinished_batch.sql",
+        record_id,
+        updated_at,
+        terminal
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn legacy_finalize_unbilled_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    status: &str,
+    file_object: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/legacy_finalize_unbilled_batch.sql",
+        record_id,
+        updated_at,
+        status,
+        file_object
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn legacy_retire_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/legacy_retire_batch.sql",
+        record_id,
+        updated_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn polling_batches(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::PollingBatchesParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::PollingBatchesParams {
+        excluded_statuses,
+        prefix,
+        through,
+        since,
+        after_time,
+        after_id,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/polling_batches.sql",
+        excluded_statuses,
+        prefix,
+        through,
+        since,
+        after_time,
+        after_id,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn expire_unfinished_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    terminal: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/expire_unfinished_batch.sql",
+        record_id,
+        terminal
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn finalize_unbilled_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    status: &str,
+    file_object: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/finalize_unbilled_batch.sql",
+        record_id,
+        status,
+        file_object
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn retire_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/managed_object/queries/retire_batch.sql", record_id)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object(\n    'job_id', job_id, '_count', jsonb_build_object('_all', count(*)),\n    '_sum', jsonb_build_object('judge_cost', sum(judge_cost), 'shadow_cost', sum(shadow_cost),\n                               'shadow_classifier_cost', sum(shadow_classifier_cost))\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ShadowEvalAttempt\"\nWHERE job_id = ANY($1::text[])\nGROUP BY job_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0e2df1a991e29cce24c8b6fcf2dedb75c771c1a75a35a7562f5a0fc8f1eb2cbc"
+}

@@ -91,7 +91,6 @@ from litellm.models.user import LiteLLM_UserTable
 from litellm.models.verification_token import LiteLLM_DeletedVerificationToken
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.repositories import rows as database_rows
-from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import deployment_metadata
 from litellm.types.guardrails import GuardrailEventHooks
@@ -124,10 +123,6 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from prisma import models as prisma_models
-    from prisma.types import (
-        LiteLLM_EndUserTableInclude,
-        LiteLLM_EndUserTableOrderByInput,
-    )
     from prometheus_client import Counter as PrometheusCounter
     from prometheus_client import Gauge
     from prometheus_client.metrics import MetricWrapperBase
@@ -138,12 +133,6 @@ if TYPE_CHECKING:
     from litellm.router import Router
 else:
     AsyncIOScheduler = Any
-
-_IsNotNull = TypedDict("_IsNotNull", {"not": ReadOnly[None]})
-
-
-class _BudgetedCustomerFilter(TypedDict):
-    budget_id: ReadOnly[_IsNotNull]
 
 
 class _DeploymentFailureLabelValues(TypedDict):
@@ -5090,22 +5079,19 @@ class PrometheusLogger(CustomLogger):
             return
 
         default_budget: Final = await self._get_default_customer_budget(prisma_client)
-        customers_table: Final = EndUserRepository(prisma_client).table
-        with_persisted_budget: Final[_BudgetedCustomerFilter] = {"budget_id": {"not": None}}
-        budgeted_customers: Final = None if default_budget is not None else with_persisted_budget
-        by_user_id: Final[LiteLLM_EndUserTableOrderByInput] = {"user_id": "asc"}
-        with_budget: Final[LiteLLM_EndUserTableInclude] = {"litellm_budget_table": True}
 
         async def fetch_customers(page_size: int, page: int) -> tuple[Sequence[_CustomerBudgetRow], int | None]:
             skip: Final = (page - 1) * page_size
-            customers: Final = await customers_table.find_many(
-                skip=skip,
-                take=page_size,
-                where=budgeted_customers,
-                order=by_user_id,
-                include=with_budget,
+            customers: Final = await database_rows.EndUserRowsRepository(prisma_client).budget_metrics_page(
+                default_budget is not None, skip, page_size
             )
-            total_count: Final = await customers_table.count(where=budgeted_customers) if page == 1 else None
+            total_count: Final = (
+                await database_rows.EndUserRowsRepository(prisma_client).budget_metrics_count(
+                    default_budget is not None
+                )
+                if page == 1
+                else None
+            )
             return customers, total_count
 
         async def set_customer_metrics(customers: Sequence[_CustomerBudgetRow]) -> None:

@@ -368,3 +368,13 @@ class KeyLookupRowsRepository:
 
     async def reset_spend_page(self, rows: str) -> int:
         return await self._repository.reset_spend_page(rows)
+
+    async def creator_billing_details(
+        self, token: str, *, use_writer: bool = False
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.creator_billing_details(
+            token, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)

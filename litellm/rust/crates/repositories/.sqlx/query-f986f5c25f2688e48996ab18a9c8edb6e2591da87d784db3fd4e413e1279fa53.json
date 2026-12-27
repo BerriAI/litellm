@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedFileTable\" AS r (\"unified_file_id\", \"created_by\", \"team_id\", \"model_mappings\", \"flat_model_file_ids\", \"file_object\", \"updated_by\", \"storage_backend\", \"storage_url\", \"id\", \"updated_at\")\nSELECT v.\"unified_file_id\",\n        v.\"created_by\",\n        v.\"team_id\",\n        ($1::jsonb ->> 'model_mappings')::jsonb,\n        CASE WHEN $1::jsonb ? 'flat_model_file_ids' THEN v.\"flat_model_file_ids\" ELSE '{}' END,\n        ($1::jsonb ->> 'file_object')::jsonb,\n        v.\"updated_by\",\n        v.\"storage_backend\",\n        v.\"storage_url\",\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedFileTable\", $1::jsonb) AS v\nON CONFLICT (\"unified_file_id\") DO UPDATE\nSET (\"model_mappings\", \"flat_model_file_ids\", \"file_object\", \"updated_by\", \"storage_backend\", \"storage_url\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'model_mappings' THEN ($2::jsonb ->> 'model_mappings')::jsonb ELSE r.\"model_mappings\" END,\n        CASE WHEN $2::jsonb ? 'flat_model_file_ids' THEN v.\"flat_model_file_ids\" ELSE r.\"flat_model_file_ids\" END,\n        CASE WHEN $2::jsonb ? 'file_object' THEN ($2::jsonb ->> 'file_object')::jsonb ELSE r.\"file_object\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        CASE WHEN $2::jsonb ? 'storage_backend' THEN v.\"storage_backend\" ELSE r.\"storage_backend\" END,\n        CASE WHEN $2::jsonb ? 'storage_url' THEN v.\"storage_url\" ELSE r.\"storage_url\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ManagedFileTable\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_file_ids', COALESCE(to_jsonb(r.\"flat_model_file_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f986f5c25f2688e48996ab18a9c8edb6e2591da87d784db3fd4e413e1279fa53"
+}

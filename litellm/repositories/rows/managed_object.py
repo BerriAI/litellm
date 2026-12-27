@@ -1,8 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustManagedObjectRepository
 
 if TYPE_CHECKING:
@@ -167,3 +168,172 @@ class ManagedObjectRowsRepository:
 
     async def expire_stale_responses(self, cutoff: datetime, batch_size: int) -> int:
         return await self._repository.expire_stale_responses(rust_database.utc(cutoff), batch_size)
+
+    async def batch_cursor(
+        self, all_owners: bool, creator: str | None, team: str | None, cursor: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.batch_cursor(
+            all_owners, creator, team, cursor, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def visible_batch_page(
+        self,
+        all_owners: bool,
+        creator: str | None,
+        team: str | None,
+        cursor: str | None,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedObjectTable]":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.visible_batch_page(
+            (all_owners, creator, team), cursor, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in stored]
+
+    async def first_by_either_object_id(
+        self, object_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.first_by_either_object_id(
+            object_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def refresh_stored_object(self, unified_object_id: str, changes: Mapping[str, object]) -> int:
+        return await self._repository.refresh_stored_object(
+            unified_object_id, encode_fields(changes, ("file_object", "updated_by", "status"), ("file_object",))
+        )
+
+    async def store_object(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_ManagedObjectTable":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.store_object(
+            encode_fields(
+                insert_values,
+                (
+                    "unified_object_id",
+                    "model_object_id",
+                    "file_purpose",
+                    "created_by",
+                    "team_id",
+                    "org_id",
+                    "api_key",
+                    "request_tags",
+                    "end_user_id",
+                    "file_object",
+                    "updated_by",
+                    "status",
+                    "creator_billing_context",
+                    "batch_processed",
+                ),
+                ("request_tags", "file_object", "creator_billing_context"),
+            ),
+            encode_fields(changes, ("file_object", "updated_by", "status"), ("file_object",)),
+        )
+        return LiteLLM_ManagedObjectTable.model_validate_json(stored)
+
+    async def track_background_response(self, values: Mapping[str, object]) -> "LiteLLM_ManagedObjectTable":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.track_background_response(
+            encode_fields(
+                values,
+                (
+                    "unified_object_id",
+                    "model_object_id",
+                    "file_purpose",
+                    "created_by",
+                    "team_id",
+                    "org_id",
+                    "api_key",
+                    "request_tags",
+                    "end_user_id",
+                    "file_object",
+                    "updated_by",
+                    "status",
+                ),
+                ("request_tags", "file_object"),
+            )
+        )
+        return LiteLLM_ManagedObjectTable.model_validate_json(stored)
+
+    async def legacy_polling_batches(
+        self,
+        excluded_statuses: Sequence[str],
+        prefix: str | None,
+        through: datetime,
+        since: datetime | None,
+        after_time: datetime | None,
+        after_id: str | None,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedObjectTable]":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.legacy_polling_batches(
+            (list(excluded_statuses), prefix),
+            (rust_database.utc(through), rust_database.utc(since) if since is not None else None),
+            (rust_database.utc(after_time) if after_time is not None else None, after_id),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in stored]
+
+    async def legacy_expire_unfinished_batch(
+        self, record_id: str, updated_at: datetime, terminal: Sequence[str]
+    ) -> int:
+        return await self._repository.legacy_expire_unfinished_batch(
+            record_id, rust_database.utc(updated_at), list(terminal)
+        )
+
+    async def legacy_finalize_unbilled_batch(
+        self, record_id: str, updated_at: datetime, status: str, file_object: str
+    ) -> int:
+        return await self._repository.legacy_finalize_unbilled_batch(
+            record_id, rust_database.utc(updated_at), status, file_object
+        )
+
+    async def legacy_retire_batch(self, record_id: str, updated_at: datetime) -> int:
+        return await self._repository.legacy_retire_batch(record_id, rust_database.utc(updated_at))
+
+    async def polling_batches(
+        self,
+        excluded_statuses: Sequence[str],
+        prefix: str | None,
+        through: datetime,
+        since: datetime | None,
+        after_time: datetime | None,
+        after_id: str | None,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedObjectTable]":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.polling_batches(
+            (list(excluded_statuses), prefix),
+            (rust_database.utc(through), rust_database.utc(since) if since is not None else None),
+            (rust_database.utc(after_time) if after_time is not None else None, after_id),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in stored]
+
+    async def expire_unfinished_batch(self, record_id: str, terminal: Sequence[str]) -> int:
+        return await self._repository.expire_unfinished_batch(record_id, list(terminal))
+
+    async def finalize_unbilled_batch(self, record_id: str, status: str, file_object: str) -> int:
+        return await self._repository.finalize_unbilled_batch(record_id, status, file_object)
+
+    async def retire_batch(self, record_id: str) -> int:
+        return await self._repository.retire_batch(record_id)

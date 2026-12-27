@@ -34,7 +34,7 @@ from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATC
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypeIs, Unpack, assert_never
 
 import litellm
@@ -115,6 +115,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     request_tags_from_metadata,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
@@ -781,79 +782,11 @@ def _is_xai_batch_output(
 
 
 class _ManagedFileRow(Protocol):
-    unified_file_id: str
-    file_object: OpenAIFileObject
-    model_mappings: Mapping[str, str]
-    flat_model_file_ids: Sequence[str]
-    storage_backend: Optional[str]
-    storage_url: Optional[str]
-    created_by: Optional[str]
-    team_id: Optional[str]
-
-    def model_dump(self) -> Mapping[str, object]: ...
-
-
-class _ManagedFileTableActions(Protocol):
-    async def find_first(self, where: Mapping[str, object]) -> Optional[_ManagedFileRow]: ...
-
-    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object],
-        take: int = ...,
-        order: Union[Mapping[str, str], Sequence[Mapping[str, str]]] = ...,
-        cursor: Mapping[str, str] = ...,
-        skip: int = ...,
-    ) -> Sequence[_ManagedFileRow]: ...
-
-    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> _ManagedFileRow: ...
-
-    async def delete(self, where: Mapping[str, str]) -> Optional[_ManagedFileRow]: ...
-
-    async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-class _ManagedObjectTableActions(Protocol):
-    async def find_first(self, where: Mapping[str, object]) -> "Optional[PrismaManagedObjectRow]": ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object],
-        take: int,
-        order: Union[Mapping[str, str], Sequence[Mapping[str, str]]],
-        cursor: Mapping[str, str] = ...,
-        skip: int = ...,
-    ) -> "Sequence[PrismaManagedObjectRow]": ...
-
-    async def upsert(
-        self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]
-    ) -> "PrismaManagedObjectRow": ...
-
-    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def create(self, data: Mapping[str, object]) -> "PrismaManagedObjectRow": ...
-
-
-class _ManagedResourceDatabase(Protocol):
     @property
-    def litellm_managedfiletable(self) -> _ManagedFileTableActions: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
+    def unified_file_id(self) -> str: ...
 
     @property
-    def litellm_managedobjecttable(self) -> _ManagedObjectTableActions: ...
-
-
-class _ManagedResourcePrismaClient(Protocol):
-    @property
-    def db(self) -> _ManagedResourceDatabase: ...
-
-
-@runtime_checkable
-class _WriterRoutedDatabase(Protocol):
-    @property
-    def writer(self) -> _ManagedResourceDatabase: ...
+    def flat_model_file_ids(self) -> Sequence[str]: ...
 
 
 @runtime_checkable
@@ -865,11 +798,6 @@ class _UnifiedVectorStoreAccessChecker(Protocol):
 
 class _SchedulerWithJobLookup(Protocol):
     def get_job(self, job_id: str) -> object: ...
-
-
-class _CursorPageArgs(TypedDict, total=False):
-    cursor: Mapping[str, str]
-    skip: int
 
 
 class _RouterFileCallKwargs(TypedDict, total=False):
@@ -1034,14 +962,6 @@ def _start_deleting_redundant_uploads(
         )
 
 
-def _managed_database(prisma_client: _ManagedResourcePrismaClient) -> _ManagedResourceDatabase:
-    return prisma_client.db
-
-
-def _managed_file_table(prisma_client: _ManagedResourcePrismaClient) -> _ManagedFileTableActions:
-    return prisma_client.db.litellm_managedfiletable
-
-
 class _ListedFileRow(Protocol):
     @property
     def unified_file_id(self) -> str: ...
@@ -1056,18 +976,6 @@ class _ListedFileRow(Protocol):
     def storage_backend(self) -> str | None: ...
 
 
-class _ScopedFileRow(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    unified_file_id: str
-    file_object: JsonValue = None
-    model_mappings: Mapping[str, JsonValue]
-    storage_backend: str | None = None
-
-
-_SCOPED_FILE_ROWS: Final = TypeAdapter(tuple[_ScopedFileRow, ...])
-
-
 def _file_in_scope(row: _ListedFileRow, scope: FileListModelScope | None) -> bool:
     if scope is None or scope.holds(row.model_mappings, stored=row.storage_backend is not None):
         return True
@@ -1077,47 +985,16 @@ def _file_in_scope(row: _ListedFileRow, scope: FileListModelScope | None) -> boo
     return model is not None and scope.routes_uploaded_model_name(model)
 
 
-def _owner_condition(owner_filter: Mapping[str, object]) -> tuple[str, tuple[str, ...]]:
+def _owner_scope(owner_filter: Mapping[str, object]) -> tuple[bool, str | None, str | None]:
     match owner_filter:
         case {"OR": [{"created_by": str() as user_id}, {"team_id": str() as team_id}]}:
-            return '("created_by" = $1 OR "team_id" = $2)', (user_id, team_id)
+            return False, user_id, team_id
         case {"created_by": str() as user_id}:
-            return '"created_by" = $1', (user_id,)
+            return False, user_id, None
         case {"team_id": str() as team_id}:
-            return '"team_id" = $1', (team_id,)
+            return False, None, team_id
         case _:
-            return ("FALSE", ()) if owner_filter else ("TRUE", ())
-
-
-async def _scoped_file_rows(
-    database: _ManagedResourceDatabase,
-    owner_filter: Mapping[str, object],
-    model_mapping_keys: frozenset[str],
-    cursor_id: str | None,
-    direction: Literal["asc", "desc"],
-    take: int,
-) -> tuple[_ScopedFileRow, ...]:
-    owner_condition, owner_params = _owner_condition(owner_filter)
-    keys_param: Final = len(owner_params) + 1
-    comparison: Final = "<" if direction == "desc" else ">"
-    cursor_condition: Final = (
-        f'AND ("created_at", "unified_file_id") {comparison} (SELECT "created_at", "unified_file_id" '
-        f'FROM "LiteLLM_ManagedFileTable" WHERE "unified_file_id" = ${keys_param + 1}) '
-        if cursor_id
-        else ""
-    )
-    order: Final = direction.upper()
-    rows: Final = await database.query_raw(
-        'SELECT "unified_file_id", "file_object", "model_mappings", "storage_backend" FROM "LiteLLM_ManagedFileTable" '
-        f'WHERE {owner_condition} AND ("model_mappings" ?| ${keys_param}::text[] OR "storage_backend" IS NOT NULL) '
-        f'{cursor_condition}ORDER BY "created_at" {order}, "unified_file_id" {order} '
-        f"LIMIT ${keys_param + (2 if cursor_id else 1)}",
-        *owner_params,
-        sorted(model_mapping_keys),
-        *((cursor_id,) if cursor_id else ()),
-        take,
-    )
-    return _SCOPED_FILE_ROWS.validate_python(rows)
+            return not owner_filter, None, None
 
 
 def _iter_canonical_provider_file_ids(rows: Sequence[_ManagedFileRow]) -> Iterator[tuple[str, str]]:
@@ -1141,15 +1018,6 @@ def _iter_provider_file_id_pairs(
             unified_file_id := unified_by_canonical_id.get(canonical_provider_file_id(requested_provider_file_id))
         ) is not None:
             yield requested_provider_file_id, unified_file_id
-
-
-def _managed_object_table(prisma_client: _ManagedResourcePrismaClient) -> _ManagedObjectTableActions:
-    return prisma_client.db.litellm_managedobjecttable
-
-
-def _writer_database(db: _ManagedResourceDatabase) -> _ManagedResourceDatabase:
-    """Reads that feed a write must see the create that just happened; a lagging read replica may not"""
-    return db.writer if isinstance(db, _WriterRoutedDatabase) else db
 
 
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -1197,8 +1065,10 @@ def _with_model_id(
     return file_object if model_id is None else file_object.model_copy(update={"model_id": model_id})
 
 
-async def _stored_model_id(managed_object_table: _ManagedObjectTableActions, unified_object_id: str) -> str | None:
-    row: Final = await managed_object_table.find_first(where={"unified_object_id": unified_object_id})
+async def _stored_model_id(prisma_client: object, unified_object_id: str) -> str | None:
+    row: Final = await database_rows.ManagedObjectRowsRepository(prisma_client).first_record_by_unified_object_id(
+        unified_object_id, use_writer=True
+    )
     if row is None:
         return None
     try:
@@ -1353,10 +1223,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 f"storage_url={db_data.get('storage_url')}"
             )
 
-        result = await _managed_file_table(self.prisma_client).upsert(
-            where={"unified_file_id": file_id},
-            data={"create": db_data, "update": update_data},
-        )
+        result = await database_rows.ManagedFileRowsRepository(self.prisma_client).store_file(db_data, update_data)
         verbose_logger.debug(f"LiteLLM Managed File object with id={file_id} stored in db: {result}")
 
     async def _resolve_creator_org_id(self, user_api_key_dict: UserAPIKeyAuth) -> Optional[str]:
@@ -1429,14 +1296,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         since the poll query skips rows whose status column says the batch ended.
         """
         verbose_logger.info(f"Storing LiteLLM Managed {file_purpose} object with id={unified_object_id} in cache")
-        managed_database: Final = _managed_database(self.prisma_client)
-        managed_object_table: Final = managed_database.litellm_managedobjecttable
         preserved_model_id: Final = (
             creating_model_id
             if creating_model_id is not None or create_if_missing
-            else await _stored_model_id(
-                _writer_database(managed_database).litellm_managedobjecttable, unified_object_id
-            )
+            else await _stored_model_id(self.prisma_client, unified_object_id)
         )
         stored_object: Final = _with_model_id(_without_model_output(file_object), preserved_model_id)
         litellm_managed_object = LiteLLM_ManagedObjectTable(
@@ -1473,29 +1336,25 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             "updated_by": user_api_key_dict.user_id,
         }
         if not create_if_missing:
-            await managed_object_table.update_many(
-                where={"unified_object_id": unified_object_id},
-                data=update_columns,
+            await database_rows.ManagedObjectRowsRepository(self.prisma_client).refresh_stored_object(
+                unified_object_id, update_columns
             )
             return
-        await managed_object_table.upsert(
-            where={"unified_object_id": unified_object_id},
-            data={
-                "create": {
-                    "unified_object_id": unified_object_id,
-                    "file_object": postgres_storable_json(stored_object),
-                    "model_object_id": model_object_id,
-                    "file_purpose": file_purpose,
-                    "created_by": resolve_resource_owner_id(user_api_key_dict),
-                    "team_id": user_api_key_dict.team_id,
-                    "org_id": await self._resolve_creator_org_id(user_api_key_dict),
-                    "updated_by": user_api_key_dict.user_id,
-                    "status": file_object.status,
-                    **attribution_columns,
-                    "batch_processed": batch_processed,
-                },
-                "update": update_columns,
+        await database_rows.ManagedObjectRowsRepository(self.prisma_client).store_object(
+            {
+                "unified_object_id": unified_object_id,
+                "file_object": postgres_storable_json(stored_object),
+                "model_object_id": model_object_id,
+                "file_purpose": file_purpose,
+                "created_by": resolve_resource_owner_id(user_api_key_dict),
+                "team_id": user_api_key_dict.team_id,
+                "org_id": await self._resolve_creator_org_id(user_api_key_dict),
+                "updated_by": user_api_key_dict.user_id,
+                "status": file_object.status,
+                **attribution_columns,
+                "batch_processed": batch_processed,
             },
+            update_columns,
         )
 
     async def track_untracked_background_response(
@@ -1508,14 +1367,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         if not _addresses_a_proxy_issued_response({"response_id": response_id}):
             return False
         from prisma import Json
-        from prisma.errors import UniqueViolationError
 
         from litellm.proxy.hooks.responses_id_security import decrypted_response_id
 
         api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict) or None
         try:
-            await _managed_object_table(self.prisma_client).create(
-                data={
+            await database_rows.ManagedObjectRowsRepository(self.prisma_client).track_background_response(
+                {
                     "unified_object_id": response_id,
                     "model_object_id": decrypted_response_id(response_id),
                     "file_purpose": "response",
@@ -1530,8 +1388,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     **({"request_tags": Json([_storable_text(tag) for tag in request_tags])} if request_tags else {}),
                 }
             )
-        except UniqueViolationError:
-            return False
+        except database_transactions.QueryFailure as error:
+            if error.sqlstate == "23505":
+                return False
+            raise
         return True
 
     @with_service_target(_MANAGED_FILES_TARGET)
@@ -1579,16 +1439,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
     @with_service_target(_MANAGED_FILES_TARGET)
     async def forget_unified_file_id(self, file_id: str, litellm_parent_otel_span: Optional[Span] = None) -> None:
-        file_table: Final = _managed_file_table(self.prisma_client)
         spellings: Final = list(provider_file_id_spellings(file_id))
-        rows: Final = await file_table.find_many(
-            where={
-                "OR": [
-                    {"unified_file_id": {"in": spellings}},  # bounded-ok: at most four spellings of one file id
-                    {"flat_model_file_ids": {"hasSome": spellings}},
-                ]
-            }
-        )
+        rows: Final = await database_rows.ManagedFileRowsRepository(self.prisma_client).by_any_file_id(spellings)
         # A row that maps other provider copies still owns them.
         forgotten_ids: Final = [row.unified_file_id for row in rows if len(row.flat_model_file_ids) <= 1]
         for forgotten_id in forgotten_ids:
@@ -1640,8 +1492,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         """
         if self.prisma_client is None:
             return
-        managed_object = await _managed_object_table(self.prisma_client).find_first(
-            where={"OR": [{"unified_object_id": object_id}, {"model_object_id": object_id}]}
+        managed_object = await database_rows.ManagedObjectRowsRepository(self.prisma_client).first_by_either_object_id(
+            object_id
         )
         if managed_object is None:
             return
@@ -1679,7 +1531,6 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             {file_id: frozenset(provider_file_id_spellings(file_id)) for file_id in dict.fromkeys(file_ids)}
         )
         spellings: Final = sorted(frozenset(chain.from_iterable(spellings_by_id.values())))
-        table: Final = _managed_file_table(self.prisma_client)
         managed_files: Final = (
             *await fetch_in_chunks(
                 spellings,
@@ -1689,8 +1540,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             ),
             *chain.from_iterable(
                 [
-                    await table.find_many(
-                        where={"flat_model_file_ids": {"hasSome": spellings[start : start + IN_LIST_CHUNK_SIZE]}}
+                    await database_rows.ManagedFileRowsRepository(self.prisma_client).provider_files(
+                        spellings[start : start + IN_LIST_CHUNK_SIZE]
                     )
                     for start in range(0, len(spellings), IN_LIST_CHUNK_SIZE)
                 ]
@@ -2107,11 +1958,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         if owner_filter is None:
             return build_list_page([])
 
-        where_clause: Dict[str, object] = {"file_purpose": "batch", **owner_filter}
-
         if after:
-            cursor_row = await _managed_object_table(self.prisma_client).find_first(
-                where={**where_clause, "unified_object_id": after}
+            cursor_row = await database_rows.ManagedObjectRowsRepository(self.prisma_client).batch_cursor(
+                *_owner_scope(owner_filter), after
             )
             if cursor_row is None:
                 raise HTTPException(
@@ -2121,7 +1970,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         page_size: Final = min(limit or 20, 100)
         matches: Final = await self._collect_listed_batches(
-            where_clause=where_clause,
+            owner_filter=owner_filter,
             after=after,
             wanted=page_size + 1,
             user_api_key_dict=user_api_key_dict,
@@ -2130,7 +1979,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
     async def _collect_listed_batches(
         self,
-        where_clause: Mapping[str, object],
+        owner_filter: Mapping[str, object],
         after: Optional[str],
         wanted: int,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2146,12 +1995,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         cursor_id: Optional[str] = after  # rebind-ok: keyset cursor advances to each chunk's last row
         chunk_size: int = wanted  # rebind-ok: widens once a scan has to continue past the first chunk
         while len(matches) < wanted:
-            cursor_args: _CursorPageArgs = {"cursor": {"unified_object_id": cursor_id}, "skip": 1} if cursor_id else {}
-            chunk = await _managed_object_table(self.prisma_client).find_many(
-                where=where_clause,
-                take=chunk_size,
-                order=[{"created_at": "desc"}, {"unified_object_id": "desc"}],
-                **cursor_args,
+            chunk = await database_rows.ManagedObjectRowsRepository(self.prisma_client).visible_batch_page(
+                *_owner_scope(owner_filter), cursor_id, chunk_size
             )
             matches = matches + await self._resolve_listed_rows(
                 rows=chunk, wanted=wanted - len(matches), user_api_key_dict=user_api_key_dict
@@ -2234,13 +2079,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         provider_file_ids_list: Final = [  # mutable-ok: Prisma hasSome requires a list
             *dict.fromkeys(_iter_requested_provider_file_id_spellings(unique_provider_file_ids))
         ]
-        rows: Final = await _managed_file_table(self.prisma_client).find_many(
-            where={  # mutable-ok: Prisma requires a plain dictionary for where
-                **owner_filter,
-                "flat_model_file_ids": {  # mutable-ok: Prisma requires a plain filter dictionary
-                    "hasSome": provider_file_ids_list,
-                },
-            }
+        rows: Final = await database_rows.ManagedFileRowsRepository(self.prisma_client).owned_provider_files(
+            *_owner_scope(owner_filter), provider_file_ids_list
         )
         return MappingProxyType(dict(_iter_provider_file_id_pairs(rows, unique_provider_file_ids)))
 
@@ -2259,11 +2099,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         if owner_filter is None:
             return []
 
-        file_ids = await _managed_file_table(self.prisma_client).find_many(
-            where={
-                **owner_filter,
-                "flat_model_file_ids": {"hasSome": model_object_ids},
-            }
+        file_ids = await database_rows.ManagedFileRowsRepository(self.prisma_client).owned_provider_files(
+            *_owner_scope(owner_filter), model_object_ids
         )
         return [
             _public_file_object(parsed_file_object, row.unified_file_id)
@@ -3301,10 +3138,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         cursor_param: Final = "before_id" if before else "after"
         cursor: Final = before or after
-        database: Final = _managed_database(self.prisma_client)
         if cursor:
-            cursor_row = await database.litellm_managedfiletable.find_first(
-                where={**owner_filter, "unified_file_id": cursor}
+            cursor_row = await database_rows.ManagedFileRowsRepository(self.prisma_client).file_cursor(
+                *_owner_scope(owner_filter), cursor
             )
             if cursor_row is None:
                 raise ProxyException(
@@ -3323,21 +3159,14 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         matches: Final[List[OpenAIFileObject]] = []
         cursor_id = cursor
         chunk_size = page_size + 1
-        direction: Final[Literal["asc", "desc"]] = "asc" if before else "desc"
-
+        model_keys: Final = (
+            tuple(model_scope.model_mapping_keys)
+            if model_scope is not None and model_scope.routes_uploaded_model_name is None
+            else None
+        )
         while len(matches) <= page_size:
-            cursor_args: _CursorPageArgs = {"cursor": {"unified_file_id": cursor_id}, "skip": 1} if cursor_id else {}
-            chunk: Sequence[_ListedFileRow] = (
-                await _scoped_file_rows(
-                    database, owner_filter, model_scope.model_mapping_keys, cursor_id, direction, chunk_size
-                )
-                if model_scope is not None and model_scope.routes_uploaded_model_name is None
-                else await database.litellm_managedfiletable.find_many(
-                    where=owner_filter,
-                    take=chunk_size,
-                    order=[{"created_at": direction}, {"unified_file_id": direction}],
-                    **cursor_args,
-                )
+            chunk: Final = await database_rows.ManagedFileRowsRepository(self.prisma_client).visible_file_page(
+                *_owner_scope(owner_filter), model_keys, cursor_id, bool(before), chunk_size
             )
             matches.extend(
                 _public_file_object(parsed_file_object, row.unified_file_id)

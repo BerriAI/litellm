@@ -289,4 +289,47 @@ impl RustEndUserRepository {
             })?,
         )
     }
+    #[pyo3(signature = (include_default, skip, take, *, use_writer=false))]
+    fn budget_metrics_page<'py>(
+        &self,
+        py: Python<'py>,
+        include_default: bool,
+        skip: i64,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .budget_metrics_page(include_default, skip, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (include_default, *, use_writer=false))]
+    fn budget_metrics_count<'py>(
+        &self,
+        py: Python<'py>,
+        include_default: bool,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .budget_metrics_count(include_default, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

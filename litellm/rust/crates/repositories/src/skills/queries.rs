@@ -20,6 +20,36 @@ pub(super) async fn delete_by_skill_id(
     )
 }
 
+pub(super) async fn create_skill(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+    file_content: Option<&[u8]>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/skills/queries/create_skill.sql",
+        sqlx::types::Json(values) as _,
+        file_content
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn skills_by_creators(
+    executor: impl sqlx::PgExecutor<'_>,
+    owners: Option<&[String]>,
+    skip: Option<i64>,
+    take: Option<i64>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/skills/queries/skills_by_creators.sql",
+        owners,
+        skip,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

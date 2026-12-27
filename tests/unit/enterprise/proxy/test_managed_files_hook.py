@@ -1449,7 +1449,7 @@ def _make_object_store_instance():
     mock_prisma.db.litellm_managedobjecttable.upsert = AsyncMock()
     mock_prisma.db.litellm_managedobjecttable.update_many = AsyncMock()
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
-    mock_prisma.db.writer = mock_prisma.db
+    mock_prisma.writer_db = mock_prisma.db
 
     return (
         PROXY_LiteLLMManagedFiles(
@@ -2272,8 +2272,8 @@ async def test_poll_refresh_reads_the_stored_creating_deployment_from_the_writer
     stored_row: Final = MagicMock()
     stored_row.file_object = {**json.loads(_make_batch_response(status="validating").model_dump_json()), "model_id": "deploy-team-b"}
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
-    mock_prisma.db.writer = MagicMock()
-    mock_prisma.db.writer.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
+    mock_prisma.writer_db = MagicMock()
+    mock_prisma.writer_db.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
     observer: Final = UserAPIKeyAuth(api_key="sk-team-b", user_id="bob", team_id="team-b", parent_otel_span=None)
 
     await managed_files.store_unified_object_id(

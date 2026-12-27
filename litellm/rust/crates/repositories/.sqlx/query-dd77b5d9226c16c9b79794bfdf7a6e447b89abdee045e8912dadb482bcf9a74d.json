@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SkillsTable\" AS r (\"skill_id\", \"display_title\", \"description\", \"instructions\", \"source\", \"latest_version\", \"file_name\", \"file_type\", \"metadata\", \"created_by\", \"updated_by\", \"updated_at\", \"file_content\")\nSELECT CASE WHEN $1::jsonb ? 'skill_id' THEN v.\"skill_id\" ELSE gen_random_uuid()::text END,\n        v.\"display_title\",\n        v.\"description\",\n        v.\"instructions\",\n        CASE WHEN $1::jsonb ? 'source' THEN v.\"source\" ELSE 'custom' END,\n        v.\"latest_version\",\n        v.\"file_name\",\n        v.\"file_type\",\n        CASE WHEN $1::jsonb ? 'metadata' THEN ($1::jsonb ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"created_by\",\n        v.\"updated_by\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'),\n        $2::bytea\nFROM jsonb_populate_record(NULL::\"LiteLLM_SkillsTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'file_content', replace(encode(r.\"file_content\", 'base64'), E'\\n', ''),\n    'metadata', r.\"metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dd77b5d9226c16c9b79794bfdf7a6e447b89abdee045e8912dadb482bcf9a74d"
+}

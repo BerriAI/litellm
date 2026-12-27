@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\" AS r\nSET (\"file_object\", \"updated_by\", \"status\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'file_object' THEN ($2::jsonb ->> 'file_object')::jsonb ELSE r.\"file_object\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        CASE WHEN $2::jsonb ? 'status' THEN v.\"status\" ELSE r.\"status\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ManagedObjectTable\", $2::jsonb) AS v\n)\nWHERE r.\"unified_object_id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7beb5d7fe4871af7997e1540887e5c442de3d17f18c294d2752037dcf4f36dbd"
+}

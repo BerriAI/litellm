@@ -33,4 +33,43 @@ impl ShadowEvalAttemptRepository {
             })
             .await
     }
+    pub async fn attempts_by_job(
+        &self,
+        jobs: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_ShadowEvalAttempt"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::attempts_by_job(db, jobs).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_attempt(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ShadowEvalAttempt"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::record_attempt(db, values).await,
+                )
+            })
+            .await
+    }
 }

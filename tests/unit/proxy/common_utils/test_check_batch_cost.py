@@ -29,6 +29,7 @@ from litellm_enterprise.proxy.common_utils.check_batch_cost import GIVE_UP_POLLI
 
 import litellm
 from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
+from litellm.repositories.transactions import QueryFailure
 from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import LiteLLMBatch
 
@@ -43,6 +44,12 @@ _CLAIM_UNIFIED_BATCH_ID = (
 )
 _CLAIM_OUTPUT_FILE_ID = "file-output-123"
 _NOW: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
+
+
+def _missing_column() -> QueryFailure:
+    error: Final = QueryFailure("database rejected the query")
+    error.sqlstate = "42703"
+    return error
 
 
 def _fixed_clock() -> datetime:
@@ -190,7 +197,7 @@ class TestCheckBatchCost:
     @pytest.mark.asyncio
     async def test_startup_probe_marks_column_absent(self, check_batch_cost_instance, mock_prisma_client):
         mock_prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(
-            side_effect=Exception("column batch_processed does not exist")
+            side_effect=_missing_column()
         )
 
         await check_batch_cost_instance.confirm_batch_processed_support()
@@ -246,7 +253,7 @@ class TestCheckBatchCost:
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
         # First find_many (primary query) raises with a schema error; second (fallback) returns empty
         mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            side_effect=[Exception("column batch_processed does not exist"), [], []]
+            side_effect=[_missing_column(), [], []]
         )
 
         await check_batch_cost_instance.check_batch_cost()
@@ -5121,7 +5128,7 @@ async def test_a_tracked_unmanaged_batch_the_poller_cannot_cost_leaves_the_poll_
 class _FakeManagedObjectTableWithoutBatchProcessed(_FakeManagedObjectTable):
     async def _find_many(self, *, where: dict, take=None, order=None) -> list:
         if "batch_processed" in where:
-            raise RuntimeError('column "batch_processed" does not exist')
+            raise _missing_column()
         return await super()._find_many(where=where, take=take, order=order)
 
 

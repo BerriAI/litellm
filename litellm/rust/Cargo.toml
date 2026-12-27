@@ -151,6 +151,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["json", "macro
 # sqlx-core directly so its rustls-native-certs feature puts the OS trust store under sqlx's aws-lc TLS; the feature is an undocumented optional dep, hence the exact pin
 sqlx-core = { version = "=0.9.1", default-features = false, features = ["rustls-native-certs"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+cuid1 = "0.1.1"
 proc-macro2 = "1"
 quote = "1"
 subtle = "2"

@@ -6,6 +6,30 @@ pub(super) async fn first_record_by_job_id_in_and_outcome_by_created_at_desc(
     Ok(sqlx::query_file_scalar!("src/shadow_eval_attempt/queries/first_record_by_job_id_in_and_outcome_by_created_at_desc.sql", job_id_in, outcome).fetch_optional(executor).await?)
 }
 
+pub(super) async fn attempts_by_job(
+    executor: impl sqlx::PgExecutor<'_>,
+    jobs: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/shadow_eval_attempt/queries/attempts_by_job.sql", jobs)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_attempt(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/shadow_eval_attempt/queries/record_attempt.sql",
+        sqlx::types::Json(values) as _,
+        cuid1::cuid()
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

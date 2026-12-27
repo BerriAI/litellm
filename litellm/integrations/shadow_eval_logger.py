@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import ReadOnly, TypedDict
@@ -1009,21 +1009,7 @@ class _AttemptGroup(TypedDict):
     _sum: ReadOnly[Mapping[str, object] | None]
 
 
-class _ShadowEvalAttemptTable(Protocol):
-    async def group_by(
-        self,
-        *,
-        by: Sequence[str],
-        count: bool,
-        sum: Mapping[str, bool],
-        where: Mapping[str, object],
-    ) -> Sequence[_AttemptGroup]: ...
-
-    async def create(self, *, data: Mapping[str, object]) -> object: ...
-
-
-def _shadow_eval_attempt_table(prisma: "PrismaClient") -> _ShadowEvalAttemptTable:
-    return prisma.db.litellm_shadowevalattempt
+_ATTEMPT_GROUPS: Final = TypeAdapter(tuple[_AttemptGroup, ...])
 
 
 def _as_active_job(record: object, attempts: int, spend: float) -> ActiveShadowEvalJob | None:
@@ -1093,11 +1079,10 @@ class ShadowEvalLogger(CustomLogger):
                 prisma
             ).records_by_stopped_at_null_and_ends_at_gt(datetime.now(timezone.utc))
             grouped: Final = (
-                await _shadow_eval_attempt_table(prisma).group_by(
-                    by=["job_id"],
-                    count=True,
-                    sum={"judge_cost": True, "shadow_cost": True, "shadow_classifier_cost": True},
-                    where={"job_id": {"in": [str(record.id) for record in records]}},
+                _ATTEMPT_GROUPS.validate_python(
+                    await database_rows.ShadowEvalAttemptRowsRepository(prisma).attempts_by_job(
+                        [str(record.id) for record in records]
+                    )
                 )
                 if records
                 else ()
@@ -1492,13 +1477,13 @@ class ShadowEvalLogger(CustomLogger):
         if prisma is None:
             return
         try:
-            await _shadow_eval_attempt_table(prisma).create(
-                data={
+            await database_rows.ShadowEvalAttemptRowsRepository(prisma).record_attempt(
+                {
                     "job_id": job.id,
                     "request_id": request_id,
                     "router_name": router_name,
                     "outcome": outcome,
-                    "tier": control_tier if job.direction == "reverse" else (shadow.tier if shadow else None),
+                    "tier": control_tier if job.direction == "reverse" else shadow.tier if shadow else None,
                     "real_model": real_model or None,
                     "shadow_model": shadow.model if shadow else None,
                     "confidence": confidence,

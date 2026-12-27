@@ -19,13 +19,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLI_SESSION_KEY_PREFIX
 from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.table_repositories import (
-    DeletedVerificationTokenRepository,
-    DeprecatedVerificationTokenRepository,
-)
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 
 if TYPE_CHECKING:
@@ -33,7 +26,6 @@ if TYPE_CHECKING:
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
-    from litellm.repositories.prisma_protocols import TableActions
 
 
 class ManagedObjectRow(Protocol):
@@ -98,32 +90,6 @@ def _creator_user_id(created_by: str | None) -> str | None:
     if created_by is None or created_by.startswith(_KEY_OWNER_SCOPE_PREFIX):
         return None
     return created_by
-
-
-def _user_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_UserTable]:
-    return UserRepository(prisma_client).table
-
-
-def _token_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_VerificationToken]:
-    return VerificationTokenRepository(prisma_client).table
-
-
-def _team_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_TeamTable]:
-    return TeamRepository(prisma_client).table
-
-
-def _rotated_token_table(
-    prisma_client: PrismaClient,
-) -> TableActions[prisma_models.LiteLLM_DeprecatedVerificationToken]:
-    return DeprecatedVerificationTokenRepository(prisma_client).table
-
-
-def _deleted_token_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_DeletedVerificationToken]:
-    return DeletedVerificationTokenRepository(prisma_client).table
-
-
-def _deleted_team_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_DeletedTeamTable]:
-    return TeamRepository(prisma_client).deleted_table
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,13 +342,7 @@ class ManagedObjectCreatorAttribution:
     ) -> prisma_models.LiteLLM_VerificationToken | None:
         if not api_key or _is_cli_session_key(api_key, created_by) or _is_jwt_session_key(api_key, created_by):
             return None
-        return await _token_table(self._prisma_client).find_unique(
-            where={"token": api_key},
-            include={
-                "litellm_budget_table": True,
-                "litellm_project_table": {"include": {"litellm_budget_table": True}},
-            },
-        )
+        return await database_rows.KeyLookupRowsRepository(self._prisma_client).creator_billing_details(api_key)
 
     async def _team_row(self, object_id: str, team_id: str | None) -> prisma_models.LiteLLM_TeamTable | None:
         try:

@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustManagedFileRepository
 
 if TYPE_CHECKING:
@@ -70,3 +71,107 @@ class ManagedFileRowsRepository:
 
     async def delete_rows_by_unified_file_id_in(self, unified_file_id_in: Sequence[str]) -> int:
         return await self._repository.delete_rows_by_unified_file_id_in(list(unified_file_id_in))
+
+    async def file_cursor(
+        self, all_owners: bool, creator: str | None, team: str | None, cursor: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ManagedFileTable | None":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.file_cursor(
+            all_owners, creator, team, cursor, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ManagedFileTable, stored)
+
+    async def visible_file_page(
+        self,
+        all_owners: bool,
+        creator: str | None,
+        team: str | None,
+        model_keys: Sequence[str] | None,
+        cursor: str | None,
+        ascending: bool,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedFileTable]":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.visible_file_page(
+            (all_owners, creator, team),
+            list(model_keys) if model_keys is not None else None,
+            (cursor, ascending, take),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in stored]
+
+    async def by_any_file_id(
+        self, spellings: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ManagedFileTable]":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.by_any_file_id(
+            list(spellings), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in stored]
+
+    async def owned_provider_files(
+        self,
+        all_owners: bool,
+        creator: str | None,
+        team: str | None,
+        provider_ids: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedFileTable]":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.owned_provider_files(
+            all_owners, creator, team, list(provider_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in stored]
+
+    async def provider_files(
+        self, spellings: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ManagedFileTable]":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.provider_files(
+            list(spellings), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in stored]
+
+    async def store_file(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_ManagedFileTable":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.store_file(
+            encode_fields(
+                insert_values,
+                (
+                    "unified_file_id",
+                    "created_by",
+                    "team_id",
+                    "model_mappings",
+                    "flat_model_file_ids",
+                    "file_object",
+                    "updated_by",
+                    "storage_backend",
+                    "storage_url",
+                ),
+                ("model_mappings", "file_object"),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "model_mappings",
+                    "flat_model_file_ids",
+                    "file_object",
+                    "updated_by",
+                    "storage_backend",
+                    "storage_url",
+                ),
+                ("model_mappings", "file_object"),
+            ),
+        )
+        return LiteLLM_ManagedFileTable.model_validate_json(stored)

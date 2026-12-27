@@ -1078,4 +1078,23 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn creator_billing_details(
+        &self,
+        token: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::creator_billing_details(db, token).await
+                    })
+            })
+            .await
+    }
 }

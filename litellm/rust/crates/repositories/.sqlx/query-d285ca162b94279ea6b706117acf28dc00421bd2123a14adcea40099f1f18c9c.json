@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'request_tags', r.\"request_tags\"::text,\n    'creator_billing_context', r.\"creator_billing_context\"::text,\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) || jsonb_build_object('batch_processed', false) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ManagedObjectTable\" AS r\nWHERE r.file_purpose = 'batch' AND r.status <> ALL($1::text[])\n  AND ($2::text IS NULL OR starts_with(r.unified_object_id, $2))\n  AND r.created_at <= ($3::timestamptz AT TIME ZONE 'UTC')\n  AND ($4::timestamptz IS NULL OR r.created_at > ($4 AT TIME ZONE 'UTC'))\n  AND ($5::timestamptz IS NULL OR (r.created_at, r.id) > (($5 AT TIME ZONE 'UTC'), $6))\nORDER BY r.created_at ASC, r.id ASC LIMIT $7\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d285ca162b94279ea6b706117acf28dc00421bd2123a14adcea40099f1f18c9c"
+}

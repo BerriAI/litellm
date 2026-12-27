@@ -164,8 +164,14 @@ async def test_an_artifact_exception_is_applied_before_search_and_pagination(mig
             return result.artifact_id
 
         visible: Final = await publish("April 20%_left")
-        await publish("May 20%_left")
+        hidden: Final = await publish("May 20%_left")
         decoy: Final = await publish("April 200 left")
+        with psycopg.connect(migrated_database) as db:
+            db.execute(
+                "UPDATE \"LiteLLM_ArtifactTable\" SET updated_at = current_timestamp + rank * interval '1 hour' "
+                "FROM unnest(%s::text[]) WITH ORDINALITY AS inputs(identity, rank) WHERE artifact_id = inputs.identity",
+                ([visible, decoy, hidden],),
+            )
         assert isinstance(
             await limits.set_limit(client, "user", owner.user_id, "none", owner.user_id), limits.StoredLimit
         )

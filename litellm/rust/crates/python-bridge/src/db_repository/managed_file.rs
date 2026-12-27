@@ -168,4 +168,162 @@ impl RustManagedFileRepository {
             })?,
         )
     }
+    #[pyo3(signature = (all_owners, creator, team, cursor, *, use_writer=false))]
+    fn file_cursor<'py>(
+        &self,
+        py: Python<'py>,
+        all_owners: bool,
+        creator: Option<String>,
+        team: Option<String>,
+        cursor: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .file_cursor(
+                        all_owners,
+                        creator.as_deref(),
+                        team.as_deref(),
+                        &cursor,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (owner, model_keys, page, *, use_writer=false))]
+    fn visible_file_page<'py>(
+        &self,
+        py: Python<'py>,
+        owner: (bool, Option<String>, Option<String>),
+        model_keys: Option<Vec<String>>,
+        page: (Option<String>, bool, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (all_owners, creator, team) = owner;
+        let (cursor, ascending, take) = page;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .visible_file_page(
+                        litellm_repositories::VisibleFilePageParams {
+                            all_owners,
+                            creator: creator.as_deref(),
+                            team: team.as_deref(),
+                            model_keys: model_keys.as_deref(),
+                            cursor: cursor.as_deref(),
+                            ascending,
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (spellings, *, use_writer=false))]
+    fn by_any_file_id<'py>(
+        &self,
+        py: Python<'py>,
+        spellings: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .by_any_file_id(&spellings, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (all_owners, creator, team, provider_ids, *, use_writer=false))]
+    fn owned_provider_files<'py>(
+        &self,
+        py: Python<'py>,
+        all_owners: bool,
+        creator: Option<String>,
+        team: Option<String>,
+        provider_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .owned_provider_files(
+                        all_owners,
+                        creator.as_deref(),
+                        team.as_deref(),
+                        &provider_ids,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (spellings, *, use_writer=false))]
+    fn provider_files<'py>(
+        &self,
+        py: Python<'py>,
+        spellings: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .provider_files(&spellings, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn store_file<'py>(
+        &self,
+        py: Python<'py>,
+        insert_values: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let insert_values = super::json_document("insert_values", insert_values)?;
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .store_file(&insert_values, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

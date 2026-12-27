@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustShadowEvalAttemptRepository
 
 if TYPE_CHECKING:
@@ -21,3 +22,38 @@ class ShadowEvalAttemptRowsRepository:
             list(job_id_in), outcome, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ShadowEvalAttempt, row)
+
+    async def attempts_by_job(self, jobs: Sequence[str], *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.attempts_by_job(
+            list(jobs), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def record_attempt(self, values: Mapping[str, object]) -> "LiteLLM_ShadowEvalAttempt":
+        from prisma.models import LiteLLM_ShadowEvalAttempt
+
+        stored: Final = await self._repository.record_attempt(
+            encode_fields(
+                values,
+                (
+                    "job_id",
+                    "request_id",
+                    "outcome",
+                    "router_name",
+                    "tier",
+                    "real_model",
+                    "shadow_model",
+                    "confidence",
+                    "judge_cost",
+                    "shadow_cost",
+                    "real_cost",
+                    "real_classifier_cost",
+                    "shadow_classifier_cost",
+                    "real_cache_hit",
+                    "real_grade",
+                    "shadow_grade",
+                    "error",
+                ),
+            )
+        )
+        return LiteLLM_ShadowEvalAttempt.model_validate_json(stored)

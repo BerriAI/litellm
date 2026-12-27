@@ -21,8 +21,8 @@ from litellm.integrations.email_templates.model_deprecation_email import (
 )
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.table_repositories import DailyUserSpendRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -140,17 +140,8 @@ class ModelDeprecationEmailSender:
         impacts: Final[dict[str, _Impact]] = {}  # mutable-ok: combines per-recipient counts across bounded usage pages
         offset: int = 0  # rebind-ok: each page advances the stable key grouping cursor
         while True:
-            raw = await DailyUserSpendRepository(self.prisma).table.group_by(
-                by=["api_key"],
-                where={
-                    "model": model,
-                    "date": {"gte": start.isoformat(), "lte": end.isoformat()},
-                    "api_requests": {"gt": 0},
-                },
-                sum={"api_requests": True},
-                order={"api_key": "asc"},
-                skip=offset,
-                take=_PAGE_SIZE,
+            raw = await database_rows.DailyUserSpendRowsRepository(self.prisma).keys_using_model(
+                model, start.isoformat(), end.isoformat(), offset, _PAGE_SIZE
             )
             usage = _USED_KEYS.validate_python(raw)
             if not usage:

@@ -166,6 +166,9 @@ _WITH_RELATIONS: Final = MappingProxyType(
 )
 _CHANGES: Final = MappingProxyType(
     {
+        "track_background_response": ("create", (), None),
+        "create_skill": ("create", (), "file_content"),
+        "record_attempt": ("create", (), None),
         "insert_permission": ("create", (), None),
         "assign_budget": ("update", ("project_id",), None),
         "insert_project": ("create", (), None),
@@ -567,7 +570,7 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 
 
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
-    from tests.unit import row_resets
+    from tests.unit import row_managed, row_resets
 
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
@@ -631,6 +634,9 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
     routed: Final = name in {
+        "track_background_response",
+        "create_skill",
+        "record_attempt",
         "insert_permission",
         "insert_membership",
         "insert_project",
@@ -675,7 +681,71 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             if method == "create":
                 return await rows.create(data=data, **extras)
             return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data, **extras)
+    if name in ("file_cursor", "batch_cursor", "visible_file_page", "visible_batch_page", "owned_provider_files"):
+        return await row_managed.listing(rows, name, args)
+    if name.removeprefix("legacy_") in (
+        "polling_batches",
+        "expire_unfinished_batch",
+        "retire_batch",
+        "finalize_unbilled_batch",
+    ):
+        return await row_managed.poll(rows, name, args)
     match name:
+        case "first_by_either_object_id":
+            return await rows.find_first(where={"OR": [{"unified_object_id": args[0]}, {"model_object_id": args[0]}]})
+        case "by_any_file_id":
+            return await rows.find_many(
+                where={"OR": [{"unified_file_id": {"in": args[0]}}, {"flat_model_file_ids": {"hasSome": args[0]}}]}
+            )
+        case "provider_files":
+            return await rows.find_many(where={"flat_model_file_ids": {"hasSome": args[0]}})
+        case "store_file" | "store_object":
+            key_field: Final = "unified_file_id" if name == "store_file" else "unified_object_id"
+            return await rows.upsert(where={key_field: args[0][key_field]}, data={"create": args[0], "update": args[1]})
+        case "refresh_stored_object":
+            return await rows.update_many(where={"unified_object_id": args[0]}, data=args[1])
+        case "creator_billing_details":
+            return await rows.find_unique(
+                where={"token": args[0]},
+                include={
+                    "litellm_budget_table": True,
+                    "litellm_project_table": {"include": {"litellm_budget_table": True}},
+                },
+            )
+        case "budget_metrics_count" | "budget_metrics_page":
+            customer_filter: Final = None if args[0] else {"budget_id": {"not": None}}
+            if name == "budget_metrics_count":
+                return await rows.count(where=customer_filter)
+            return await rows.find_many(
+                where=customer_filter,
+                skip=args[1],
+                take=args[2],
+                order={"user_id": "asc"},
+                include={"litellm_budget_table": True},
+            )
+        case "keys_using_model":
+            return await rows.group_by(
+                by=["api_key"],
+                where={"model": args[0], "date": {"gte": args[1], "lte": args[2]}, "api_requests": {"gt": 0}},
+                sum={"api_requests": True},
+                order={"api_key": "asc"},
+                skip=args[3],
+                take=args[4],
+            )
+        case "attempts_by_job":
+            return await rows.group_by(
+                by=["job_id"],
+                count=True,
+                sum={"judge_cost": True, "shadow_cost": True, "shadow_classifier_cost": True},
+                where={"job_id": {"in": args[0]}},
+            )
+        case "skills_by_creators":
+            return await rows.find_many(
+                take=args[2],
+                skip=args[1],
+                order={"created_at": "desc"},
+                where={"created_by": {"in": args[0]}} if args[0] else None,
+            )
         case "count_exclusive_project_budget":
             from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
 

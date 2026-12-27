@@ -10,3 +10,26 @@ pub(super) async fn upsert_daily_user(
     .await?
     .rows_affected())
 }
+
+pub(super) async fn keys_using_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::KeysUsingModelParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::KeysUsingModelParams {
+        model,
+        start,
+        end,
+        offset,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/keys_using_model.sql",
+        model,
+        start,
+        end,
+        offset,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}

@@ -285,4 +285,45 @@ impl EndUserRepository {
             })
             .await
     }
+    pub async fn budget_metrics_page(
+        &self,
+        include_default: bool,
+        skip: i64,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::budget_metrics_page(db, include_default, skip, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn budget_metrics_count(
+        &self,
+        include_default: bool,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::budget_metrics_count(db, include_default).await
+                    })
+            })
+            .await
+    }
 }

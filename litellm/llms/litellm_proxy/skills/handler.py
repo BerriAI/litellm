@@ -23,7 +23,6 @@ from litellm.llms.litellm_proxy.skills.constants import (
 )
 from litellm.models.skills import LiteLLM_SkillsTable, NewSkillRequest
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import SkillsRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 # Skills are looked up on every chat completion that has skills enabled
@@ -97,10 +96,6 @@ class LiteLLMSkillsHandler:
 
             skill_data["metadata"] = safe_dumps(data.metadata)
 
-        if data.file_content is not None:
-            from prisma.fields import Base64
-
-            skill_data["file_content"] = Base64.encode(data.file_content)
         if data.file_name is not None:
             skill_data["file_name"] = data.file_name
         if data.file_type is not None:
@@ -108,7 +103,9 @@ class LiteLLMSkillsHandler:
 
         verbose_logger.debug("LiteLLMSkillsHandler: Creating skill %s with title=%s", skill_id, data.display_title)
 
-        new_skill: Final = await SkillsRepository(prisma_client).table.create(data=skill_data)
+        new_skill: Final = await database_rows.SkillsRowsRepository(prisma_client).create_skill(
+            skill_data, data.file_content
+        )
         return _prisma_skill_to_litellm(new_skill)
 
     @staticmethod
@@ -129,11 +126,8 @@ class LiteLLMSkillsHandler:
         if owner_scopes is not None and not owner_scopes:
             return []
 
-        skills: Final = await SkillsRepository(prisma_client).table.find_many(
-            take=limit,
-            skip=offset,
-            order={"created_at": "desc"},
-            where={"created_by": {"in": owner_scopes}} if owner_scopes else None,
+        skills: Final = await database_rows.SkillsRowsRepository(prisma_client).skills_by_creators(
+            owner_scopes or None, offset, limit
         )
         return [_prisma_skill_to_litellm(s) for s in skills]
 

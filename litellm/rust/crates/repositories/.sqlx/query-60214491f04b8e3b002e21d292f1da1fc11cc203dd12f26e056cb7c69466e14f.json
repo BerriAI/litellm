@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_file_ids', COALESCE(to_jsonb(r.\"flat_model_file_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ManagedFileTable\" AS r\nWHERE ($1::boolean OR r.created_by = $2::text OR r.team_id = $3::text) AND r.flat_model_file_ids && $4::text[]\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "60214491f04b8e3b002e21d292f1da1fc11cc203dd12f26e056cb7c69466e14f"
+}

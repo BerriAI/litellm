@@ -690,6 +690,17 @@ pub(super) async fn reset_spend_page(
     .rows_affected())
 }
 
+pub(super) async fn creator_billing_details(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/creator_billing_details.sql", token)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

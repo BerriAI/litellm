@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedObjectTable\" AS r (\"unified_object_id\", \"model_object_id\", \"file_purpose\", \"created_by\", \"team_id\", \"org_id\", \"api_key\", \"request_tags\", \"end_user_id\", \"file_object\", \"updated_by\", \"status\", \"creator_billing_context\", \"batch_processed\", \"id\", \"updated_at\")\nSELECT v.\"unified_object_id\",\n        v.\"model_object_id\",\n        v.\"file_purpose\",\n        v.\"created_by\",\n        v.\"team_id\",\n        v.\"org_id\",\n        v.\"api_key\",\n        CASE WHEN $1::jsonb ? 'request_tags' THEN ($1::jsonb ->> 'request_tags')::jsonb ELSE '[]'::jsonb END,\n        v.\"end_user_id\",\n        ($1::jsonb ->> 'file_object')::jsonb,\n        v.\"updated_by\",\n        v.\"status\",\n        ($1::jsonb ->> 'creator_billing_context')::jsonb,\n        CASE WHEN $1::jsonb ? 'batch_processed' THEN v.\"batch_processed\" ELSE false END,\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedObjectTable\", $1::jsonb) AS v\nON CONFLICT (\"unified_object_id\") DO UPDATE\nSET (\"file_object\", \"updated_by\", \"status\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'file_object' THEN ($2::jsonb ->> 'file_object')::jsonb ELSE r.\"file_object\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        CASE WHEN $2::jsonb ? 'status' THEN v.\"status\" ELSE r.\"status\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ManagedObjectTable\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'request_tags', r.\"request_tags\"::text,\n    'creator_billing_context', r.\"creator_billing_context\"::text,\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9b1a91bc03304bdf7a4e72cb79d6adfb61c4d42af02a88c71d3498885b3de597"
+}

@@ -31,4 +31,37 @@ impl RustDailyUserSpendRepository {
             })?,
         )
     }
+    #[pyo3(signature = (model, dates, page, *, use_writer=false))]
+    fn keys_using_model<'py>(
+        &self,
+        py: Python<'py>,
+        model: String,
+        dates: (String, String),
+        page: (i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = dates;
+        let (offset, take) = page;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .keys_using_model(
+                        litellm_repositories::KeysUsingModelParams {
+                            model: &model,
+                            start: &start,
+                            end: &end,
+                            offset,
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

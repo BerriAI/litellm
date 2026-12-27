@@ -479,4 +479,339 @@ impl ManagedObjectRepository {
             })
             .await
     }
+    pub async fn batch_cursor(
+        &self,
+        all_owners: bool,
+        creator: Option<&str>,
+        team: Option<&str>,
+        cursor: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::batch_cursor(db, all_owners, creator, team, cursor).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn visible_batch_page(
+        &self,
+        input: VisibleBatchPageParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::visible_batch_page(db, input).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn first_by_either_object_id(
+        &self,
+        object_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_by_either_object_id(db, object_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn refresh_stored_object(
+        &self,
+        unified_object_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::refresh_stored_object(db, unified_object_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn store_object(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::store_object(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn track_background_response(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::track_background_response(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn legacy_polling_batches(
+        &self,
+        input: LegacyPollingBatchesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::legacy_polling_batches(db, input).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn legacy_expire_unfinished_batch(
+        &self,
+        record_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        terminal: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::legacy_expire_unfinished_batch(db, record_id, updated_at, terminal)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn legacy_finalize_unbilled_batch(
+        &self,
+        record_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        status: &str,
+        file_object: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::legacy_finalize_unbilled_batch(
+                            db,
+                            record_id,
+                            updated_at,
+                            status,
+                            file_object,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn legacy_retire_batch(
+        &self,
+        record_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::legacy_retire_batch(db, record_id, updated_at).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn polling_batches(
+        &self,
+        input: PollingBatchesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::polling_batches(db, input).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn expire_unfinished_batch(
+        &self,
+        record_id: &str,
+        terminal: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::expire_unfinished_batch(db, record_id, terminal).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn finalize_unbilled_batch(
+        &self,
+        record_id: &str,
+        status: &str,
+        file_object: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::finalize_unbilled_batch(db, record_id, status, file_object).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn retire_batch(&self, record_id: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::retire_batch(db, record_id).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct VisibleBatchPageParams<'a> {
+    pub all_owners: bool,
+    pub creator: Option<&'a str>,
+    pub team: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    pub take: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct LegacyPollingBatchesParams<'a> {
+    pub excluded_statuses: &'a [String],
+    pub prefix: Option<&'a str>,
+    pub through: chrono::DateTime<chrono::Utc>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub after_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub after_id: Option<&'a str>,
+    pub take: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct PollingBatchesParams<'a> {
+    pub excluded_statuses: &'a [String],
+    pub prefix: Option<&'a str>,
+    pub through: chrono::DateTime<chrono::Utc>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub after_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub after_id: Option<&'a str>,
+    pub take: i64,
 }
