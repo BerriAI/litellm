@@ -378,6 +378,23 @@ async def test_legacy_initialization_waiters_are_session_local_and_released_on_f
 
 
 @pytest.mark.asyncio
+async def test_legacy_list_stops_waiting_for_initialization_at_the_listing_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import anyio
+
+    monkeypatch.setattr(subscriptions, "MCP_TOOL_LISTING_TIMEOUT", 0.2)
+    service = subscriptions.GatewaySubscriptions()
+    session = context(Mock(spec=ServerSession), "2025-11-25")
+    async with service.initializing(session) as started:
+        assert started
+        began = anyio.current_time()
+        await anyio.sleep(0.15)
+        await asyncio.wait_for(service.wait_initialized(session), timeout=5)
+        assert 0.2 <= anyio.current_time() - began < 0.3
+
+
+@pytest.mark.asyncio
 async def test_sessionless_legacy_resource_subscription_is_rejected() -> None:
     session = Mock(spec=ServerSession)
     session.client_params = None
