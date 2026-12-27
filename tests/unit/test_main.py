@@ -14909,6 +14909,16 @@ def test_thinking_false_sends_one_effort_to_openrouter_when_the_call_sets_its_ow
     assert sent == _chat_body_sent(respx_mock, model, None, None, **own_reasoning)
 
 
+def test_thinking_false_still_turns_thinking_off_on_openrouter_when_reasoning_is_empty(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, reasoning={})
+
+    assert sent["reasoning_effort"] == "none"
+
+
 @pytest.mark.parametrize(
     "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
 )

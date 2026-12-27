@@ -5308,7 +5308,7 @@ def completion(
             model_group=reasoning_model_group,
             drop_params=drop_unsupported_reasoning,
             call_sets_provider_reasoning=any(
-                params.get("reasoning") is not None
+                bool(params.get("reasoning"))
                 for params in (chat_params, as_str_mapping(chat_params.get("extra_body")) or {})
             ),
         )
