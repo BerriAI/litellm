@@ -151323,6 +151323,34 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
+    "scrokroad/glm-5.4-uncensored": {
+        "cache_read_input_token_cost": 3.3e-07,
+        "input_cost_per_token": 2.45e-06,
+        "litellm_provider": "scrokroad",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://scrokroad.com/models/glm-5.4-uncensored",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "scrokroad/kimi-k3.1-pro": {
         "cache_read_input_token_cost": 3.1e-07,
         "input_cost_per_token": 1.5e-06,
