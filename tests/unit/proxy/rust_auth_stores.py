@@ -594,21 +594,24 @@ class FakeOrganizationStore:
     the lookup asks for it, as the store only joins it on request."""
 
     rows: dict[str, Mapping[str, object] | BaseModel | Exception] = field(default_factory=dict)
+    writer: dict[str, Mapping[str, object] | BaseModel | Exception] | None = None
     lookups: list[tuple[str, bool]] = field(default_factory=list)
 
     async def find_with_optional_budget(
-        self, organization_id: str, *, include_budget_table: bool = False
+        self, organization_id: str, *, include_budget_table: bool = False, use_writer: bool = False
     ) -> str | None:
         self.lookups.append((organization_id, include_budget_table))
-        row = self.rows.get(organization_id)
+        source: Final = self.writer if use_writer and self.writer is not None else self.rows
+        row = source.get(organization_id)
         if isinstance(row, Mapping) and not include_budget_table:
             row = {**row, "litellm_budget_table": None}
         return _answer(row, LiteLLM_OrganizationTable)
 
-    async def find_up_to_two_by_alias(self, alias: str) -> list[str]:
+    async def find_up_to_two_by_alias(self, alias: str, *, use_writer: bool = False) -> list[str]:
+        source: Final = self.writer if use_writer and self.writer is not None else self.rows
         rows: Final = {
             organization_id: {**row, "litellm_budget_table": None} if isinstance(row, Mapping) else row
-            for organization_id, row in self.rows.items()
+            for organization_id, row in source.items()
         }
         return _answers_by_alias(rows, "organization_alias", alias, LiteLLM_OrganizationTable)
 

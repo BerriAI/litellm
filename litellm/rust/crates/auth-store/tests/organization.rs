@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use litellm_auth_store::{Error, OrganizationDatabase};
 use litellm_db_testing::MigratedPostgres;
-use litellm_repositories::OrganizationRepository;
+use litellm_repositories::{OrganizationRepository, Side};
 use rstest::{fixture, rstest};
 use sqlx::PgPool;
 
@@ -165,7 +165,7 @@ async fn an_organization_read_from_the_database_is_the_entry_python_caches(
 ) {
     let found = organizations
         .rows
-        .find_with_optional_budget(organization_id, include_budget_table)
+        .find_with_optional_budget(organization_id, include_budget_table, Side::Read)
         .await
         .unwrap()
         .unwrap();

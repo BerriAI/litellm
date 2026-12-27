@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -16,6 +16,8 @@ from litellm.proxy.auth.auth_checks import (
     get_authorized_resources_from_key_access_groups,
     get_key_object,
     get_object_permission,
+    get_org_object,
+    get_org_object_by_alias,
     get_team_membership,
     get_team_object,
     get_user_object,
@@ -31,6 +33,7 @@ from litellm.repositories.strict_cache_refill import (
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from tests.unit.proxy.rust_auth_stores import (
     FakeKeyStore,
+    FakeOrganizationStore,
     FakeTeamStore,
     FakeUserStore,
     RustAuthStores,
@@ -368,74 +371,52 @@ async def test_toolset_lookups_read_writer_and_fail_closed_under_a_strict_refill
 
 
 @pytest.mark.asyncio
-async def test_organization_repository_reads_writer_when_strict_cache_refill_is_active(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("by_alias", [True, False])
+async def test_organization_refills_choose_the_writer_only_for_the_strict_call(
+    by_alias: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
-
-    from litellm.models.organization import LiteLLM_OrganizationTable
-    from litellm.repositories import rust_database
-    from litellm.repositories.organization_repository import OrganizationRepository
-
-    writer_org: Final = LiteLLM_OrganizationTable(
-        organization_id="org-writer",
-        organization_alias="writer-org",
-        budget_id="budget-1",
-        models=[],
-        created_by="test",
-        updated_by="test",
+    common: Final = {
+        "organization_id": "org",
+        "organization_alias": "alias",
+        "budget_id": "budget",
+        "created_by": "owner",
+    }
+    store: Final = FakeOrganizationStore(
+        rows={"org": {**common, "updated_by": "replica"}},
+        writer={"org": {**common, "updated_by": "writer"}},
     )
-    reader_org: Final = LiteLLM_OrganizationTable(
-        organization_id="org-writer",
-        organization_alias="reader-org",
-        budget_id="budget-1",
-        models=[],
-        created_by="test",
-        updated_by="test",
-    )
-    writer_find: Final = AsyncMock(return_value=writer_org)
-    writer_find_many: Final = AsyncMock(return_value=[writer_org])
-    prisma: Final = SimpleNamespace(
-        writer_db=SimpleNamespace(
-            litellm_organizationtable=SimpleNamespace(find_unique=writer_find, find_many=writer_find_many)
+    install_rust_auth_stores(monkeypatch, RustAuthStores(organization=store))
+
+    async def refilled_by() -> str:
+        cache: Final = UserApiKeyCache(default_in_memory_ttl=600)
+        found: Final = (
+            await get_org_object_by_alias("alias", MagicMock(), cache)
+            if by_alias
+            else await get_org_object("org", MagicMock(), cache, include_budget_table=True)
         )
-    )
-    rust_find: Final = AsyncMock(return_value=reader_org.model_dump_json())
-    rust_find_by_alias: Final = AsyncMock(return_value=[reader_org.model_dump_json()])
-    monkeypatch.setattr(
-        rust_database,
-        "required_repository",
-        lambda _cls: SimpleNamespace(
-            find_with_optional_budget=rust_find,
-            find_up_to_two_by_alias=rust_find_by_alias,
-        ),
-    )
+        assert found is not None
+        cached: Final = await get_org_object("org", MagicMock(), cache, include_budget_table=not by_alias)
+        assert cached == found
+        return found.updated_by
 
-    outside: Final = await OrganizationRepository(prisma).find_with_optional_budget(
-        "org-writer", include_budget_table=True
-    )
-    outside_alias: Final = await OrganizationRepository(prisma).find_up_to_two_by_alias("writer-org")
-    assert outside is not None and outside.organization_alias == "reader-org"
-    assert len(outside_alias) == 1 and outside_alias[0].organization_alias == "reader-org"
-    writer_find.assert_not_awaited()
-    writer_find_many.assert_not_awaited()
-
+    assert await refilled_by() == "replica"
     with strict_refill():
-        inside: Final = await OrganizationRepository(prisma).find_with_optional_budget(
-            "org-writer", include_budget_table=True
-        )
-        inside_no_budget: Final = await OrganizationRepository(prisma).find_with_optional_budget(
-            "org-writer", include_budget_table=False
-        )
-        inside_alias: Final = await OrganizationRepository(prisma).find_up_to_two_by_alias("writer-org")
-    assert inside == writer_org
-    assert inside_no_budget == writer_org
-    assert inside_alias == (writer_org,)
-    assert writer_find.await_args_list == [
-        call(where={"organization_id": "org-writer"}, include={"litellm_budget_table": True}),
-        call(where={"organization_id": "org-writer"}, include=None),
-    ]
-    writer_find_many.assert_awaited_once_with(
-        where={"organization_alias": "writer-org"},
-        take=2,
-    )
+        assert await refilled_by() == "writer"
+    assert await refilled_by() == "replica"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_organization_refill_does_not_cache_the_replica(
+    cache: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replica: Final = {
+        "organization_id": "org",
+        "budget_id": "budget",
+        "created_by": "owner",
+        "updated_by": "replica",
+    }
+    store: Final = FakeOrganizationStore(rows={"org": replica}, writer={"org": RuntimeError("writer unavailable")})
+    install_rust_auth_stores(monkeypatch, RustAuthStores(organization=store))
+    with strict_refill(), pytest.raises(RuntimeError, match="writer unavailable"):
+        await get_org_object("org", MagicMock(), cache)
+    assert await cache.async_get_cache(AuthObject.org("org")) is None

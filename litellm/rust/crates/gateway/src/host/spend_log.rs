@@ -159,7 +159,7 @@ impl Rows {
                 .map(|member| member.as_ref().map(TeamMembership::spend)),
             SpendCounter::Org(organization_id) => self
                 .orgs
-                .find_with_optional_budget(organization_id, false)
+                .find_with_optional_budget(organization_id, false, Side::Read)
                 .await
                 .map(|org| org.as_ref().map(Organization::spend)),
             SpendCounter::Project(project_id) => self

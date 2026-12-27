@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use litellm_redis_store::auth_cache::OrganizationEntry;
-use litellm_repositories::{Organization, OrganizationRepository};
+use litellm_repositories::{Organization, OrganizationRepository, Side};
 
 use crate::{Error, budget::budget_entry, column::nullable, error::within};
 
@@ -28,7 +28,7 @@ impl OrganizationDatabase {
         include_budget_table: bool,
     ) -> Result<Option<OrganizationEntry>, Error> {
         self.organizations
-            .find_with_optional_budget(organization_id, include_budget_table)
+            .find_with_optional_budget(organization_id, include_budget_table, Side::Read)
             .await?
             .map(organization_entry)
             .transpose()
