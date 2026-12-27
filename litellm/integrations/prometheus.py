@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.batch_utils import (
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_configurable_credential
 from litellm.litellm_core_utils.core_helpers import (
     CONTENT_FILTER_REASONS,
+    api_call_start_time_of_first_token,
     as_str_mapping,
     finite_cost,
     float_of,
@@ -3258,7 +3259,7 @@ class PrometheusLogger(CustomLogger):
         api_call_start_time: Final = kwargs.get("api_call_start_time", None)
         completion_start_time: Final = kwargs.get("completion_start_time", None)
         time_to_first_token_seconds: Final = self._safe_duration_seconds(
-            start_time=api_call_start_time,
+            start_time=api_call_start_time_of_first_token(kwargs),
             end_time=completion_start_time,
         )
         if (

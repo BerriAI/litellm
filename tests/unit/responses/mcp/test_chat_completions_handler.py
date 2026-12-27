@@ -24,6 +24,7 @@ from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel.model.metadata import time_to_first_chunk_seconds
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
@@ -3381,3 +3382,6 @@ async def test_stream_auto_execute_keeps_the_first_token_time_of_round_one_throu
     assert recorder.logged[0]["completionStartTime"] == first_token_at.timestamp(), (
         "the follow-up round restamped the first token time"
     )
+    time_to_first_token: Final = time_to_first_chunk_seconds(logging_obj.model_call_details)
+    assert time_to_first_token is not None
+    assert time_to_first_token >= 0, "the first token time was measured from the follow-up round's provider call"

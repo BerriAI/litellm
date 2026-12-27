@@ -465,7 +465,7 @@ def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:
     optional_params: Final = cast(Mapping[str, object], kwargs.get("optional_params") or {})
     if not optional_params.get("stream"):
         return None
-    api_call_start: Final = _epoch_seconds(kwargs.get("api_call_start_time"))
+    api_call_start: Final = _epoch_seconds(core_helpers.api_call_start_time_of_first_token(kwargs))
     completion_start: Final = _epoch_seconds(kwargs.get("completion_start_time"))
     if api_call_start is None or completion_start is None:
         return None

@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import (
@@ -138,6 +139,11 @@ def safe_divide_seconds(seconds: float, denominator: float, default: float | Non
 
 
 _LAX_BOOL: Final = TypeAdapter(bool)
+
+
+def api_call_start_time_of_first_token(kwargs: Mapping[str, object]) -> datetime | float | str | None:
+    started: Final = kwargs.get("first_token_api_call_start_time") or kwargs.get("api_call_start_time")
+    return started if isinstance(started, (datetime, float, str)) else None
 
 
 def as_str_mapping(value: object) -> Mapping[str, object] | None:

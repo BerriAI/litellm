@@ -43,6 +43,7 @@ from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import (
+    api_call_start_time_of_first_token,
     as_str_mapping,
     has_attributes,
     iter_items,
@@ -2034,7 +2035,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         # Use api_call_start_time for precision (matches Prometheus implementation)
         # This excludes LiteLLM overhead and measures pure LLM API latency
-        api_call_start_time: Final = kwargs.get("api_call_start_time", None)
+        api_call_start_time: Final = api_call_start_time_of_first_token(kwargs)
         completion_start_time: Final = kwargs.get("completion_start_time", None)
 
         if api_call_start_time is not None and completion_start_time is not None:
