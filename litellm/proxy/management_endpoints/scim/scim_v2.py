@@ -11,7 +11,7 @@ from functools import partial, reduce
 from http import HTTPStatus
 from itertools import chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, NoReturn, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, NoReturn
 
 from fastapi import (
     APIRouter,
@@ -25,7 +25,7 @@ from fastapi import (
 )
 from pydantic import TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import TypedDict, assert_never
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -79,7 +79,6 @@ from litellm.proxy.management_endpoints.team_endpoints import (
 from litellm.proxy.management_helpers.access_group_team_sync import (
     DETACH_TEAM_FROM_USERS_SQL,
     TEAM_ADVISORY_LOCK_SQL,
-    USER_ROWS_LOCK_SQL,
 )
 from litellm.proxy.management_helpers.bulk_user_creation import (
     BULK_NEW_USER_CONCURRENCY,
@@ -98,7 +97,6 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     TeamGone,
     new_team_request_with_defaults,
     sync_team_roster,
-    team_tx_db,
     user_tx_db,
 )
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
@@ -109,7 +107,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
 )
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories.chunked_in import fetch_in_chunks, find_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -119,79 +117,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.scim_v2 import *
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma.models import LiteLLM_UserTable as PrismaUser
-    from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
-
-
-_SET_USER_ROLE_SQL: Final = (
-    "UPDATE \"LiteLLM_UserTable\" SET user_role = $1, updated_at = (NOW() AT TIME ZONE 'UTC') "
-    "WHERE user_id = ANY($2::text[])"
-)
-
-
-class _UserTableClient(Protocol):
-    async def find_first(self, where: Mapping[str, object]) -> LiteLLM_UserTable | None: ...
-
-    async def find_unique(self, where: Mapping[str, object]) -> LiteLLM_UserTable | None: ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        skip: int | None = None,
-        take: int | None = None,
-        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
-    ) -> Sequence[LiteLLM_UserTable]: ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable: ...
-
-    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def count(self, where: Mapping[str, object] | None = None) -> int: ...
-
-
-class _TeamTableClient(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> LiteLLM_TeamTable | None: ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        skip: int | None = None,
-        take: int | None = None,
-        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
-    ) -> Sequence[LiteLLM_TeamTable]: ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_TeamTable: ...
-
-    async def delete(self, where: Mapping[str, object]) -> LiteLLM_TeamTable | None: ...
-
-    async def count(self, where: Mapping[str, object] | None = None) -> int: ...
-
-
-class _VerificationTokenTableClient(Protocol):
-    async def find_many(self, where: Mapping[str, object] | None = None) -> "Sequence[PrismaVerificationToken]": ...
-
-    async def update(
-        self, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> "PrismaVerificationToken | None": ...
-
-
-@overload
-def _table(repository: UserRepository) -> _UserTableClient: ...
-
-
-@overload
-def _table(repository: TeamRepository) -> _TeamTableClient: ...
-
-
-@overload
-def _table(repository: VerificationTokenRepository) -> _VerificationTokenTableClient: ...
-
-
-def _table(
-    repository: UserRepository | TeamRepository | VerificationTokenRepository,
-) -> object:
-    return repository.table
 
 
 class UserProvisionerHelpers:
@@ -261,9 +187,9 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
-            data={
+        updated_user: Final = await database_rows.UserRowsRepository(prisma_client).patch_scim_user(
+            existing_user.user_id,
+            {
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
                 "metadata": safe_dumps(new_user_request.metadata),
@@ -519,7 +445,9 @@ async def _recompute_scim_member_roles(prisma_client: PrismaClient, user_ids: It
     ids: Final = tuple(dict.fromkeys(user_ids))
     if not ids:
         return
-    async with prisma_client.tx(timeout=ROSTER_TX_TIMEOUT) as tx:
+    async with database_transactions.transaction(
+        prisma_client, timeout_ms=int(ROSTER_TX_TIMEOUT.total_seconds() * 1000)
+    ) as tx:
         await _write_scim_member_roles_tx(tx, ids, admin_group=admin_group)
 
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -529,7 +457,9 @@ async def _recompute_scim_member_roles(prisma_client: PrismaClient, user_ids: It
     await broadcast_evictions(cache_keys=ids)
 
 
-async def _write_scim_member_roles_tx(tx: "Prisma", user_ids: Sequence[str], *, admin_group: str) -> None:
+async def _write_scim_member_roles_tx(
+    tx: database_transactions.QueryTransaction, user_ids: Sequence[str], *, admin_group: str
+) -> None:
     """
     Write each user's role resolved from the teams they are in, on ``tx``. The users'
     rows are locked through ``USER_ROWS_LOCK_SQL`` before their teams are read, the
@@ -539,10 +469,10 @@ async def _write_scim_member_roles_tx(tx: "Prisma", user_ids: Sequence[str], *, 
     if not user_ids:
         return
     default_role: Final = _default_scim_user_role()
-    await tx.query_raw(USER_ROWS_LOCK_SQL, sorted(user_ids))
-    rows: Final = await find_many_in(user_tx_db(tx), "user_id", user_ids)
+    await database_rows.UserRowsRepository(tx).lock_roster_users(sorted(user_ids))
+    rows: Final = await fetch_in_chunks(user_ids, database_rows.UserRowsRepository(tx).records_by_user_id_in)
     team_ids: Final = tuple(dict.fromkeys(chain.from_iterable(row.teams for row in rows)))
-    teams: Final = await find_many_in(team_tx_db(tx), "team_id", team_ids)
+    teams: Final = await fetch_in_chunks(team_ids, database_rows.TeamRowsRepository(tx).records_by_team_id_in)
     alias_of: Final = MappingProxyType({team.team_id: team.team_alias for team in teams})
     resolved: Final = tuple(
         (
@@ -556,8 +486,8 @@ async def _write_scim_member_roles_tx(tx: "Prisma", user_ids: Sequence[str], *, 
         for row in rows
     )
     for role in dict.fromkeys(role for _, role in resolved):
-        await tx.execute_raw(
-            _SET_USER_ROLE_SQL, role, sorted(user_id for user_id, user_role in resolved if user_role == role)
+        await database_rows.UserRowsRepository(tx).set_scim_roles(
+            role, sorted((user_id for user_id, user_role in resolved if user_role == role))
         )
 
 
@@ -628,36 +558,6 @@ def _team_metadata_has_scim_provenance(team_metadata: object) -> bool:
     return bool(fields.get(SCIM_MANAGED_TEAM_METADATA_KEY)) or fields.get(SCIM_TEAM_DATA_METADATA_KEY) is not None
 
 
-class _CaseInsensitiveMatch(TypedDict):
-    equals: ReadOnly[str]
-    mode: ReadOnly[str]
-
-
-_InFilter: Final = TypedDict("_InFilter", {"in": ReadOnly[Sequence[str]]})
-_CaseInsensitiveInFilter: Final = TypedDict(
-    "_CaseInsensitiveInFilter", {"in": ReadOnly[Sequence[str]], "mode": ReadOnly[str]}
-)
-
-
-class _UserIdIn(TypedDict):
-    user_id: ReadOnly[_InFilter]
-
-
-class _SsoUserIdIn(TypedDict):
-    sso_user_id: ReadOnly[_InFilter]
-
-
-class _UserEmailIn(TypedDict):
-    user_email: ReadOnly[_CaseInsensitiveInFilter]
-
-
-_IdentityRowsClause: TypeAlias = _UserIdIn | _SsoUserIdIn | _UserEmailIn
-
-
-class _IdentityRowsWhere(TypedDict):
-    OR: ReadOnly[Sequence[_IdentityRowsClause]]
-
-
 @dataclass(frozen=True, slots=True)
 class _IdentityIndex:
     user_ids: frozenset[str]
@@ -665,21 +565,12 @@ class _IdentityIndex:
     by_email: Mapping[str, tuple[str, ...]]
 
 
-async def _identity_rows_for_chunk(chunk: Sequence[str], prisma_client: PrismaClient) -> tuple[LiteLLM_UserTable, ...]:
+async def _identity_rows_for_chunk(chunk: Sequence[str], prisma_client: PrismaClient) -> tuple["PrismaUser", ...]:
     subjects: Final = list(dict.fromkeys(value.strip() for value in chunk))
-    where: Final[_IdentityRowsWhere] = {
-        "OR": [
-            {"user_id": {"in": list(chunk)}},  # bounded-ok: chunk cap is 10,000
-            {"sso_user_id": {"in": subjects}},  # bounded-ok: subjects are chunk-bounded
-            {"user_email": {"in": subjects, "mode": "insensitive"}},  # bounded-ok: subjects are chunk-bounded
-        ]
-    }
-    return tuple(await _table(UserRepository(prisma_client)).find_many(where=where))
+    return tuple(await database_rows.UserRowsRepository(prisma_client).scim_identities(chunk, subjects))
 
 
-async def _identity_rows_for_values(
-    values: Sequence[str], prisma_client: PrismaClient
-) -> tuple[LiteLLM_UserTable, ...]:
+async def _identity_rows_for_values(values: Sequence[str], prisma_client: PrismaClient) -> tuple["PrismaUser", ...]:
     unique_values: Final = tuple(dict.fromkeys(values))
     if not unique_values:
         return ()
@@ -693,7 +584,7 @@ async def _identity_rows_for_values(
     return tuple({row.user_id: row for row in rows}.values())
 
 
-def _identity_index(rows: Sequence[LiteLLM_UserTable]) -> _IdentityIndex:
+def _identity_index(rows: Sequence["PrismaUser"]) -> _IdentityIndex:
     sso_entries: Final = tuple(sorted((row.sso_user_id, row.user_id) for row in rows if row.sso_user_id is not None))
     email_entries: Final = tuple(
         sorted((row.user_email.lower(), row.user_id) for row in rows if row.user_email is not None)
@@ -762,11 +653,7 @@ async def _users_named_by_member_value(
     a handful at worst.
     """
     subject: Final = value.strip()
-    email: Final[_CaseInsensitiveMatch] = {"equals": subject, "mode": "insensitive"}
-    rows: Final = await _table(UserRepository(prisma_client)).find_many(
-        where={"OR": [{"sso_user_id": subject}, {"user_email": email}]},
-        take=take,
-    )
+    rows: Final = await database_rows.UserRowsRepository(prisma_client).scim_member_candidates(subject, take)
     return tuple(dict.fromkeys(row.user_id for row in rows))
 
 
@@ -2022,9 +1909,8 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await database_rows.UserRowsRepository(prisma_client).patch_scim_user(
+            user_id, update_data
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
@@ -2888,9 +2774,8 @@ async def patch_user(
 
             update_data["metadata"] = safe_dumps(update_data["metadata"])
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await database_rows.UserRowsRepository(prisma_client).patch_scim_user(
+            user_id, update_data
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
@@ -3112,10 +2997,7 @@ async def update_group(
         }
 
         # Update team in database
-        await _table(TeamRepository(prisma_client)).update(
-            where={"team_id": group_id},
-            data=update_data,
-        )
+        await database_rows.TeamRowsRepository(prisma_client).patch_scim_team(group_id, update_data)
         await _evict_group_cache(group_id, existing_team.team_alias)
 
         sync: Final = await _sync_group_roster(
@@ -3396,7 +3278,7 @@ async def _apply_group_patch_updates(
 
     if not update_data:
         return await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(group_id)
-    updated: Final = await TeamRepository(prisma_client).table.update(where={"team_id": group_id}, data=update_data)
+    updated: Final = await database_rows.TeamRowsRepository(prisma_client).patch_scim_team(group_id, update_data)
     await _evict_group_cache(group_id, team_alias)
     return updated
 

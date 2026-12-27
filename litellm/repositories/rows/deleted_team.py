@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import directory_values, rust_database
-from litellm.repositories.row_values import encode_fields
+from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustDeletedTeamRepository
 
 if TYPE_CHECKING:
@@ -95,3 +95,46 @@ class DeletedTeamRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_DeletedTeamTable.model_validate_json(row) for row in stored]
+
+    async def archive_teams(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.archive_teams(
+            encode_records(
+                rows,
+                (
+                    "team_id",
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                    "created_at",
+                    "updated_at",
+                    "deleted_at",
+                    "deleted_by",
+                    "deleted_by_api_key",
+                    "litellm_changed_by",
+                ),
+                ("members_with_roles", "metadata", "model_spend", "model_max_budget", "router_settings"),
+            )
+        )

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamTable\" AS t\nSET team_member_permissions = batch.permissions,\n    updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS batch(team_id text, permissions text[])\nWHERE t.team_id = batch.team_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a22732631a0718d2bb3df7329eafabf994e8eb6b42063016191d62000394b6a"
+}

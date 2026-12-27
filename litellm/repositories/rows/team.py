@@ -605,3 +605,33 @@ class TeamRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)
+
+    async def patch_scim_team(self, team_id: str, changes: Mapping[str, object]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.patch_scim_team(
+            team_id, encode_fields(changes, ("team_alias", "metadata"), ("metadata",))
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def permission_page(
+        self, cursor: str | None, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.permission_page(
+            cursor, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def set_member_permissions(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.set_member_permissions(encode_records(rows, ("team_id", "permissions")))
+
+    async def set_blocked(self, team_id: str, changes: Mapping[str, object]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.set_blocked(team_id, encode_fields(changes, ("blocked",)))
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def delete_rows_by_team_id_in(self, team_ids: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_team_id_in(list(team_ids))

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS locked FROM \"LiteLLM_UserTable\" WHERE TRUE ORDER BY user_id COLLATE \"C\" FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3712160e1605aa3b3ad5b66f74bf40231b2c03b85c5cecfbac91c44675a11d22"
+}

@@ -23,3 +23,15 @@ class ModelRowsRepository:
 
         stored: Final = await self._repository.update_model_aliases_by_id(id_value, model_aliases)
         return rust_database.decode(LiteLLM_ModelTable, stored)
+
+    async def create_team_aliases(self, aliases: str, author: str) -> "LiteLLM_ModelTable":
+        from prisma.models import LiteLLM_ModelTable
+
+        stored: Final = await self._repository.create_team_aliases(aliases, author)
+        return LiteLLM_ModelTable.model_validate_json(stored)
+
+    async def upsert_team_aliases(self, aliases: str, author: str, model_id: int) -> "LiteLLM_ModelTable":
+        from prisma.models import LiteLLM_ModelTable
+
+        stored: Final = await self._repository.upsert_team_aliases(aliases, author, model_id)
+        return LiteLLM_ModelTable.model_validate_json(stored)

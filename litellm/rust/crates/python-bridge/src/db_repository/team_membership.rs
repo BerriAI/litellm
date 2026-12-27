@@ -397,4 +397,65 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    fn add_missing_memberships<'py>(
+        &self,
+        py: Python<'py>,
+        rows: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let rows = super::json_document("rows", rows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .add_missing_memberships(&rows)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, team_id, budget_id, clear_credit))]
+    fn restore_default_budget<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        budget_id: Option<String>,
+        clear_credit: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .restore_default_budget(&user_id, &team_id, budget_id.as_deref(), clear_credit)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn delete_rows_by_team_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        team_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_team_id_in(&team_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

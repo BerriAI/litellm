@@ -33,10 +33,15 @@ def encode_fields(values: Mapping[str, object], fields: tuple[str, ...], json_fi
     return json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
 
 
-def encode_records(rows: Sequence[Mapping[str, object]], fields: tuple[str, ...]) -> str:
+def encode_records(
+    rows: Sequence[Mapping[str, object]], fields: tuple[str, ...], json_fields: tuple[str, ...] = ()
+) -> str:
     allowed: Final = frozenset(fields)
     return json.dumps(
-        tuple(_record(row, allowed, ()) for row in rows), allow_nan=False, ensure_ascii=False, separators=(",", ":")
+        tuple(_record(row, allowed, json_fields) for row in rows),
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
 
 

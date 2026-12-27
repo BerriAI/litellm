@@ -647,4 +647,24 @@ impl RustBudgetRepository {
             })?,
         )
     }
+
+    fn set_member_windows<'py>(
+        &self,
+        py: Python<'py>,
+        budget_ids: Vec<String>,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_member_windows(&budget_ids, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

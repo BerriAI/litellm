@@ -485,6 +485,50 @@ pub(super) async fn repair_member_spend(
     .rows_affected())
 }
 
+pub(super) async fn add_missing_memberships(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/add_missing_memberships.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn restore_default_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+    budget_id: Option<&str>,
+    clear_credit: bool,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/restore_default_budget.sql",
+        user_id,
+        team_id,
+        budget_id,
+        clear_credit
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_team_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/delete_rows_by_team_id_in.sql",
+        team_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

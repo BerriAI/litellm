@@ -46,6 +46,19 @@ pub(super) async fn deleted_digest_details(
     .await?)
 }
 
+pub(super) async fn archive_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/deleted_verification_token/queries/archive_keys.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -498,6 +498,76 @@ impl TeamMembershipRepository {
             })
             .await
     }
+    pub async fn add_missing_memberships(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("create_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::add_missing_memberships(db, rows).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn restore_default_budget(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        budget_id: Option<&str>,
+        clear_credit: bool,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::restore_default_budget(
+                            db,
+                            user_id,
+                            team_id,
+                            budget_id,
+                            clear_credit,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+    pub async fn delete_rows_by_team_id_in(
+        &self,
+        team_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_team_id_in(db, team_ids).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps every member add starts with, in the lock order the management endpoints use: the team's advisory

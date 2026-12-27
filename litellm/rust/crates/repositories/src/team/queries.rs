@@ -1019,6 +1019,71 @@ pub(super) async fn sorted_team_ids(
     .await?)
 }
 
+pub(super) async fn patch_scim_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/patch_scim_team.sql",
+        team_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn permission_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/permission_page.sql", cursor, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn set_member_permissions(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team/queries/set_member_permissions.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn set_blocked(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/set_blocked.sql",
+        team_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_team_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/team/queries/delete_rows_by_team_id_in.sql", team_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

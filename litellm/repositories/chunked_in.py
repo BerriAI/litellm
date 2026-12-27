@@ -89,19 +89,32 @@ async def _each_chunk(
     return tuple([await run(_chunk_filter(field, unique[start : start + chunk_size], where)) for start in starts])
 
 
+async def _run_chunks(
+    values: Iterable[str], run: Callable[[list[str]], Awaitable[ResultT]], chunk_size: int
+) -> tuple[ResultT, ...]:
+    if not 1 <= chunk_size <= MAX_IN_LIST_CHUNK_SIZE:
+        raise ValueError(f"chunk_size must be between 1 and {MAX_IN_LIST_CHUNK_SIZE:,}, got {chunk_size}")
+    unique: Final = tuple(dict.fromkeys(values))
+    return tuple([await run(list(unique[start : start + chunk_size])) for start in range(0, len(unique), chunk_size)])
+
+
 async def fetch_in_chunks(
     values: Iterable[str],
     fetch: Callable[[list[str]], Awaitable[Sequence[RowT]]],
     *,
     chunk_size: int = IN_LIST_CHUNK_SIZE,
 ) -> tuple[RowT, ...]:
-    if not 1 <= chunk_size <= MAX_IN_LIST_CHUNK_SIZE:
-        raise ValueError(f"chunk_size must be between 1 and {MAX_IN_LIST_CHUNK_SIZE:,}, got {chunk_size}")
-    unique: Final = tuple(dict.fromkeys(values))
-    pages: Final = tuple(
-        [await fetch(list(unique[start : start + chunk_size])) for start in range(0, len(unique), chunk_size)]
-    )
-    return tuple(chain.from_iterable(pages))
+    return tuple(chain.from_iterable(await _run_chunks(values, fetch, chunk_size)))
+
+
+async def write_in_chunks(
+    values: Iterable[str],
+    write: Callable[[list[str]], Awaitable[int]],
+    *,
+    atomicity: Atomicity,
+    chunk_size: int = IN_LIST_CHUNK_SIZE,
+) -> int:
+    return sum(await _run_chunks(values, write, chunk_size))
 
 
 async def find_many_in(

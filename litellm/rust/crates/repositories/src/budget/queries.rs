@@ -429,6 +429,21 @@ pub(super) async fn listed_budgets(
     .await?)
 }
 
+pub(super) async fn set_member_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget/queries/set_member_windows.sql",
+        budget_ids,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

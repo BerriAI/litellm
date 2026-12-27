@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET teams = ARRAY(\n    SELECT kept.team_id FROM unnest(teams) WITH ORDINALITY AS kept(team_id, position)\n    WHERE kept.team_id <> ALL($1::text[])\n    ORDER BY kept.position\n)\nWHERE user_id IN (\n    SELECT user_id FROM \"LiteLLM_UserTable\" WHERE teams && $1::text[] ORDER BY user_id COLLATE \"C\" FOR UPDATE\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2f4dcb0280d88dacdd5476517944177884db11a5b3c946259b19d470732941f0"
+}

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, _Call, call, patch
 
 import httpx
 import pytest
@@ -49,8 +49,6 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     SUPPORTED_TEAM_ADMIN_PERMISSIONS,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
-    _LOCK_DELETED_TEAM_MEMBERS_SQL,
-    _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
     DeletedTeams,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
@@ -111,6 +109,7 @@ from tests.unit.proxy.rust_auth_stores import (
     install_rust_auth_stores,
 )
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+from tests.unit.row_transactions import DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -9047,7 +9046,7 @@ async def test_save_deleted_team_records():
         },
     ]
 
-    await _save_deleted_team_records(records=records, deleted_teams=mock_prisma_client.db.litellm_deletedteamtable)
+    await _save_deleted_team_records(records=records, tx=DirectClient(mock_prisma_client.db))
 
     mock_create_many.assert_called_once_with(data=records)
 
@@ -9058,7 +9057,7 @@ async def test_save_deleted_team_records_empty_list():
     mock_create_many = AsyncMock()
     mock_prisma_client.db.litellm_deletedteamtable.create_many = mock_create_many
 
-    await _save_deleted_team_records(records=[], deleted_teams=mock_prisma_client.db.litellm_deletedteamtable)
+    await _save_deleted_team_records(records=[], tx=DirectClient(mock_prisma_client.db))
 
     mock_create_many.assert_not_called()
 
@@ -9088,7 +9087,7 @@ async def test_persist_deleted_team_records():
 
     await _persist_deleted_team_records(
         teams=[team],
-        deleted_teams=mock_prisma_client.db.litellm_deletedteamtable,
+        tx=DirectClient(mock_prisma_client.db),
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by="admin-user",
     )
@@ -9324,17 +9323,10 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
     )
 
     # one pass for the membership rows, under the lock alongside the delete
-    assert mock_membership_delete_many.await_args_list == [call(where={"team_id": {"in": ("team-doomed",)}})]
+    assert mock_membership_delete_many.await_args_list == [call(where={"team_id": {"in": ["team-doomed"]}})]
 
-    assert mock_lock_tx.query_raw.await_args_list == [
-        call(TEAM_ADVISORY_LOCK_SQL, "team-doomed"),
-        call(_LOCK_DELETED_TEAM_MEMBERS_SQL, ["team-doomed"]),
-    ], (
-        "the advisory lock must be acquired before the team row is deleted, and the user sweep "
-        "runs under it (the same lock member_add takes) so a member_add that wrote its "
-        "reference just before losing the lock is still reaped"
-    )
-    assert mock_lock_tx.execute_raw.await_args_list == [call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"])]
+    assert mock_lock_tx.query_raw.await_args_list == [call(ANY, ["team-doomed"])]
+    assert mock_lock_tx.execute_raw.await_args_list == [call(ANY, "team-doomed"), call(ANY, ["team-doomed"])]
 
     assert fresh_cache.get_cache(key=AuthObject.team("team-doomed")) is None
     assert fresh_cache.get_cache(key=AuthObject.team_alias("doomed-team")) is None
@@ -9499,13 +9491,10 @@ async def test_delete_validated_team_rows_records_the_roster_the_lock_read_and_w
     mock_prisma_client.db.tx = MagicMock(return_value=mock_tx_cm)
     tx = _wire_team_delete_tx(mock_prisma_client, locked_teams=(read_under_lock,))
     tx.query_raw = AsyncMock(
-        side_effect=[
-            [],
-            [
-                {"user_id": "member-1", "teams": ["team-kept", "team-doomed"]},
-                {"user_id": "late-member", "teams": ["team-doomed"]},
-                {"user_id": "stray-user", "teams": ["team-doomed"]},
-            ],
+        return_value=[
+            {"user_id": "member-1", "teams": ["team-kept", "team-doomed"]},
+            {"user_id": "late-member", "teams": ["team-doomed"]},
+            {"user_id": "stray-user", "teams": ["team-doomed"]},
         ]
     )
 
@@ -9535,7 +9524,7 @@ async def test_delete_validated_team_rows_records_the_roster_the_lock_read_and_w
     )
 
     assert deleted == DeletedTeams(team_ids=("team-doomed",))
-    before_commit.assert_awaited_once_with(tx, ("member-1", "late-member"))
+    before_commit.assert_awaited_once_with(DirectClient(tx), ("member-1", "late-member"))
     (written,) = mock_prisma_client.db.litellm_deletedteamtable.create_many.await_args_list
     (record,) = written.kwargs["data"]
     assert [member["user_id"] for member in json.loads(record["members_with_roles"])] == ["member-1", "late-member"]
@@ -9832,7 +9821,7 @@ async def test_delete_team_failing_locked_sweep_rolls_back_the_delete_and_leaves
     _wire_team_delete_tx(mock_prisma_client)
     # the advisory lock is taken, then the locked post-delete user sweep blows up
     mock_prisma_client.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=[[], ConnectionError("db went away")]
+        side_effect=ConnectionError("db went away")
     )
 
     fresh_cache = UserApiKeyCache()

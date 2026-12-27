@@ -91,6 +91,7 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIMUserName,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.row_transactions import DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -3436,7 +3437,7 @@ def _group_delete_mocks(
         *, before_commit: Callable[[object, tuple[str, ...]], Awaitable[None]] | None = None, **_: object
     ) -> DeletedTeams:
         if before_commit is not None:
-            await before_commit(tx, roster)
+            await before_commit(DirectClient(tx), roster)
         return DeletedTeams(team_ids=(_ADMIN_GROUP,))
 
     delete_team_mock: Final = mocker.patch(

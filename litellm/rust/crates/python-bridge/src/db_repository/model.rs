@@ -59,4 +59,45 @@ impl RustModelRepository {
             })?,
         )
     }
+
+    fn create_team_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        aliases: String,
+        author: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .create_team_aliases(&aliases, &author)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn upsert_team_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        aliases: String,
+        author: String,
+        model_id: i32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_team_aliases(&aliases, &author, model_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

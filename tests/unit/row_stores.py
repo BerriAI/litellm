@@ -656,6 +656,7 @@ _STORES: Final = MappingProxyType(
             "litellm_jwtkeymapping",
             MappingProxyType(
                 {
+                    "records_by_token_in": _Read("find_many", ("token.in",)),
                     "count_records": _Read("count"),
                     "record_by_id": _Read("find_unique", ("id",)),
                     "records_by_created_at_desc_take_skip": _Read(

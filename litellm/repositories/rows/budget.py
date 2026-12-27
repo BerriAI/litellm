@@ -334,3 +334,8 @@ class BudgetRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)
+
+    async def set_member_windows(self, budget_ids: Sequence[str], changes: Mapping[str, object]) -> int:
+        return await self._repository.set_member_windows(
+            list(budget_ids), encode_fields(changes, ("budget_duration", "budget_reset_at"))
+        )

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH changed AS (\n    UPDATE \"LiteLLM_ModelTable\" SET aliases = $1::text::jsonb, created_by = $2, updated_by = $2,\n        updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\n    WHERE id = $3\n    RETURNING *\n), added AS (\n    INSERT INTO \"LiteLLM_ModelTable\" AS r (aliases, created_by, updated_by, created_at, updated_at)\n    SELECT $1::text::jsonb, $2, $2, date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC', date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\n    WHERE NOT EXISTS (SELECT 1 FROM changed)\n    RETURNING *\n)\nSELECT (to_jsonb(r) - 'aliases') || jsonb_build_object(\n    'model_aliases', r.\"aliases\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM (SELECT * FROM changed UNION ALL SELECT * FROM added) AS r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b0189b48189e5bfd002387174021d0beb05e3cb004f6e39b21be078230f889f4"
+}

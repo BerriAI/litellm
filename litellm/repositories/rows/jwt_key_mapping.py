@@ -83,3 +83,13 @@ class JwtKeyMappingRowsRepository:
             ),
         )
         return rust_database.decode(LiteLLM_JWTKeyMapping, stored)
+
+    async def records_by_token_in(
+        self, tokens: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_JWTKeyMapping]":
+        from prisma.models import LiteLLM_JWTKeyMapping
+
+        stored: Final = await self._repository.records_by_token_in(
+            list(tokens), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_JWTKeyMapping.model_validate_json(row) for row in stored]

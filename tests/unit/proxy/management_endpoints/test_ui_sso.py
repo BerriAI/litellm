@@ -1591,10 +1591,12 @@ class _UserTable:
     def __init__(self, *rows: LiteLLM_UserTable) -> None:
         self.rows: dict[str, LiteLLM_UserTable] = {row.user_id: row for row in rows}
 
-    async def find_first(self, where: dict[str, dict[str, str]]) -> LiteLLM_UserTable | None:
+    async def find_first(self, where: dict[str, str | dict[str, str]]) -> LiteLLM_UserTable | None:
         ((field, condition),) = where.items()
 
         def matches(stored: object) -> bool:
+            if isinstance(condition, str):
+                return stored == condition
             if condition.get("mode") == "insensitive":
                 return str(stored).lower() == condition["equals"].lower()
             return stored == condition["equals"]

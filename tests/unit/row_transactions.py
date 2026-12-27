@@ -395,6 +395,8 @@ _STATEMENTS: Final = MappingProxyType(
         "reserve_crossings": ("organization_budget_email", "client", False),
         "creation_times": ("tag", "client", False),
         "lock_team": ("team_membership", "client", True),
+        "lock_deleted_team_members": ("user", "client", False),
+        "strip_deleted_teams": ("user", "client", True),
         "apply_member_charges": ("team_membership", "client", True),
         "existing_windows": ("budget_window_spend", "reader", False),
         "write_and_return_window": ("budget_window_spend", "client", False),
@@ -787,6 +789,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             "search_tools_values": "litellm_searchtoolstable",
         }
         return [vars(item) for item in await getattr(client.db, delegates[name]).find_many()]
+    if name in ("lock_roster_users", "set_scim_roles", "lock_all_users"):
+        return await _statement(_target(client, "client", use_writer), "user", name, args, name == "set_scim_roles")
     if name in ("sorted_user_ids", "sorted_team_ids", "admin_teams_and_keys"):
         return await _statement(client.db, "user" if name == "sorted_user_ids" else "team", name, args, False)
     if name in ("count_listed_budgets", "listed_budgets", "count_roster", "roster_page", "recent_identities"):
@@ -1272,6 +1276,54 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await rows.find_many(
             where={} if args[0] else {"OR": [public, {"name": {"in": list(args[1])}}]} if args[1] else public
         )
+    if name in ("archive_teams", "archive_keys"):
+        return await rows.create_many(data=args[0])
+    if name == "patch_all_users":
+        return await rows.update_many(where={}, data=args[0])
+    if name in ("patch_user_windows", "set_member_windows"):
+        page_field: Final = "user_id" if name == "patch_user_windows" else "budget_id"
+        return await rows.update_many(where={page_field: {"in": list(args[0])}}, data=args[1])
+    if name in ("patch_scim_user", "patch_scim_team", "set_blocked"):
+        field_name: Final = "user_id" if name == "patch_scim_user" else "team_id"
+        include_options: Final = (
+            {"include": {"litellm_model_table": True, "object_permission": True}} if name == "set_blocked" else {}
+        )
+        return await rows.update(where={field_name: args[0]}, data=args[1], **include_options)
+    if name == "scim_identities":
+        return await rows.find_many(
+            where={
+                "OR": [
+                    {"user_id": {"in": list(args[0])}},
+                    {"sso_user_id": {"in": args[1]}},
+                    {"user_email": {"in": args[1], "mode": "insensitive"}},
+                ]
+            }
+        )
+    if name == "scim_member_candidates":
+        return await rows.find_many(
+            where={"OR": [{"sso_user_id": args[0]}, {"user_email": {"equals": args[0], "mode": "insensitive"}}]},
+            take=args[1],
+        )
+    if name == "add_missing_memberships":
+        return await rows.create_many(data=args[0], skip_duplicates=True)
+    if name == "permission_page":
+        cursor_options: Final = {"cursor": {"team_id": args[0]}, "skip": 1} if args[0] is not None else {}
+        return await rows.find_many(take=args[1], order={"team_id": "asc"}, **cursor_options)
+    if name == "set_member_permissions":
+        for team in args[0]:
+            rows.update(where={"team_id": team["team_id"]}, data={"team_member_permissions": team["permissions"]})
+        return len(args[0])
+    if name == "restore_default_budget":
+        link: Final = {"connect": {"budget_id": args[2]}} if args[2] is not None else {"disconnect": True}
+        return await rows.update(
+            where={"user_id_team_id": {"user_id": args[0], "team_id": args[1]}},
+            data={"litellm_budget_table": link, **({"rollover_credit": None} if args[3] else {})},
+        )
+    if name in ("create_team_aliases", "upsert_team_aliases"):
+        aliases_payload: Final = {"model_aliases": args[0], "created_by": args[1], "updated_by": args[1]}
+        if name == "create_team_aliases":
+            return await rows.create(data=aliases_payload)
+        return await rows.upsert(where={"id": args[2]}, data={"create": aliases_payload, "update": aliases_payload})
     if name in ("listed_teams", "listed_archives", "listed_users", "team_suggestions"):
         options: Final = {"include": {"litellm_model_table": True}} if name == "listed_teams" else {}
         return await rows.find_many(where=args[0], order=args[1], take=args[2], skip=args[3], **options)

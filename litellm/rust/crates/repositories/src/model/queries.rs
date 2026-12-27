@@ -22,6 +22,34 @@ pub(super) async fn update_model_aliases_by_id(
     .await?)
 }
 
+pub(super) async fn create_team_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    aliases: &str,
+    author: &str,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/model/queries/create_team_aliases.sql", aliases, author)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn upsert_team_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    aliases: &str,
+    author: &str,
+    model_id: i32,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/model/queries/upsert_team_aliases.sql",
+        aliases,
+        author,
+        model_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

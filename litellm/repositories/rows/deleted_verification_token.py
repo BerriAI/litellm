@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_records
 from litellm.rust_bridge._rust import RustDeletedVerificationTokenRepository
 
 if TYPE_CHECKING:
@@ -49,3 +50,75 @@ class DeletedVerificationTokenRowsRepository:
             list(digests), use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def archive_keys(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.archive_keys(
+            encode_records(
+                rows,
+                (
+                    "key_id",
+                    "token",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "router_settings",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "deleted_at",
+                    "deleted_by",
+                    "deleted_by_api_key",
+                    "litellm_changed_by",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "router_settings",
+                ),
+            )
+        )

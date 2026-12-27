@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TeamMembership\" (team_id, user_id, budget_id)\nSELECT team_id, user_id, budget_id\nFROM jsonb_to_recordset($1::jsonb) AS members(team_id text, user_id text, budget_id text)\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e9e6827be27a40b5b7c01f42c33c3914f9460a8c0f0e18a805318bc7823cb574"
+}

@@ -659,6 +659,26 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn set_member_windows(
+        &self,
+        budget_ids: &[String],
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::set_member_windows(db, budget_ids, changes).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

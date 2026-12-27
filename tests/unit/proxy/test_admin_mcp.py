@@ -28,6 +28,8 @@ from litellm.proxy.middleware.admission_control_middleware import (
 from litellm.proxy.middleware.per_request_root_path_middleware import PerRequestRootPathMiddleware
 from litellm.redis.stores.auth_cache import AuthObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class KeyRequest(BaseModel):
     key_alias: str

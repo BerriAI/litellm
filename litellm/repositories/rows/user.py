@@ -656,3 +656,83 @@ class UserRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)
+
+    async def lock_all_users(self) -> None:
+        await self._repository.lock_all_users()
+
+    async def patch_all_users(self, changes: Mapping[str, object]) -> int:
+        return await self._repository.patch_all_users(
+            encode_fields(
+                changes,
+                (
+                    "user_alias",
+                    "team_id",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "models",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_max_budget",
+                    "metadata",
+                ),
+                ("model_max_budget", "metadata"),
+            )
+        )
+
+    async def patch_user_windows(self, user_ids: Sequence[str], changes: Mapping[str, object]) -> int:
+        return await self._repository.patch_user_windows(
+            list(user_ids),
+            encode_fields(
+                changes, ("max_budget", "budget_duration", "budget_reset_at", "budget_limits"), ("budget_limits",)
+            ),
+        )
+
+    async def patch_scim_user(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.patch_scim_user(
+            user_id,
+            encode_fields(changes, ("user_alias", "user_email", "user_role", "sso_user_id", "metadata"), ("metadata",)),
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def scim_identities(
+        self, ids: Sequence[str], subjects: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.scim_identities(
+            list(ids), list(subjects), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def scim_member_candidates(
+        self, subject: str, take: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.scim_member_candidates(
+            subject, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def lock_roster_users(self, user_ids: Sequence[str]) -> None:
+        await self._repository.lock_roster_users(list(user_ids))
+
+    async def set_scim_roles(self, role: str, user_ids: Sequence[str]) -> int:
+        return await self._repository.set_scim_roles(role, list(user_ids))
+
+    async def lock_deleted_team_members(self, team_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_deleted_team_members(list(team_ids))
+        return rust_database.raw_rows(stored)
+
+    async def strip_deleted_teams(self, team_ids: Sequence[str]) -> int:
+        return await self._repository.strip_deleted_teams(list(team_ids))

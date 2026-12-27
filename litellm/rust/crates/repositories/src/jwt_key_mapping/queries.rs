@@ -138,6 +138,18 @@ pub(super) async fn change_mapping(
     .await?)
 }
 
+pub(super) async fn records_by_token_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    tokens: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/jwt_key_mapping/queries/records_by_token_in.sql",
+        tokens
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

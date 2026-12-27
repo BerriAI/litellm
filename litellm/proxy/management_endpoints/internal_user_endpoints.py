@@ -117,11 +117,12 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
     rebase_budget_limits_update,
 )
-from litellm.repositories.chunked_in import fetch_in_chunks, update_many_in
+from litellm.repositories.chunked_in import fetch_in_chunks, write_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
@@ -158,9 +159,6 @@ _USER_CACHE_INVALIDATION_BATCH_SIZE: Final = 50
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
-_LOCK_ALL_USERS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
-)
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
 
@@ -2377,9 +2375,9 @@ async def bulk_user_update(
 
         try:
             # Perform bulk database update
-            async with prisma_client.tx() as transaction:
-                _ = await transaction.query_raw(_LOCK_ALL_USERS_SQL)
-                locked_users: Final = await user_tx_db(transaction).find_many(order={"created_at": "desc"})
+            async with database_transactions.transaction(prisma_client) as transaction:
+                await database_rows.UserRowsRepository(transaction).lock_all_users()
+                locked_users: Final = await database_rows.UserRowsRepository(transaction).records_by_created_at_desc()
                 joins_internal_role: Final = frozenset(
                     user.user_id for user in locked_users if user.user_role != LitellmUserRoles.INTERNAL_USER.value
                 )
@@ -2401,24 +2399,21 @@ async def bulk_user_update(
                     else MappingProxyType({})
                 )
                 if shared_values:
-                    _ = await user_tx_db(transaction).update_many(
-                        where={},
-                        data={key: bulk_update_data[key] for key in shared_values},
-                    )
+                    _ = await database_rows.UserRowsRepository(transaction).patch_all_users(bulk_update_data)
                 if role_defaults:
-                    _ = await update_many_in(
-                        user_tx_db(transaction),
-                        "user_id",
+                    _ = await write_in_chunks(
                         joins_internal_role,
-                        data=role_defaults,
+                        lambda chunk: database_rows.UserRowsRepository(transaction).patch_user_windows(
+                            chunk, role_defaults
+                        ),
                         atomicity="caller_transaction",
                     )
                 for windows_json in frozenset(windows_by_user.values()):
-                    _ = await update_many_in(
-                        user_tx_db(transaction),
-                        "user_id",
+                    _ = await write_in_chunks(
                         (uid for uid, user_windows in windows_by_user.items() if user_windows == windows_json),
-                        data={"budget_limits": windows_json},
+                        lambda chunk, payload=windows_json: database_rows.UserRowsRepository(
+                            transaction
+                        ).patch_user_windows(chunk, {"budget_limits": payload}),
                         atomicity="caller_transaction",
                     )
 

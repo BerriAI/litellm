@@ -19,6 +19,8 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     team_member_update,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_ateam_member_update_admin_requires_premium(monkeypatch):

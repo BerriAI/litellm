@@ -1077,6 +1077,127 @@ pub(super) async fn sorted_user_ids(
     .await?)
 }
 
+pub(super) async fn lock_all_users(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/user/queries/lock_all_users.sql")
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn patch_all_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/patch_all_users.sql",
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn patch_user_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/patch_user_windows.sql",
+        user_ids,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn patch_scim_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/patch_scim_user.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn scim_identities(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+    subjects: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/scim_identities.sql", ids, subjects)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn scim_member_candidates(
+    executor: impl sqlx::PgExecutor<'_>,
+    subject: &str,
+    take: Option<i64>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/scim_member_candidates.sql", subject, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_roster_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/user/queries/lock_roster_users.sql", user_ids)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn set_scim_roles(
+    executor: impl sqlx::PgExecutor<'_>,
+    role: &str,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/user/queries/set_scim_roles.sql", role, user_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn lock_deleted_team_members(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_deleted_team_members.sql", team_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn strip_deleted_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/user/queries/strip_deleted_teams.sql", team_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

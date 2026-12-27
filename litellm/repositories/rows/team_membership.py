@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_records
 from litellm.rust_bridge._rust import RustTeamMembershipRepository
 
 if TYPE_CHECKING:
@@ -102,3 +103,17 @@ class TeamMembershipRowsRepository:
 
     async def repair_member_spend(self, budget_ids: Sequence[str]) -> int:
         return await self._repository.repair_member_spend(list(budget_ids))
+
+    async def add_missing_memberships(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.add_missing_memberships(encode_records(rows, ("team_id", "user_id", "budget_id")))
+
+    async def restore_default_budget(
+        self, user_id: str, team_id: str, budget_id: str | None, clear_credit: bool
+    ) -> "LiteLLM_TeamMembership | None":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.restore_default_budget(user_id, team_id, budget_id, clear_credit)
+        return rust_database.decode(LiteLLM_TeamMembership, stored)
+
+    async def delete_rows_by_team_id_in(self, team_ids: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_team_id_in(list(team_ids))

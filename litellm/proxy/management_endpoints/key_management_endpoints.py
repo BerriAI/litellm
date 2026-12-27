@@ -6865,7 +6865,7 @@ def _transform_verification_tokens_to_deleted_records(
 
 async def _save_deleted_verification_token_records(
     records: Sequence[Mapping[str, object]],
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient | database_transactions.QueryTransaction,
     tx: "Prisma | None" = None,
 ) -> None:
     """Save deleted verification token records to the database.
@@ -6879,12 +6879,12 @@ async def _save_deleted_verification_token_records(
     if tx is not None:
         await tx.litellm_deletedverificationtoken.create_many(data=records)
         return
-    await _deleted_verification_token_table(prisma_client).create_many(data=records)
+    await database_rows.DeletedVerificationTokenRowsRepository(prisma_client).archive_keys(records)
 
 
 async def persist_deleted_verification_tokens(
     keys: Sequence[LiteLLM_VerificationToken],
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient | database_transactions.QueryTransaction,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None = None,
     tx: "Prisma | None" = None,

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DeletedTeamTable\" AS r (\"team_id\", \"team_alias\", \"organization_id\", \"object_permission_id\", \"admins\", \"members\", \"members_with_roles\", \"metadata\", \"max_budget\", \"soft_budget\", \"spend\", \"models\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"tpd_limit\", \"budget_duration\", \"budget_reset_at\", \"blocked\", \"model_spend\", \"model_max_budget\", \"router_settings\", \"team_member_permissions\", \"access_group_ids\", \"policies\", \"model_id\", \"allow_team_guardrail_config\", \"created_at\", \"updated_at\", \"deleted_at\", \"deleted_by\", \"deleted_by_api_key\", \"litellm_changed_by\", \"id\")\nSELECT v.\"team_id\",\n        v.\"team_alias\",\n        v.\"organization_id\",\n        v.\"object_permission_id\",\n        v.\"admins\",\n        v.\"members\",\n        CASE WHEN batch.item ? 'members_with_roles' THEN (batch.item ->> 'members_with_roles')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN batch.item ? 'metadata' THEN (batch.item ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"max_budget\",\n        v.\"soft_budget\",\n        CASE WHEN batch.item ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        v.\"models\",\n        v.\"max_parallel_requests\",\n        v.\"tpm_limit\",\n        v.\"rpm_limit\",\n        v.\"tpd_limit\",\n        v.\"budget_duration\",\n        v.\"budget_reset_at\",\n        CASE WHEN batch.item ? 'blocked' THEN v.\"blocked\" ELSE false END,\n        CASE WHEN batch.item ? 'model_spend' THEN (batch.item ->> 'model_spend')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN batch.item ? 'model_max_budget' THEN (batch.item ->> 'model_max_budget')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN batch.item ? 'router_settings' THEN (batch.item ->> 'router_settings')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN batch.item ? 'team_member_permissions' THEN v.\"team_member_permissions\" ELSE '{}' END,\n        CASE WHEN batch.item ? 'access_group_ids' THEN v.\"access_group_ids\" ELSE '{}' END,\n        CASE WHEN batch.item ? 'policies' THEN v.\"policies\" ELSE '{}' END,\n        v.\"model_id\",\n        CASE WHEN batch.item ? 'allow_team_guardrail_config' THEN v.\"allow_team_guardrail_config\" ELSE false END,\n        v.\"created_at\",\n        v.\"updated_at\",\n        CASE WHEN batch.item ? 'deleted_at' THEN v.\"deleted_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"deleted_by\",\n        v.\"deleted_by_api_key\",\n        v.\"litellm_changed_by\",\n        gen_random_uuid()::text\nFROM jsonb_array_elements($1::jsonb) AS batch(item)\nCROSS JOIN LATERAL jsonb_populate_record(NULL::\"LiteLLM_DeletedTeamTable\", batch.item) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8d9266187f432050af1dbb93c3784f14b378f0e394c9cba14e696c6448f26e9b"
+}

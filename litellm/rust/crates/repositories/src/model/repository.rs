@@ -51,4 +51,46 @@ impl ModelRepository {
             })
             .await
     }
+    pub async fn create_team_aliases(
+        &self,
+        aliases: &str,
+        author: &str,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ModelTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_team_aliases(db, aliases, author).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn upsert_team_aliases(
+        &self,
+        aliases: &str,
+        author: &str,
+        model_id: i32,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_ModelTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_team_aliases(db, aliases, author, model_id).await,
+                )
+            })
+            .await
+    }
 }
