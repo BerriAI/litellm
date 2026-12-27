@@ -23072,6 +23072,7 @@ async def invitation_delete(
 
 #### CONFIG MANAGEMENT ####
 _DEFAULT_FALLBACKS_TURNED_OFF: Final[Mapping[str, JsonValue]] = MappingProxyType({"*": []})
+_STORED_SETTINGS: Final = TypeAdapter(dict[str, object])
 
 
 def _with_stored_default_fallbacks_opt_out(
@@ -23201,7 +23202,7 @@ async def update_config(
         proxy_config.reject_config_owned_writes(section_name="litellm_settings", changed_keys=raw_litellm_settings)
         proxy_config.reject_config_owned_writes(section_name="router_settings", changed_keys=router_settings_updates)
 
-        async def _read_section(param_name: str) -> dict[str, Any]:
+        async def _read_section(param_name: str) -> dict:
             row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
                 where={"param_name": param_name}
             )
@@ -23297,7 +23298,9 @@ async def update_config(
             before_router_settings: Final = copy.deepcopy(existing)
             new_router_settings: Final = {
                 **existing,
-                **_with_stored_default_fallbacks_opt_out(router_settings_updates, existing),
+                **_with_stored_default_fallbacks_opt_out(
+                    router_settings_updates, _STORED_SETTINGS.validate_python(existing)
+                ),
             }
             await _upsert_section("router_settings", new_router_settings)
             asyncio.create_task(

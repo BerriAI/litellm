@@ -17,7 +17,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Callable
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -26,6 +26,9 @@ from fastapi.testclient import TestClient
 
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from .conftest import VOLATILE_KEYS, normalize
+
+if TYPE_CHECKING:
+    from litellm import Router
 
 
 def _seed_settings_store(monkeypatch, db_row: dict, yaml_values: dict | None = None) -> None:
@@ -244,19 +247,19 @@ def test_config_update_persists_only_the_router_settings_keys_the_request_set(
     assert persisted == {"retry_policy": {"TimeoutErrorRetries": 3}}
 
 
-def _router_with_default_fallbacks():
+def _router_with_default_fallbacks() -> "Router":
     from litellm import Router
 
     return Router(
         model_list=[
-            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-your-key"}}
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}}
             for name in ("primary", "backup")
         ],
         default_fallbacks=["backup"],
     )
 
 
-def _stored_router_settings(table: MagicMock) -> dict:
+def _stored_router_settings(table: MagicMock) -> dict[str, object]:
     return json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
 
 
