@@ -154,13 +154,13 @@ from litellm.types.utils import (
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
     LlmProviders,
-    LlmProvidersSet,
     is_server_derived_pricing_key,
     shared_backend_model_info,
 )
 from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
+    catalog_backend_names,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
     deployment_row_registered_alone,
@@ -168,7 +168,6 @@ from litellm.utils import (
     lookup_model_info_for_registration,
     model_cost_registration_batch,
     model_cost_registration_key,
-    potential_model_names_in_lookup_order,
     pricing_with_overrides,
 )
 
@@ -758,24 +757,6 @@ def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple
     return (backend_key,)
 
 
-def _catalog_backend_keys(
-    model: str, custom_llm_provider: str | None, backend_keys: tuple[str, ...]
-) -> tuple[str, ...]:
-    """Every name the catalog may list the backend model under. The provider is the declared one:
-    resolving it would reach provider auth (``catalog_backend_keys``)."""
-    model_provider_prefix: Final = model.partition("/")[0]
-    catalog_provider: Final = (
-        custom_llm_provider
-        if custom_llm_provider is not None
-        else model_provider_prefix
-        if model_provider_prefix in LlmProvidersSet
-        else None
-    )
-    if catalog_provider is None:
-        return (*backend_keys, model)
-    return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
-
-
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
     """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
     is not billed. ``register_model`` only adds to the row it finds.
@@ -942,7 +923,7 @@ def withdraw_shared_capabilities(
         )
     )
     catalog: Final = catalog_with_runtime_registrations()
-    catalog_keys: Final = _catalog_backend_keys(*backend, _backend_cost_map_keys(*backend))
+    catalog_keys: Final = catalog_backend_names(*backend)
     restored: Final = {
         field: field in siblings_set_true or _catalog_sets_true(catalog, catalog_keys, field) for field in withdrawn
     }

@@ -4571,7 +4571,9 @@ def derived_max_tokens(model_info: Mapping[str, object]) -> object:
     return limits.get("max_output_tokens") or limits.get("max_input_tokens")
 
 
-def _provider_catalog_names(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
+def catalog_backend_names(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
+    """Every name the catalog may list a deployment's backend model under. The provider is the declared one, or
+    the model name's known provider prefix: resolving it would reach provider auth."""
     backend_key: Final = model if custom_llm_provider is None else f"{custom_llm_provider}/{model}"
     model_prefix: Final = model.partition("/")[0]
     catalog_provider: Final = (
@@ -4611,7 +4613,7 @@ def own_token_limit_applies(model: str, custom_llm_provider: str | None, field: 
         None if custom_llm_provider is not None and model.startswith(f"{custom_llm_provider}/") else custom_llm_provider
     )
     names: Final = (
-        *_provider_catalog_names(model, named_provider),
+        *catalog_backend_names(model, named_provider),
         *(_get_max_tokens_fallback_names(model) if field == "max_output_tokens" else ()),
     )
     return not any((catalog.get(name) or {}).get(field) is not None for name in names)
@@ -4627,21 +4629,6 @@ def shows_own_output_limit_as_max_tokens(
         return False
     return own_token_limit_applies(
         model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_output_tokens"
-    )
-
-
-def derives_max_tokens_from_own_limits(
-    own_model_info: Mapping[str, object], model: object, custom_llm_provider: object
-) -> bool:
-    """Whether ``/model/info``, finding no ``max_tokens``, may derive one with a deployment's own limits: it sets no
-    output limit or ``max_tokens`` of its own, and any input limit it sets is the one its calls are checked against."""
-    limits: Final = numeric_limits(own_model_info)
-    if limits.get("max_tokens") is not None or limits.get("max_output_tokens") is not None:
-        return False
-    if limits.get("max_input_tokens") is None:
-        return True
-    return isinstance(model, str) and own_token_limit_applies(
-        model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_input_tokens"
     )
 
 

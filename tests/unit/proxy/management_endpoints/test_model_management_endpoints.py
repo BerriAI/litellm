@@ -4271,8 +4271,16 @@ def test_saving_the_model_info_page_keeps_a_typed_max_tokens_equal_to_the_deploy
     assert (displayed["max_tokens"], stored.get("max_tokens")) == (4096, 50)
 
 
-def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_provider_set_deployment_with_only_an_input_limit(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"custom_llm_provider": "groq", "api_key": "fake-key"},
+        {"api_base": "http://own.test/v1"},
+    ],
+    ids=["provider-set-apart", "prefixed-unlisted"],
+)
+def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_deployment_with_only_an_input_limit(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, str]
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -4280,7 +4288,10 @@ def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_provider_
     db_model: Final = Deployment(
         model_name="provider-set-input-limit",
         litellm_params=LiteLLM_Params(
-            model=f"acme-unlisted-{uuid.uuid4().hex}", custom_llm_provider="groq", api_key="fake-key"
+            model=f"acme-unlisted-{uuid.uuid4().hex}"
+            if "custom_llm_provider" in litellm_params
+            else f"hosted_vllm/acme-unlisted-{uuid.uuid4().hex}",
+            **litellm_params,
         ),
         model_info=ModelInfo.model_validate({"id": "provider-set-input-limit-id", "max_input_tokens": 50}),
     )
