@@ -246,7 +246,6 @@ class TestProxyInitializationHelpers:
         [
             pytest.param("127.0.0.1", True, id="loopback"),
             pytest.param("localhost", True, id="localhost"),
-            pytest.param("0.0.0.0", True, id="unspecified"),
             pytest.param("10.20.30.40", False, id="private-network"),
             pytest.param("proxy.example.com", False, id="remote-name"),
             pytest.param("app.localhost", False, id="localhost-subdomain"),
@@ -516,13 +515,15 @@ class TestProxyInitializationHelpers:
     @pytest.mark.parametrize(
         ("host", "proxy"),
         [
-            pytest.param("::", "http://[::]:24871", id="unspecified"),
-            pytest.param("::1", "http://[::1]:24871", id="loopback"),
-            pytest.param("[::1]", "http://[::1]:24871", id="bracketed-loopback"),
+            pytest.param("0.0.0.0", "http://127.0.0.1:24871", id="ipv4-unspecified"),
+            pytest.param("::", "http://[::1]:24871", id="ipv6-unspecified"),
+            pytest.param("[::]", "http://[::1]:24871", id="bracketed-ipv6-unspecified"),
+            pytest.param("::1", "http://[::1]:24871", id="ipv6-loopback"),
+            pytest.param("[::1]", "http://[::1]:24871", id="bracketed-ipv6-loopback"),
         ],
     )
     @respx.mock
-    def test_test_and_health_flags_reach_an_ipv6_host(
+    def test_test_and_health_flags_connect_to_loopback_for_a_proxy_on_this_machine(
         self, monkeypatch: pytest.MonkeyPatch, host: str, proxy: str
     ) -> None:
         monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-cli-master")
@@ -3433,7 +3434,7 @@ class TestRunServerDbSetup:
         with patch("httpx.get", return_value=httpx.Response(200, json={})) as mock_get:
             run_server.main(["--health", "--enforce_prisma_migration_check"], standalone_mode=False)
 
-        assert mock_get.call_args.kwargs["url"] == "http://0.0.0.0:4000/health"
+        assert mock_get.call_args.kwargs["url"] == "http://127.0.0.1:4000/health"
         assert "--enforce_prisma_migration_check is deprecated and has no effect" in capsys.readouterr().out
 
     def test_the_retired_enforce_prisma_migration_check_opt_in_warns_on_test(
@@ -3441,8 +3442,8 @@ class TestRunServerDbSetup:
     ) -> None:
         """`--test` returns before the config is read too, and prints the deprecation line before its request."""
         with respx.mock:
-            respx.get("http://0.0.0.0:4000/v1/models").respond(json={"data": [{"id": "served-chat-model"}]})
-            _mock_cli_test_completions("http://0.0.0.0:4000")
+            respx.get("http://127.0.0.1:4000/v1/models").respond(json={"data": [{"id": "served-chat-model"}]})
+            _mock_cli_test_completions("http://127.0.0.1:4000")
             run_server.main(["--test", "--enforce_prisma_migration_check"], standalone_mode=False)
 
         assert "--enforce_prisma_migration_check is deprecated and has no effect" in capsys.readouterr().out

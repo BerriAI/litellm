@@ -17,7 +17,6 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import closing
-from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -27,6 +26,7 @@ from pydantic import ConfigDict
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm.integrations.prometheus_metrics_endpoint import METRICS_PATH, make_metrics_asgi_app, mount_metrics_app
+from litellm.litellm_core_utils.url_utils import connect_host_for_bind_host
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -36,7 +36,6 @@ _PARENT_POLL_INTERVAL_SECONDS: Final = 1.0
 _STARTUP_TIMEOUT_SECONDS: Final = 30.0
 _STARTUP_POLL_INTERVAL_SECONDS: Final = 0.1
 _STARTUP_PROBE_TIMEOUT_SECONDS: Final = 1.0
-_WILDCARD_TO_LOOPBACK: Final = MappingProxyType({"0.0.0.0": "127.0.0.1", "::": "::1"})
 
 
 class _CliArgs(LiteLLMBaseModel):
@@ -102,7 +101,7 @@ def run_metrics_server(host: str, port: int, multiproc_dir: str) -> None:
 
 
 def metrics_url(host: str, port: int) -> str:
-    probe_host: Final = _WILDCARD_TO_LOOPBACK.get(host, host)
+    probe_host: Final = connect_host_for_bind_host(host)
     netloc: Final = f"[{probe_host}]" if ":" in probe_host else probe_host
     return f"http://{netloc}:{port}{METRICS_PATH}"
 

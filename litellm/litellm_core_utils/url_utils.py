@@ -144,6 +144,17 @@ def is_loopback_host(host: str) -> bool:
     return effective.is_loopback or effective.is_unspecified
 
 
+_LOOPBACK_FOR_UNSPECIFIED: Final = MappingProxyType({ip_address("0.0.0.0"): "127.0.0.1", ip_address("::"): "::1"})
+
+
+def connect_host_for_bind_host(host: str) -> str:
+    try:
+        address: Final = ip_address(host.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return host
+    return _LOOPBACK_FOR_UNSPECIFIED.get(address, host)
+
+
 class BlockedAddressError(SSRFError):
     """Raised when a URL resolves to an address outbound requests may not reach."""
 

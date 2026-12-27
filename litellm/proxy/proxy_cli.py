@@ -31,7 +31,7 @@ from litellm.constants import (
     DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.llm_request_utils import is_cost_map_model_past_deprecation_date, is_in_cost_map
-from litellm.litellm_core_utils.url_utils import is_loopback_host
+from litellm.litellm_core_utils.url_utils import connect_host_for_bind_host, is_loopback_host
 from litellm.proxy.db.pgbouncer import (
     PgBouncerError,
     PgBouncerSettings,
@@ -310,7 +310,8 @@ def _fits_in_header(value: str) -> bool:
 
 
 def _proxy_target(host: str, port: int) -> _ProxyTarget:
-    is_local: Final = is_loopback_host(host)
+    connect_host: Final = connect_host_for_bind_host(host)
+    is_local: Final = is_loopback_host(connect_host)
     master_key: Final = os.getenv("LITELLM_MASTER_KEY")
     api_key: Final = master_key if master_key and is_local else "My API Key"
     if not _fits_in_header(api_key):
@@ -319,7 +320,7 @@ def _proxy_target(host: str, port: int) -> _ProxyTarget:
             "Fix the value and run again"
         )
     return _ProxyTarget(
-        base_url=str(httpx.URL(scheme="http", host=host, port=port)),
+        base_url=str(httpx.URL(scheme="http", host=connect_host, port=port)),
         api_key=api_key,
         trust_env=not is_local,
     )

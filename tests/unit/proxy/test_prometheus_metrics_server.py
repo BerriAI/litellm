@@ -106,6 +106,7 @@ def test_metrics_app_aggregates_multiproc_dir_and_reports_pid(tmp_path: Path, mo
     (
         ("0.0.0.0", "http://127.0.0.1:4001/metrics"),
         ("::", "http://[::1]:4001/metrics"),
+        ("[::]", "http://[::1]:4001/metrics"),
         ("10.1.2.3", "http://10.1.2.3:4001/metrics"),
         ("metrics.internal", "http://metrics.internal:4001/metrics"),
     ),
