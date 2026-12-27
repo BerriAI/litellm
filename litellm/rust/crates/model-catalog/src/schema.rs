@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
@@ -32,6 +32,10 @@ struct PriceBlocks {
     regional_processing_uplift_multiplier_us: Option<Multiplier>,
     /// Multiplier applied to all token costs when served from the OpenAI FedRAMP endpoint (e.g. 1.10 = +10%).
     fedramp_uplift_multiplier: Option<Multiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with a 2-hour completion window on Standard processing (e.g. 0.70 = -30%).
+    background_completion_window_discount_multiplier_2h: Option<DiscountMultiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with an 8-hour completion window on Standard processing (e.g. 0.60 = -40%).
+    background_completion_window_discount_multiplier_8h: Option<DiscountMultiplier>,
     /// USD cost per web search query, keyed by search context size.
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.

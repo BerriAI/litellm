@@ -1,18 +1,37 @@
 import asyncio
 import json
 import os
+import threading
+import uuid
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.langsmith import LangsmithLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.langsmith import LangsmithQueueObject
+
+CALLER_RUN_ID: Final = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
+OTHER_RUN_ID: Final = "0b8a2a5e-2f0b-4c0e-9f43-5d6c1b7a9e21"
+
+
+class OtherLibraryUuid:
+    """A UUID from a library such as uuid_utils, which the LangSmith SDK uses and which is no uuid.UUID subclass."""
+
+    hex: Final = CALLER_RUN_ID.replace("-", "")
+
+    def __str__(self) -> str:
+        return CALLER_RUN_ID
 
 
 @pytest.fixture
@@ -627,13 +646,101 @@ class TestLangsmithRootRunIdConsistency:
             {
                 "trace_id": "trace-1",
                 "parent_run_id": "parent-1",
-                "run_id": "child-1",
+                "run_id": CALLER_RUN_ID,
             }
         )
 
         assert data["trace_id"] == "trace-1"
-        assert data["id"] == "child-1"
+        assert data["id"] == CALLER_RUN_ID
         assert data["parent_run_id"] == "parent-1"
+
+    @pytest.mark.parametrize(
+        "run_ids",
+        [
+            {"run_id": "my-request-42"},
+            {"run_id": 42},
+            {"id": ["a"]},
+            {"run_id": CALLER_RUN_ID + "-extra"},
+            {"run_id": int("1" * 32)},
+            {"id": "my-request-42", "run_id": "my-request-43"},
+            {"run_id": " " + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": "+" + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": CALLER_RUN_ID.replace("-", "")[:4] + "_" + CALLER_RUN_ID.replace("-", "")[5:]},
+            {"id": "", "run_id": CALLER_RUN_ID},
+            {"id": None, "run_id": CALLER_RUN_ID},
+        ],
+        ids=[
+            "not-a-uuid",
+            "int",
+            "list",
+            "uuid-with-a-suffix",
+            "32-digit-int",
+            "malformed-id-and-run-id",
+            "space-and-31-hex-digits",
+            "plus-and-31-hex-digits",
+            "underscore-in-31-hex-digits",
+            "empty-id-beside-a-valid-run-id",
+            "null-id-beside-a-valid-run-id",
+        ],
+    )
+    def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(
+        self, run_ids: Mapping[str, object]
+    ) -> None:
+        """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
+        data: Final = self._prepare(run_ids)
+
+        assert str(uuid.UUID(data["id"])) == data["id"]
+        assert data["id"] != self._prepare(run_ids)["id"]
+        assert data["trace_id"] == data["id"]
+        assert data["dotted_order"].endswith(data["id"])
+
+    @pytest.mark.parametrize(
+        "run_ids, expected",
+        [
+            ({"run_id": CALLER_RUN_ID.upper()}, CALLER_RUN_ID),
+            ({"run_id": CALLER_RUN_ID.replace("-", "")}, CALLER_RUN_ID.replace("-", "")),
+            ({"run_id": "{" + CALLER_RUN_ID + "}"}, CALLER_RUN_ID),
+            ({"run_id": "urn:uuid:" + CALLER_RUN_ID}, CALLER_RUN_ID),
+            ({"run_id": uuid.UUID(CALLER_RUN_ID)}, CALLER_RUN_ID),
+            ({"run_id": OtherLibraryUuid()}, CALLER_RUN_ID),
+            ({"id": CALLER_RUN_ID, "run_id": OTHER_RUN_ID}, CALLER_RUN_ID),
+            ({"id": "my-request-42", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
+        ],
+        ids=[
+            "uppercase",
+            "undashed",
+            "braced",
+            "urn",
+            "uuid-object",
+            "other-library-uuid-object",
+            "id-wins-over-run-id",
+            "malformed-id-falls-back-to-run-id",
+        ],
+    )
+    def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids: Mapping[str, object], expected: str) -> None:
+        data: Final = json.loads(json.dumps(self._prepare(run_ids), default=str))
+
+        assert data["id"] == expected
+        assert data["trace_id"] == expected
+        assert data["dotted_order"].endswith(expected)
+
+    @pytest.mark.parametrize("value", [42, ["not", "a", "string"]], ids=["int", "list"])
+    @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
+    def test_a_caller_name_langsmith_would_refuse_falls_back_to_the_default(
+        self, key: str, field: str, value: object
+    ) -> None:
+        assert self._prepare({key: value})[field] == self._prepare({})[field]
+
+    def test_a_null_project_name_still_reaches_langsmith_as_null(self) -> None:
+        """LangSmith stores a run whose session_name is null in its default project, but refuses a null name."""
+        assert self._prepare({"project_name": None})["session_name"] is None
+
+    def test_a_null_run_name_falls_back_to_the_default(self) -> None:
+        assert self._prepare({"run_name": None})["name"] == self._prepare({})["name"]
+
+    @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
+    def test_a_caller_name_reaches_the_run(self, key: str, field: str) -> None:
+        assert self._prepare({key: "checkout-agent"})[field] == "checkout-agent"
 
     def test_caller_supplied_dotted_order_and_trace_id_are_untouched(self):
         dotted = "20260820T000000000000Ztrace-1.20260820T000001000000Zrun-1"
@@ -684,3 +791,337 @@ async def test_events_appended_during_flush_are_not_dropped():
         if logger._flush_task is not None:
             logger._flush_task.cancel()
             await asyncio.gather(logger._flush_task, return_exceptions=True)
+
+
+class TestLangsmithRequestCredentials:
+    @pytest.fixture
+    def logger(self, monkeypatch: pytest.MonkeyPatch) -> LangsmithLogger:
+        for name in ("LANGSMITH_API_KEY", "LANGSMITH_PROJECT", "LANGSMITH_BASE_URL", "LANGSMITH_TENANT_ID"):
+            monkeypatch.delenv(name, raising=False)
+        return LangsmithLogger(
+            langsmith_api_key="ctor-key",
+            langsmith_project="ctor-project",
+            langsmith_base_url="https://ctor.example",
+            langsmith_tenant_id="ctor-tenant",
+        )
+
+    def test_constructor_credentials_apply_when_the_request_sets_none(self, logger: LangsmithLogger) -> None:
+        assert (
+            logger._get_credentials_to_use_for_request(kwargs={"standard_callback_dynamic_params": {}})
+            == logger.default_credentials
+        )
+
+    def test_a_request_field_overrides_only_that_constructor_field(self, logger: LangsmithLogger) -> None:
+        credentials: Final = logger._get_credentials_to_use_for_request(
+            kwargs={"standard_callback_dynamic_params": {"langsmith_project": "team-project"}}
+        )
+
+        assert credentials == {**logger.default_credentials, "LANGSMITH_PROJECT": "team-project"}
+
+    def test_a_request_with_its_own_key_never_goes_to_the_constructor_host_or_tenant(
+        self, logger: LangsmithLogger
+    ) -> None:
+        credentials: Final = logger._get_credentials_to_use_for_request(
+            kwargs={"standard_callback_dynamic_params": {"langsmith_api_key": "team-key"}}
+        )
+
+        assert credentials["LANGSMITH_API_KEY"] == "team-key"
+        assert credentials["LANGSMITH_BASE_URL"] == "https://api.smith.langchain.com"
+        assert credentials.get("LANGSMITH_TENANT_ID") is None
+
+
+@pytest.mark.parametrize("inside_running_loop", [False, True])
+def test_sync_logging_sends_each_event_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, inside_running_loop: bool
+) -> None:
+    batches: Final[list[list[str]]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        batches.append([run["name"] for run in json.loads(request.content)["post"]])
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.batch_size = 2
+
+    def log(name: str) -> None:
+        logger.log_success_event(_sync_event(name), None, datetime.now(), datetime.now())
+
+    async def log_all_inside_a_loop() -> None:
+        for name in ("a", "b", "c", "d"):
+            log(name)
+            await asyncio.sleep(0)
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    if inside_running_loop:
+        asyncio.run(log_all_inside_a_loop())
+    else:
+        for name in ("a", "b", "c", "d"):
+            log(name)
+
+    assert sorted(name for batch in batches for name in batch) == ["a", "b", "c", "d"]
+    assert logger.log_queue == []
+
+
+def _sync_event(name: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"run_name": name}},
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": name}],
+            "metadata": {},
+            "response": {"content": name},
+            "error_str": None,
+            "startTime": 1.0,
+            "endTime": 2.0,
+            "request_tags": [],
+        },
+    }
+
+
+@pytest.mark.parametrize(("configured", "at_exit"), [(None, 10.0), (3.0, 3.0), (60.0, 10.0)])
+def test_sync_logging_sends_the_last_partial_batch_at_exit(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, configured: float | None, at_exit: float
+) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    if configured is not None:
+        monkeypatch.setattr(litellm, "request_timeout", configured)
+    sent: Final[list[str]] = []
+    timeouts: Final[list[float]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.extend(run["name"] for run in json.loads(request.content)["post"])
+        timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={})
+
+    exit_hooks: Final[list[Callable[[], None]]] = []
+    monkeypatch.setattr("litellm.integrations.langsmith.atexit.register", exit_hooks.append)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.batch_size = 2
+
+    for name in ("a", "b", "c"):
+        logger.log_success_event(_sync_event(name), None, None, None)
+    assert sent == ["a", "b"]
+    assert len(exit_hooks) == 1
+    exit_hooks[0]()
+
+    assert sent == ["a", "b", "c"]
+    assert at_exit - 1 < timeouts[1] <= at_exit, "an unresponsive host must not keep a finished script open for minutes"
+    assert logger.log_queue == []
+
+
+def test_threads_logging_together_send_each_event_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    sent: Final[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.extend(run["name"] for run in json.loads(request.content)["post"])
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.batch_size = 3
+    names: Final = [f"run-{number}" for number in range(300)]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda name: logger.log_success_event(_sync_event(name), None, None, None), names))
+    logger._send_batch()
+
+    assert sorted(sent) == sorted(names)
+    assert logger.log_queue == []
+
+
+def _sent_names(route: respx.Route) -> list[list[str]]:
+    return [[run["name"] for run in json.loads(call.request.content)["post"]] for call in route.calls]
+
+
+@pytest.mark.parametrize(
+    ("first_answer", "second_upload"),
+    [
+        (httpx.Response(503), ["a", "b", "c", "d"]),
+        (httpx.ConnectError("down"), ["a", "b", "c", "d"]),
+        (httpx.Response(401), ["c", "d"]),
+        (httpx.UnsupportedProtocol("no scheme"), ["c", "d"]),
+    ],
+    ids=["server error", "unreachable", "refused key", "url without a scheme"],
+)
+def test_sync_logging_keeps_runs_only_when_sending_them_again_could_help(
+    respx_mock: respx.MockRouter, first_answer: httpx.Response | Exception, second_upload: list[str]
+) -> None:
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(
+        side_effect=[first_answer, httpx.Response(202)]
+    )
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.batch_size = 2
+    logger._start_sync_flusher = MagicMock()
+
+    for name in ("a", "b"):
+        logger.log_success_event(_sync_event(name), None, None, None)
+    logger.batch_size = len(logger.log_queue) + 2
+    for name in ("c", "d"):
+        logger.log_success_event(_sync_event(name), None, None, None)
+
+    assert _sent_names(route) == [["a", "b"], second_upload]
+    assert logger.log_queue == []
+
+
+def test_sync_logging_sends_a_partial_batch_without_another_call(respx_mock: respx.MockRouter) -> None:
+    arrived: Final = threading.Event()
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if route.call_count:
+            arrived.set()
+            return httpx.Response(202)
+        return httpx.Response(503)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.flush_interval = 0.05
+
+    logger.log_success_event(_sync_event("a"), None, None, None)
+
+    assert arrived.wait(timeout=10)
+    assert _sent_names(route) == [["a"], ["a"]]
+
+
+def test_exit_upload_shares_one_deadline_between_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    clock: Final = SimpleNamespace(now=100.0)
+    monkeypatch.setattr("litellm.integrations.langsmith.time.monotonic", lambda: clock.now)
+
+    def hang(request: httpx.Request) -> httpx.Response:
+        clock.now += request.extensions["timeout"]["read"]
+        raise httpx.ReadTimeout("silent")
+
+    route: Final = respx_mock.post(url__regex=r".*/runs/batch").mock(side_effect=hang)
+    logger: Final = LangsmithLogger(langsmith_api_key="key")
+    logger._start_sync_flusher = MagicMock()
+    for key in ("k1", "k2", "k3"):
+        event = {**_sync_event(key), "standard_callback_dynamic_params": {"langsmith_api_key": key}}
+        logger.log_success_event(event, None, None, None)
+
+    logger._flush_at_exit()
+
+    assert clock.now == 110.0
+    assert route.call_count == 1
+
+
+def test_a_forked_child_leaves_the_parents_runs_to_the_parent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").respond(202)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger._start_sync_flusher = MagicMock()
+    logger.log_success_event(_sync_event("parent"), None, None, None)
+
+    monkeypatch.setattr("litellm.integrations.langsmith.os.getpid", lambda: -1)
+    logger._flush_at_exit()
+    assert route.call_count == 0
+    logger.log_success_event(_sync_event("child"), None, None, None)
+    logger._flush_at_exit()
+
+    assert _sent_names(route) == [["child"]]
+
+
+def test_runs_logged_during_a_slow_timed_upload_follow_it_on_the_same_thread(respx_mock: respx.MockRouter) -> None:
+    uploading: Final = threading.Event()
+    release: Final = threading.Event()
+    second: Final = threading.Event()
+    senders: Final[list[threading.Thread]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        senders.append(threading.current_thread())
+        if json.loads(request.content)["post"][0]["name"] == "a":
+            uploading.set()
+            release.wait(timeout=10)
+        else:
+            second.set()
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.flush_interval = 0.05
+
+    logger.log_success_event(_sync_event("a"), None, None, None)
+    assert uploading.wait(timeout=10)
+    for name in ("b", "c", "d"):
+        logger.log_success_event(_sync_event(name), None, None, None)
+    release.set()
+
+    assert second.wait(timeout=10)
+    assert _sent_names(route) == [["a"], ["b", "c", "d"]]
+    assert len(set(senders)) == 1
+
+
+def test_exit_sends_the_queue_before_it_waits_for_a_stuck_timed_upload(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    uploading: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["post"][0]["name"] == "stuck":
+            uploading.set()
+            release.wait(timeout=10)
+        return httpx.Response(202)
+
+    monkeypatch.setattr("litellm.integrations.langsmith.EXIT_FLUSH_TIMEOUT_SECONDS", 0.5)
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.flush_interval = 0.05
+    logger.log_success_event(_sync_event("stuck"), None, None, None)
+    assert uploading.wait(timeout=10)
+    logger.log_success_event(_sync_event("last"), None, None, None)
+
+    logger._flush_at_exit()
+    release.set()
+
+    assert ["last"] in _sent_names(route)
+    assert logger.log_queue == []
+
+
+def test_a_run_logged_by_a_later_exit_hook_is_still_sent(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").respond(202)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.log_success_event(_sync_event("before"), None, None, None)
+
+    logger._flush_at_exit()
+    logger.log_success_event(_sync_event("after"), None, None, None)
+
+    assert _sent_names(route) == [["before"], ["after"]]
+
+
+def test_an_upload_cut_off_by_its_closing_loop_is_sent_by_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    started: Final[list[None]] = []
+
+    async def hang_once(request: httpx.Request) -> httpx.Response:
+        if not started:
+            started.append(None)
+            await asyncio.sleep(60)
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=hang_once)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+
+    async def log_and_leave(name: str) -> None:
+        logger.flush_lock = asyncio.Lock()
+        logger.async_httpx_client = AsyncHTTPHandler()
+        logger.log_queue.append({"data": {"name": name}, "credentials": logger.default_credentials})
+        upload: Final = asyncio.create_task(logger.flush_queue())
+        await asyncio.wait((upload,), timeout=0.2)
+
+    asyncio.run(log_and_leave("first"))
+    assert [run["data"]["name"] for run in logger.log_queue] == ["first"]
+    asyncio.run(log_and_leave("second"))
+
+    assert _sent_names(route)[-1] == ["first", "second"]
+    assert logger.log_queue == []

@@ -393,6 +393,39 @@ describe("Artifact viewer page", () => {
     if (status === 409) expect(toast.error).toHaveBeenCalledWith(reason);
   });
 
+  it("keeps a reply when another reader deletes the thread", async () => {
+    const user = userEvent.setup();
+    const path = "/artifact/art-1/comments";
+    const message = { message_id: "first", body: "How many?", author: "Sam", created_at: ARTIFACT.updated_at };
+    const thread = { thread_id: "first", resolved: false, messages: [message] };
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers[path] = { status: 200, body: { threads: [thread] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: /^(Comments|Add a comment)$/ }));
+    await user.click(await screen.findByRole("button", { name: "Reply" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "One hundred" } });
+    answers[path] = { status: 200, body: { threads: [] } };
+    answers[`POST ${path}`] = { status: 404, body: { detail: "Artifact not found" } };
+    await user.click(screen.getByRole("button", { name: "Reply" }));
+    const reason = "This thread is unavailable. Copy your reply or cancel.";
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveValue("One hundred");
+    expect(toast.error).toHaveBeenCalledWith(reason);
+  });
+
+  it("keeps the comment and hides a proxy error page", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: /^(Comments|Add a comment)$/ }));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "Check the dates" } });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<html>Bad gateway</html>", { status: 502 }));
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn’t save changes. Try again."));
+    expect(screen.getByRole("textbox")).toHaveValue("Check the dates");
+  });
+
   it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {
     const user = userEvent.setup();
     answers["/artifact/art-1"] = {

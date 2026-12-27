@@ -73,6 +73,7 @@ export const billedInputPerSecond = (
 
 const PER_SECOND_PRECISION = 6;
 const SMALL_RATE_SIGNIFICANT_DIGITS = 4;
+const MAX_FRACTION_DIGITS = 100;
 
 const perSecondCost = (cost: number, maximumFractionDigits: number): string =>
   `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits })}/s`;
@@ -82,9 +83,34 @@ export const formatPerSecondCost = (cost: number): string => perSecondCost(cost,
 export const formatInputPerSecondCost = (cost: number): string => {
   const leadingZeros = Math.ceil(-Math.log10(Math.abs(cost))) - 1;
   const precision = Number.isFinite(leadingZeros)
-    ? Math.max(PER_SECOND_PRECISION, leadingZeros + SMALL_RATE_SIGNIFICANT_DIGITS)
+    ? Math.min(MAX_FRACTION_DIGITS, Math.max(PER_SECOND_PRECISION, leadingZeros + SMALL_RATE_SIGNIFICANT_DIGITS))
     : PER_SECOND_PRECISION;
   return perSecondCost(cost, precision);
+};
+
+interface PricedModel {
+  input_cost: string | null;
+  output_cost: string | null;
+  input_cost_per_second?: number | null;
+  output_cost_per_second?: number | null;
+  model_info?: { mode?: string | null };
+}
+
+export const shownCosts = (model: PricedModel) => {
+  const outputPerSecond = model.output_cost_per_second ?? null;
+  const inputPerSecond =
+    Number(model.input_cost) > 0
+      ? null
+      : billedInputPerSecond(model.input_cost_per_second, outputPerSecond, model.model_info?.mode);
+  const hidesZeroInput = inputPerSecond != null || outputPerSecond != null;
+  const hidesZeroOutput = outputPerSecond != null;
+  return {
+    inputCost: model.input_cost != null && (!hidesZeroInput || Number(model.input_cost) > 0) ? model.input_cost : null,
+    outputCost:
+      model.output_cost != null && (!hidesZeroOutput || Number(model.output_cost) > 0) ? model.output_cost : null,
+    inputPerSecond,
+    outputPerSecond,
+  };
 };
 
 export const copyToClipboard = async (
