@@ -25,6 +25,7 @@ from litellm.compression.message_stubbing import (
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
@@ -157,12 +158,21 @@ def _normalize_messages_for_compression(
     return normalized_messages, original_messages
 
 
-def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
-    """Return the text content of the last user message."""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return _content_to_text(msg.get("content", ""))
-    return ""
+def _without_tool_results(content: object) -> object:
+    """Anthropic sends tool results in ``role: user`` messages, so what is left is what the user sent."""
+    parts: Final = as_object_list(content)
+    if parts is None:
+        return content
+    return [part for part in parts if (as_str_mapping(part) or {}).get("type") != "tool_result"]
+
+
+def _last_user_text(messages: Sequence[Mapping[str, object]]) -> str:
+    user_texts: Final = (
+        _content_to_text(_without_tool_results(msg.get("content")))
+        for msg in reversed(messages)
+        if msg.get("role") == "user"
+    )
+    return next((text for text in user_texts if text.strip()), "")
 
 
 def _extract_tool_use_ids(content: object) -> list[str]:
@@ -284,20 +294,33 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     Return indices of messages that must never be compressed:
     - All system messages
     - The last user message
+    - The last user message holding more than tool results
     - The last assistant message
     - Every message up to and including the last one carrying an Anthropic cache_control breakpoint
 
     The last user message is what the model is being asked to act on right now,
-    so compressing it replaces the live instruction with a marker. Compression
-    guardrails share this policy; see the Headroom guardrail. A cache_control
+    so compressing it replaces the live instruction with a marker. An Anthropic tool
+    result is a user message too, so mid tool loop that instruction is further back.
+    Compression guardrails share this policy; see the Headroom guardrail. A cache_control
     breakpoint pins the provider's prompt-cache prefix to the exact bytes of every
     row up to it, so rewriting any row inside that prefix turns the next request's
     cache read into a cache write.
     """
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
-    last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
+    user_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")
+    request_indices: Final = tuple(
+        index for index in user_indices if _without_tool_results(messages[index].get("content"))
+    )
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
-    return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
+    return tuple(
+        dict.fromkeys(
+            system_indices
+            + user_indices[-1:]
+            + request_indices[-1:]
+            + assistant_indices[-1:]
+            + _cached_prefix_indices(messages)
+        )
+    )
 
 
 def _replays_thinking(message: Mapping[str, object]) -> bool:
@@ -936,7 +959,7 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    query: Final = _extract_last_user_message(normalized_messages)
+    query: Final = _last_user_text(original_messages)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
