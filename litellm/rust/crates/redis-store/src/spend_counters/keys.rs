@@ -126,6 +126,18 @@ impl SpendCounter {
         .then(|| Self::Committed(Box::new(self)))
     }
 
+    /// The key Redis and memory hold this counter under. A team member's is the unescaped form
+    /// every release before the escaped `key` wrote, so pods on both sides of an upgrade count
+    /// one member's spend in one place. `key` stays the form that parses back to its ids.
+    pub fn stored_key(&self) -> String {
+        match self {
+            Self::TeamMember { user_id, team_id } => {
+                format!("spend:team_member:{user_id}:{team_id}")
+            }
+            _ => self.key(),
+        }
+    }
+
     /// `spend_db_floor:{key}`, where a process keeps the spend it last read from the counter's
     /// row for a few seconds.
     pub fn floor_key(&self) -> String {
@@ -265,6 +277,22 @@ mod tests {
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);
         }
+    }
+
+    #[rstest]
+    #[case::plain("u", "team", "spend:team_member:u:team")]
+    #[case::colon_team("u", "idp:group", "spend:team_member:u:idp:group")]
+    #[case::percent_team("u", "a%3Ab", "spend:team_member:u:a%3Ab")]
+    fn team_member_counters_are_stored_under_the_key_older_releases_wrote(
+        #[case] user_id: &str,
+        #[case] team_id: &str,
+        #[case] stored: &str,
+    ) {
+        let counter = SpendCounter::TeamMember {
+            user_id: user_id.to_owned(),
+            team_id: team_id.to_owned(),
+        };
+        assert_eq!(counter.stored_key(), stored);
     }
 
     #[rstest]
