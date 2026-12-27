@@ -8,22 +8,27 @@ Scripted streams are async iterators of raw SSE byte frames (``streaming_helpers
 """
 
 import asyncio
+from datetime import datetime
+from unittest.mock import MagicMock
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 
+import httpx
 import pytest
 from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-from litellm.llms.anthropic.messages.native.streaming_iterator import closing_superseded_attempt
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.utils import ProxyLogging
 from litellm.router_core import RouterCore
 from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.scripted_host import (
@@ -1186,35 +1191,65 @@ async def test_no_frame_reaches_the_client_when_the_context_window_fallback_send
     assert host.deployments_called() == ["a", "b"]
 
 
-async def test_a_context_window_fallback_that_sends_an_error_frame_before_content_is_closed_as_a_failed_attempt(
+class _OutcomeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: Final[list[str]] = []
+
+    async def async_log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self.outcomes.append("success")
+
+    async def async_log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self.outcomes.append("failure")
+
+
+async def test_a_context_window_fallback_that_sends_an_error_frame_before_content_logs_no_success(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    closed_as_superseded: list[bool] = []
+    recorder: Final = _OutcomeRecorder()
+    fallback_logging: Final = LiteLLMLogging(
+        model="claude-sonnet-5",
+        messages=MESSAGES,
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="fallback-error-frame",
+        function_id="fallback-error-frame",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
 
-    class FallbackStream:
-        def __init__(self) -> None:
-            self._frames: Final = iter((RETRY_MESSAGE_START, error_frame()))
+    async def fallback_frames() -> AsyncIterator[bytes]:
+        yield RETRY_MESSAGE_START
+        yield error_frame()
 
-        def __aiter__(self) -> "FallbackStream":
-            return self
+    upstream: Final = MagicMock(spec=httpx.Response)
+    upstream.status_code = 200
+    upstream.aiter_bytes = fallback_frames
 
-        async def __anext__(self) -> bytes:
-            for frame in self._frames:
-                return frame
-            raise StopAsyncIteration
-
-        async def aclose(self) -> None:
-            closed_as_superseded.append(closing_superseded_attempt())
+    def fallback_stream(**_request: object) -> AsyncIterator[bytes]:  # kwargs-ok: the host passes the request kwargs
+        return PassThroughStreamingHandler.chunk_processor(
+            response=upstream,
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            litellm_logging_obj=fallback_logging,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        )
 
     host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
-    host.answer("openai/b", lambda **_request: FallbackStream())  # kwargs-ok: the host passes the request kwargs
+    host.answer("openai/b", fallback_stream)
     core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
     stream = await open_stream(core)
     with pytest.raises(litellm.InternalServerError, match="Overloaded"):
         await anext(aiter(stream))
-    assert closed_as_superseded[:1] == [True], (
-        f"the fallback's end-of-stream logging records a success unless it is closed as superseded: {closed_as_superseded}"
-    )
+    for _ in range(300):
+        if recorder.outcomes:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    assert recorder.outcomes == ["failure"]
 
 
 async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the_context_window_fallback_fails(
