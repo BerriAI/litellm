@@ -508,9 +508,12 @@ def requires_native_compaction_beta(
 def resumption_betas(beta_provider: str, optional_params: Mapping[str, object]) -> tuple[str, ...]:
     """``resumption`` and ``server_timeout_minutes`` are rejected as extra inputs without their beta."""
     beta: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-    requested: Final = (
-        optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
-    )
+    extra_body: Final = optional_params.get("extra_body")
+    fields: Final = {
+        **(OBJECT_MAPPING_ADAPTER.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
+        **optional_params,
+    }
+    requested: Final = fields.get("resumption") is not None or fields.get("server_timeout_minutes") is not None
     return (beta,) if requested and is_beta_header_supported_by_bundled_config(beta, beta_provider) else ()
 
 
