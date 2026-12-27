@@ -9,7 +9,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from functools import reduce
+from functools import lru_cache, reduce
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import (
@@ -22,17 +22,21 @@ from typing import (
     runtime_checkable,
 )
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
-from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, REPLAYED_REASONING_SKIPPED_AS_SIGNED
+from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, UNSCANNED_REASONING_KWARG
 from litellm.integrations.custom_guardrail import guardrail_scope
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    get_or_create_metadata_bucket,  # pyright: ignore[reportUnknownVariableType]  # it returns the untyped metadata dict
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import strip_encrypted_reasoning_from_messages
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
-from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
+from litellm.llms.anthropic.common_utils import replays_unsigned_thinking, verifies_claude_thinking_signatures
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
 from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -134,6 +138,7 @@ class ReplayedReasoningText:
 class ProbedReasoning:
     sent: tuple[ReplayedReasoningText, ...] = ()
     skipped_as_signed: tuple[ReplayedReasoningText, ...] = ()
+    fallback_only: tuple[ReplayedReasoningText, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,11 +164,59 @@ class _Target:
 
     @property
     def verifies_signatures(self) -> bool:
-        return self.resolved and any(
-            verifies_claude_thinking_signatures(self.provider, name, self.api_base)
-            for name in (self.model, self.base_model)
-            if name
+        return self.resolved and _may_verify_claude_signatures(
+            self.provider, self.model, self.base_model, self.api_base
         )
+
+
+_CLAUDE_HOSTING_PROVIDERS: Final = frozenset(
+    {"anthropic", "bedrock", "vertex_ai", "vertex_ai_beta", "azure_ai", "litellm_proxy", "databricks", "snowflake"}
+)
+_REGION_PREFIX: Final = re.compile(r"^(?:us|eu|apac|global|us-gov|jp|au|ca)\.")
+
+
+def _model_name_forms(name: str) -> tuple[str, ...]:
+    lowered: Final = name.lower()
+    segment: Final = lowered.rsplit("/", 1)[-1]
+    return (lowered, segment, _REGION_PREFIX.sub("", segment))
+
+
+def _is_priced_model(entry: object) -> bool:
+    fields: Final = as_str_mapping(entry) or _NO_FIELDS
+    return isinstance(fields.get("litellm_provider"), str) and isinstance(fields.get("mode"), str)
+
+
+def _live_cost_map() -> Mapping[str, object]:
+    return as_str_mapping(litellm.model_cost) or _NO_FIELDS  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the cost map is loaded untyped
+
+
+@lru_cache(maxsize=1)
+def _cost_map_models(cost_map_version: tuple[int, int]) -> frozenset[str]:
+    return frozenset(
+        chain.from_iterable(
+            _model_name_forms(name) for name, entry in _live_cost_map().items() if _is_priced_model(entry)
+        )
+    )
+
+
+def _names_known_model(name: str) -> bool:
+    cost_map: Final = _live_cost_map()
+    known: Final = _cost_map_models((id(cost_map), len(cost_map)))
+    return any(form in known for form in _model_name_forms(name))
+
+
+def _may_verify_claude_signatures(provider: str, model: str, base_model: str | None, api_base: str | None) -> bool:
+    if base_model and verifies_claude_thinking_signatures(provider, base_model, api_base):
+        return True
+    if base_model and _names_known_model(base_model):
+        return False
+    if verifies_claude_thinking_signatures(provider, model, api_base):
+        return True
+    return (
+        provider in _CLAUDE_HOSTING_PROVIDERS
+        and not _names_known_model(model)
+        and (api_base is None or not replays_unsigned_thinking(api_base))
+    )
 
 
 def _optional_str(value: object) -> str | None:
@@ -577,14 +630,11 @@ async def _probe(
 _Probed: TypeAlias = tuple[tuple[_Target, frozenset[int], tuple[str, ...]], ...]
 
 
-async def _probed(probed: _Probed, request: Mapping[str, object], body: _Body) -> frozenset[int]:
-    probes: Final = [
-        await _probe(target, scannable, skeletons, request, body) for target, scannable, skeletons in probed
-    ]
-    return frozenset[int]().union(*probes)
+async def _probed(probed: _Probed, request: Mapping[str, object], body: _Body) -> tuple[frozenset[int], ...]:
+    return tuple([await _probe(target, scannable, skeletons, request, body) for target, scannable, skeletons in probed])
 
 
-def _probed_in_thread(probed: _Probed, request: Mapping[str, object], body: _Body) -> frozenset[int]:
+def _probed_in_thread(probed: _Probed, request: Mapping[str, object], body: _Body) -> tuple[frozenset[int], ...]:
     return asyncio.run(_probed(probed, request, body))
 
 
@@ -593,13 +643,13 @@ def _without_skipped_markers(
 ) -> Callable[[str], str]:
     skipped_texts: Final = frozenset(skipped_as_signed)
     records: Final = frozenset(
-        _skipped_signed_text(ReplayedReasoningText(item.msg_idx, item.path, item.field, _marker(index)))
+        _fingerprint(ReplayedReasoningText(item.msg_idx, item.path, item.field, _marker(index)))
         for index, item in enumerate(texts)
         if item in skipped_texts
     )
     if not records:
         return _unchanged
-    skipped: Final = _Skipped(records, frozenset((record.container, record.field) for record in records))
+    skipped: Final = _skipped(records)
 
     def without(skeleton_json: str) -> str:
         entries: Final = _JSON_LIST.validate_json(skeleton_json)
@@ -635,6 +685,8 @@ async def _sent_texts(
     lookups: ReasoningLookups,
     body: _Body,
     strips_on_rejection: _StripsOnRejection | None = None,
+    *,
+    only_unscanned: bool = False,
 ) -> "ProbedReasoning":
     if not texts:
         return ProbedReasoning()
@@ -646,7 +698,7 @@ async def _sent_texts(
         for target in _distinct(targets)
         if (scannable := _scannable(target, texts, primary_verifies))
     )
-    if not probed:
+    if not probed or (only_unscanned and all(target.primary for target, _ in probed)):
         return ProbedReasoning(skipped_as_signed=skipped_as_signed)
     skeleton_json: Final = _skeleton_json(entries, texts)
     stripped_json: Final = _stripped_skeleton(skeleton_json)
@@ -677,7 +729,17 @@ async def _sent_texts(
         if len(entries) > _OFF_LOOP_ENTRIES
         else await _probed(with_skeletons, request, body)
     )
-    return ProbedReasoning(tuple(item for index, item in enumerate(texts) if index in sent), skipped_as_signed)
+    by_requested_group: Final = frozenset[int]().union(
+        *(indices for (target, _), indices in zip(probed, sent, strict=True) if target.primary)
+    )
+    by_fallbacks: Final = frozenset[int]().union(
+        *(indices for (target, _), indices in zip(probed, sent, strict=True) if not target.primary)
+    )
+    return ProbedReasoning(
+        tuple(item for index, item in enumerate(texts) if index in by_requested_group),
+        skipped_as_signed,
+        tuple(item for index, item in enumerate(texts) if index in by_fallbacks - by_requested_group),
+    )
 
 
 async def sent_chat_reasoning(
@@ -901,6 +963,14 @@ def _row_rewrites(originals: tuple[str, ...], rows: Sequence[object]) -> tuple[s
     )
 
 
+def _reasoning_request(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    rows: "Sequence[AllMessageValues]",
+) -> dict[str, object]:  # mutable-ok: guardrails take the request as a dict
+    get_or_create_metadata_bucket(request_data)
+    return {**request_data, **{key: list(rows) for key in ("messages", "input") if key in request_data}}
+
+
 async def _guardrailed(
     guardrail: "CustomGuardrail",
     texts: Sequence[ReplayedReasoningText],
@@ -915,7 +985,7 @@ async def _guardrailed(
     inputs: Final = GenericGuardrailAPIInputs(texts=[item.text for item in texts], structured_messages=assistant_turns)
     guardrailed: Final = await guardrail.apply_guardrail(
         inputs={**inputs, "model": model} if isinstance(model, str) and model else inputs,
-        request_data=request_data,
+        request_data=_reasoning_request(request_data, assistant_turns),
         input_type="request",
         logging_obj=logging_obj,
     )
@@ -962,15 +1032,22 @@ class ReasoningScan:
         _write_back(messages, self.texts, rewrites, guardrail)
 
 
-class _SkippedSignedText(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
+@dataclass(frozen=True, slots=True)
+class _Fingerprint:
     container: str
     field: str
     sha256: str
 
 
-_SKIPPED_SIGNED_TEXTS: Final = TypeAdapter(tuple[_SkippedSignedText, ...])
+@dataclass(frozen=True, slots=True)
+class UnscannedReasoning:
+    signed: frozenset[_Fingerprint] = frozenset()
+    fallback_only: frozenset[_Fingerprint] = frozenset()
+
+    def merged(self, other: "UnscannedReasoning") -> "UnscannedReasoning":
+        return UnscannedReasoning(self.signed | other.signed, self.fallback_only | other.fallback_only)
+
+
 _REMOVED: Final = object()
 
 
@@ -978,51 +1055,40 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _skipped_signed_text(item: ReplayedReasoningText) -> _SkippedSignedText:
-    return _SkippedSignedText(
-        container=str(item.path[0]) if item.path else "", field=item.field, sha256=_digest(item.text)
-    )
+def _fingerprint(item: ReplayedReasoningText) -> _Fingerprint:
+    return _Fingerprint(container=str(item.path[0]) if item.path else "", field=item.field, sha256=_digest(item.text))
 
 
-def _skipped_signed_texts(metadata: object) -> tuple[_SkippedSignedText, ...]:
-    try:
-        return _SKIPPED_SIGNED_TEXTS.validate_python(
-            (as_str_mapping(metadata) or _NO_FIELDS).get(REPLAYED_REASONING_SKIPPED_AS_SIGNED, ())
-        )
-    except ValidationError:
-        return ()
-
-
-def _record_skipped_as_signed(
+def _record_unscanned(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
-    skipped: Sequence[ReplayedReasoningText],
-    metadata_keys: Sequence[str],
+    reasoning: ProbedReasoning,
 ) -> None:
-    if not skipped:
+    if not (reasoning.skipped_as_signed or reasoning.fallback_only):
         return
-    added: Final = tuple(map(_skipped_signed_text, skipped))
-    for metadata in (request_data.get(key) for key in metadata_keys):
-        if isinstance(metadata, _ItemAssignable):
-            metadata[REPLAYED_REASONING_SKIPPED_AS_SIGNED] = _merged_records(metadata, added)
-
-
-def _merged_records(
-    metadata: object, added: Sequence[_SkippedSignedText]
-) -> list[dict[str, object]]:  # mutable-ok: request metadata holds JSON
-    return [record.model_dump() for record in dict.fromkeys((*_skipped_signed_texts(metadata), *added))]
+    added: Final = UnscannedReasoning(
+        frozenset(map(_fingerprint, reasoning.skipped_as_signed)), frozenset(map(_fingerprint, reasoning.fallback_only))
+    )
+    recorded: Final = request_data.get(UNSCANNED_REASONING_KWARG)
+    request_data[UNSCANNED_REASONING_KWARG] = (  # rebind-ok: the router reads what the guardrail left unscanned
+        recorded.merged(added) if isinstance(recorded, UnscannedReasoning) else added
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class _Skipped:
-    texts: frozenset[_SkippedSignedText]
+    texts: frozenset[_Fingerprint]
     kinds: frozenset[tuple[str, str]]
 
     def has(self, container: str, field: str, text: object) -> bool:
         return (
             (container, field) in self.kinds
             and isinstance(text, str)
-            and _SkippedSignedText(container=container, field=field, sha256=_digest(text)) in self.texts
+            and _Fingerprint(container=container, field=field, sha256=_digest(text)) in self.texts
         )
+
+
+def _skipped(fingerprints: frozenset[_Fingerprint]) -> _Skipped:
+    return _Skipped(fingerprints, frozenset((print_.container, print_.field) for print_ in fingerprints))
 
 
 def _without_skipped_items(container: str, value: object, skipped: _Skipped) -> object:
@@ -1076,44 +1142,46 @@ def _entry_without_skipped(entry: object, skipped: _Skipped) -> object | None:
     return _sendable({key: value for key, value in values.items() if value is not _REMOVED})
 
 
-CHAT_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
-_METADATA_KEYS: Final = ("litellm_metadata",)
-
-
-def _record_skips(
-    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
-    entries: Sequence[object],
-    texts_of_entry: Callable[[int, Mapping[str, object]], Iterator[ReplayedReasoningText]],
-    lookups: ReasoningLookups,
-    metadata_keys: Sequence[str],
-) -> None:
-    signed: Final = tuple(item for item in _texts_of(entries, texts_of_entry) if item.signed)
-    if signed and any(target.verifies_signatures for target in _targets(request_data, lookups) if target.primary):
-        _record_skipped_as_signed(request_data, signed, metadata_keys)
-
-
-def record_skipped_chat_reasoning(
+async def record_unscanned_chat_reasoning(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     messages: Sequence[object],
     lookups: ReasoningLookups,
 ) -> None:
-    _record_skips(request_data, messages, _chat_message_texts, lookups, CHAT_METADATA_KEYS)
+    texts: Final = _texts_of(messages, _chat_message_texts)
+    _record_unscanned(
+        request_data, await _sent_texts(messages, texts, request_data, lookups, _chat_body, only_unscanned=True)
+    )
 
 
-def record_skipped_messages_thinking(
+async def record_unscanned_messages_thinking(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     messages: Sequence[object],
     lookups: ReasoningLookups,
 ) -> None:
-    _record_skips(request_data, messages, _assistant_thinking_texts, lookups, _METADATA_KEYS)
+    texts: Final = _texts_of(messages, _assistant_thinking_texts)
+    _record_unscanned(
+        request_data, await _sent_texts(messages, texts, request_data, lookups, _messages_body, only_unscanned=True)
+    )
 
 
-def record_skipped_responses_reasoning(
+async def record_unscanned_responses_reasoning(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     input_items: Sequence[object],
     lookups: ReasoningLookups,
 ) -> None:
-    _record_skips(request_data, input_items, _reasoning_item_texts, lookups, _METADATA_KEYS)
+    texts: Final = _texts_of(input_items, _reasoning_item_texts)
+    _record_unscanned(
+        request_data,
+        await _sent_texts(
+            input_items,
+            texts,
+            request_data,
+            lookups,
+            _responses_body,
+            _resends_responses_without_encrypted_reasoning,
+            only_unscanned=True,
+        ),
+    )
 
 
 def verifies_claude_signatures(deployment: Mapping[str, object]) -> bool:
@@ -1124,15 +1192,19 @@ def verifies_claude_signatures(deployment: Mapping[str, object]) -> bool:
     ).verifies_signatures
 
 
-def without_signed_reasoning_the_target_cannot_verify(
-    kwargs: Mapping[str, object], deployment: Mapping[str, object]
+def without_unscanned_reasoning(
+    kwargs: Mapping[str, object], deployment: Mapping[str, object], unscanned: object, *, to_fallback: bool
 ) -> Mapping[str, object]:
-    records: Final = frozenset(
-        (*_skipped_signed_texts(kwargs.get("metadata")), *_skipped_signed_texts(kwargs.get("litellm_metadata")))
-    )
-    if not records or verifies_claude_signatures(deployment):
+    if not isinstance(unscanned, UnscannedReasoning):
         return kwargs
-    skipped: Final = _Skipped(records, frozenset((record.container, record.field) for record in records))
+    fingerprints: Final = (unscanned.fallback_only if to_fallback else frozenset[_Fingerprint]()) | (
+        unscanned.signed
+        if unscanned.signed and not verifies_claude_signatures(deployment)
+        else frozenset[_Fingerprint]()
+    )
+    if not fingerprints:
+        return kwargs
+    skipped: Final = _skipped(fingerprints)
     rewritten: Final = {
         key: [kept for kept in (_entry_without_skipped(entry, skipped) for entry in entries) if kept is not None]
         for key in ("messages", "input")
@@ -1148,9 +1220,8 @@ def start_reasoning_scan(
     logging_obj: "LiteLLMLoggingObj | None",
     *,
     model: object,
-    metadata_keys: Sequence[str] = _METADATA_KEYS,
 ) -> ReasoningScan:
-    _record_skipped_as_signed(request_data, reasoning.skipped_as_signed, metadata_keys)
+    _record_unscanned(request_data, reasoning)
     texts: Final = reasoning.sent
     if not texts:
         return ReasoningScan(texts, None)

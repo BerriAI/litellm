@@ -156,7 +156,7 @@ class BaseTranslation(ABC):
         for key, value in user_metadata.items():
             metadata_bucket.setdefault(key, value)
 
-    def record_skipped_signed_reasoning(
+    async def record_unscanned_reasoning(
         self,
         data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
         guardrail_to_apply: "CustomGuardrail",

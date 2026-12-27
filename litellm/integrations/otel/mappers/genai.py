@@ -151,6 +151,7 @@ class GenAIMapper:
         LiteLLM.GUARDRAIL_USAGE: lambda d: d.usage_json,
         LiteLLM.GUARDRAIL_COST: lambda d: d.cost,
         LiteLLM.GUARDRAIL_COST_IN_SPEND: lambda d: d.cost_in_spend,
+        LiteLLM.GUARDRAIL_SCOPE: lambda d: d.scope,
     }
 
     _SERVICE_ATTRS: dict[str, Callable[[ServiceSpanData], AttrValue | None]] = {

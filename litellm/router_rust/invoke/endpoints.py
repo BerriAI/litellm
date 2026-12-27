@@ -25,7 +25,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
+from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, UNSCANNED_REASONING_KWARG
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -257,6 +257,7 @@ ROUTING_KEYS: Final = frozenset(
         "mock_testing_context_fallbacks",
         "mock_testing_content_policy_fallbacks",
         "mock_testing_rate_limit_error",
+        UNSCANNED_REASONING_KWARG,
     }
 )
 

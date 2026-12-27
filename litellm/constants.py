@@ -1053,7 +1053,6 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
     }
 )
 REPLAYED_REASONING_GUARDRAIL_SCOPE: Final = "replayed_reasoning"
-REPLAYED_REASONING_SKIPPED_AS_SIGNED: Final = "replayed_reasoning_skipped_as_signed"
 
 PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
@@ -1967,6 +1966,7 @@ ALLOWED_VERTEX_AI_PASSTHROUGH_HEADERS: Final = {
 PASS_THROUGH_HEADER_PREFIX: Final = "x-pass-"
 TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
+UNSCANNED_REASONING_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}unscanned_replayed_reasoning"
 DEFAULT_MODEL_COST_MAP_URL: Final = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 )

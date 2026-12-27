@@ -5107,7 +5107,7 @@ class ProxyLogging:
         )
         return data
 
-    def record_reasoning_skips_before_dispatch(
+    async def record_unscanned_reasoning_before_dispatch(
         self,
         data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
         call_type: str,
@@ -5127,7 +5127,7 @@ class ProxyLogging:
             return
         translation: Final = translation_class()
         for guardrail in guardrails:
-            translation.record_skipped_signed_reasoning(data, guardrail)
+            await translation.record_unscanned_reasoning(data, guardrail)
 
     def _start_during_call(
         self,

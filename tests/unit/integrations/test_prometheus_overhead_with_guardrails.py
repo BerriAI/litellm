@@ -43,6 +43,23 @@ def test_get_guardrail_overhead_seconds_sums_pre_post_excludes_during():
     assert abs(PrometheusLogger._get_guardrail_overhead_seconds(payload) - 0.35) < 1e-6
 
 
+def test_get_guardrail_overhead_seconds_counts_a_concurrent_replayed_reasoning_scan_once():
+    payload = StandardLoggingPayload(
+        guardrail_information=[
+            {"guardrail_name": "presidio", "guardrail_mode": "pre_call", "duration": 0.2},
+            {
+                "guardrail_name": "presidio",
+                "guardrail_mode": "pre_call",
+                "duration": 0.3,
+                "guardrail_scope": "replayed_reasoning",
+            },
+            {"guardrail_name": "keywords", "guardrail_mode": "pre_call", "duration": 0.1},
+        ],
+    )
+
+    assert PrometheusLogger._get_guardrail_overhead_seconds(payload) == pytest.approx(0.4)
+
+
 def test_get_guardrail_overhead_seconds_no_guardrails_is_zero():
     """No guardrail_information at all -> 0.0."""
     assert (

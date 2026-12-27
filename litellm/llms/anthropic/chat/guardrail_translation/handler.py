@@ -76,7 +76,7 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
-    record_skipped_messages_thinking,
+    record_unscanned_messages_thinking,
     sent_messages_thinking,
     start_reasoning_scan,
 )
@@ -1218,7 +1218,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         return result if result else None
 
-    def record_skipped_signed_reasoning(
+    async def record_unscanned_reasoning(
         self,
         data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
         guardrail_to_apply: "CustomGuardrail",
@@ -1226,7 +1226,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         messages: Final = as_object_list(data.get("messages"))
         if messages is None or effective_scan_only_tool_results_for_guardrail(guardrail_to_apply):
             return
-        record_skipped_messages_thinking(data, messages, self._reasoning_lookups)
+        await record_unscanned_messages_thinking(data, messages, self._reasoning_lookups)
 
     async def process_input_messages(
         self,

@@ -3591,6 +3591,23 @@ def test_guardrail_span_uses_actual_execution_timestamps():
     assert g.end_time == to_ns(1700.25)
 
 
+def test_a_guardrails_replayed_reasoning_scan_gets_its_own_named_span():
+    logger, exporter = _logger()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    main_entry = _guardrail_entry(start=1700.0, end=1700.25)
+    try:
+        with trace.use_span(server, end_on_exit=False):
+            logger.emit_guardrail_span(main_entry)
+            logger.emit_guardrail_span({**main_entry, "guardrail_scope": "replayed_reasoning"})
+    finally:
+        server.end()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert spans["execute_guardrail openai-moderation replayed_reasoning"].attributes["litellm.guardrail.scope"] == (
+        "replayed_reasoning"
+    )
+    assert "litellm.guardrail.scope" not in spans["execute_guardrail openai-moderation"].attributes
+
+
 def test_emit_guardrail_span_anchors_to_root_not_ambient_phase_span():
     """With an explicit request-root anchor set, the guardrail span parents to it
     even while a phase span is the active OTel context — the anchor wins over

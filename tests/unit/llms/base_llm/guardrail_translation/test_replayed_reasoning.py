@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 from copy import deepcopy
@@ -6,12 +7,14 @@ from itertools import chain
 from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
+import httpx
 import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
@@ -402,38 +405,6 @@ async def test_mistral_scans_only_the_reasoning_it_replays_for_that_turn(
 
     assert data["messages"][1] == expected_turn
     assert f"Old {CANARY}" not in guardrail.seen_texts
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fallback_settings",
-    [
-        {"fallbacks": [{"claude": ["deepseek"]}]},
-        {"context_window_fallbacks": [{"claude": ["deepseek"]}]},
-        {"content_policy_fallbacks": [{"claude": [{"model": "deepseek"}]}]},
-        {"default_fallbacks": ["deepseek"]},
-        {"fallbacks": [{"claude": ["mistral-7b"]}, {"mistral-7b": ["deepseek"]}]},
-    ],
-)
-async def test_chat_scans_reasoning_a_configured_fallback_group_would_send(
-    fallback_settings: dict[str, object],
-) -> None:
-    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT))
-
-    await _chat_handler(_router(**fallback_settings)).process_input_messages(
-        data=data, guardrail_to_apply=CanaryMaskingGuardrail()
-    )
-
-    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
-
-
-@pytest.mark.asyncio
-async def test_chat_scans_reasoning_a_fallback_the_request_names_would_send(targets: litellm.Router) -> None:
-    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), fallbacks=["deepseek"])
-
-    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
-
-    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
 
 
 @pytest.mark.asyncio
@@ -1293,26 +1264,6 @@ async def test_the_replayed_reasoning_scan_runs_alongside_the_main_scan(targets:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fallback_fields",
-    [
-        {"context_window_fallbacks": [{"claude": ["deepseek"]}]},
-        {"content_policy_fallbacks": [{"claude": ["deepseek"]}]},
-        {"router_settings_override": {"fallbacks": [{"claude": ["deepseek"]}]}},
-        {"router_settings_override": {"context_window_fallbacks": [{"claude": ["deepseek"]}]}},
-    ],
-)
-async def test_chat_scans_reasoning_for_fallbacks_named_by_the_request_key_or_team(
-    fallback_fields: dict[str, object], targets: litellm.Router
-) -> None:
-    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), **fallback_fields)
-
-    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
-
-    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("model_group", ["lemonade", "github-copilot", "no-such-model", "voyage-embeddings"])
 async def test_chat_scans_everything_for_a_target_the_probe_cannot_build(
     model_group: str, targets: litellm.Router
@@ -1604,33 +1555,6 @@ CLAUDE_MULTI_BLOCK_REPLIES: Final = [
 
 
 @pytest.mark.asyncio
-async def test_a_blocking_guardrail_stops_chat_reasoning_that_only_sits_beside_a_signed_block_on_claude(
-    targets: litellm.Router,
-) -> None:
-    with pytest.raises(GuardrailRaisedException):
-        await _chat_handler(targets).process_input_messages(
-            data=_chat_request("claude", deepcopy(FAKE_SIGNED_CHAT_TURN), fallbacks=["deepseek"]),
-            guardrail_to_apply=CanaryBlockingGuardrail(),
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "encrypted_content", [_minted_item("The user wants OK.")["encrypted_content"], "gAAAAABopaque"]
-)
-async def test_a_blocking_guardrail_stops_a_summary_that_only_sits_beside_encrypted_content_on_claude(
-    encrypted_content: str, targets: litellm.Router
-) -> None:
-    item: Final = {**_summary_item(f"Plan {CANARY}"), "encrypted_content": encrypted_content}
-
-    with pytest.raises(GuardrailRaisedException):
-        await _responses_handler(targets).process_input_messages(
-            data={**_responses_request("claude", item), "fallbacks": ["deepseek"]},
-            guardrail_to_apply=CanaryBlockingGuardrail(),
-        )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("claude_reply", CLAUDE_MULTI_BLOCK_REPLIES)
 async def test_a_blocking_guardrail_lets_claude_continue_from_a_reply_with_several_signed_blocks(
     claude_reply: dict[str, object], targets: litellm.Router
@@ -1646,26 +1570,6 @@ SUMMARY_BESIDE_OTHER_MINTED_THINKING: Final = {
     **_minted_item("The user wants OK."),
     **_summary_item(f"Note {CANARY}"),
 }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_group", "router_settings", "request_params"),
-    [
-        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
-        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
-        ("claude-then-kimi", {}, {}),
-    ],
-)
-async def test_a_blocking_guardrail_stops_a_summary_a_fallback_hop_sends_once_its_encrypted_content_is_stripped(
-    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
-) -> None:
-    data: Final = {**_responses_request(model_group, deepcopy(SUMMARY_BESIDE_OTHER_MINTED_THINKING)), **request_params}
-
-    with pytest.raises(GuardrailRaisedException):
-        await _responses_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
-            data=data, guardrail_to_apply=CanaryBlockingGuardrail()
-        )
 
 
 @pytest.mark.asyncio
@@ -1868,31 +1772,6 @@ class DuringCallCanaryBlockingGuardrail(CanaryBlockingGuardrail):
         CustomGuardrail.__init__(
             self, guardrail_name="canary-block-during-call", event_hook=GuardrailEventHooks.during_call, default_on=True
         )
-
-
-@pytest.mark.asyncio
-async def test_a_during_call_guardrail_on_chat_keeps_the_skipped_reasoning_off_a_kimi_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
-
-    router: Final = _hop_router("kimi-anthropic")
-    capture: Final = AttemptCapture()
-    monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(litellm, "callbacks", [capture])
-    data: Final = {**_chat_request("claude", _signed_copy_turn(SIGNATURE)), "metadata": {}}
-    routed: Final = dict(data)
-
-    await UnifiedLLMGuardrails().async_moderation_hook(
-        data={**data, "guardrail_to_apply": DuringCallCanaryBlockingGuardrail()},
-        user_api_key_dict=UserAPIKeyAuth(token="hashed-token", user_id="user-1"),
-        call_type="acompletion",
-    )
-    await router.acompletion(**routed)
-
-    assert CANARY not in capture.requests[KIMI_MODEL]
 
 
 def _messages_sent(request: str) -> list[dict[str, object]]:
@@ -2113,37 +1992,6 @@ async def test_a_during_call_guardrail_scoped_to_tool_results_leaves_signed_reas
     assert CANARY in capture.requests[KIMI_MODEL]
 
 
-@pytest.mark.parametrize(("call_type", "body"), [("aembedding", {"input": ["hi"]}), ("asearch", {"query": "hi"})])
-def test_a_during_call_guardrail_on_a_route_without_replayed_reasoning_records_nothing(
-    call_type: str, body: dict[str, object], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.proxy.utils import ProxyLogging
-
-    monkeypatch.setattr(litellm, "callbacks", [DuringCallCanaryBlockingGuardrail()])
-    data: Final = {"model": "claude", "metadata": {}, "litellm_metadata": {}, **body}
-
-    ProxyLogging(user_api_key_cache=UserApiKeyCache()).record_reasoning_skips_before_dispatch(data, call_type)
-
-    assert data == {"model": "claude", "metadata": {}, "litellm_metadata": {}, **body}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", ["kimi-anthropic", "deepseek"])
-async def test_reasoning_content_beside_a_block_signed_over_other_text_is_scanned_for_a_fallback_that_reads_it(
-    fallback: str,
-) -> None:
-    turn: Final = _turn(
-        reasoning_content=f"Plan {CANARY}",
-        thinking_blocks=[{"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}],
-    )
-
-    with pytest.raises(GuardrailRaisedException):
-        await _chat_handler(_hop_router(fallback)).process_input_messages(
-            data={**_chat_request("claude", turn), "metadata": {}}, guardrail_to_apply=CanaryBlockingGuardrail()
-        )
-
-
 @pytest.mark.asyncio
 async def test_a_reasoning_item_left_with_nothing_to_read_is_not_sent_to_a_fallback(
     monkeypatch: pytest.MonkeyPatch,
@@ -2160,18 +2008,274 @@ async def test_a_reasoning_item_left_with_nothing_to_read_is_not_sent_to_a_fallb
     assert [item.get("type", item.get("role")) for item in sent] == ["user", "assistant", "user"]
 
 
+UNRECOGNIZED_CLAUDE_DEPLOYMENTS: Final = {
+    "claude-profile-without-base-model": {"model": APPLICATION_PROFILE, "aws_region_name": "us-east-1"},
+    "house-haiku": {"model": "litellm_proxy/house-haiku", "api_base": "http://upstream.internal:4000"},
+    "sonnet-prod": {"model": "azure_ai/sonnet-prod", "api_base": "https://example-foundry.services.ai.azure.com"},
+}
+
+
+def _unrecognized_claude_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            *(
+                {"model_name": name, "litellm_params": dict(params)}
+                for name, params in UNRECOGNIZED_CLAUDE_DEPLOYMENTS.items()
+            ),
+            {
+                "model_name": "house-gpt",
+                "litellm_params": {
+                    "model": "litellm_proxy/house-gpt",
+                    "api_base": "http://upstream.internal:4000",
+                    "base_model": OPENAI_MODEL,
+                },
+            },
+        ]
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", ["kimi-anthropic", "deepseek"])
-async def test_an_unsigned_block_beside_a_signed_one_is_scanned_for_a_fallback_that_reads_it_on_messages(
-    fallback: str,
+@pytest.mark.parametrize("model_group", list(UNRECOGNIZED_CLAUDE_DEPLOYMENTS))
+async def test_a_claude_host_whose_name_names_no_model_keeps_claudes_signed_thinking_unscanned(
+    model_group: str,
 ) -> None:
-    data: Final = {
-        **_messages_request("claude", {"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}),
-        "litellm_metadata": {},
-    }
-    data["messages"][1]["content"].insert(1, {"type": "thinking", "thinking": f"Plan {CANARY}"})
+    signed_turn: Final = _turn(
+        thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}]
+    )
+    data: Final = _chat_request(model_group, deepcopy(signed_turn))
+
+    await _chat_handler(_unrecognized_claude_router()).process_input_messages(
+        data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+    )
+
+    assert data["messages"][1] == signed_turn
+
+
+@pytest.mark.asyncio
+async def test_a_claude_host_whose_base_model_names_another_model_scans_signed_thinking() -> None:
+    signed_turn: Final = _turn(
+        thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}]
+    )
 
     with pytest.raises(GuardrailRaisedException):
-        await _messages_handler(_hop_router(fallback)).process_input_messages(
-            data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+        await _chat_handler(_unrecognized_claude_router()).process_input_messages(
+            data=_chat_request("house-gpt", signed_turn), guardrail_to_apply=CanaryBlockingGuardrail()
         )
+
+
+@pytest.mark.asyncio
+async def test_an_unrecognized_claude_deployment_in_a_mixed_group_keeps_claudes_signed_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "house-or-claude",
+                "litellm_params": {"model": CLAUDE_MODEL, "mock_response": Exception("down")},
+            },
+            {
+                "model_name": "house-or-claude",
+                "litellm_params": {**UNRECOGNIZED_CLAUDE_DEPLOYMENTS["house-haiku"], "mock_response": "ok"},
+            },
+        ],
+        num_retries=1,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {**_chat_request("house-or-claude", _signed_copy_turn(SIGNATURE)), "metadata": {}}
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.acompletion(**data)
+
+    assert SIGNATURE in capture.requests["litellm_proxy/house-haiku"]
+
+
+def _failover_router(**fallback_settings: object) -> litellm.Router:
+    answered: Final = {"mock_response": "ok"}
+    return litellm.Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": CLAUDE_MODEL, **answered}},
+            {"model_name": "deepseek", "litellm_params": {"model": DEEPSEEK_MODEL, **answered}},
+            {
+                "model_name": "mistral-down",
+                "litellm_params": {"model": "mistral/open-mistral-7b", "mock_response": Exception("down")},
+            },
+        ],
+        num_retries=0,
+        **fallback_settings,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_fields", "failure"),
+    [
+        ({"fallbacks": [{"claude": ["deepseek"]}]}, {}, "mock_testing_fallbacks"),
+        ({"context_window_fallbacks": [{"claude": ["deepseek"]}]}, {}, "mock_testing_context_fallbacks"),
+        (
+            {"content_policy_fallbacks": [{"claude": [{"model": "deepseek"}]}]},
+            {},
+            "mock_testing_content_policy_fallbacks",
+        ),
+        ({"default_fallbacks": ["deepseek"]}, {}, "mock_testing_fallbacks"),
+        ({"fallbacks": [{"claude": ["mistral-down"]}, {"mistral-down": ["deepseek"]}]}, {}, "mock_testing_fallbacks"),
+        ({}, {"fallbacks": ["deepseek"]}, "mock_testing_fallbacks"),
+        ({}, {"context_window_fallbacks": [{"claude": ["deepseek"]}]}, "mock_testing_context_fallbacks"),
+    ],
+)
+async def test_reasoning_only_a_fallback_would_send_is_left_unscanned_and_kept_off_that_fallback(
+    router_settings: dict[str, object],
+    request_fields: dict[str, object],
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _failover_router(**router_settings)
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), **request_fields)
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.acompletion(**data, **{failure: True})
+
+    assert data["messages"][1] == REASONING_CONTENT
+    assert CANARY not in capture.requests[DEEPSEEK_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_a_healthy_claude_group_serves_reasoning_only_its_fallback_would_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _failover_router(default_fallbacks=["deepseek"])
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT))
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    response: Final = await router.acompletion(**data)
+
+    assert response.choices[0].message.content == "ok"
+    assert list(capture.requests) == [CLAUDE_MODEL]
+
+
+def _messages_beside_signed_block() -> dict[str, object]:
+    data: Final = _messages_request(
+        "claude", {"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}
+    )
+    data["messages"][1]["content"].insert(1, {"type": "thinking", "thinking": f"Plan {CANARY}"})
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "request_body", "fallback"),
+    [
+        ("chat", _chat_request("claude", FAKE_SIGNED_CHAT_TURN), "deepseek"),
+        (
+            "chat",
+            _chat_request(
+                "claude",
+                _turn(
+                    reasoning_content=f"Plan {CANARY}",
+                    thinking_blocks=[{"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}],
+                ),
+            ),
+            "kimi-anthropic",
+        ),
+        ("messages", _messages_beside_signed_block(), "kimi-anthropic"),
+        ("messages", _messages_beside_signed_block(), "deepseek"),
+        (
+            "responses",
+            _responses_request(
+                "claude",
+                {**_summary_item(f"Plan {CANARY}"), "encrypted_content": _minted_item("Other.")["encrypted_content"]},
+            ),
+            "deepseek",
+        ),
+        (
+            "responses",
+            _responses_request("claude", {**_summary_item(f"Plan {CANARY}"), "encrypted_content": "gAAAAB"}),
+            "deepseek",
+        ),
+        ("responses", _responses_request("claude", SUMMARY_BESIDE_OTHER_MINTED_THINKING), "kimi-anthropic"),
+    ],
+)
+async def test_reasoning_claude_drops_reaches_no_fallback_unscanned(
+    route: str, request_body: dict[str, object], fallback: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _hop_router(fallback)
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = deepcopy(request_body)
+    handlers: Final = {"chat": _chat_handler, "messages": _messages_handler, "responses": _responses_handler}
+    calls: Final = {"chat": router.acompletion, "messages": router.aanthropic_messages, "responses": router.aresponses}
+    await handlers[route](router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await calls[route](**data)
+
+    assert CANARY not in capture.requests[{"kimi-anthropic": KIMI_MODEL, "deepseek": DEEPSEEK_MODEL}[fallback]]
+
+
+@pytest.mark.asyncio
+async def test_a_kimi_deployment_in_the_requested_group_still_has_its_reasoning_scanned() -> None:
+    with pytest.raises(GuardrailRaisedException):
+        await _responses_handler(_router()).process_input_messages(
+            data=_responses_request("claude-then-kimi", deepcopy(SUMMARY_BESIDE_OTHER_MINTED_THINKING)),
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
+
+
+class XecGuardScans:
+    def __init__(self) -> None:
+        self.scanned: list[list[dict[str, object]]] = []
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        self.scanned.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"decision": "SAFE"})
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_reads_the_request_messages_sees_the_reasoning_rows_in_its_reasoning_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import XecGuardGuardrail
+
+    monkeypatch.setenv("XECGUARD_API_KEY", "xecguard-test-key")
+    scans: Final = XecGuardScans()
+    guardrail: Final = XecGuardGuardrail(guardrail_name="xecguard", event_hook="pre_call", default_on=True)
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(scans.answer))
+
+    await _chat_handler(_router()).process_input_messages(
+        data=_chat_request("deepseek", deepcopy(REASONING_CONTENT)), guardrail_to_apply=guardrail
+    )
+
+    assert sorted(f"Plan {CANARY}" in json.dumps(messages) for messages in scans.scanned) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_neither_logging_nor_a_client_can_reach_the_unscanned_reasoning_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _hop_router("kimi-anthropic")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    system_text: Final = "Answer briefly."
+    forged: Final = {"container": "", "field": "content", "sha256": hashlib.sha256(system_text.encode()).hexdigest()}
+    data: Final = {
+        "model": "claude",
+        "messages": [
+            {"role": "system", "content": system_text},
+            *_chat_request("claude", _signed_copy_turn(SIGNATURE))["messages"],
+        ],
+        "metadata": {"replayed_reasoning_skipped_as_signed": [forged]},
+        "_litellm_unscanned_replayed_reasoning": {"signed": [forged], "fallback_only": [forged]},
+    }
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.acompletion(**data)
+
+    assert {key for key in data["metadata"] if "reasoning" in key} == {"replayed_reasoning_skipped_as_signed"}
+    assert data["metadata"]["replayed_reasoning_skipped_as_signed"] == [forged]
+    assert system_text in capture.requests[KIMI_MODEL]
+    assert CANARY not in capture.requests[KIMI_MODEL]

@@ -4838,7 +4838,7 @@ class ProxyBaseLLMRequestProcessing:
             logging_obj.defer_async_logging = True
 
         tasks: Final = []
-        proxy_logging_obj.record_reasoning_skips_before_dispatch(
+        await proxy_logging_obj.record_unscanned_reasoning_before_dispatch(
             data=cast("dict[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             call_type=route_type,
         )

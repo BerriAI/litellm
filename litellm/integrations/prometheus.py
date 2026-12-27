@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import sys
@@ -29,6 +30,7 @@ from litellm.constants import (
     PROMETHEUS_OVERFLOW_SERIES_LABEL_VALUE,
     PROXY_LLM_PROVIDER_FALLBACK,
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
+    REPLAYED_REASONING_GUARDRAIL_SCOPE,
 )
 from litellm.exceptions import (
     CallerCredentialAuthenticationError,
@@ -814,6 +816,19 @@ def _latency_per_output_token(
     if output_tokens <= 1 or completion_start_time is None or not start_time <= completion_start_time < end_time:
         return None
     return (end_time - completion_start_time).total_seconds() / (output_tokens - 1)
+
+
+def _seconds(info: Mapping[str, object]) -> float:
+    duration: Final = info.get("duration")
+    return float(duration) if isinstance(duration, int | float | str) and duration else 0.0
+
+
+def _is_reasoning_scan(info: Mapping[str, object]) -> bool:
+    return info.get("guardrail_scope") == REPLAYED_REASONING_GUARDRAIL_SCOPE
+
+
+def _guardrail_run_key(info: Mapping[str, object]) -> str:
+    return json.dumps([info.get("guardrail_name"), info.get("guardrail_mode")], sort_keys=True, default=str)
 
 
 class PrometheusLogger(CustomLogger):
@@ -2024,7 +2039,27 @@ class PrometheusLogger(CustomLogger):
 
     @staticmethod
     def _guardrail_seconds(entries: Iterable[StandardLoggingGuardrailInformation]) -> float:
-        return sum((float(info.get("duration") or 0.0) for info in entries), 0.0)
+        listed: Final = tuple(entries)
+        scans: Final = tuple(info for info in listed if _is_reasoning_scan(info))
+        mains: Final = tuple(info for info in listed if not _is_reasoning_scan(info))
+        longest_scan: Final = MappingProxyType(
+            {
+                key: max(_seconds(info) for info in scans if _guardrail_run_key(info) == key)
+                for key in frozenset(map(_guardrail_run_key, scans))
+            }
+        )
+        first_main: Final = MappingProxyType(
+            {_guardrail_run_key(info): index for index, info in reversed(tuple(enumerate(mains)))}
+        )
+        return sum(
+            (
+                max(_seconds(info), longest_scan.get(key, 0.0))
+                if first_main.get(key := _guardrail_run_key(info)) == index
+                else _seconds(info)
+                for index, info in enumerate(mains)
+            ),
+            0.0,
+        ) + sum((_seconds(info) for info in scans if _guardrail_run_key(info) not in first_main), 0.0)
 
     @staticmethod
     def _get_guardrail_overhead_seconds(
