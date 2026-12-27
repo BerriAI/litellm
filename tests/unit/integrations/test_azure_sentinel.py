@@ -4,6 +4,8 @@ Test Azure Sentinel logging integration
 
 import asyncio
 import json
+import logging
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -12,7 +14,7 @@ from httpx import Request, Response
 from pydantic import BaseModel, computed_field
 
 from litellm.integrations.azure_sentinel.azure_sentinel import AzureSentinelLogger
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.types.integrations.azure_sentinel import AZURE_SENTINEL_MAX_PAYLOAD_SIZE_BYTES
 from litellm.types.utils import StandardAuditLogPayload, StandardLoggingPayload
 
@@ -1256,6 +1258,32 @@ async def test_azure_sentinel_oauth_rejection_follows_the_same_retry_rule_as_ing
     assert ingestion_calls == []
     assert getattr(logger, queue_attr) == (records if expected_queue == "kept" else [])
     assert _awaiting_retry(logger, queue_attr) is (expected_queue == "kept")
+
+
+_AADSTS500011: Final = "AADSTS500011: The resource principal named https://monitor.azure.us was not found in the tenant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(json.dumps({"error_description": _AADSTS500011}), _AADSTS500011, id="entra-body"),
+        pytest.param("", "test-tenant-id/oauth2/v2.0/token", id="empty-body-keeps-url"),
+    ],
+)
+async def test_azure_sentinel_logs_the_entra_error_body_when_the_token_request_is_rejected(
+    caplog: pytest.LogCaptureFixture, body: str, expected: str
+) -> None:
+    logger: Final = _build_logger()
+    logger.async_httpx_client = AsyncHTTPHandler(
+        transport=httpx.MockTransport(lambda _request: Response(400, text=body))
+    )
+    logger.log_queue = _standard_payloads(1)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        await logger.async_send_batch()
+
+    assert expected in caplog.text
 
 
 @pytest.mark.asyncio

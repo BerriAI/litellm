@@ -1,11 +1,11 @@
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from fastapi.responses import StreamingResponse
 
 import litellm
 from litellm.files.types import FileContentProvider, FileContentStreamingResult
-from litellm.types.utils import FILE_CONTENT_STREAMING_PROVIDERS
+from litellm.types.utils import FILE_CONTENT_STREAMING_PROVIDERS, CallTypes
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -71,7 +71,7 @@ class FileContentStreamingHandler:
         stream_iterator: AsyncIterator[bytes],
         proxy_logging_obj: "ProxyLogging",
         user_api_key_dict: "UserAPIKeyAuth",
-        data: dict[str, Any],
+        data: dict[str, object],
     ):
         try:
             async for chunk in stream_iterator:
@@ -84,6 +84,7 @@ class FileContentStreamingHandler:
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
                 request_data=data,
+                dispatched_call_type=CallTypes.afile_content.value,
             )
             raise
         finally:

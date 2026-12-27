@@ -14,11 +14,11 @@ import pytest
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-DOCKER_ENTRYPOINT: Final = REPO_ROOT / "docker-entrypoint.sh"
-DOCKERFILE: Final = REPO_ROOT / "Dockerfile"
+DOCKER_ENTRYPOINT: Final = REPO_ROOT / "litellm/deploy/docker/docker-entrypoint.sh"
+DOCKERFILE: Final = REPO_ROOT / "litellm/deploy/docker/Dockerfile"
 TERRAFORM_MODULES: Final = {
-    "aws": REPO_ROOT / "terraform" / "litellm" / "aws",
-    "gcp": REPO_ROOT / "terraform" / "litellm" / "gcp",
+    "aws": REPO_ROOT / "litellm" / "deploy" / "terraform" / "litellm" / "aws",
+    "gcp": REPO_ROOT / "litellm" / "deploy" / "terraform" / "litellm" / "gcp",
 }
 
 IMAGE_ENTRYPOINT_PATH: Final = "/app/docker-entrypoint.sh"
@@ -84,9 +84,10 @@ def _run_entrypoint(
     tmp_path: Path,
     use_ddtrace: str | None = None,
     *,
-    entrypoint: Path = DOCKER_ENTRYPOINT,
+    entrypoint: Path | None = None,
     **overrides: str | None,
 ) -> tuple[str, ...]:
+    entrypoint = entrypoint or _entrypoint_with_runtime_config(tmp_path)[0]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     _write_stubs(bin_dir, STUBBED_EXECUTABLES)
@@ -100,13 +101,13 @@ def _run_entrypoint(
 
 def _entrypoint_with_runtime_config(tmp_path: Path) -> tuple[Path, Path]:
     entrypoint: Final = tmp_path / "docker-entrypoint.sh"
-    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text())
     hook: Final = tmp_path / "ui" / "docker-entrypoint.d" / "40-litellm-runtime-config.sh"
     hook.parent.mkdir(parents=True)
     runtime_dir: Final = tmp_path / "runtime"
     runtime_dir.mkdir()
+    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text().replace("/tmp/litellm-ui", shlex.quote(str(runtime_dir))))
     hook.write_text(
-        (REPO_ROOT / "ui" / "docker-entrypoint.d" / hook.name)
+        (REPO_ROOT / "litellm" / "ui" / "docker-entrypoint.d" / hook.name)
         .read_text()
         .replace("runtime_dir=/tmp/litellm-ui", f"runtime_dir={shlex.quote(str(runtime_dir))}")
     )
@@ -158,6 +159,45 @@ def _entrypoint_argv(dockerfile: Path) -> tuple[str, ...]:
     return tuple(str(part) for part in json.loads(matches[-1]))
 
 
+_NGINX_STUB: Final = """#!/bin/sh
+echo "args=$*" >> "$RECORD"
+if [ "$1" = -t ] && grep -q server_tokens "$RUNTIME_DIR/server-tokens.conf" && [ -n "$OPERATOR_SERVER_TOKENS" ]; then
+  echo 'nginx: [emerg] "server_tokens" directive is duplicate in /etc/nginx/nginx.conf:14' >&2
+  exit 1
+fi
+"""
+
+
+@pytest.mark.parametrize(
+    "operator_server_tokens, shipped_default", [("", "server_tokens off;\n"), ("on", "")], ids=["shipped-config", "operator-set"]
+)
+def test_ui_starts_nginx_on_its_own_config_and_drops_the_default_server_tokens_only_on_a_duplicate(
+    tmp_path: Path, operator_server_tokens: str, shipped_default: str
+) -> None:
+    runtime_dir: Final = tmp_path / "runtime"
+    entrypoint, _ = _entrypoint_with_runtime_config(tmp_path)
+    bin_dir: Final = tmp_path / "bin"
+    bin_dir.mkdir()
+    nginx: Final = bin_dir / "nginx"
+    nginx.write_text(_NGINX_STUB)
+    nginx.chmod(0o755)
+    record: Final = tmp_path / "record.txt"
+
+    result: Final = subprocess.run(
+        ["sh", str(entrypoint), "ui"],
+        env=_entrypoint_env(
+            bin_dir, record, {"RUNTIME_DIR": str(runtime_dir), "OPERATOR_SERVER_TOKENS": operator_server_tokens}
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout} stderr={result.stderr}"
+    assert record.read_text().splitlines() == ["args=-t -g daemon off;", "args=-g daemon off;"]
+    assert (runtime_dir / "server-tokens.conf").read_text() == shipped_default
+
+
 @pytest.mark.parametrize(
     "argv, expected_exec, expected_args",
     [
@@ -168,10 +208,10 @@ def _entrypoint_argv(dockerfile: Path) -> tuple[str, ...]:
             "exec=python",
             "args=-m gateway.launch --workers 1 --host 0.0.0.0 --port 4000 --port 8080",
         ),
-        (("backend",), "exec=uvicorn", "args=backend.main:app --host 0.0.0.0 --port 4001"),
-        (("backend", "--port", "9001"), "exec=uvicorn", "args=backend.main:app --host 0.0.0.0 --port 4001 --port 9001"),
+        (("backend",), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001"),
+        (("backend", "--port", "9001"), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 --port 9001"),
         (("ui",), "exec=nginx", "args=-g daemon off;"),
-        (("migrations",), "exec=python", "args=/app/migrations/run.py"),
+        (("migrations",), "exec=python", "args=-m litellm.runtime.migrations.run"),
         (("metrics", "--port", "9090"), "exec=python", "args=-m litellm.proxy.prometheus_metrics_server --port 9090"),
         (("collector",), "exec=python", "args=-m litellm.proxy.collector"),
     ],
@@ -181,7 +221,7 @@ def test_the_first_argument_selects_the_component(
 ) -> None:
     recorded = _run_entrypoint(argv, tmp_path)
 
-    assert recorded[:2] == (expected_exec, expected_args)
+    assert recorded[-4:-2] == (expected_exec, expected_args)
 
 
 @pytest.mark.parametrize(
@@ -212,7 +252,7 @@ def test_the_dockerfile_leaves_the_command_empty_so_the_env_var_can_pick_the_com
 @pytest.mark.parametrize(
     "component, argv, expected_exec, expected_args",
     [
-        ("backend", (), "exec=uvicorn", "args=backend.main:app --host 0.0.0.0 --port 4001"),
+        ("backend", (), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001"),
         (
             "gateway",
             ("--port", "4100"),
@@ -227,7 +267,7 @@ def test_litellm_component_env_selects_the_component_when_the_command_has_none(
 ) -> None:
     recorded = _run_entrypoint(argv, tmp_path, LITELLM_COMPONENT=component)
 
-    assert recorded[:2] == (expected_exec, expected_args)
+    assert recorded[-4:-2] == (expected_exec, expected_args)
 
 
 def test_an_explicit_component_argument_beats_the_env_var(tmp_path: Path) -> None:
@@ -324,7 +364,7 @@ def test_ddtrace_disabled_execs_the_command_directly(tmp_path: Path) -> None:
 
     assert recorded == (
         "exec=uvicorn",
-        "args=backend.main:app --host 0.0.0.0 --port 4001 --workers 2",
+        "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 --workers 2",
         "DD_TRACE_OPENAI_ENABLED=<unset>",
         f"PYTHONPATH={PYTHONPATH_SENTINEL}",
     )
@@ -402,7 +442,7 @@ def test_a_raw_metrics_reader_keeps_the_workers_samples(argv: tuple[str, ...], t
     [
         ("python", "-m", "gateway.launch"),
         ("litellm", "--config", "/app/config.yaml"),
-        ("uvicorn", "backend.main:app"),
+        ("uvicorn", "litellm.runtime.backend.main:app"),
     ],
 )
 def test_a_raw_writer_starts_with_an_empty_prometheus_multiproc_dir(argv: tuple[str, ...], tmp_path: Path) -> None:

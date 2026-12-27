@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
@@ -9,14 +10,15 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
+import litellm
 from litellm._uuid import uuid
-from litellm.proxy._types import LiteLLM_TeamTable, Member, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_TeamTable, Member, NewTeamRequest, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     await_inflight_team_membership_load,
     delete_cache_team_object,
     get_jwt_key_mapping_cache_keys_for_tokens,
 )
-from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
+from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_local,
     evict_shared,
@@ -38,9 +40,11 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.management_helpers.utils import reject_budget_windows
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.team_repository import TeamRepository
+from litellm.types.proxy.management_endpoints.ui_sso import DefaultTeamSSOParams
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -50,6 +54,43 @@ if TYPE_CHECKING:
 
 ROSTER_TX_TIMEOUT: Final = timedelta(seconds=60)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_TEAM_DEFAULTS: Final[TypeAdapter[DefaultTeamSSOParams | Mapping[str, object] | None]] = TypeAdapter(
+    DefaultTeamSSOParams | dict[str, object] | None
+)
+
+
+def new_team_request_with_defaults(
+    team_id: str,
+    team_alias: str | None,
+    members_with_roles: Sequence[Member],
+    metadata: Mapping[str, object] | None = None,
+) -> NewTeamRequest:
+    configured: Final = litellm.default_team_params
+    default_params: Final = (
+        _JSON_OBJECT.validate_python(configured)
+        if isinstance(configured, dict)
+        else _TEAM_DEFAULTS.validate_python(configured)
+    )
+    defaults: Final = _JSON_OBJECT.validate_python(
+        default_params.model_dump(exclude_none=True)
+        if isinstance(default_params, DefaultTeamSSOParams)
+        else deepcopy(default_params)
+        if default_params is not None
+        else {}
+    )
+    default_metadata: Final = defaults.get("metadata")
+    return NewTeamRequest.model_validate(
+        {
+            **defaults,
+            "team_id": team_id,
+            "team_alias": team_alias,
+            "members_with_roles": members_with_roles,
+            "metadata": {
+                **(_JSON_OBJECT.validate_python(default_metadata) if isinstance(default_metadata, dict) else {}),
+                **(metadata or {}),
+            },
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +112,7 @@ class RosterSync:
     team: LiteLLM_TeamTable
     added: frozenset[str]
     removed: frozenset[str]
+    restored: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +204,34 @@ def _planned_changes(plan: RosterPlan, roster_ids: frozenset[str]) -> tuple[froz
             assert_never(plan)
 
 
+def _confirmed_members(plan: RosterPlan, roster_ids: frozenset[str]) -> frozenset[str]:
+    match plan:
+        case RosterTarget(member_ids=target):
+            return target & roster_ids
+        case RosterDelta(add=add):
+            return add & roster_ids
+        case _:
+            assert_never(plan)
+
+
+async def _members_missing_team(tx: "Prisma", team_id: str, user_ids: Sequence[str]) -> frozenset[str]:
+    rows: Final = await find_many_in(user_tx_db(tx), "user_id", user_ids, where={"NOT": {"teams": {"has": team_id}}})
+    return frozenset(row.user_id for row in rows)
+
+
+async def _restore_team_on_members(tx: "Prisma", team_id: str, user_ids: Sequence[str]) -> None:
+    if not user_ids:
+        return
+    await update_many_in(
+        user_tx_db(tx),
+        "user_id",
+        user_ids,
+        data={"teams": {"push": [team_id]}},
+        atomicity="caller_transaction",
+        where={"NOT": {"teams": {"has": team_id}}},
+    )
+
+
 def _default_member_budget_id(team: LiteLLM_TeamTable) -> str | None:
     metadata: Final = (
         _JSON_OBJECT.validate_python(
@@ -196,6 +266,8 @@ async def _member_budget_ids(
     if default_budget_id is None:
         return MappingProxyType({})
     default_budget: Final = await _budget_tx_db(tx).find_unique(where={"budget_id": default_budget_id})
+    if default_budget is not None:
+        reject_budget_windows(default_budget.model_dump())
     return MappingProxyType(dict.fromkeys(user_ids, default_budget_id if default_budget is not None else None))
 
 
@@ -311,7 +383,8 @@ async def sync_team_roster(
     changes nothing, so it reads the team from the writer without the lock or a transaction,
     and a plan already matching the roster writes nothing and leaves every cache entry in
     place. Every user row the plan touches is locked through ``USER_ROWS_LOCK_SQL`` before
-    the first write.
+    the first write. A member the plan names who is already on the roster while their
+    ``teams`` array lacks the team gets the team pushed back onto it.
     """
     if _changes_nothing(plan):
         return await _unchanged_roster(prisma_client, team_id)
@@ -325,17 +398,23 @@ async def sync_team_roster(
             roster: Final = tuple(team.members_with_roles)
             roster_ids: Final = frozenset(member.user_id for member in roster if member.user_id is not None)
             to_add, to_remove = _planned_changes(plan, roster_ids)
-            if not to_add and not to_remove:
+            to_restore: Final = await _members_missing_team(tx, team_id, sorted(_confirmed_members(plan, roster_ids)))
+            if not to_add and not to_remove and not to_restore:
                 return RosterSync(team=team, added=frozenset(), removed=frozenset())
-            await tx.query_raw(USER_ROWS_LOCK_SQL, sorted(to_add | to_remove))
+            await tx.query_raw(USER_ROWS_LOCK_SQL, sorted(to_add | to_remove | to_restore))
             added: Final = await _add_members(tx, team, sorted(to_add), user_api_key_dict, litellm_proxy_admin_name)
             if isinstance(added, MembersMissing):
                 return added
+            await _restore_team_on_members(tx, team_id, sorted(to_restore))
             removal: Final = await _remove_members(tx, prisma_client, team_id, sorted(to_remove), user_api_key_dict)
             after: Final = (*(member for member in roster if member.user_id not in to_remove), *added)
-            written: Final = await team_tx_db(tx).update(
-                where={"team_id": team_id},
-                data=_RosterData(members_with_roles=json.dumps(tuple(member.model_dump() for member in after))),
+            written: Final = (
+                await team_tx_db(tx).update(
+                    where={"team_id": team_id},
+                    data=_RosterData(members_with_roles=json.dumps(tuple(member.model_dump() for member in after))),
+                )
+                if to_add or to_remove
+                else team_row
             )
             if written is None:
                 raise _TeamDeletedBeforeRosterWrite
@@ -349,7 +428,11 @@ async def sync_team_roster(
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=None,
         )
-    await _settle_caches(synced, sorted(to_add | to_remove), removal, user_api_key_cache, proxy_logging_obj)
+    await _settle_caches(
+        synced, sorted(to_add | to_remove | to_restore), removal, user_api_key_cache, proxy_logging_obj
+    )
+    if not to_add and not to_remove:
+        return RosterSync(team=synced, added=frozenset(), removed=frozenset(), restored=to_restore)
     _emit_team_members_metric(synced)
     _schedule_team_membership_audit_log(
         team_id=team_id,
@@ -359,4 +442,4 @@ async def sync_team_roster(
         user_api_key_dict=user_api_key_dict,
         litellm_proxy_admin_name=litellm_proxy_admin_name,
     )
-    return RosterSync(team=synced, added=to_add, removed=to_remove)
+    return RosterSync(team=synced, added=to_add, removed=to_remove, restored=to_restore)

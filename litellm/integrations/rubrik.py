@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -324,7 +325,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -675,8 +676,6 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         else:
             tools = optional_params.get("tools")
 
-        # The response moderation service consumes only messages/model/tools
-        # (plus metadata.rac_agent_id when set).
         # Don't forward proxy_server_request -- in litellm >=1.83 its ``body``
         # snapshot carries a UserAPIKeyAuth instance that breaks json.dumps,
         # silently fail-opening the guardrail.
@@ -708,16 +707,6 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
     def _admin_rac_agent_id(request_data: _RequestContextSource) -> object:
         """``rac_agent_id`` from the merged key/team admin metadata, untyped."""
         return RubrikLogger._get_admin_metadata(request_data).get("rac_agent_id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # upstream helper takes and returns a bare dict; caller narrows to str
-
-    @staticmethod
-    def _sanitize_proxy_server_request(proxy_server_request: Mapping[str, object] | str | None) -> object:
-        """Allowlist only routing fields (``url``, ``method``) when forwarding
-        ``proxy_server_request`` to an external webhook, dropping inbound
-        ``headers`` (Authorization, Cookie, x-api-key, ...) and the raw
-        request ``body`` so proxy credentials are not exfiltrated."""
-        if not isinstance(proxy_server_request, dict):
-            return proxy_server_request
-        return {key: proxy_server_request[key] for key in ("url", "method") if key in proxy_server_request}
 
     @staticmethod
     def _resolve_model(request_data: _ResponseSource, call_details: _ModelSource) -> str:
@@ -847,7 +836,9 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
                 exc_info=True,
             )
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: _LogEventKwargs, response_obj: object, start_time: object, end_time: object
+    ):
         # Blocked requests are logged via async_post_call_failure_hook;
         # skip here to avoid double-logging the pre-block response.
         if kwargs.get("_rubrik_blocked"):
@@ -858,7 +849,9 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             return
         await self._enqueue_log_event(kwargs, "success")
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: _LogEventKwargs, response_obj: object, start_time: object, end_time: object
+    ):
         # Log regular LLM failures (timeouts, upstream errors, etc.) to Rubrik.
         # NOTE: ``ModifyResponseException`` blocks are NOT routed here; they
         # bypass ``Logging.async_failure_handler`` entirely and reach
@@ -1067,7 +1060,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             "startTime": _start,
             "endTime": _start,
             "completionStartTime": _start,
-            "messages": call_details.get("messages") or (),
+            "messages": logged_request_messages(call_details.get("messages")) or (),
             "metadata": cls._caller_metadata(user_api_key_dict),
             "status": "failure",
         }

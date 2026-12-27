@@ -29,13 +29,19 @@ from litellm.types.llms.anthropic import (
 
 ANTHROPIC_MID_CONVERSATION_SYSTEM_CLEAR_AT_BETA_HEADER: Final = "mid-conversation-system-clear-at-2026-08-21"
 ANTHROPIC_INLINE_TOOLS_BETA_HEADER: Final = "inline-tools-2026-09-15"
+ANTHROPIC_SERVER_SIDE_FALLBACK_2026_06_01_BETA_HEADER: Final = "server-side-fallback-2026-06-01"
+ANTHROPIC_SERVER_SIDE_FALLBACK_2026_07_01_BETA_HEADER: Final = "server-side-fallback-2026-07-01"
 
 THINKING_BLOCK_BINDING: Final = "thinking.block_binding"
 THINKING_DISPLAY_UPDATES: Final = "thinking.display=updates"
 SYSTEM_CLEAR_AT: Final = "messages[].system.clear_at"
 SYSTEM_OUTPUT_CONFIG: Final = "messages[].system.output_config"
+SYSTEM_OUTPUT_CONFIG_WITHOUT_PER_TURN_EFFORT: Final = (
+    "messages[].system.output_config (the model lacks supports_per_turn_effort)"
+)
 SYSTEM_TOOL_CHANGES: Final = "messages[].system.content[].tool_addition|tool_removal"
 SYSTEM_MESSAGE_EMPTIED: Final = "messages[].system (emptied by the strip)"
+FALLBACKS: Final = "fallbacks"
 
 _TOOL_CHANGE_BLOCK_TYPES: Final = frozenset({"tool_addition", "tool_removal"})
 
@@ -48,6 +54,8 @@ BETA_GATED_FIELDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value: (SYSTEM_OUTPUT_CONFIG,),
         ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER: (SYSTEM_TOOL_CHANGES,),
         ANTHROPIC_INLINE_TOOLS_BETA_HEADER: (SYSTEM_TOOL_CHANGES,),
+        ANTHROPIC_SERVER_SIDE_FALLBACK_2026_06_01_BETA_HEADER: (FALLBACKS,),
+        ANTHROPIC_SERVER_SIDE_FALLBACK_2026_07_01_BETA_HEADER: (FALLBACKS,),
     }
 )
 
@@ -155,11 +163,18 @@ def strip_beta_gated_thinking(thinking: object, active_betas: Set[str], *, drop_
     )
 
 
-def _strip_beta_gated_system_message(message: Mapping[str, object], active_betas: Set[str]) -> StrippedMessages:
+def _strip_beta_gated_system_message(
+    message: Mapping[str, object], active_betas: Set[str], *, supports_per_turn_effort: bool
+) -> StrippedMessages:
     """One mid-conversation ``role: system`` message. ``messages`` holds the rewritten message, or nothing
-    when the strip left it with neither content nor ``output_config``, since such a system turn is itself a 400."""
+    when the strip left it with neither content nor ``output_config``, since such a system turn is itself a 400.
+    A beta only says the provider takes its name, so ``output_config`` also goes when the model itself
+    does not take per-turn effort."""
     clear_at_gated: Final = "clear_at" in message and field_is_gated(SYSTEM_CLEAR_AT, active_betas)
-    output_config_gated: Final = "output_config" in message and field_is_gated(SYSTEM_OUTPUT_CONFIG, active_betas)
+    output_config_beta_gated: Final = "output_config" in message and field_is_gated(SYSTEM_OUTPUT_CONFIG, active_betas)
+    output_config_gated: Final = "output_config" in message and (
+        output_config_beta_gated or not supports_per_turn_effort
+    )
     content: Final = message.get("content")
     blocks: Final = _as_sequence(content) if not isinstance(content, str) else None
     tool_changes_gated: Final = (
@@ -182,7 +197,12 @@ def _strip_beta_gated_system_message(message: Mapping[str, object], active_betas
     }
     stripped: Final = (
         *((SYSTEM_CLEAR_AT,) if clear_at_gated else ()),
-        *((SYSTEM_OUTPUT_CONFIG,) if output_config_gated else ()),
+        *((SYSTEM_OUTPUT_CONFIG,) if output_config_beta_gated else ()),
+        *(
+            (SYSTEM_OUTPUT_CONFIG_WITHOUT_PER_TURN_EFFORT,)
+            if output_config_gated and not output_config_beta_gated
+            else ()
+        ),
         *((SYSTEM_TOOL_CHANGES,) if tool_changes_gated else ()),
     )
     if kept_content in (None, "", []) and "output_config" not in rewritten:
@@ -190,11 +210,13 @@ def _strip_beta_gated_system_message(message: Mapping[str, object], active_betas
     return StrippedMessages(messages=(rewritten,), stripped=stripped)
 
 
-def _strip_beta_gated_message(message: object, active_betas: Set[str]) -> StrippedMessages:
+def _strip_beta_gated_message(
+    message: object, active_betas: Set[str], *, supports_per_turn_effort: bool
+) -> StrippedMessages:
     mapping: Final = _as_mapping(message)
     if mapping is None or mapping.get("role") != "system":
         return StrippedMessages(messages=(message,), stripped=())
-    return _strip_beta_gated_system_message(mapping, active_betas)
+    return _strip_beta_gated_system_message(mapping, active_betas, supports_per_turn_effort=supports_per_turn_effort)
 
 
 def _ends_on_assistant(messages: Sequence[object]) -> bool:
@@ -203,14 +225,17 @@ def _ends_on_assistant(messages: Sequence[object]) -> bool:
 
 
 def strip_beta_gated_system_messages(
-    messages: Sequence[object], active_betas: Set[str], *, drop_params: object
+    messages: Sequence[object], active_betas: Set[str], *, drop_params: object, supports_per_turn_effort: bool = True
 ) -> StrippedMessages:
     """Drop the gated fields of every mid-conversation ``role: system`` message. Returns the same
     sequence when nothing is gated, or when dropping an emptied system turn would leave the conversation
     ending on an assistant turn, which the model would read as a prefill to continue."""
     if not drops_unsupported_params(drop_params):
         return StrippedMessages(messages=messages, stripped=())
-    per_message: Final = tuple(_strip_beta_gated_message(message, active_betas) for message in messages)
+    per_message: Final = tuple(
+        _strip_beta_gated_message(message, active_betas, supports_per_turn_effort=supports_per_turn_effort)
+        for message in messages
+    )
     stripped: Final = tuple(
         name for result in per_message for name in result.stripped
     )  # comprehension-ok: flattening per-message strip reports
@@ -225,23 +250,28 @@ def strip_beta_gated_system_messages(
 
 
 def strip_beta_gated_request_fields(
-    request: Mapping[str, object], active_betas: Set[str], *, drop_params: object
+    request: Mapping[str, object], active_betas: Set[str], *, drop_params: object, supports_per_turn_effort: bool = True
 ) -> StrippedRequest:
-    """Apply both strips to an Anthropic ``/v1/messages`` shaped body. Returns the same mapping when
-    nothing is gated, otherwise a shallow copy with ``thinking`` and ``messages`` replaced."""
+    """Apply every strip to an Anthropic ``/v1/messages`` shaped body. Returns the same mapping when
+    nothing is gated, otherwise a shallow copy with ``thinking`` and ``messages`` replaced and ``fallbacks`` dropped."""
     thinking: Final = strip_beta_gated_thinking(request.get("thinking"), active_betas, drop_params=drop_params)
     messages: Final = request.get("messages")
     message_sequence: Final = _as_sequence(messages) if not isinstance(messages, str) else None
     system_messages: Final = (
-        strip_beta_gated_system_messages(message_sequence, active_betas, drop_params=drop_params)
+        strip_beta_gated_system_messages(
+            message_sequence, active_betas, drop_params=drop_params, supports_per_turn_effort=supports_per_turn_effort
+        )
         if message_sequence is not None
         else StrippedMessages(messages=(), stripped=())
     )
-    stripped: Final = (*thinking.stripped, *system_messages.stripped)
+    fallbacks_gated: Final = (
+        FALLBACKS in request and drops_unsupported_params(drop_params) and field_is_gated(FALLBACKS, active_betas)
+    )
+    stripped: Final = (*thinking.stripped, *system_messages.stripped, *((FALLBACKS,) if fallbacks_gated else ()))
     if not stripped:
         return StrippedRequest(request=request, stripped=())
     rewritten: Final = {
-        **request,
+        **{key: value for key, value in request.items() if not (fallbacks_gated and key == FALLBACKS)},
         **({"thinking": thinking.thinking} if thinking.stripped else {}),
         **({"messages": system_messages.messages} if system_messages.stripped else {}),
     }
@@ -271,7 +301,13 @@ def unstripped_native_request(optional_params: object, messages: object) -> Stri
 
 
 def strip_beta_gated_native_request(
-    headers: object, optional_params: object, messages: object, *, body_betas: object = (), drop_params: object
+    headers: object,
+    optional_params: object,
+    messages: object,
+    *,
+    body_betas: object = (),
+    drop_params: object,
+    supports_per_turn_effort: bool = True,
 ) -> StrippedNativeRequest:
     """The ``/v1/messages`` seam, fed the final (already filtered) headers, the final body ``anthropic_beta``
     list on legs that carry betas in the body, plus the body parts it may rewrite."""
@@ -282,7 +318,9 @@ def strip_beta_gated_native_request(
     thinking: Final = strip_beta_gated_thinking(params.get("thinking"), active_betas, drop_params=drop_params)
     message_sequence: Final = _as_sequence(messages) if not isinstance(messages, str) else None
     system_messages: Final = (
-        strip_beta_gated_system_messages(message_sequence, active_betas, drop_params=drop_params)
+        strip_beta_gated_system_messages(
+            message_sequence, active_betas, drop_params=drop_params, supports_per_turn_effort=supports_per_turn_effort
+        )
         if message_sequence is not None
         else StrippedMessages(messages=(), stripped=())
     )
@@ -306,9 +344,10 @@ def log_beta_gated_strips(stripped: Sequence[str], model: str | None, provider: 
     )
     verbose_logger.warning(
         "Dropped %s for model=%s provider=%s because drop_params is on and the provider would reject them on "
-        "this request, either since this provider leg does not send that anthropic-beta (see "
-        "anthropic_beta_headers_config.json) or since the model turns mid-conversation system messages into user "
-        "messages.",
+        "this request, since this provider leg does not send that anthropic-beta (see "
+        "anthropic_beta_headers_config.json), since the model turns mid-conversation system messages into user "
+        "messages, or since the model is not flagged supports_per_turn_effort (set it in the deployment's "
+        "model_info if this model does take output_config on a message).",
         described,
         model,
         provider,
@@ -316,10 +355,19 @@ def log_beta_gated_strips(stripped: Sequence[str], model: str | None, provider: 
 
 
 def strip_beta_gated_request_body(
-    request: Mapping[str, object], headers: object, *, drop_params: object, model: str | None, provider: str
+    request: Mapping[str, object],
+    headers: object,
+    *,
+    drop_params: object,
+    model: str | None,
+    provider: str,
+    supports_per_turn_effort: bool = True,
 ) -> Mapping[str, object]:
     gated: Final = strip_beta_gated_request_fields(
-        request, active_beta_values(headers, request.get("anthropic_beta") or ()), drop_params=drop_params
+        request,
+        active_beta_values(headers, request.get("anthropic_beta") or ()),
+        drop_params=drop_params,
+        supports_per_turn_effort=supports_per_turn_effort,
     )
     log_beta_gated_strips(gated.stripped, model=model, provider=provider)
     return gated.request

@@ -24,12 +24,14 @@ import logging
 import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
+import tzlocal
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import BaseModel
 from typing_extensions import TypedDict
@@ -38,8 +40,6 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
     ProxyStartupEvent,
-    _resolve_pydantic_type,
-    _resolve_typed_dict_type,
     cleanup_router_config_variables,
     cost_tracking,
     get_litellm_model_info,
@@ -121,7 +121,7 @@ async def test_database_lifespan_disconnects_prisma_after_proxy_shutdown(monkeyp
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -156,7 +156,7 @@ async def test_proxy_shutdown_flushes_every_langfuse_export_channel(monkeypatch)
     flushed = MagicMock(return_value=True)
     monkeypatch.setattr(langfuse_sdk, "flush_langfuse_tracing", flushed)
     monkeypatch.setattr(ps, "prisma_client", None, raising=False)
-    monkeypatch.setattr(ps, "jwt_handler", MagicMock(close=AsyncMock()), raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", MagicMock(close=AsyncMock()), raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -186,7 +186,7 @@ async def test_proxy_shutdown_flushes_langfuse_off_the_event_loop_and_logs_a_tim
 
     monkeypatch.setattr(langfuse_sdk, "flush_langfuse_tracing", flushed)
     monkeypatch.setattr(ps, "prisma_client", None, raising=False)
-    monkeypatch.setattr(ps, "jwt_handler", MagicMock(close=AsyncMock()), raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", MagicMock(close=AsyncMock()), raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -229,7 +229,7 @@ async def test_proxy_shutdown_drains_gateway_requests_before_disconnecting(monke
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -270,7 +270,7 @@ async def test_proxy_shutdown_drains_audit_writes_beside_the_gateway_flush_befor
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -294,7 +294,7 @@ async def test_proxy_shutdown_skips_gateway_flush_without_a_database(monkeypatch
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -314,10 +314,13 @@ async def test_proxy_shutdown_without_a_database_drains_audit_callbacks_before_t
     monkeypatch.setattr(
         ps, "drain_post_call_redis_batches", AsyncMock(side_effect=lambda: calls.append("redis")), raising=False
     )
+    monkeypatch.setattr(
+        ps, "drain_rust_log_lines", AsyncMock(side_effect=lambda _timeout: calls.append("logs")), raising=False
+    )
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
     monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
 
     import litellm
@@ -332,7 +335,7 @@ async def test_proxy_shutdown_without_a_database_drains_audit_callbacks_before_t
     track_audit_task(asyncio.create_task(_audit_callback_still_sending()))
     await asyncio.wait_for(proxy_shutdown_event(), timeout=2.0)
 
-    assert calls == ["audit", "redis"]
+    assert calls == ["audit", "redis", "logs"]
 
 
 @pytest.mark.asyncio
@@ -344,7 +347,7 @@ async def test_database_lifespan_logs_disconnect_error_after_shutdown_instead_of
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
-    monkeypatch.setattr(ps, "jwt_handler", fake_jwt, raising=False)
+    monkeypatch.setattr(ps, "jwt_http_handler", fake_jwt, raising=False)
 
     import litellm
 
@@ -650,7 +653,7 @@ def test__redact_worker_config_for_logging_masks_nested_secret_fields():
 def test_initialize_signature_is_async_with_expected_params():
     sig = inspect.signature(initialize)
     # Hard-coded so a signature change (param added/removed) trips the gate.
-    expected_param_count = 16
+    expected_param_count = 17
     observed = {
         "is_async": inspect.iscoroutinefunction(initialize),
         "param_count": len(sig.parameters),
@@ -801,26 +804,8 @@ class _SampleTD(TypedDict):
     b: str
 
 
-def test_resolve_typed_dict_type_finds_class_in_optional():
-    typ = _SampleTD | None
-    result = _resolve_typed_dict_type(typ)
-
-    observed = {
-        "input_repr": "_SampleTD | None",
-        "result_is_sample_td": result is _SampleTD,
-        "result_is_class": isinstance(result, type),
-    }
-    assert normalize(observed) == {
-        "input_repr": "_SampleTD | None",
-        "result_is_sample_td": True,
-        "result_is_class": True,
-    }
 
 
-def test_resolve_typed_dict_type_invalid_plain_type_returns_none():
-    """A non-TypedDict, non-Union input returns None — not an error."""
-    assert _resolve_typed_dict_type(int) is None
-    assert _resolve_typed_dict_type(str) is None
 
 
 # ---------------------------------------------------------------------------
@@ -836,30 +821,8 @@ class _SampleModelB(BaseModel):
     y: str
 
 
-def test_resolve_pydantic_type_extracts_non_none_args_from_union():
-    typ = _SampleModelA | _SampleModelB | None
-    result = _resolve_pydantic_type(typ)
-
-    observed = {
-        "result_type": type(result).__name__,
-        "result_len": len(result),
-        "contains_a": _SampleModelA in result,
-        "contains_b": _SampleModelB in result,
-    }
-    assert normalize(observed) == {
-        "result_type": "list",
-        "result_len": 2,
-        "contains_a": True,
-        "contains_b": True,
-    }
 
 
-def test_resolve_pydantic_type_invalid_non_union_non_model_returns_empty():
-    """When given a non-Union and non-BaseModel input the function returns [].
-
-    This is the silent-empty fallback path — error-ish by behavior."""
-    result = _resolve_pydantic_type(int)
-    assert result == []
 
 
 # ---------------------------------------------------------------------------
@@ -994,6 +957,40 @@ async def test_proxy_startup_event_prunes_dead_workers_live_gauges(tmp_path):
     assert counter.exists()
 
 
+class _PromptCacheRegistration:
+    def __init__(self) -> None:
+        self.events: tuple[str, ...] = ()
+
+    async def __call__(self, settings: object, prisma: object, resources: AsyncExitStack) -> None:
+        self.events = (*self.events, "registered")
+        resources.callback(self._released)
+
+    def _released(self) -> None:
+        self.events = (*self.events, "released")
+
+
+@pytest.mark.asyncio
+async def test_the_proxy_lifespan_registers_prompt_cache_alerts_and_releases_them_on_exit() -> None:
+    """The lifespan must still run as an async context manager, register on entry and release on exit."""
+    registration: Final = _PromptCacheRegistration()
+    scheduler: Final = AsyncIOScheduler()
+    clean_env: Final = {
+        k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "WORKER_CONFIG")
+    } | {"LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY": "true"}
+    with (
+        patch.dict(os.environ, clean_env, clear=True),
+        patch.object(ps, "scheduler", scheduler),
+        patch.object(ps, "register_prompt_cache_alerts", registration),
+    ):
+        try:
+            async with proxy_startup_event(app=None):
+                assert registration.events == ("registered",)
+        finally:
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
+    assert registration.events == ("registered", "released")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("disable_model_info_refresh", "job_scheduled"), [(True, False), (False, True)])
 async def test_proxy_startup_event_honors_disable_model_info_refresh(
@@ -1021,6 +1018,52 @@ async def test_proxy_startup_event_honors_disable_model_info_refresh(
     assert (job is not None) is job_scheduled, (
         f"disable_model_info_refresh={disable_model_info_refresh} but refresh_model_info job is {job}"
     )
+
+
+class _RecordingSchedulerFactory:
+    def __init__(self) -> None:
+        self.built: tuple[AsyncIOScheduler, ...] = ()
+
+    def __call__(self, **options: object) -> AsyncIOScheduler:
+        built: Final = AsyncIOScheduler(**options)
+        self.built = (*self.built, built)
+        return built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "just_before_the_change",
+    [
+        datetime(2026, 3, 29, 1, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 10, 25, 2, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+    ],
+    ids=["spring_forward", "fall_back"],
+)
+async def test_a_proxy_without_a_database_on_a_dst_host_sleeps_exactly_until_its_next_model_info_refresh(
+    monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Paris")
+    tzlocal.reload_localzone()
+    schedulers: Final = _RecordingSchedulerFactory()
+    clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")} | {
+        "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY": "true"
+    }
+    try:
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.object(ps, "scheduler", None),
+            patch.object(ps, "AsyncIOScheduler", schedulers),
+            patch.dict(ps.general_settings, {"disable_model_info_refresh": False}),
+        ):
+            async with proxy_startup_event(app=None):
+                (scheduler,) = schedulers.built
+                now: Final = just_before_the_change.astimezone(scheduler.timezone)
+                fire: Final = scheduler.get_job("refresh_model_info").trigger.get_next_fire_time(now, now)
+    finally:
+        monkeypatch.undo()
+        tzlocal.reload_localzone()
+
+    assert fire.astimezone(scheduler.timezone) - now == fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -1455,3 +1498,20 @@ async def test_prometheus_fallback_stats_job_runs_when_the_lock_is_free_or_absen
     await jobs["prometheus_fallback_stats_job"]()
 
     assert send_fallback_stats.await_count == 2
+
+
+@pytest.mark.parametrize("database_url", ["", "   "])
+@pytest.mark.asyncio
+async def test_a_blank_database_url_boots_the_proxy_as_one_with_no_database(
+    monkeypatch: pytest.MonkeyPatch, database_url: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "database_url_configured", True)
+    clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DIRECT_URL", "WORKER_CONFIG")} | {
+        "DATABASE_URL": database_url,
+        "LITELLM_MASTER_KEY": "sk-blank-database-url-Zx8mPq4LrT7v",
+    }
+    with patch.dict(os.environ, clean_env, clear=True):
+        async with proxy_startup_event(app=None):
+            assert (proxy_server.prisma_client, proxy_server.database_url_configured) == (None, False)

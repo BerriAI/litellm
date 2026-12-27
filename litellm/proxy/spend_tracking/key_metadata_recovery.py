@@ -1,10 +1,11 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Final, Literal, TypeVar
+from typing import Final, Literal, Protocol, TypeVar
 
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -13,6 +14,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     CLI_SESSION_KEY_PREFIX,
+    JWT_SESSION_KEY_HASHED_USER_ID_PREFIX,
+    JWT_SESSION_KEY_PREFIX,
     SPEND_LOG_KEY_METADATA_CACHE_MAX_ITEMS,
     SPEND_LOG_KEY_METADATA_CACHE_TTL,
     SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL,
@@ -96,6 +99,8 @@ _SPEND_LOG_TRANSACTION_TIMEOUT: Final = timedelta(milliseconds=2 * SPEND_LOG_KEY
 
 _HASHED_JWT_PREFIX: Final = "hashed-jwt-"
 _CLI_SESSION_KEY_PREFIX: Final = f"{CLI_SESSION_KEY_PREFIX}-"
+_JWT_SESSION_KEY_PREFIX: Final = f"{JWT_SESSION_KEY_PREFIX}-"
+_HASHED_JWT_SESSION_KEY_PREFIX: Final = f"{_JWT_SESSION_KEY_PREFIX}{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX}"
 
 
 class KeyMetadataDict(TypedDict, total=False):
@@ -168,6 +173,16 @@ async def _db_or_empty(
         return None
 
 
+class _SpendLogTransaction(Protocol):
+    async def execute_raw(self, query: str, /) -> int: ...
+
+    async def query_raw(self, query: str, /, *args: object) -> object: ...
+
+
+def _spend_log_transaction(prisma_client: PrismaClient) -> AbstractAsyncContextManager[_SpendLogTransaction]:
+    return prisma_client.db.tx(timeout=_SPEND_LOG_TRANSACTION_TIMEOUT)
+
+
 async def _rows_within_the_statement_timeout(
     prisma_client: PrismaClient,
     sql: str,
@@ -177,7 +192,7 @@ async def _rows_within_the_statement_timeout(
 ) -> Sequence[Mapping[str, object]]:
     async with (
         db_span("recover_key_metadata", table),
-        prisma_client.db.tx(timeout=_SPEND_LOG_TRANSACTION_TIMEOUT) as transaction,
+        _spend_log_transaction(prisma_client) as transaction,
     ):
         await transaction.execute_raw(_SPEND_LOG_STATEMENT_TIMEOUT_SQL)
         for setting in planner_settings:
@@ -285,6 +300,14 @@ def _is_cli_session_key(api_key: str) -> bool:
     return api_key.startswith(_CLI_SESSION_KEY_PREFIX) and len(api_key) > len(_CLI_SESSION_KEY_PREFIX)
 
 
+def _is_readable_jwt_session_key(api_key: str) -> bool:
+    return (
+        api_key.startswith(_JWT_SESSION_KEY_PREFIX)
+        and len(api_key) > len(_JWT_SESSION_KEY_PREFIX)
+        and not api_key.startswith(_HASHED_JWT_SESSION_KEY_PREFIX)
+    )
+
+
 def _meta_with_user_details(
     api_key: str, meta: KeyMetadataDict, details: Mapping[str, _UserDetails]
 ) -> KeyMetadataDict:
@@ -333,7 +356,14 @@ async def recover_cli_session_key_metadata(
     missing_keys: AbstractSet[str],
 ) -> Mapping[str, KeyMetadataDict]:
     candidates: Final = MappingProxyType(
-        {key: key.removeprefix(_CLI_SESSION_KEY_PREFIX) for key in missing_keys if _is_cli_session_key(key)}
+        {
+            **{key: key.removeprefix(_CLI_SESSION_KEY_PREFIX) for key in missing_keys if _is_cli_session_key(key)},
+            **{
+                key: key.removeprefix(_JWT_SESSION_KEY_PREFIX)
+                for key in missing_keys
+                if _is_readable_jwt_session_key(key)
+            },
+        }
     )
     if not candidates:
         return _EMPTY_KEY_METADATA

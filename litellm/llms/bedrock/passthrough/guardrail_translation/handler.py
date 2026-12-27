@@ -8,13 +8,13 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, Optional, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from pydantic import InstanceOf, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, subscript
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -38,6 +38,7 @@ from litellm.llms.bedrock.chat.converse_to_openai import (
     converse_tools,
     parse_converse_request,
 )
+from litellm.llms.bedrock.common_utils import get_anthropic_beta_from_headers
 from litellm.llms.bedrock.passthrough.guardrail_translation.structured_edits import (
     Edit,
     ReplacedTools,
@@ -78,6 +79,8 @@ def _is_invoke_stream_endpoint(endpoint: str) -> bool:
 
 def _anthropic_invoke_body(
     data: Mapping[str, object],
+    *,
+    scanned_attachments: bool = False,
 ) -> dict[str, object] | None:  # mutable-ok: the body guardrails write back into
     """The body of an InvokeModel call in Anthropic Messages format, which Bedrock requires to carry anthropic_version"""
     endpoint: Final = data.get("endpoint")
@@ -92,8 +95,10 @@ def _anthropic_invoke_body(
     messages: Final = _ARRAY_BY_REFERENCE.validate_python(invoke_body["messages"])
     if not all(_is_well_formed_message(message) for message in messages):
         return None
-    blocks: Final = _anthropic_message_blocks(messages)
-    if any(block.get("type") in _BLOCK_TYPES_THE_ANTHROPIC_HANDLER_DOES_NOT_SCAN for block in blocks):
+    if not scanned_attachments and any(
+        block.get("type") in _BLOCK_TYPES_THE_ANTHROPIC_HANDLER_DOES_NOT_SCAN
+        for block in _anthropic_message_blocks(messages)
+    ):
         return None
     return invoke_body
 
@@ -105,6 +110,44 @@ def _body_level_request_data(
     body: Final = as_str_mapping(passthrough_request.get("data")) or {}
     proxy_keys: Final = {key: value for key, value in passthrough_request.items() if key != "data"}
     return {**body, **proxy_keys}
+
+
+_GUARDRAIL_REWRITABLE_BODY_KEYS: Final = frozenset(("messages", "system", "tools", "tool_choice"))
+
+
+def _request_data_rewrites(
+    sent: Mapping[str, object], request_data: Mapping[str, object]
+) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    """A guardrail that rewrites the request writes `request_data`, a copy here, so its body keys go back on the body"""
+    return (
+        {
+            key: request_data[key]
+            for key, value in sent.items()
+            if key in request_data and request_data[key] is not value
+        },
+        tuple(key for key in sent if key not in request_data),
+    )
+
+
+def _client_header_betas(request_data: Mapping[str, object]) -> frozenset[str]:
+    proxy_request: Final = as_str_mapping(request_data.get("proxy_server_request")) or {}
+    return frozenset(get_anthropic_beta_from_headers(as_str_mapping(proxy_request.get("headers")) or {}))
+
+
+def _anthropic_betas_with(
+    body_betas: object, extra_headers: object, client_header_betas: frozenset[str]
+) -> tuple[str, ...] | None:
+    """Bedrock invoke reads Anthropic betas from the body, so a beta a guardrail adds as a header goes there.
+    A beta the client sent only as a header never reached Bedrock, so an echo of it stays out"""
+    added: Final = tuple(
+        beta
+        for beta in get_anthropic_beta_from_headers(as_str_mapping(extra_headers) or {})
+        if beta and beta not in client_header_betas
+    )
+    if not added:
+        return None
+    existing: Final = (beta for beta in as_object_list(body_betas) or () if isinstance(beta, str))
+    return tuple(dict.fromkeys((*existing, *added)))
 
 
 def _is_well_formed_message(message: object) -> bool:
@@ -171,8 +214,31 @@ def _reads_flat_texts_only(guardrail: "CustomGuardrail") -> bool:
     return is_compression_guardrail(guardrail) or not guardrail.supports_structured_messages()
 
 
-_StringHolder = tuple[Any, str | int]
+_StringHolder: TypeAlias = tuple[object, str | int]
+_StringLeaf: TypeAlias = tuple[_StringHolder, str]
 _LeafIdentity: TypeAlias = tuple[int, str | int]
+
+
+@runtime_checkable
+class _SupportsSetItem(Protocol):
+    def __setitem__(self, key: str | int, value: object, /) -> None: ...
+
+
+@runtime_checkable
+class _SupportsDelItem(Protocol):
+    def __delitem__(self, key: str | int, /) -> None: ...
+
+
+def _assignable(container: object) -> _SupportsSetItem:
+    if isinstance(container, _SupportsSetItem):
+        return container
+    raise TypeError(f"'{type(container).__name__}' object does not support item assignment")
+
+
+def _deletable(container: object) -> _SupportsDelItem:
+    if isinstance(container, _SupportsDelItem):
+        return container
+    raise TypeError(f"'{type(container).__name__}' object doesn't support item deletion")
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +260,7 @@ _OBJECT_BY_REFERENCE: Final = TypeAdapter(InstanceOf[Mapping[str, object]])
 _ARRAY_BY_REFERENCE: Final = TypeAdapter(InstanceOf[list[object]])
 
 
-def _collect_strings(node: object, holders: list[_StringHolder]) -> None:
+def _collect_strings(node: object, leaves: list[_StringLeaf]) -> None:
     """
     Record a (container, key) holder for every non-empty string value nested
     under an arbitrary JSON node, so prompt content a caller hides in fields
@@ -209,28 +275,28 @@ def _collect_strings(node: object, holders: list[_StringHolder]) -> None:
             for key, value in current.items():
                 if isinstance(value, str):
                     if value:
-                        holders.append((current, key))
+                        leaves.append(((current, key), value))
                 else:
                     stack.append(value)
         elif isinstance(current, list):
             for index, value in enumerate(current):
                 if isinstance(value, str):
                     if value:
-                        holders.append((current, index))
+                        leaves.append(((current, index), value))
                 else:
                     stack.append(value)
 
 
-def _collect_block_text(block: dict, holders: list[_StringHolder]) -> None:
+def _collect_block_text(block: dict, leaves: list[_StringLeaf]) -> None:
     text: Final = block.get("text")
     if isinstance(text, str) and text:
-        holders.append((block, "text"))
+        leaves.append(((block, "text"), text))
 
 
-def _request_field_holders(body: Mapping[str, object]) -> tuple[_StringHolder, ...]:
-    holders: Final = list[_StringHolder]()
-    _collect_strings(body.get("additionalModelRequestFields"), holders)
-    return tuple(holders)
+def _request_field_leaves(body: Mapping[str, object]) -> tuple[_StringLeaf, ...]:
+    leaves: Final = list[_StringLeaf]()
+    _collect_strings(body.get("additionalModelRequestFields"), leaves)
+    return tuple(leaves)
 
 
 def _extract_converse_texts(
@@ -267,15 +333,15 @@ def _extract_converse_texts(
     that model. Scanning it stays the fail-closed default. Its strings come
     last, in the same order as they follow the latest user message in the rows.
     """
-    system_holders: Final = list[_StringHolder]()
+    system_leaves: Final = list[_StringLeaf]()
     if not skip_system and not scan_only_tool_results:
         for block in body.get("system") or []:
             if isinstance(block, dict):
-                _collect_block_text(block, system_holders)
+                _collect_block_text(block, system_leaves)
 
-    request_field_holders: Final = () if scan_only_tool_results else _request_field_holders(body)
+    request_field_leaves: Final = () if scan_only_tool_results else _request_field_leaves(body)
 
-    message_holders: Final = list[_StringHolder]()
+    message_leaves: Final = list[_StringLeaf]()
     for message in body.get("messages") or []:
         if not isinstance(message, dict):
             continue
@@ -286,20 +352,19 @@ def _extract_converse_texts(
                 continue
             if scan_only_tool_results and "toolResult" not in block:
                 continue
-            _collect_block_text(block, message_holders)
+            _collect_block_text(block, message_leaves)
             tool_use = block.get("toolUse")
             if isinstance(tool_use, dict):
-                _collect_strings(tool_use.get("input"), message_holders)
+                _collect_strings(tool_use.get("input"), message_leaves)
             tool_result = block.get("toolResult")
             if isinstance(tool_result, dict):
                 for inner in tool_result.get("content") or []:
                     if isinstance(inner, dict):
-                        _collect_block_text(inner, message_holders)
-                        _collect_strings(inner.get("json"), message_holders)
+                        _collect_block_text(inner, message_leaves)
+                        _collect_strings(inner.get("json"), message_leaves)
 
-    holders: Final = [*system_holders, *message_holders, *request_field_holders]
-    texts: Final = [container[key] for container, key in holders]
-    return texts, holders
+    leaves: Final = (*system_leaves, *message_leaves, *request_field_leaves)
+    return [text for _, text in leaves], [holder for holder, _ in leaves]
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,9 +529,9 @@ def _apply(writes: Sequence[_Assign | _Remove]) -> None:
     for write in writes:
         match write:
             case _Assign(holder=(container, key), value=value):
-                container[key] = value
+                _assignable(container)[key] = value
             case _Remove(holder=(container, key)):
-                del container[key]
+                del _deletable(container)[key]
 
 
 def _block_text_holder(block: object) -> _ContentHolder | None:
@@ -545,7 +610,7 @@ def _edits_drop_a_text_change(
     if writes is None:
         return True
     _apply(writes)
-    edited: Final = [container[key] for container, key in holders]
+    edited: Final = [subscript(container, key) for container, key in holders]
     return any(
         returned != before and after == before for before, returned, after in zip(texts, guardrailed_texts, edited)
     )
@@ -562,26 +627,25 @@ def _extract_converse_output_texts(
     ``citationsContent.content[].text`` -- while leaving structural values such
     as reasoning signatures and citation sources untouched.
     """
-    holders: Final[list[_StringHolder]] = []
+    leaves: Final[list[_StringLeaf]] = []
     for block in content_blocks:
         if not isinstance(block, dict):
             continue
-        _collect_block_text(block, holders)
+        _collect_block_text(block, leaves)
         tool_use = block.get("toolUse")
         if isinstance(tool_use, dict):
-            _collect_strings(tool_use.get("input"), holders)
+            _collect_strings(tool_use.get("input"), leaves)
         reasoning = block.get("reasoningContent")
         if isinstance(reasoning, dict):
             reasoning_text = reasoning.get("reasoningText")
             if isinstance(reasoning_text, dict):
-                _collect_block_text(reasoning_text, holders)
+                _collect_block_text(reasoning_text, leaves)
         citations = block.get("citationsContent")
         if isinstance(citations, dict):
             for cited in citations.get("content") or []:
                 if isinstance(cited, dict):
-                    _collect_block_text(cited, holders)
-    texts: Final = [container[key] for container, key in holders]
-    return texts, holders
+                    _collect_block_text(cited, leaves)
+    return [text for _, text in leaves], [holder for holder, _ in leaves]
 
 
 def _write_back_texts(
@@ -598,7 +662,7 @@ def _write_back_texts(
     for idx, (container, key) in enumerate(holders):
         if idx >= len(guardrailed_texts):
             break
-        container[key] = guardrailed_texts[idx]
+        _assignable(container)[key] = guardrailed_texts[idx]
 
 
 _GroupKey: TypeAlias = str | tuple[str, int]
@@ -850,7 +914,7 @@ class InvokeStreamFrame:
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
-_Frame: Final = TypeVar("_Frame", ConverseStreamFrame, InvokeStreamFrame)
+_Frame = TypeVar("_Frame", ConverseStreamFrame, InvokeStreamFrame)
 
 
 def _event_message(raw: bytes) -> tuple[str, bytes] | None:
@@ -1170,7 +1234,7 @@ async def _post_call_rewritten_texts(
     """Run the post_call guardrails on a buffered stream's texts as one Converse response with a content block per
     group, and return each group's text as the guardrails left it, or None when the response came back in another
     shape."""
-    synthetic_response: Final[dict] = {
+    synthetic_response: Final[dict[str, object]] = {
         "output": {
             "message": {
                 "role": "assistant",
@@ -1367,15 +1431,44 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
 
         if not _is_converse_endpoint(endpoint):
             passthrough_request: Final = _BODY_BY_REFERENCE.validate_python(data)
-            anthropic_body: Final = _anthropic_invoke_body(passthrough_request)
+            from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
+                BedrockGuardrail,
+                overrides_bedrock_call,
+            )
+
+            anthropic_body: Final = _anthropic_invoke_body(
+                passthrough_request,
+                scanned_attachments=isinstance(guardrail_to_apply, BedrockGuardrail)
+                and not overrides_bedrock_call(guardrail_to_apply),
+            )
             if anthropic_body is not None:
+                request_data: Final = _body_level_request_data(passthrough_request)
+                body_as_sent: Final = {
+                    key: value
+                    for key, value in anthropic_body.items()
+                    if key in _GUARDRAIL_REWRITABLE_BODY_KEYS and request_data.get(key) is value
+                }
+                headers_as_sent: Final = request_data.get("extra_headers")
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                     data=anthropic_body,
                     guardrail_to_apply=guardrail_to_apply,
                     litellm_logging_obj=litellm_logging_obj,
-                    request_data=_body_level_request_data(passthrough_request),
+                    request_data=request_data,
                     keep_cache_control=True,
                 )
+                rewrites, dropped = _request_data_rewrites(body_as_sent, request_data)
+                betas: Final = (
+                    _anthropic_betas_with(
+                        anthropic_body.get("anthropic_beta"),
+                        request_data.get("extra_headers"),
+                        _client_header_betas(request_data),
+                    )
+                    if request_data.get("extra_headers") is not headers_as_sent
+                    else None
+                )
+                anthropic_body.update({**rewrites, **({"anthropic_beta": list(betas)} if betas else {})})
+                for key in dropped:
+                    _ = anthropic_body.pop(key, None)
                 return passthrough_request
             return await _generic_passthrough_handler().process_input_messages(
                 data=data,
@@ -1493,7 +1586,7 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> object:
         endpoint: Final[object] = (request_data or {}).get("endpoint", "")
         if (
@@ -1642,6 +1735,17 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
         return StreamingScanKey(
             texts=_group_stream_texts([frame.received_texts() for frame in frames]).texts(),
             stream_ended=self._check_streaming_has_ended(frames),
+        )
+
+    def starts_client_tool_call(self, item: object) -> bool:
+        """A Converse ``contentBlockStart`` that opens a ``toolUse``, or an invoke frame whose ``/v1/messages``
+        event opens a ``tool_use`` block."""
+        if isinstance(item, InvokeStreamFrame):
+            return AnthropicMessagesHandler().starts_client_tool_call(item.received_sse())
+        return any(
+            frame.event_type == "contentBlockStart"
+            and _json_object_member(_json_object_member(frame.payload, "start"), "toolUse") is not None
+            for frame in _converse_frames((item,))
         )
 
     def _check_streaming_has_ended(self, responses_so_far: Sequence[object]) -> bool:

@@ -2,14 +2,20 @@
 Unit tests for Compression Interception Handler.
 """
 
+from collections.abc import Iterator, Mapping
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import TypeAdapter
 
 from litellm.integrations.compression_interception.handler import (
     CompressionInterceptionLogger,
 )
+from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.types.integrations.compression_interception import CompressionSavingsMetadata
 from litellm.types.utils import CallTypes
+from tests.unit.conftest import write_cost_map_field
 
 
 def test_initialize_from_proxy_config():
@@ -398,6 +404,57 @@ async def test_build_agentic_loop_plan_missing_key_fallback():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "text_the_client_saw"),
+    [(True, [{"type": "text", "text": "I'll fetch your tides notes."}]), (False, [])],
+    ids=["streamed", "not_streamed"],
+)
+async def test_build_agentic_loop_plan_keeps_only_the_text_the_client_already_received(stream, text_the_client_saw):
+    logger = CompressionInterceptionLogger()
+    logger._compression_cache_by_call_id["call_text"] = ({"message_3": "tides notes"}, 9999999999.0)
+    logging_obj = MagicMock()
+    logging_obj.litellm_call_id = "call_text"
+    logging_obj.model_call_details = {"agentic_loop_params": {}}
+    thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
+    tool_use = {"type": "tool_use", "id": "toolu_1", "name": "litellm_content_retrieve", "input": {"key": "message_3"}}
+    response = {
+        "role": "assistant",
+        "content": [
+            thinking,
+            {"type": "text", "text": "I'll fetch your tides notes."},
+            tool_use,
+            {"type": "text", "text": "Held back behind the call."},
+        ],
+    }
+    request_params = {"tools": [{"type": "custom", "name": "litellm_content_retrieve"}]}
+
+    should_run, tools = await logger.async_should_run_agentic_loop(
+        response=response,
+        model="claude-sonnet",
+        messages=[{"role": "user", "content": "quote my tides notes"}],
+        tools=request_params["tools"],
+        stream=stream,
+        custom_llm_provider="anthropic",
+        kwargs={},
+    )
+    plan = await logger.async_build_agentic_loop_plan(
+        tools=tools,
+        model="claude-sonnet",
+        messages=[{"role": "user", "content": "quote my tides notes"}],
+        response=response,
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params=request_params,
+        logging_obj=logging_obj,
+        stream=stream,
+        kwargs={},
+    )
+
+    assert should_run is True
+    assert plan.request_patch is not None
+    assert plan.request_patch.messages[-2]["content"] == [thinking, *text_the_client_saw, tool_use]
+
+
 def _stub_compress_result(original_tokens, compressed_tokens, cache):
     return {
         "messages": [{"role": "user", "content": "stubbed"}],
@@ -527,17 +584,17 @@ async def test_pre_call_hook_no_compression_records_no_savings(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pre_call_hook_counts_tokens_off_the_event_loop():
-    from tests.large_text import text
     from tests.unit.litellm_core_utils.event_loop_lag import (
         assert_loop_stayed_free,
         timed_with_loop_lags,
+        uncounted_text,
         warm_tokenizer,
     )
 
     model = "anthropic/claude-fable-5"
     warm_tokenizer(model)
     logger = CompressionInterceptionLogger(compression_trigger=10_000_000)
-    messages = [{"role": "user", "content": text * 100}]
+    messages = [{"role": "user", "content": uncounted_text()}]
     kwargs = {"model": model, "messages": messages}
 
     result, took, lags = await timed_with_loop_lags(
@@ -595,3 +652,199 @@ async def test_pre_call_hook_lets_an_allowed_tools_choice_allow_the_retrieval_to
     entries = result["tool_choice"].get("tools") or result["tool_choice"]["allowed_tools"]["tools"]
     assert entries[-1] == retrieval_entry
     assert entries[:-1] == (tool_choice.get("tools") or tool_choice["allowed_tools"]["tools"])
+
+
+def _notes(topic: str, sentence: str) -> dict[str, object]:
+    return {"role": "user", "content": f"Notes on {topic}: " + sentence * 60}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("binding_row", "deployment_params"),
+    [
+        ("gpt-4o", {"model": "gpt-4o"}),
+        ("azure/gpt-4o", {"model": "gpt-4o", "custom_llm_provider": "azure"}),
+        ("azure/gpt-4o", {"model": "azure/my-deployment", "base_model": "azure/gpt-4o"}),
+        ("azure/gpt-4o", {"model": "azure/my-deployment", "model_info": {"base_model": "azure/gpt-4o"}}),
+        ("azure/gpt-4o", {"model": "gpt-4o", "model_info": {"supports_thinking_block_binding": True}}),
+    ],
+)
+async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after(
+    monkeypatch: pytest.MonkeyPatch, binding_row: str, deployment_params: dict[str, object]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    client_tools: Final = [
+        {"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
+    ]
+    turn_one: Final = [
+        _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
+        {"role": "assistant", "content": "Noted the gardening notes."},
+        _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
+        {"role": "assistant", "content": "Noted the history notes."},
+        _notes("astronomy", "Jupiter's Great Red Spot is a storm wider than Earth. "),
+        {"role": "assistant", "content": "Noted the astronomy notes."},
+        {"role": "user", "content": "Think about which city I mean, the capital of France, then call get_weather."},
+    ]
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "The capital of France is Paris.", "signature": "sig-bound-to-turn-one"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny"}],
+    }
+    answer: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "It is sunny in Paris.", "signature": "sig-bound-to-turn-two"},
+            {"type": "text", "text": "Paris is sunny."},
+        ],
+    }
+    question: Final = {"role": "user", "content": "And what did my astronomy notes say?"}
+
+    sent_turn_one: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment_params, "messages": list(turn_one), "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    sent_turn_two: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment_params, "messages": [*turn_one, model_turn, tool_result], "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    sent_turn_three: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            **deployment_params,
+            "messages": [*turn_one, model_turn, tool_result, answer, question],
+            "tools": list(client_tools),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent_turn_one is not None and sent_turn_two is not None and sent_turn_three is not None
+    assert sent_turn_one["messages"] != turn_one
+    assert sent_turn_two["messages"] == [*sent_turn_one["messages"], model_turn, tool_result]
+    assert sent_turn_three["messages"] == [*sent_turn_two["messages"], answer, question]
+    assert sent_turn_two["tools"] == sent_turn_one["tools"]
+    assert sent_turn_three["tools"] == sent_turn_one["tools"]
+
+
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+_SAVINGS_METADATA: Final = TypeAdapter(dict[str, CompressionSavingsMetadata])
+
+
+def _reported_tokens_after(request: Mapping[str, object]) -> int | None:
+    metadata: Final = request.get("litellm_metadata")
+    if metadata is None:
+        return None
+    return _SAVINGS_METADATA.validate_python(metadata)["compression_savings"]["tokens_after"]
+
+
+def _quote_round(turn: int, words: int, thinking: bool = True) -> tuple[dict[str, object], dict[str, object]]:
+    thought: Final = {"type": "thinking", "thinking": f"Fetch quote {turn}.", "signature": f"sig-{turn}"}
+    tool_use: Final = {"type": "tool_use", "id": f"toolu_{turn}", "name": "get_quote", "input": {"lane": turn}}
+    return (
+        {"role": "assistant", "content": [thought, tool_use] if thinking else [tool_use]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{turn}", "content": f"Lane {turn} pallet quote. " * words}
+            ],
+        },
+    )
+
+
+def _replayed_signatures(messages: list[dict[str, object]]) -> Iterator[tuple[int, object]]:
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in _MESSAGES.validate_python(content):
+            if block.get("type") == "thinking":
+                yield index, block.get("signature")
+
+
+def _replays_against_another_history(
+    request: tuple[list[dict[str, object]], object], produced_after: Mapping[object, tuple[list[dict[str, object]], object]]
+) -> bool:
+    messages, tools = request
+    return any((messages[:index], tools) != produced_after[signature] for index, signature in _replayed_signatures(messages))
+
+
+@pytest.mark.asyncio
+async def test_session_whose_thinking_was_dropped_never_replays_it_against_another_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=3000, compression_target=1500)
+    client_tools: Final = [
+        {"name": "get_quote", "input_schema": {"type": "object", "properties": {"lane": {"type": "integer"}}}}
+    ]
+    task: Final = {"role": "user", "content": "Collect a freight quote for every lane, one tool call at a time."}
+    session: Final = [task, *_quote_round(1, 450), *_quote_round(2, 450), *_quote_round(3, 15)]
+
+    requests: Final = [
+        await logger.async_pre_call_deployment_hook(
+            kwargs={"model": "gpt-4o", "messages": session[:length], "tools": list(client_tools)},
+            call_type=CallTypes.anthropic_messages,
+        )
+        for length in (1, 3, 5, 7)
+    ]
+    sent: Final = [(_MESSAGES.validate_python(request["messages"]), request["tools"]) for request in requests if request]
+    produced_after: Final = {f"sig-{turn}": sent[turn - 1] for turn in (1, 2, 3)}
+
+    assert len(sent) == 4
+    assert sent[2][0] != session[:5]
+    assert sent[3][0] == [
+        task,
+        *_quote_round(1, 450, thinking=False),
+        *_quote_round(2, 450, thinking=False),
+        *_quote_round(3, 15, thinking=False),
+    ]
+    assert not any(_replays_against_another_history(request, produced_after) for request in sent)
+    assert [_reported_tokens_after(request) for request in requests if request][2:] == [
+        token_counter(model="gpt-4o", messages=messages) for messages, _ in sent[2:]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follow_up_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "The capital of France is Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rainy all week in Paris. " * 300}],
+    }
+
+    notes: Final = _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. ")
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "gpt-4o",
+            "model_info": {"supports_thinking_block_binding": False},
+            "messages": [
+                notes,
+                {"role": "assistant", "content": "Noted the gardening notes."},
+                {"role": "user", "content": "Think about the capital of France, then call get_weather."},
+                model_turn,
+                tool_result,
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert notes not in _MESSAGES.validate_python(sent["messages"])
+    assert model_turn in _MESSAGES.validate_python(sent["messages"])

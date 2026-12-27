@@ -6,11 +6,11 @@ Maps OpenAI TTS spec to RunwayML Text-to-Speech API
 
 import asyncio
 import time
-from collections.abc import Coroutine, Sequence
-from typing import TYPE_CHECKING, Any, Final, TypedDict, Union
+from collections.abc import Coroutine, Mapping
+from typing import TYPE_CHECKING, Any, Final, Protocol, Union
 
 import httpx
-from typing_extensions import ReadOnly
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -18,32 +18,32 @@ from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
     RUNWAYML_POLLING_TIMEOUT,
 )
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.core_helpers import as_object_list, require_attributes, require_get
+from litellm.litellm_core_utils.url_utils import async_safe_get, encode_url_path_segment, join_api_base, safe_get
 from litellm.llms.base_llm.text_to_speech.transformation import (
     BaseTextToSpeechConfig,
     TextToSpeechRequestData,
 )
-from litellm.secret_managers.main import get_secret_str
+from litellm.secret_managers.main import get_secret_str, str_to_bool
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 else:
     LiteLLMLoggingObj = Any
     HttpxBinaryResponseContent = Any
 
 
-class _RunwayTtsTaskResponse(TypedDict, total=False):
-    id: ReadOnly[str]
-    status: ReadOnly[str]
-    output: ReadOnly[Sequence[object]]
-    failure: ReadOnly[str]
-    failureCode: ReadOnly[str]
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _parse_runway_tts_task(response: httpx.Response) -> _RunwayTtsTaskResponse:
-    task: Final[_RunwayTtsTaskResponse] = response.json()
-    return task
+class _SupportsUpper(Protocol):
+    def upper(self) -> str: ...
+
+
+def _parse_runway_tts_task(response: httpx.Response) -> object:
+    return _DECODED_JSON.validate_python(response.json())
 
 
 class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
@@ -74,13 +74,13 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         input: str,
-        voice: str | dict | None,
-        optional_params: dict,
+        voice: str | Mapping[str, object] | None,
+        optional_params: dict[str, object],
         litellm_params_dict: dict,
         logging_obj: "LiteLLMLoggingObj",
         timeout: float | httpx.Timeout,
         extra_headers: dict[str, object] | None,
-        base_llm_http_handler: Any,
+        base_llm_http_handler: "BaseLLMHTTPHandler",
         aspeech: bool,
         api_base: str | None,
         api_key: str | None,
@@ -115,15 +115,6 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             or get_secret_str("RUNWAYML_API_KEY")
         )
 
-        # Convert voice to appropriate format
-        voice_param: str | dict | None = voice
-        if isinstance(voice, str):
-            # Keep as string, will be processed in map_openai_params
-            voice_param = voice
-        elif isinstance(voice, dict):
-            # Already in dict format, pass through
-            voice_param = voice
-
         litellm_params_dict.update(
             {
                 "api_key": api_key,
@@ -135,7 +126,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         response: Final = base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
-            voice=voice_param,
+            voice=voice if isinstance(voice, str) else None,
             text_to_speech_provider_config=self,
             text_to_speech_optional_params=optional_params,
             custom_llm_provider="runwayml",
@@ -149,7 +140,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
 
         return response
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         RunwayML TTS supports these OpenAI parameters
         """
@@ -158,11 +149,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
     def map_openai_params(
         self,
         model: str,
-        optional_params: dict,
-        voice: str | dict | None = None,
+        optional_params: Mapping[str, object],
+        voice: str | Mapping[str, object] | None = None,
         drop_params: bool = False,
-        kwargs: dict = {},
-    ) -> tuple[str | None, dict]:
+        kwargs: Mapping[str, object] = {},
+    ) -> tuple[str | None, dict[str, object]]:
         """
         Map OpenAI parameters to RunwayML TTS parameters
 
@@ -172,10 +163,10 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         Note: Since RunwayML requires voice as a dict, we store it in
         mapped_params["runwayml_voice"] and return None for the voice string.
         """
-        mapped_params: Final = {}
+        mapped_params: Final[dict[str, object]] = {}
 
         # Map voice parameter to RunwayML format dict
-        voice_dict: dict | None = None
+        voice_dict: dict[str, object] | None = None
         if isinstance(voice, str):
             # Check if it's an OpenAI voice name that needs mapping
             if voice in self.VOICE_MAPPINGS:
@@ -206,11 +197,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate RunwayML environment and set up authentication headers
         """
@@ -231,13 +222,36 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
     ) -> str:
         """
         Get the complete URL for RunwayML TTS request
         """
         base_url: Final = api_base or get_secret_str("RUNWAYML_API_BASE") or self.DEFAULT_BASE_URL
         return join_api_base(base_url, self.TTS_ENDPOINT_PATH)
+
+    @staticmethod
+    def _request_that_created_the_task(raw_response: httpx.Response) -> httpx.Request:
+        return (raw_response.history[0] if raw_response.history else raw_response).request
+
+    def _api_base_the_task_was_created_on(self, created_with: httpx.Request) -> str:
+        return str(created_with.url).removesuffix(self.TTS_ENDPOINT_PATH)
+
+    def _task_result_came_from_runway(self, created_with: httpx.Request, ssl_verify: object) -> bool:
+        deployment_skips_tls_verification: Final = ssl_verify is False or (
+            isinstance(ssl_verify, str) and str_to_bool(ssl_verify) is False
+        )
+        runway: Final = httpx.URL(self.DEFAULT_BASE_URL)
+        return (
+            created_with.url.scheme == runway.scheme
+            and created_with.url.host == runway.host
+            and not deployment_skips_tls_verification
+        )
+
+    @staticmethod
+    def _ssl_verify_the_task_was_created_with(logging_obj: "LiteLLMLoggingObj") -> object:
+        litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
+        return None if litellm_params is None else require_get(litellm_params).get("ssl_verify")
 
     @staticmethod
     def _check_timeout(start_time: float, timeout_secs: float) -> None:
@@ -255,7 +269,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             raise TimeoutError(f"RunwayML TTS task polling timed out after {timeout_secs} seconds")
 
     @staticmethod
-    def _check_task_status(response_data: _RunwayTtsTaskResponse) -> str:
+    def _check_task_status(response_data: object) -> str:
         """
         Check RunwayML task status from response.
 
@@ -270,15 +284,16 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         Raises:
             ValueError: If task failed or status is unknown
         """
-        status: Final = response_data.get("status", "").upper()
+        fields: Final = require_get(response_data)
+        status: Final = require_attributes(fields.get("status", ""), _SupportsUpper, "upper").upper()
 
         verbose_logger.debug("RunwayML TTS task status: %s", status)
 
         if status == "SUCCEEDED":
             return "succeeded"
         elif status == "FAILED":
-            failure_reason: Final = response_data.get("failure", "Unknown error")
-            failure_code: Final = response_data.get("failureCode", "unknown")
+            failure_reason: Final = fields.get("failure", "Unknown error")
+            failure_code: Final = fields.get("failureCode", "unknown")
             raise ValueError(f"RunwayML TTS failed: {failure_reason} (code: {failure_code})")
         elif status == "CANCELLED":
             raise ValueError("RunwayML TTS was cancelled")
@@ -289,9 +304,10 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
 
     def _poll_task_sync(
         self,
-        task_id: str,
+        task_id: object,
         api_base: str,
         headers: dict[str, str],
+        ssl_verify: object,
         timeout_secs: float = 600,
     ) -> httpx.Response:
         """
@@ -304,18 +320,19 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id: The task ID to poll
             api_base: Base URL for RunwayML API
             headers: Request headers (including auth)
+            ssl_verify: The deployment's ssl_verify, as used to create the task
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
         Returns:
             Final response with completed task
         """
-        from litellm.llms.custom_httpx.http_handler import get_httpx_client
+        from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_httpx_client
 
-        client: Final = get_httpx_client()
+        client: Final = get_httpx_client(params={"ssl_verify": ssl_verify, "timeout": default_cached_client_timeout()})
         start_time: Final = time.time()
 
         # Build task status URL
-        task_url: Final = join_api_base(api_base, f"v1/tasks/{task_id}")
+        task_url: Final = join_api_base(api_base, f"v1/tasks/{encode_url_path_segment(task_id, field_name='task id')}")
 
         verbose_logger.debug("Polling RunwayML TTS task: %s", task_url)
 
@@ -326,7 +343,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             response = client.get(url=task_url, headers=headers)
             response.raise_for_status()
 
-            response_data: _RunwayTtsTaskResponse = _parse_runway_tts_task(response)
+            response_data: object = _parse_runway_tts_task(response)
 
             # Check task status
             status = self._check_task_status(response_data=response_data)
@@ -339,9 +356,10 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
 
     async def _poll_task_async(
         self,
-        task_id: str,
+        task_id: object,
         api_base: str,
         headers: dict[str, str],
+        ssl_verify: object,
         timeout_secs: float = 600,
     ) -> httpx.Response:
         """
@@ -351,18 +369,22 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id: The task ID to poll
             api_base: Base URL for RunwayML API
             headers: Request headers (including auth)
+            ssl_verify: The deployment's ssl_verify, as used to create the task
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
         Returns:
             Final response with completed task
         """
-        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_async_httpx_client
 
-        client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
+        client: Final = get_async_httpx_client(
+            llm_provider=litellm.LlmProviders.RUNWAYML,
+            params={"ssl_verify": ssl_verify, "timeout": default_cached_client_timeout()},
+        )
         start_time: Final = time.time()
 
         # Build task status URL
-        task_url: Final = join_api_base(api_base, f"v1/tasks/{task_id}")
+        task_url: Final = join_api_base(api_base, f"v1/tasks/{encode_url_path_segment(task_id, field_name='task id')}")
 
         verbose_logger.debug("Polling RunwayML TTS task (async): %s", task_url)
 
@@ -373,7 +395,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             response = await client.get(url=task_url, headers=headers)
             response.raise_for_status()
 
-            response_data: _RunwayTtsTaskResponse = _parse_runway_tts_task(response)
+            response_data: object = _parse_runway_tts_task(response)
 
             # Check task status
             status = self._check_task_status(response_data=response_data)
@@ -388,10 +410,10 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         input: str,
-        voice: str | dict | None,
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        voice: str | Mapping[str, object] | None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: dict[str, str],
     ) -> TextToSpeechRequestData:
         """
         Transform OpenAI TTS request to RunwayML TTS format
@@ -418,19 +440,18 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             }
 
         # Build request body
-        request_body: Final = {
+        request_body: Final[Mapping[str, object]] = {
             "model": model or self.DEFAULT_MODEL,
             "promptText": input,
             "voice": runwayml_voice,
         }
 
         # Add any other optional parameters (except runwayml_voice which we already used)
-        for k, v in optional_params.items():
-            if k not in request_body and k != "runwayml_voice":
-                request_body[k] = v
-
         return {
-            "dict_body": request_body,
+            "dict_body": {
+                **request_body,
+                **{k: v for k, v in optional_params.items() if k not in request_body and k != "runwayml_voice"},
+            },
             "headers": headers,
         }
 
@@ -464,7 +485,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
         try:
-            response_data: Final[_RunwayTtsTaskResponse] = _parse_runway_tts_task(raw_response)
+            response_data: Final = _parse_runway_tts_task(raw_response)
         except Exception as e:
             raise self.get_error_class(
                 error_message=f"Error parsing RunwayML TTS response: {e}",
@@ -475,32 +496,35 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         verbose_logger.debug("RunwayML TTS starting polling...")
 
         # Get task ID
-        task_id: Final = response_data.get("id")
+        task_id: Final = require_get(response_data).get("id")
         if not task_id:
             raise ValueError("RunwayML TTS response missing task ID")
 
         # Get headers for polling (need auth)
+        created_with: Final = self._request_that_created_the_task(raw_response)
+        ssl_verify: Final = self._ssl_verify_the_task_was_created_with(logging_obj)
         poll_headers: Final = {
-            "Authorization": raw_response.request.headers.get("Authorization", ""),
-            "X-Runway-Version": raw_response.request.headers.get("X-Runway-Version", RUNWAYML_DEFAULT_API_VERSION),
+            "Authorization": created_with.headers.get("Authorization", ""),
+            "X-Runway-Version": created_with.headers.get("X-Runway-Version", RUNWAYML_DEFAULT_API_VERSION),
         }
 
         # Poll until task completes
         polled_response: Final = self._poll_task_sync(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._api_base_the_task_was_created_on(created_with),
             headers=poll_headers,
+            ssl_verify=ssl_verify,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
 
         # Get the completed task data
-        task_data: Final[_RunwayTtsTaskResponse] = _parse_runway_tts_task(polled_response)
+        task_data: Final = _parse_runway_tts_task(polled_response)
 
         verbose_logger.debug("RunwayML TTS polling complete, downloading audio")
 
         # Get audio URL from output
-        output: Final = task_data.get("output", [])
-        if not output or not isinstance(output, list) or len(output) == 0:
+        output: Final = as_object_list(require_get(task_data).get("output", []))
+        if not output:
             raise ValueError("RunwayML TTS response missing audio URL in output")
 
         audio_url: Final = output[0]
@@ -511,7 +535,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
         client: Final = get_httpx_client()
-        audio_response: Final = client.get(url=audio_url)
+        audio_response: Final = (
+            client.get(url=audio_url)
+            if self._task_result_came_from_runway(created_with, ssl_verify)
+            else safe_get(client, audio_url)
+        )
         audio_response.raise_for_status()
 
         verbose_logger.debug("RunwayML TTS audio downloaded successfully")
@@ -533,7 +561,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
         try:
-            response_data: Final[_RunwayTtsTaskResponse] = _parse_runway_tts_task(raw_response)
+            response_data: Final = _parse_runway_tts_task(raw_response)
         except Exception as e:
             raise self.get_error_class(
                 error_message=f"Error parsing RunwayML TTS response: {e}",
@@ -544,32 +572,35 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         verbose_logger.debug("RunwayML TTS starting polling (async)...")
 
         # Get task ID
-        task_id: Final = response_data.get("id")
+        task_id: Final = require_get(response_data).get("id")
         if not task_id:
             raise ValueError("RunwayML TTS response missing task ID")
 
         # Get headers for polling (need auth)
+        created_with: Final = self._request_that_created_the_task(raw_response)
+        ssl_verify: Final = self._ssl_verify_the_task_was_created_with(logging_obj)
         poll_headers: Final = {
-            "Authorization": raw_response.request.headers.get("Authorization", ""),
-            "X-Runway-Version": raw_response.request.headers.get("X-Runway-Version", RUNWAYML_DEFAULT_API_VERSION),
+            "Authorization": created_with.headers.get("Authorization", ""),
+            "X-Runway-Version": created_with.headers.get("X-Runway-Version", RUNWAYML_DEFAULT_API_VERSION),
         }
 
         # Poll until task completes (async)
         polled_response: Final = await self._poll_task_async(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._api_base_the_task_was_created_on(created_with),
             headers=poll_headers,
+            ssl_verify=ssl_verify,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
 
         # Get the completed task data
-        task_data: Final[_RunwayTtsTaskResponse] = _parse_runway_tts_task(polled_response)
+        task_data: Final = _parse_runway_tts_task(polled_response)
 
         verbose_logger.debug("RunwayML TTS polling complete (async), downloading audio")
 
         # Get audio URL from output
-        output: Final = task_data.get("output", [])
-        if not output or not isinstance(output, list) or len(output) == 0:
+        output: Final = as_object_list(require_get(task_data).get("output", []))
+        if not output:
             raise ValueError("RunwayML TTS response missing audio URL in output")
 
         audio_url: Final = output[0]
@@ -580,7 +611,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
         client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
-        audio_response: Final = await client.get(url=audio_url)
+        audio_response: Final = (
+            await client.get(url=audio_url)
+            if self._task_result_came_from_runway(created_with, ssl_verify)
+            else await async_safe_get(client, audio_url)
+        )
         audio_response.raise_for_status()
 
         verbose_logger.debug("RunwayML TTS audio downloaded successfully (async)")

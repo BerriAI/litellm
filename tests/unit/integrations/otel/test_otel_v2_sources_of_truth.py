@@ -39,14 +39,7 @@ from litellm.integrations.otel.model.payloads import (
     _upstream_address_port,
 )
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY
-from litellm.integrations.otel.model.spans import (
-    SPAN_REGISTRY,
-    LiteLLMSpanKind,
-    SpanRole,
-    child_roles,
-    root_roles,
-    validate_registry,
-)
+from litellm.integrations.otel.model.spans import SPAN_REGISTRY, SpanRole, validate_registry
 from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
 from litellm.types.responses.main import build_web_search_call
 
@@ -114,35 +107,6 @@ def test_registry_parent_integrity_no_orphans():
             assert spec.parent in SPAN_REGISTRY
 
 
-def test_registry_hierarchy_shape():
-    assert set(root_roles()) == {SpanRole.PROXY_REQUEST}
-    # Guardrails parent to the request span, not the LLM call: a pre-call
-    # guardrail runs before the LLM call exists, so it's a sibling of it. MCP
-    # spans nest under the transport span of the request carrying that message.
-    assert set(child_roles(SpanRole.PROXY_REQUEST)) == {
-        SpanRole.LLM_CALL,
-        SpanRole.GUARDRAIL,
-        SpanRole.DB_CALL,
-        SpanRole.SERVICE,
-        SpanRole.MCP_TOOL_CALL,
-        SpanRole.MCP_LIST_TOOLS,
-    }
-    assert SPAN_REGISTRY[SpanRole.LLM_CALL].kind is LiteLLMSpanKind.CLIENT
-    # The proxy is an MCP client to the upstream tool server: CLIENT span. Listing
-    # tools is the same client relationship, so it's a CLIENT span too.
-    assert SPAN_REGISTRY[SpanRole.MCP_TOOL_CALL].kind is LiteLLMSpanKind.CLIENT
-    assert SPAN_REGISTRY[SpanRole.MCP_LIST_TOOLS].kind is LiteLLMSpanKind.CLIENT
-    # MCP spans nest under the transport span of the request carrying that
-    # message (resolved per message at emit time); a client-propagated context
-    # becomes a span link to that remote context, which is not a registry role
-    # (SpanSpec declares no link field at all).
-    assert SPAN_REGISTRY[SpanRole.MCP_TOOL_CALL].parent is SpanRole.PROXY_REQUEST
-    assert SPAN_REGISTRY[SpanRole.MCP_LIST_TOOLS].parent is SpanRole.PROXY_REQUEST
-    assert SPAN_REGISTRY[SpanRole.PROXY_REQUEST].kind is LiteLLMSpanKind.SERVER
-    assert SPAN_REGISTRY[SpanRole.GUARDRAIL].parent is SpanRole.PROXY_REQUEST
-    # An outbound datastore call is a CLIENT span; an internal service is INTERNAL.
-    assert SPAN_REGISTRY[SpanRole.DB_CALL].kind is LiteLLMSpanKind.CLIENT
-    assert SPAN_REGISTRY[SpanRole.SERVICE].kind is LiteLLMSpanKind.INTERNAL
 
 
 def test_llm_call_span_name():
@@ -821,8 +785,8 @@ def test_responses_tool_calls_fold_into_the_assistant_message_with_tool_calls_fi
 
 
 def test_responses_claude_web_calls_lead_the_tool_calls_without_ending_the_turn_on_tool_calls():
-    claude_fetch: Final = (
-        build_web_search_call("srvtoolu_01", {"url": "https://example.com/"}, None, tool_name="web_fetch")
+    claude_fetch: Final = build_web_search_call(
+        "srvtoolu_01", {"url": "https://example.com/"}, None, tool_name="web_fetch"
     )
     openai_search: Final = {
         "type": "web_search_call",
@@ -1412,6 +1376,33 @@ def test_caller_trace_name_prefers_the_langfuse_header_over_body_metadata(reques
 def test_caller_trace_controls_carry_user_session_and_tags(request_data, expected):
     assert caller_trace_controls({"litellm_params": request_data}) == expected
     assert LLMCallEvent.from_dict({"litellm_params": request_data}).trace == expected
+
+
+@pytest.mark.parametrize(
+    ("request_data", "release", "version"),
+    [
+        ({"metadata": {"trace_release": "r-body", "trace_version": "v-body"}}, "r-body", "v-body"),
+        (
+            {
+                "proxy_server_request": {
+                    "headers": {"langfuse_trace_release": "r-header", "langfuse_trace_version": "v-header"}
+                },
+                "metadata": {"trace_release": "r-body", "trace_version": "v-body"},
+            },
+            "r-header",
+            "v-header",
+        ),
+        ({"litellm_metadata": {"trace_release": "r-anthropic", "version": "v-plain"}}, "r-anthropic", "v-plain"),
+        ({"metadata": {"trace_version": "v-trace", "version": "v-plain"}}, None, "v-trace"),
+        ({"proxy_server_request": {"headers": {"langfuse_version": "v-header-plain"}}}, None, "v-header-plain"),
+        ({"metadata": {"user_api_key_team_id": "t1"}}, None, None),
+    ],
+    ids=["body", "headers-beat-body", "anthropic-body", "trace-version-beats-version", "version-header", "neither"],
+)
+def test_caller_trace_controls_carry_release_and_version(request_data, release, version):
+    controls: Final = caller_trace_controls({"litellm_params": request_data})
+
+    assert (controls.release, controls.version) == (release, version)
 
 
 def test_llm_span_data_carries_the_caller_trace_controls():

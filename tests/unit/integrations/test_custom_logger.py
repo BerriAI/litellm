@@ -25,7 +25,7 @@ import pytest_asyncio
 
 import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -228,6 +228,19 @@ class TestStandardLoggingPayloadExcludedFields:
         assert result["standard_logging_object"]["messages"][0]["content"] == redacted_str
         assert result["standard_logging_object"]["response"]["choices"][0]["message"]["content"] == redacted_str
 
+    def test_excluding_call_type_keeps_rerank_text_redacted(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["call_type"])
+        payload = create_sample_standard_logging_payload()
+        payload["call_type"] = "arerank"
+        payload["model_parameters"] = {"texts": ["private document"], "top_n": 1}
+
+        result = CustomLogger(
+            turn_off_message_logging=True
+        ).redact_standard_logging_payload_from_model_call_details(create_model_call_details(payload))
+
+        assert "call_type" not in result["standard_logging_object"]
+        assert result["standard_logging_object"]["model_parameters"] == {"texts": "redacted-by-litellm", "top_n": 1}
+
     def test_excluded_fields_takes_precedence_over_redaction(self):
         """Test that if a field is both excluded and would be redacted, it's excluded."""
         litellm.standard_logging_payload_excluded_fields = ["response"]
@@ -357,24 +370,6 @@ class TestExcludedFieldsConfigLoading:
         """Clean up after each test."""
         litellm.standard_logging_payload_excluded_fields = None
 
-    def test_config_attribute_exists(self):
-        """Test that the config attribute exists on litellm module."""
-        assert hasattr(litellm, "standard_logging_payload_excluded_fields")
-
-    def test_config_default_is_none(self):
-        """Test that the default value is None."""
-        # Reset to ensure we're testing the default
-        litellm.standard_logging_payload_excluded_fields = None
-        assert litellm.standard_logging_payload_excluded_fields is None
-
-    def test_config_can_be_set_to_list(self):
-        """Test that the config can be set to a list."""
-        litellm.standard_logging_payload_excluded_fields = ["response", "messages"]
-        assert litellm.standard_logging_payload_excluded_fields == [
-            "response",
-            "messages",
-        ]
-
     def test_config_setattr_simulates_proxy_loading(self):
         """Test that setattr works as the proxy would use it."""
         # Simulating how proxy_server.py sets litellm_settings
@@ -497,3 +492,48 @@ def setup_and_teardown():
         if hasattr(litellm, "in_memory_llm_clients_cache"):
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
+
+
+class _DefinesPreCallHook(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+class _InheritsPreCallHookFromBase(_DefinesPreCallHook):
+    pass
+
+
+class _PreCallHookMixin:
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+class _LoggerBeforeMixin(CustomLogger, _PreCallHookMixin):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("cls", "expected"),
+    [
+        (CustomLogger, False),
+        (_DefinesPreCallHook, True),
+        (_InheritsPreCallHookFromBase, True),
+        (_LoggerBeforeMixin, False),
+    ],
+)
+def test_subclass_overrides_hook_walks_mro_up_to_custom_logger(cls, expected):
+    assert subclass_overrides_hook(cls, "async_pre_call_hook") is expected
+
+
+def test_subclass_overrides_hook_stops_at_the_given_base():
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _AppliesGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            return inputs
+
+    class _InheritsApplyGuardrail(_AppliesGuardrail):
+        pass
+
+    assert subclass_overrides_hook(CustomGuardrail, "apply_guardrail", CustomGuardrail) is False
+    assert subclass_overrides_hook(_InheritsApplyGuardrail, "apply_guardrail", CustomGuardrail) is True

@@ -52,6 +52,8 @@ LlmRoute = Literal[
     "azure_openai",
     "bedrock_converse",
     "bedrock_invoke",
+    "bedrock_mantle",
+    "bedrock_runtime",
     "cohere",
     "gemini",
     "hosted_vllm",
