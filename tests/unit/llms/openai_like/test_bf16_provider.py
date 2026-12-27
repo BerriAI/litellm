@@ -110,11 +110,17 @@ def test_bf16_models_trim_to_their_input_budget(local_model_cost_map: None) -> N
         "bf16/zai-org/glm-5.3-uncensored",
     }
     deepseek: Final = litellm.model_cost["bf16/deepseek/deepseek-v4.1-flash-uncensored"]
-    assert deepseek["input_cost_per_token"] == pytest.approx(1.4e-07)
-    assert deepseek["output_cost_per_token"] == pytest.approx(5.5e-07)
-    assert deepseek["cache_read_input_token_cost"] == pytest.approx(4.5e-08)
+    assert deepseek["input_cost_per_token"] == pytest.approx(7.65e-08)
+    assert deepseek["output_cost_per_token"] == pytest.approx(3.42e-07)
+    assert deepseek["cache_read_input_token_cost"] == pytest.approx(3e-08)
     assert deepseek["max_output_tokens"] == 131072
     assert "xhigh" in deepseek["reasoning_effort_levels"]
+    deepseek_fast: Final = litellm.model_cost["bf16/deepseek/deepseek-v4.1-flash-uncensored-fast"]
+    assert deepseek_fast["input_cost_per_token"] == pytest.approx(1.08e-07)
+    assert deepseek_fast["output_cost_per_token"] == pytest.approx(4.05e-07)
+    assert deepseek_fast["cache_read_input_token_cost"] == pytest.approx(5e-08)
+    assert deepseek_fast["max_output_tokens"] == 131072
+    assert "xhigh" in deepseek_fast["reasoning_effort_levels"]
     qwen: Final = litellm.model_cost["bf16/qwen/qwen4-35b-a3b-uncensored"]
     assert qwen["input_cost_per_token"] == pytest.approx(5.8e-08)
     assert qwen["output_cost_per_token"] == pytest.approx(3.4e-07)
