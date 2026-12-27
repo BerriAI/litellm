@@ -46,7 +46,7 @@ from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check impor
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import GenericGuardrailAPIInputs, LlmProviders, LlmProvidersSet
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, get_deployment_order
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -119,10 +119,25 @@ def proxy_router_settings() -> FallbackSettings | None:
     return llm_router.settings() if llm_router is not None else None
 
 
+class CooldownLookup(Protocol):
+    def get_active_cooldowns(
+        self, model_ids: Sequence[str], parent_otel_span: None
+    ) -> Sequence[tuple[str, object]]: ...
+
+
+def proxy_cooldowns() -> CooldownLookup | None:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router.health().cooldowns if llm_router is not None else None
+
+
 @dataclass(frozen=True, slots=True)
 class ReasoningLookups:
     deployments: Callable[[], DeploymentLookup | None] = proxy_deployments
     settings: Callable[[], FallbackSettings | None] = proxy_router_settings
+    cooldowns: Callable[[], CooldownLookup | None] = proxy_cooldowns
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +154,7 @@ class ProbedReasoning:
     sent: tuple[ReplayedReasoningText, ...] = ()
     skipped_as_signed: tuple[ReplayedReasoningText, ...] = ()
     fallback_only: tuple[ReplayedReasoningText, ...] = ()
+    serving_order: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,37 +342,75 @@ def _target(
     )
 
 
-def _order(deployment: Mapping[str, object]) -> int | None:
-    order: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS).get("order")
-    return order if isinstance(order, int) else None
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    return _optional_str((as_str_mapping(deployment.get("model_info")) or _NO_FIELDS).get("id"))
 
 
-def _later_order(order: int | None, first_order: int | None) -> bool:
-    return order is not None and first_order is not None and order > first_order
+def _serving_order(deployments: Sequence[Mapping[str, object]], cooldowns: CooldownLookup | None) -> int | None:
+    ordered: Final = tuple(
+        (deployment, order) for deployment in deployments if (order := get_deployment_order(deployment)) is not None
+    )
+    if not ordered:
+        return None
+    ids: Final = tuple(deployment_id for deployment, _ in ordered if (deployment_id := _deployment_id(deployment)))
+    cooling: Final = (
+        frozenset(model_id for model_id, _ in cooldowns.get_active_cooldowns(ids, None))
+        if cooldowns is not None and ids
+        else frozenset[str]()
+    )
+    healthy: Final = tuple(order for deployment, order in ordered if _deployment_id(deployment) not in cooling)
+    return min(healthy or tuple(order for _, order in ordered))
 
 
-def _group_targets(group: str, request: Mapping[str, object], registry: DeploymentLookup | None) -> Iterator[_Target]:
-    deployments: Final = registry.deployments(group, team_id=get_request_team_id(request)) if registry else None
-    primary: Final = group == request.get("model")
+@dataclass(frozen=True, slots=True)
+class _RequestTargets:
+    targets: tuple[_Target, ...]
+    serving_order: int | None
+
+
+def _group_targets(
+    group: str,
+    request: Mapping[str, object],
+    deployments: Sequence[Mapping[str, object]] | None,
+    serving_order: int | None,
+) -> Iterator[_Target]:
+    requested: Final = group == request.get("model")
     if not deployments:
         routing: Final = {key: request[key] for key in _ROUTING_KEYS if key in request}
-        yield _target({**(routing if primary else {}), "model": group}, _NO_FIELDS, primary)
+        yield _target({**(routing if requested else {}), "model": group}, _NO_FIELDS, requested, not requested)
         return
-    orders: Final = tuple(order for order in map(_order, deployments) if order is not None)
-    first_order: Final = min(orders) if orders else None
     for deployment in deployments:
-        yield _target(
-            as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
-            as_str_mapping(deployment.get("model_info")) or _NO_FIELDS,
-            primary,
-            fallback_hop=not primary or _later_order(_order(deployment), first_order),
-        )
+        yield _deployment_target(deployment, serves_first=requested and _in_order(deployment, serving_order))
 
 
-def _targets(request: Mapping[str, object], lookups: ReasoningLookups) -> tuple[_Target, ...]:
+def _in_order(deployment: Mapping[str, object], serving_order: int | None) -> bool:
+    return serving_order is None or get_deployment_order(deployment) == serving_order
+
+
+def _deployment_target(deployment: Mapping[str, object], *, serves_first: bool) -> _Target:
+    return _target(
+        as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
+        as_str_mapping(deployment.get("model_info")) or _NO_FIELDS,
+        serves_first,
+        fallback_hop=not serves_first,
+    )
+
+
+def _request_targets(request: Mapping[str, object], lookups: ReasoningLookups) -> _RequestTargets:
     registry: Final = lookups.deployments()
     groups: Final = _model_groups(request, lookups.settings())
-    return tuple(chain.from_iterable(_group_targets(group, request, registry) for group in groups))
+    team_id: Final = get_request_team_id(request)
+    deployments: Final = MappingProxyType(
+        {group: registry.deployments(group, team_id=team_id) if registry else None for group in groups}
+    )
+    requested: Final = deployments.get(_optional_str(request.get("model")) or "")
+    serving_order: Final = _serving_order(requested, lookups.cooldowns()) if requested else None
+    return _RequestTargets(
+        tuple(
+            chain.from_iterable(_group_targets(group, request, deployments[group], serving_order) for group in groups)
+        ),
+        serving_order,
+    )
 
 
 def _thinking_text(block: object) -> tuple[str, bool] | None:
@@ -638,18 +692,16 @@ def _probed_in_thread(probed: _Probed, request: Mapping[str, object], body: _Bod
     return asyncio.run(_probed(probed, request, body))
 
 
-def _without_skipped_markers(
-    texts: Sequence[ReplayedReasoningText], skipped_as_signed: Sequence[ReplayedReasoningText]
-) -> Callable[[str], str]:
-    skipped_texts: Final = frozenset(skipped_as_signed)
-    records: Final = frozenset(
-        _fingerprint(ReplayedReasoningText(item.msg_idx, item.path, item.field, _marker(index)))
-        for index, item in enumerate(texts)
-        if item in skipped_texts
-    )
-    if not records:
+def _without_markers(texts: Sequence[ReplayedReasoningText], indices: frozenset[int]) -> Callable[[str], str]:
+    if not indices:
         return _unchanged
-    skipped: Final = _skipped(records)
+    skipped: Final = _skipped(
+        frozenset(
+            _fingerprint(ReplayedReasoningText(item.msg_idx, item.path, item.field, _marker(index)))
+            for index, item in enumerate(texts)
+            if index in indices
+        )
+    )
 
     def without(skeleton_json: str) -> str:
         entries: Final = _JSON_LIST.validate_json(skeleton_json)
@@ -690,7 +742,8 @@ async def _sent_texts(
 ) -> "ProbedReasoning":
     if not texts:
         return ProbedReasoning()
-    targets: Final = _targets(request, lookups)
+    request_targets: Final = _request_targets(request, lookups)
+    targets: Final = request_targets.targets
     primary_verifies: Final = any(target.verifies_signatures for target in targets if target.primary)
     skipped_as_signed: Final = tuple(item for item in texts if item.signed) if primary_verifies else ()
     probed: Final = tuple(
@@ -699,47 +752,79 @@ async def _sent_texts(
         if (scannable := _scannable(target, texts, primary_verifies))
     )
     if not probed or (only_unscanned and all(target.primary for target, _ in probed)):
-        return ProbedReasoning(skipped_as_signed=skipped_as_signed)
+        return ProbedReasoning(skipped_as_signed=skipped_as_signed, serving_order=request_targets.serving_order)
     skeleton_json: Final = _skeleton_json(entries, texts)
     stripped_json: Final = _stripped_skeleton(skeleton_json)
     pinned_to_origin: Final = EncryptedContentAffinityCheck.encrypted_reasoning_origin(entries, entries) is not None
-    signed_free: Final = _without_skipped_markers(texts, skipped_as_signed)
-    with_skeletons: Final = tuple(
-        (
-            target,
-            scannable,
-            tuple(
-                skeleton if target.verifies_signatures else signed_free(skeleton)
-                for skeleton in (
-                    (skeleton_json, stripped_json)
-                    if stripped_json is not None
-                    and (
-                        target.fallback_hop
-                        or pinned_to_origin
-                        or (strips_on_rejection is not None and strips_on_rejection(target))
-                    )
-                    else (skeleton_json,)
-                )
-            ),
+    signed_texts: Final = frozenset(skipped_as_signed)
+    signed_indices: Final = frozenset(index for index, item in enumerate(texts) if item in signed_texts)
+
+    def strips_encrypted_reasoning(target: _Target) -> bool:
+        return (
+            target.fallback_hop or pinned_to_origin or (strips_on_rejection is not None and strips_on_rejection(target))
         )
-        for target, scannable in probed
-    )
-    sent: Final = (
-        await asyncio.to_thread(_probed_in_thread, with_skeletons, request, body)
-        if len(entries) > _OFF_LOOP_ENTRIES
-        else await _probed(with_skeletons, request, body)
-    )
+
+    def variants(target: _Target) -> tuple[str, ...]:
+        if stripped_json is not None and strips_encrypted_reasoning(target):
+            return (skeleton_json, stripped_json)
+        return (skeleton_json,)
+
+    def skeletons(target: _Target, fallback_only: frozenset[int]) -> tuple[str, ...]:
+        removed: Final = (frozenset[int]() if target.verifies_signatures else signed_indices) | (
+            frozenset[int]() if target.primary else fallback_only
+        )
+        without: Final = _without_markers(texts, removed)
+        return tuple(map(without, variants(target)))
+
+    off_loop: Final = len(entries) > _OFF_LOOP_ENTRIES
+
+    async def probe(
+        subset: Sequence[tuple[_Target, frozenset[int]]], fallback_only: frozenset[int]
+    ) -> tuple[frozenset[int], ...]:
+        with_skeletons: Final = tuple(
+            (target, scannable, skeletons(target, fallback_only)) for target, scannable in subset
+        )
+        if off_loop:
+            return await asyncio.to_thread(_probed_in_thread, with_skeletons, request, body)
+        return await _probed(with_skeletons, request, body)
+
+    first: Final = await probe(probed, frozenset())
     by_requested_group: Final = frozenset[int]().union(
-        *(indices for (target, _), indices in zip(probed, sent, strict=True) if target.primary)
+        *(indices for (target, _), indices in zip(probed, first, strict=True) if target.primary)
     )
-    by_fallbacks: Final = frozenset[int]().union(
-        *(indices for (target, _), indices in zip(probed, sent, strict=True) if not target.primary)
+    fallbacks: Final = tuple((target, scannable) for target, scannable in probed if not target.primary)
+    fallback_only: Final = await _settled_fallback_only(
+        fallbacks,
+        tuple(indices for (target, _), indices in zip(probed, first, strict=True) if not target.primary),
+        by_requested_group,
+        frozenset(),
+        probe,
     )
     return ProbedReasoning(
         tuple(item for index, item in enumerate(texts) if index in by_requested_group),
         skipped_as_signed,
-        tuple(item for index, item in enumerate(texts) if index in by_fallbacks - by_requested_group),
+        tuple(item for index, item in enumerate(texts) if index in fallback_only),
+        request_targets.serving_order,
     )
+
+
+_Probe: TypeAlias = Callable[
+    [Sequence[tuple[_Target, frozenset[int]]], frozenset[int]], Awaitable[tuple[frozenset[int], ...]]
+]
+
+
+async def _settled_fallback_only(
+    fallbacks: Sequence[tuple[_Target, frozenset[int]]],
+    sent_by_fallbacks: Sequence[frozenset[int]],
+    by_requested_group: frozenset[int],
+    recorded: frozenset[int],
+    probe: _Probe,
+) -> frozenset[int]:
+    grown: Final = frozenset[int]().union(*sent_by_fallbacks) - by_requested_group - recorded
+    if not grown:
+        return recorded
+    widened: Final = recorded | grown
+    return await _settled_fallback_only(fallbacks, await probe(fallbacks, widened), by_requested_group, widened, probe)
 
 
 async def sent_chat_reasoning(
@@ -1043,9 +1128,17 @@ class _Fingerprint:
 class UnscannedReasoning:
     signed: frozenset[_Fingerprint] = frozenset()
     fallback_only: frozenset[_Fingerprint] = frozenset()
+    serving_orders: frozenset[int] = frozenset()
 
     def merged(self, other: "UnscannedReasoning") -> "UnscannedReasoning":
-        return UnscannedReasoning(self.signed | other.signed, self.fallback_only | other.fallback_only)
+        return UnscannedReasoning(
+            self.signed | other.signed,
+            self.fallback_only | other.fallback_only,
+            self.serving_orders | other.serving_orders,
+        )
+
+    def serves_on_failure(self, deployment: Mapping[str, object]) -> bool:
+        return bool(self.serving_orders) and get_deployment_order(deployment) not in self.serving_orders
 
 
 _REMOVED: Final = object()
@@ -1066,7 +1159,9 @@ def _record_unscanned(
     if not (reasoning.skipped_as_signed or reasoning.fallback_only):
         return
     added: Final = UnscannedReasoning(
-        frozenset(map(_fingerprint, reasoning.skipped_as_signed)), frozenset(map(_fingerprint, reasoning.fallback_only))
+        frozenset(map(_fingerprint, reasoning.skipped_as_signed)),
+        frozenset(map(_fingerprint, reasoning.fallback_only)),
+        frozenset(() if reasoning.serving_order is None else (reasoning.serving_order,)),
     )
     recorded: Final = request_data.get(UNSCANNED_REASONING_KWARG)
     request_data[UNSCANNED_REASONING_KWARG] = (  # rebind-ok: the router reads what the guardrail left unscanned
@@ -1197,7 +1292,9 @@ def without_unscanned_reasoning(
 ) -> Mapping[str, object]:
     if not isinstance(unscanned, UnscannedReasoning):
         return kwargs
-    fingerprints: Final = (unscanned.fallback_only if to_fallback else frozenset[_Fingerprint]()) | (
+    fingerprints: Final = (
+        unscanned.fallback_only if to_fallback or unscanned.serves_on_failure(deployment) else frozenset[_Fingerprint]()
+    ) | (
         unscanned.signed
         if unscanned.signed and not verifies_claude_signatures(deployment)
         else frozenset[_Fingerprint]()
