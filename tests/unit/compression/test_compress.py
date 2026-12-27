@@ -30,6 +30,96 @@ def test_protects_system_last_user_and_last_assistant():
     assert sorted(get_protected_indices(messages)) == [0, 4, 5]
 
 
+def test_trailing_tool_result_does_not_take_the_requests_protection():
+    # Anthropic sends tool results as role=user rows. The live instruction is
+    # the request before the tool call, so that row keeps its protection and
+    # the tool-result row does not inherit it (callers expanding protection
+    # over whole tool exchanges still keep the exchange whole through the
+    # protected assistant row).
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "billing document"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Fix the billing invoice ledger"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "kubernetes ingress certificate"}
+            ],
+        },
+    ]
+
+    assert sorted(get_protected_indices(messages)) == [0, 3, 4]
+
+
+def test_user_row_mixing_tool_result_and_own_text_is_the_live_request():
+    messages = [
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool output"},
+                {"type": "text", "text": "now fix the billing ledger"},
+            ],
+        },
+    ]
+
+    assert sorted(get_protected_indices(messages)) == [1, 2]
+
+
+def test_tool_result_only_conversation_still_protects_last_user_row():
+    messages = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}]},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool output"}],
+        },
+    ]
+
+    assert sorted(get_protected_indices(messages)) == [0, 1]
+
+
+def test_compress_keeps_the_request_verbatim_when_the_turn_ends_in_a_tool_result():
+    request = {"role": "user", "content": "Fix the billing invoice ledger. " + "requirement " * 800}
+    tool_call = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}],
+    }
+    tool_result = {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "kubernetes ingress certificate"}
+        ],
+    }
+    messages = [
+        {"role": "user", "content": "billing invoice rounding " * 800},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "kubernetes ingress certificate " * 800},
+        {"role": "assistant", "content": "ok"},
+        request,
+        tool_call,
+        tool_result,
+    ]
+
+    result = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    # The request is the live instruction even though a tool result follows
+    # it, and the latest tool exchange stays whole through its assistant row.
+    assert result["messages"][4] == request
+    assert result["messages"][5:] == [tool_call, tool_result]
+
+
 def test_history_is_not_protected():
     messages = [
         {"role": "user", "content": "old question"},
