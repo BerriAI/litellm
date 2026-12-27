@@ -4710,7 +4710,10 @@ def test_modify_params_keeps_the_limit_main_found_under_the_bare_name_for_a_depl
         litellm.get_model_info.cache_clear()
 
 
-def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_has_none_and_a_bare_name_does() -> None:
+@pytest.mark.parametrize("custom_llm_provider", [None, "gmi"], ids=["chat-route", "route-passing-the-provider"])
+def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_has_none_and_a_bare_name_does(
+    custom_llm_provider: str | None,
+) -> None:
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 
     bare_key: Final = "acme-vendor/acme-bare-limit-routing-model"
@@ -4744,6 +4747,7 @@ def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_ha
                 buffer_perc=None,
                 buffer_num=None,
                 deployment_model_info={"id": "bare-limit-deployment", "max_output_tokens": 77},
+                custom_llm_provider=custom_llm_provider,
             )
             == 77
         )

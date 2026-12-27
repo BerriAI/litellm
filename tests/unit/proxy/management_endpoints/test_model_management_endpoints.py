@@ -4245,6 +4245,32 @@ def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_
     assert shown(deployment(stored))[1]["max_tokens"] == 100
 
 
+def test_saving_the_model_info_page_keeps_a_typed_max_tokens_equal_to_the_deployments_own_input_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/output-limit-only-{uuid.uuid4().hex}"
+    litellm.register_model({model: {"litellm_provider": "hosted_vllm", "max_output_tokens": 4096, "mode": "chat"}})
+    db_model: Final = Deployment(
+        model_name="own-input-limit",
+        litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+        model_info=ModelInfo.model_validate({"id": "own-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(model_info={"max_tokens": 50}), llm_router=router
+        )["model_info"]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (4096, 50)
+
+
 def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_for_a_provider_set_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
