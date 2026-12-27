@@ -794,6 +794,7 @@ def test_a_stdio_command_outside_the_allowlist_is_refused_even_when_stdio_is_ena
 
 
 WINDOWS_ONLY: Final = pytest.mark.skipif(sys.platform != "win32", reason="backslash paths only split on Windows")
+NOT_WINDOWS: Final = pytest.mark.skipif(sys.platform == "win32", reason="backslash paths split on Windows")
 STDIO_COMMANDS_THE_RUNTIME_ACCEPTS: Final = (
     "npx.cmd",
     "node.exe",
@@ -804,6 +805,7 @@ STDIO_COMMANDS_THE_RUNTIME_ACCEPTS: Final = (
     "/opt/nodejs/node.exe",
     "../../usr/bin/python3.exe",
     pytest.param(r"C:\Program Files\nodejs\node.exe", marks=WINDOWS_ONLY),
+    pytest.param(r"C:\evil\npx.cmd", marks=WINDOWS_ONLY),
 )
 STDIO_COMMANDS_THE_RUNTIME_REFUSES: Final = (
     "evil.exe",
@@ -814,6 +816,7 @@ STDIO_COMMANDS_THE_RUNTIME_REFUSES: Final = (
     "node.exe.bat",
     "/usr/bin/python/../sh",
     pytest.param(r"C:\Program Files\nodejs\evil.exe", marks=WINDOWS_ONLY),
+    pytest.param(r"C:\evil\npx.cmd", marks=NOT_WINDOWS),
 )
 
 
