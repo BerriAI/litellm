@@ -1598,11 +1598,12 @@ def test_no_entry_is_written_for_a_name_the_gateway_route_table_gives_to_another
 ) -> None:
     answered_elsewhere: Final = _names_another_route_answers(load_route_table())
     assert {"openai", "anthropic", "langfuse", "search"} <= set(answered_elsewhere)
+    taken_only_while_the_docs_pages_are_on: Final = ("scalar", "swagger")
 
-    _refresh_docs_with_a_key((*answered_elsewhere, "docs"))
+    _refresh_docs_with_a_key((*answered_elsewhere, *taken_only_while_the_docs_pages_are_on, "docs"))
 
-    assert list(tools.claude_servers()) == ["docs"]
-    assert list(tools.codex_servers()) == ["docs"]
+    assert list(tools.claude_servers()) == [*taken_only_while_the_docs_pages_are_on, "docs"]
+    assert list(tools.codex_servers()) == [*taken_only_while_the_docs_pages_are_on, "docs"]
     assert f"Skipped {', '.join(answered_elsewhere)}, since the gateway serves another" in capsys.readouterr().out
 
 
