@@ -432,7 +432,6 @@ async fn bind_team_member<H: AuthHost>(
     }
 }
 
-/// Whether the caller is a proxy admin by its user row's role, which an agent's token never is.
 fn is_proxy_admin<R: Rows>(caller: &Caller<R>, user: Option<&User<R::User>>) -> bool {
     caller.agent.is_none()
         && user.is_some_and(|user| {
