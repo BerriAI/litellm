@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType, SimpleNamespace
-from typing import ClassVar, Final, cast
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -3375,17 +3375,21 @@ class _AnyDatetimeIsAnInstance(type(datetime)):
         return isinstance(instance, datetime)
 
 
-class _DatetimeThatTicksOnEveryRead(datetime, metaclass=_AnyDatetimeIsAnInstance):
-    _read_at: ClassVar[datetime] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+def _datetime_that_ticks_on_every_read() -> type[datetime]:
+    read_at: Final = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
 
-    @classmethod
-    def now(cls, tz: tzinfo | None = None) -> datetime:
-        cls._read_at += timedelta(seconds=1)
-        return cls._read_at.astimezone(tz) if tz is not None else cls._read_at.astimezone().replace(tzinfo=None)
+    class _DatetimeThatTicksOnEveryRead(datetime, metaclass=_AnyDatetimeIsAnInstance):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            read_at[0] += timedelta(seconds=1)
+            return read_at[0].astimezone(tz) if tz is not None else read_at[0].astimezone().replace(tzinfo=None)
+
+    return _DatetimeThatTicksOnEveryRead
 
 
-class _DatetimeModuleThatTicksOnEveryRead:
-    datetime: Final = _DatetimeThatTicksOnEveryRead
+class _DatetimeModuleWithClock:
+    def __init__(self, clock: type[datetime]) -> None:
+        self.datetime: Final = clock
 
     def __getattr__(self, name: str) -> object:
         return getattr(datetime_module, name)
@@ -3396,10 +3400,10 @@ async def test_stream_auto_execute_measures_time_to_first_token_from_the_provide
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
-    monkeypatch.setattr(_DatetimeThatTicksOnEveryRead, "_read_at", datetime(2026, 1, 1, tzinfo=timezone.utc))
+    clock: Final = _datetime_that_ticks_on_every_read()
     for reads_the_module_clock in (litellm_logging, streaming_handler):
-        monkeypatch.setattr(reads_the_module_clock, "datetime", _DatetimeModuleThatTicksOnEveryRead())
-    monkeypatch.setattr(chat_completions_handler, "datetime", _DatetimeThatTicksOnEveryRead)
+        monkeypatch.setattr(reads_the_module_clock, "datetime", _DatetimeModuleWithClock(clock))
+    monkeypatch.setattr(chat_completions_handler, "datetime", clock)
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-first-token-time", stream=True)
 
