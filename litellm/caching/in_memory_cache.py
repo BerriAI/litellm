@@ -128,6 +128,9 @@ class InMemoryCache(BaseCache):
     def for_responses(cls) -> "InMemoryCache":
         return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=content_size_kb)
 
+    def skips_oversized(self, value: object) -> bool:
+        return self._size_kb is not None and not self.check_value_size(value)
+
     def check_value_size(self, value: object):
         """
         Check if value size exceeds max_size_per_item (1MB)

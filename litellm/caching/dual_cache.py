@@ -146,6 +146,18 @@ class DualCache(BaseCache):
         ttl: Final = self.default_redis_ttl if self.default_redis_ttl is not None else self.default_in_memory_ttl
         return kwargs if ttl is None else {**kwargs, "ttl": ttl}
 
+    def _redis_reply_write_kwargs(self, value: object, kwargs: Mapping[str, _KwargT]) -> Mapping[str, _KwargT | float]:
+        """
+        Kwargs for writing one value to the Redis tier.
+
+        A value the in-memory tier skips for its size has only Redis to serve it, so with no TTL
+        set anywhere Redis keeps it for as long as the in-memory tier would have.
+        """
+        redis_kwargs: Final = self._redis_write_kwargs(kwargs)
+        if redis_kwargs.get("ttl") is None and self.in_memory_cache.skips_oversized(value):
+            return {**redis_kwargs, "ttl": self.in_memory_cache.default_ttl}
+        return redis_kwargs
+
     def set_cache(self, key, value: object, local_only: bool = False, **kwargs: object):
         # Update both Redis and in-memory cache
         try:
@@ -153,7 +165,7 @@ class DualCache(BaseCache):
                 self.in_memory_cache.set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                self.redis_cache.set_cache(key, value, **self._redis_write_kwargs(kwargs))
+                self.redis_cache.set_cache(key, value, **self._redis_reply_write_kwargs(value, kwargs))
         except Exception as e:
             print_verbose(e)
 
@@ -482,7 +494,7 @@ class DualCache(BaseCache):
                 await self.in_memory_cache.async_set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                await self.redis_cache.async_set_cache(key, value, **self._redis_write_kwargs(kwargs))
+                await self.redis_cache.async_set_cache(key, value, **self._redis_reply_write_kwargs(value, kwargs))
         except Exception as e:
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Cache: exception in async add_cache", e, with_traceback=True
