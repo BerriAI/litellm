@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -31,6 +32,7 @@ from litellm.llms.compaction import (
     dispatch,
     get_native_compaction_provider,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
 
@@ -405,7 +407,7 @@ def _portable_history(
     raw_items: Final = payload["input" if surface == "responses" else "messages"]
     if isinstance(raw_items, str):
         _unavailable(model, "A single user input cannot be compacted without changing the latest request")
-    items: Final = _ITEMS.validate_python(raw_items)
+    items: Final = tuple(item for item in _ITEMS.validate_python(raw_items) if not is_gemini_web_search_call(item))
     if surface == "responses" and any(
         item.get("type", "message") not in ("message", "function_call", "function_call_output") for item in items
     ):
@@ -488,6 +490,7 @@ async def _compact_to_fit(
                 )
             ),
             **parent_session_kwargs(payload),
+            **sent_session_kwargs(payload),
         }
     )
     compactor, provider = await _compactor_model(ctx, state, request)

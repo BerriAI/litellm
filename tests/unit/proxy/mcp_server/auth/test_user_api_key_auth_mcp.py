@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -12,10 +12,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from mcp.types import CallToolRequest, CallToolRequestParams
 from starlette.datastructures import Headers
 
 from litellm.caching.caching import DualCache
 from litellm.constants import MCP_ALL_TOOLS_WILDCARD
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import (
     UI_TEAM_ID,
@@ -28,10 +30,11 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
+    MCPServerAccess,
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
@@ -39,7 +42,10 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
 )
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.mcp import MCPAuth
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -121,7 +127,7 @@ async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
         failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
         recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
 
-    assert failed is None
+    assert failed == []
     assert recovered == ["allowed"]
     assert read.await_count == 2
 
@@ -3898,6 +3904,486 @@ class TestMCPDelegateAuthToUpstream:
                 await MCPRequestHandler.process_mcp_request(scope)
             assert exc_info.value.status_code == 401
 
+    @staticmethod
+    def _stdio_server(auth_type: MCPAuth) -> MCPServer:
+        return MCPServer(
+            server_id="stdio-server-id",
+            name="stdio_server",
+            transport="stdio",
+            command="python",
+            auth_type=auth_type,
+        )
+
+    @staticmethod
+    def _stdio_manager() -> MCPServerManager:
+        stdio_open: Final = MCPServer(
+            server_id="stdio-open-id", name="stdio_open", transport="stdio", command="python", allow_all_keys=True
+        )
+        stdio_passthrough: Final = TestMCPDelegateAuthToUpstream._stdio_server(MCPAuth.true_passthrough)
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_open.server_id: stdio_open, stdio_passthrough.server_id: stdio_passthrough}
+        return manager
+
+    _ALL_STDIO_IDS: Final = ["stdio-open-id", "stdio-server-id"]
+
+    @staticmethod
+    def _configure_proxy(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        general_settings: Mapping[str, object] | None = None,
+        master_key: str | None = "master-key-stub",
+        custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
+        enterprise: bool = False,
+    ) -> None:
+        from fastapi import Request
+
+        import litellm
+        import litellm.proxy.auth.user_api_key_auth as auth_module
+        from litellm.proxy import proxy_server
+
+        async def enterprise_custom_auth(request: Request, api_key: str, user_custom_auth: object) -> object:
+            assert custom_auth is not None
+            return await custom_auth(request, api_key)
+
+        cache: Final = AsyncMock()
+        cache.async_get_cache = AsyncMock(return_value=None)
+        logging_obj: Final = MagicMock()
+        logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        for name, value in {
+            "user_custom_auth": custom_auth,
+            "master_key": master_key,
+            "general_settings": general_settings or {},
+            "prisma_client": None,
+            "user_api_key_cache": cache,
+            "proxy_logging_obj": logging_obj,
+            "open_telemetry_logger": None,
+        }.items():
+            monkeypatch.setattr(proxy_server, name, value)
+        monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
+        monkeypatch.setattr(auth_module, "enterprise_custom_auth", enterprise_custom_auth if enterprise else None)
+
+    @staticmethod
+    async def _sign_in_through_the_proxy(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        general_settings: Mapping[str, object] | None = None,
+        master_key: str | None = "master-key-stub",
+        custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
+        enterprise: bool = False,
+        headers: Mapping[str, str] | None = None,
+    ) -> UserAPIKeyAuth:
+        from fastapi import Request
+        from starlette.datastructures import URL, Headers
+
+        import litellm.proxy.auth.user_api_key_auth as auth_module
+
+        TestMCPDelegateAuthToUpstream._configure_proxy(
+            monkeypatch,
+            general_settings=general_settings,
+            master_key=master_key,
+            custom_auth=custom_auth,
+            enterprise=enterprise,
+        )
+        raw_headers: Final = headers or {}
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "client": ("127.0.0.1", 12345),
+                "headers": [(k.lower().encode(), v.encode()) for k, v in raw_headers.items()],
+            }
+        )
+        request._headers = Headers(raw_headers)
+        request._url = URL(url="/mcp/stdio_open")
+        return await auth_module.user_api_key_auth_builder(
+            request=request,
+            api_key="Bearer credential",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+
+    @pytest.mark.parametrize(
+        "transport, general_settings, expected",
+        [
+            ("stdio", {}, False),
+            ("http", {}, True),
+            ("sse", {}, True),
+            ("stdio", {"mcp_stdio_true_passthrough_key_sign_in": True}, False),
+            ("stdio", {"mcp_stdio_true_passthrough_key_sign_in": False}, True),
+            ("http", {"mcp_stdio_true_passthrough_key_sign_in": False}, True),
+        ],
+    )
+    def test_has_upstream_auth_boundary_only_for_remote_transports(
+        self, monkeypatch: pytest.MonkeyPatch, transport: str, general_settings: Mapping[str, object], expected: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.mcp_server.mcp_server_manager import has_upstream_auth_boundary
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        server: Final = MCPServer(
+            server_id="s", name="s", transport=transport, command="python", url="https://u.example/mcp"
+        )
+
+        assert has_upstream_auth_boundary(server) is expected
+
+    @staticmethod
+    async def _status_or_servers(manager: MCPServerManager, scope: Mapping[str, object]) -> object:
+        try:
+            admitted, *_rest = await MCPRequestHandler.process_mcp_request(dict(scope))
+        except ProxyException as refused:
+            return str(refused.code)
+        return sorted(await manager.get_allowed_mcp_servers(admitted))
+
+    @staticmethod
+    def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
+        monkeypatch.setattr(
+            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
+        )
+
+    @pytest.mark.parametrize(
+        "general_settings, expected",
+        [
+            ({}, "401"),
+            ({"mcp_stdio_true_passthrough_key_sign_in": True}, "401"),
+            ({"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+        ],
+        ids=["default", "setting-on", "setting-off-keeps-the-tip"],
+    )
+    async def test_true_passthrough_stdio_server_still_requires_litellm_auth(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], expected: object
+    ) -> None:
+        async def reject_every_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
+        manager: Final = self._stdio_manager()
+        self._configure_proxy(monkeypatch, general_settings=general_settings, custom_auth=reject_every_key)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        outcome: Final = await self._status_or_servers(
+            manager,
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/stdio_server",
+                "headers": [(b"authorization", b"Bearer anything")],
+            },
+        )
+
+        assert outcome == expected
+
+    async def test_signed_in_caller_sending_its_key_as_authorization_keeps_a_stdio_passthrough_server(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def accept_the_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        manager: Final = self._stdio_manager()
+        self._configure_proxy(monkeypatch, custom_auth=accept_the_key)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/stdio_server",
+                "headers": [(b"authorization", b"Bearer keyed-key-stub")],
+            }
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert allowed == ["stdio-open-id"]
+
+    @staticmethod
+    def _jwt_caller_without_a_user_id() -> UserAPIKeyAuth:
+        from litellm.proxy._types import JWTAuthBuilderResult
+        from litellm.proxy.auth.jwt import auth_from_result
+
+        return auth_from_result(
+            JWTAuthBuilderResult(
+                is_proxy_admin=False,
+                team_object=None,
+                user_object=None,
+                end_user_object=None,
+                org_object=None,
+                token="jwt",
+                team_id=None,
+                user_id=None,
+                user_email=None,
+                end_user_id=None,
+                org_id=None,
+                team_membership=None,
+                jwt_claims={},
+                agent_id=None,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "caller, general_settings, expected",
+        [
+            (lambda: None, {}, []),
+            (MCPUnsignedCaller, {}, []),
+            (lambda: UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), {}, ["stdio-open-id"]),
+            (lambda: UserAPIKeyAuth(api_key="oauth2-access-token", team_id="t1"), {}, ["stdio-open-id"]),
+            (_jwt_caller_without_a_user_id, {}, ["stdio-open-id"]),
+            (lambda: None, {"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+            (MCPUnsignedCaller, {"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+        ],
+        ids=[
+            "no-auth-object",
+            "unsigned",
+            "key",
+            "oauth2-token",
+            "jwt-without-a-user-id",
+            "no-auth-object-setting-off",
+            "unsigned-setting-off",
+        ],
+    )
+    async def test_stdio_servers_are_listed_for_signed_in_callers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: Callable[[], UserAPIKeyAuth | None],
+        general_settings: Mapping[str, object],
+        expected: list[str],
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        auth: Final = caller()
+
+        assert sorted(await self._stdio_manager().get_allowed_mcp_servers(auth)) == expected
+
+    @pytest.mark.parametrize(
+        "general_settings, expected_anonymous",
+        [({}, []), ({"mcp_stdio_true_passthrough_key_sign_in": False}, ["stdio-open-id"])],
+        ids=["default", "setting-off-keeps-the-tip"],
+    )
+    async def test_the_degraded_allowed_servers_path_gives_a_stdio_server_to_signed_in_callers_only(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], expected_anonymous: list[str]
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        manager: Final = self._stdio_manager()
+
+        class UnreadableSettings(Mapping[str, object]):
+            def __getitem__(self, key: str) -> object:
+                raise RuntimeError("settings unreadable")
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(())
+
+            def __len__(self) -> int:
+                return 0
+
+        anonymous: Final = await manager.get_allowed_mcp_servers(
+            MCPUnsignedCaller(), general_settings=UnreadableSettings()
+        )
+        signed_in: Final = await manager.get_allowed_mcp_servers(
+            UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), general_settings=UnreadableSettings()
+        )
+
+        assert anonymous == expected_anonymous
+        assert signed_in == ["stdio-open-id"]
+
+    @pytest.mark.parametrize(
+        "general_settings, unsigned_sees_it",
+        [({}, False), ({"mcp_stdio_true_passthrough_key_sign_in": False}, True)],
+        ids=["default", "setting-off-keeps-the-tip"],
+    )
+    async def test_a_server_missing_from_the_registry_snapshot_is_hidden_from_unsigned_callers_only(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], unsigned_sees_it: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        manager: Final = self._stdio_manager()
+        ghost_access: Final = MCPServerAccess(server_ids=("ghost-id",))
+
+        unsigned: Final = await manager.get_allowed_mcp_servers(MCPUnsignedCaller(), access=ghost_access)
+        no_auth: Final = await manager.get_allowed_mcp_servers(None, access=ghost_access)
+        signed_in: Final = await manager.get_allowed_mcp_servers(
+            UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), access=ghost_access
+        )
+
+        assert ("ghost-id" in unsigned, "ghost-id" in no_auth) == (unsigned_sees_it, unsigned_sees_it)
+        assert "ghost-id" in signed_in
+
+    async def test_key_sent_only_in_the_custom_key_header_gets_no_stdio_bridge_server(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def accept_the_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        stdio_bridge: Final = MCPServer(
+            server_id="bridge-id",
+            name="bridge_server",
+            server_name="bridge_server",
+            transport="stdio",
+            command="python",
+            auth_type=MCPAuth.oauth_delegate,
+            dcr_bridge=True,
+            allow_all_keys=True,
+        )
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_bridge.server_id: stdio_bridge}
+        self._configure_proxy(
+            monkeypatch, general_settings={"litellm_key_header_name": "x-my-key"}, custom_auth=accept_the_key
+        )
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/bridge_server",
+                "headers": [(b"x-my-key", b"keyed-key-stub")],
+            }
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert isinstance(admitted, MCPUnsignedCaller), "the bridge arm never reads the custom key header"
+        assert allowed == []
+
+    @pytest.mark.parametrize(
+        "arm",
+        [
+            "well_known",
+            "true_passthrough",
+            "bridge",
+            "oauth_passthrough_cold_start",
+            "legacy_delegate_cold_start",
+            "legacy_delegate_bearer",
+        ],
+    )
+    async def test_every_admission_arm_that_skips_sign_in_loses_stdio_servers(
+        self, monkeypatch: pytest.MonkeyPatch, arm: str
+    ) -> None:
+        target_by_arm: Final[Mapping[str, MCPServer]] = {
+            "true_passthrough": MCPServer(
+                server_id="target-id", name="target_server", transport="http", auth_type=MCPAuth.true_passthrough
+            ),
+            "bridge": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                server_name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth_delegate,
+                dcr_bridge=True,
+            ),
+            "oauth_passthrough_cold_start": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.none,
+                extra_headers=["Authorization"],
+                oauth_passthrough=True,
+            ),
+            "legacy_delegate_cold_start": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth2,
+                delegate_auth_to_upstream=True,
+            ),
+            "legacy_delegate_bearer": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth2,
+                delegate_auth_to_upstream=True,
+            ),
+        }
+        headers: Final = [(b"authorization", b"Bearer upstream-token")] if arm == "legacy_delegate_bearer" else []
+        manager: Final = self._stdio_manager()
+        target: Final = target_by_arm.get(arm)
+        if target is not None:
+            manager.registry = {**manager.registry, target.server_id: target}
+        self._configure_proxy(monkeypatch)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+        path: Final = "/.well-known/oauth-protected-resource" if arm == "well_known" else "/mcp/target_server"
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {"type": "http", "method": "POST", "path": path, "headers": headers}
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert isinstance(admitted, MCPUnsignedCaller), f"the {arm} arm must record that it skipped sign-in"
+        assert not set(self._ALL_STDIO_IDS) & set(allowed), f"the {arm} arm must not list stdio servers"
+
+    @pytest.mark.parametrize(
+        "custom_auth_result, enterprise, oauth2_proxy_headers, master_key, expected",
+        [
+            (UserAPIKeyAuth(team_id="t1"), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(token="hashed-token"), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(metadata={"tenant": "acme"}), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(team_id="t1"), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(token="hashed-token"), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(metadata={"tenant": "acme"}), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, ({"team_id": "x-team"}, {"x-team": "t1"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, ({"user_email": "x-email"}, {"x-email": "a@example.com"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, None, None, ["stdio-open-id"]),
+        ],
+        ids=[
+            "custom-auth-team-only",
+            "custom-auth-token-only",
+            "custom-auth-metadata-only",
+            "enterprise-custom-auth-team-only",
+            "enterprise-custom-auth-token-only",
+            "enterprise-custom-auth-metadata-only",
+            "oauth2-proxy-team-only",
+            "oauth2-proxy-email-only",
+            "no-master-key",
+        ],
+    )
+    async def test_signed_in_callers_without_a_key_or_user_id_keep_their_stdio_servers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        custom_auth_result: UserAPIKeyAuth | None,
+        enterprise: bool,
+        oauth2_proxy_headers: tuple[Mapping[str, str], Mapping[str, str]] | None,
+        master_key: str | None,
+        expected: list[str],
+    ) -> None:
+        async def custom_auth(request: object, api_key: str) -> UserAPIKeyAuth:
+            assert custom_auth_result is not None
+            return custom_auth_result
+
+        signed_in: Final = await self._sign_in_through_the_proxy(
+            monkeypatch,
+            general_settings=None
+            if oauth2_proxy_headers is None
+            else {
+                "enable_oauth2_proxy_auth": True,
+                "oauth2_config_mappings": oauth2_proxy_headers[0],
+                "trusted_proxy_ranges": ["127.0.0.1/32"],
+            },
+            master_key=master_key,
+            custom_auth=None if custom_auth_result is None else custom_auth,
+            enterprise=enterprise,
+            headers=None if oauth2_proxy_headers is None else oauth2_proxy_headers[1],
+        )
+
+        assert sorted(await self._stdio_manager().get_allowed_mcp_servers(signed_in)) == expected
+
+    @pytest.mark.parametrize("headers", [{}, {"x-models": "gpt-4o"}], ids=["no-headers", "models-only"])
+    async def test_trusted_proxy_request_without_identity_headers_lists_no_stdio_server(
+        self, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+    ) -> None:
+        caller: Final = await self._sign_in_through_the_proxy(
+            monkeypatch,
+            general_settings={
+                "enable_oauth2_proxy_auth": True,
+                "oauth2_config_mappings": {"user_id": "x-user", "models": "x-models"},
+                "trusted_proxy_ranges": ["127.0.0.1/32"],
+            },
+            headers=headers,
+        )
+
+        assert isinstance(caller, MCPUnsignedCaller)
+        assert not set(self._ALL_STDIO_IDS) & set(await self._stdio_manager().get_allowed_mcp_servers(caller))
+
     async def test_get_allowed_servers_includes_true_passthrough(self):
         """Anonymous callers can reach true_passthrough servers; admission is delegated upstream."""
         from litellm.proxy.mcp_server.mcp_server_manager import (
@@ -6580,17 +7066,20 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     registry without any change to its stored permission. Reverting the team-side
     expansion collapses this to the inert literal and the result no longer contains the
     real servers."""
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     monkeypatch.setattr(global_mcp_server_manager, "registry", {})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
 
@@ -6632,7 +7121,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -6999,7 +7488,7 @@ class TestMCPDcrBridgeDelegateAdmission:
                     is None
                 )
 
-    async def test_credential_free_named_bridge_request_reaches_mcp_handler(self):
+    async def test_credential_free_named_bridge_request_reaches_mcp_handler(self) -> None:
         scope = {
             "type": "http",
             "method": "POST",
@@ -7027,7 +7516,7 @@ class TestMCPDcrBridgeDelegateAdmission:
             ) = await MCPRequestHandler.process_mcp_request(scope)
 
         mock_auth.assert_not_called()
-        assert auth_result == UserAPIKeyAuth()
+        assert isinstance(auth_result, MCPUnsignedCaller)
         assert mcp_server_auth_headers == {}
 
     @pytest.mark.parametrize(
@@ -7110,6 +7599,37 @@ class TestMCPDcrBridgeDelegateAdmission:
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
 
+    async def test_valid_envelope_caller_keeps_a_stdio_bridge_server(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stdio_bridge: Final = MCPServer(
+            server_id="bridge-server-id",
+            name="bridge_delegate_server",
+            server_name="bridge_delegate_server",
+            transport="stdio",
+            command="python",
+            auth_type=MCPAuth.oauth_delegate,
+            dcr_bridge=True,
+            allow_all_keys=True,
+        )
+        envelope: Final = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_bridge.server_id: stdio_bridge}
+        TestMCPDelegateAuthToUpstream._serve_as_the_gateway_registry(monkeypatch, manager)
+        with (
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
+            self._patch_key_reload(return_value=self._reloaded_key(object_permission=None)),
+        ):
+            admitted, *_rest = await MCPRequestHandler.process_mcp_request(scope)
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert allowed == ["bridge-server-id"]
+
     async def test_user_subject_envelope_admits_under_the_reloaded_user(self):
         """An interactively-minted (user_id) envelope admits under the reloaded USER, not a key: the
         reload is keyed by the sealed user_id, the admitted auth carries that user_id, the raw-key
@@ -7149,6 +7669,40 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert mcp_server_auth_headers == {
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
+
+    async def test_user_subject_envelope_carries_the_users_parallel_request_cap(self):
+        envelope = self._mint_bridge_envelope(user_id="sso-user-7")
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        with (
+            patch(
+                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+                new_callable=AsyncMock,
+            ),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            self._patch_user_reload(
+                return_value=MagicMock(
+                    user_id="sso-user-7",
+                    organization_id=None,
+                    metadata={"scim_active": True},
+                    user_role=None,
+                    object_permission=None,
+                    object_permission_id=None,
+                    tpm_limit=None,
+                    rpm_limit=None,
+                    max_parallel_requests=3,
+                )
+            ),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            (auth_result, _h, _s, _headers, _o, _r) = await MCPRequestHandler.process_mcp_request(scope)
+
+        assert auth_result.user_max_parallel_requests == 3
 
     async def test_user_subject_envelope_carries_the_users_mcp_object_permission(self):
         """The admitted user's own MCP object permission rides on the returned auth so the shared
@@ -10055,7 +10609,7 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
-    async def test_fresh_org_ceiling_reflects_revocation_between_team_checks(
+    async def test_fresh_org_ceiling_is_read_once_per_snapshot_across_team_checks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from litellm.proxy.auth import auth_checks
@@ -10064,14 +10618,13 @@ class TestAdmittedSubjectPerTeamOrgCap:
             "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
             "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
         }
-        initial: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1", "srv2"])
-        updated: Final = initial.model_copy(update={"mcp_servers": ["srv1"]})
+        ceiling: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1"])
         auth: Final = _make_admitted_subject("sso-user")
         auth.requires_fresh_policy = True
-        read_org_permission: Final = AsyncMock(side_effect=(initial, updated))
+        read_org_permission: Final = AsyncMock(return_value=ceiling)
 
         with (
-            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": initial}),
+            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": ceiling}),
             monkeypatch.context() as permission_patch,
         ):
             permission_patch.setattr(auth_checks, "get_object_permission", read_org_permission)
@@ -10079,6 +10632,8 @@ class TestAdmittedSubjectPerTeamOrgCap:
                 result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
 
         assert result == ["srv1"]
+        read_org_permission.assert_awaited_once()
+        assert read_org_permission.await_args.kwargs["check_db_only"] is True
 
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
@@ -12153,6 +12708,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})
@@ -12469,6 +13025,81 @@ async def test_personal_key_display_name_billing_uses_allowed_servers(
     )
 
     assert billed.team_id == "team-a"
+
+
+class _BilledTeams(CustomLogger):
+    """Records the team each MCP tool run is charged to, then refuses it before it leaves the gateway."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: Final[list[str | None]] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        if "messages" in data:
+            self.seen.append(user_api_key_dict.team_id)
+            raise HTTPException(status_code=400, detail="recorded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+@pytest.mark.parametrize(
+    "params,mcp_servers",
+    [
+        (CallToolRequestParams(name="Add Numbers", arguments={}), ("srv-a", "srv-b")),
+        (CallToolRequestParams(name="add", arguments={}), ("math-group",)),
+        (CallToolRequestParams(name="mcp_tool_call", arguments={"tool_name": "Add Numbers"}), ("srv-a", "srv-b")),
+    ],
+)
+async def test_tools_call_bills_the_team_whose_server_the_caller_can_reach_from_its_ip(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+    params: CallToolRequestParams,
+    mcp_servers: tuple[str, ...],
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.utils import ProxyLogging
+
+    billed: Final = _BilledTeams()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [billed])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_internal_ip_ranges": ["10.0.0.0/8"]})
+    for server_id, public in (("srv-a", False), ("srv-b", True)):
+        monkeypatch.setitem(
+            global_mcp_server_manager.config_mcp_servers,
+            server_id,
+            global_mcp_server_manager.registry.pop(server_id).model_copy(
+                update={
+                    "available_on_public_internet": public,
+                    "access_groups": ["math-group"],
+                    "tool_name_to_display_name": {"add": "Add Numbers"},
+                }
+            ),
+        )
+        monkeypatch.setitem(
+            global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, f"{server_id}-add", server_id
+        )
+
+    caller: Final = personal_key_owner_teams.model_copy(
+        update={
+            "object_permission": LiteLLM_ObjectPermissionTable(
+                object_permission_id="perm-key", mcp_tool_search_enabled=True
+            )
+        }
+    )
+    async with global_mcp_server_manager.catalog.operation():
+        with contextlib.suppress(HTTPException):
+            await operations.GatewayOperations().execute(
+                CallToolRequest(params=params),
+                operations.prepare_context(user_api_key_auth=caller, mcp_servers=mcp_servers, client_ip="203.0.113.7"),
+            )
+
+    assert billed.seen == ["team-b"]
 
 
 @pytest.mark.asyncio
@@ -13212,7 +13843,11 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
         update={"team_id": key_team_id, "user_role": owner_role, **credential_shape}
     )
 
-    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
+        ARTIFACTS_MCP_ID
+    }
 
 
 @pytest.mark.asyncio

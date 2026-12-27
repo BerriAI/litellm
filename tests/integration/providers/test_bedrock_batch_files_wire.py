@@ -1,9 +1,11 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
 from integration._support.client import JSON_OBJECT, Gateway, list_value, object_value
 from integration._support.wire import Reply, Request, wire_server
+from pydantic import JsonValue
 
 MODEL: Final = "bedrock/anthropic.claude-3-haiku-20240307-v1:0"
 BUCKET: Final = "integration-batch-bucket"
@@ -88,17 +90,18 @@ _SCHEMA: Final = {
 
 
 @pytest.mark.parametrize(
-    ("backend", "native_output"),
+    ("backend", "model_info", "native_output"),
     [
-        ("us.anthropic.claude-sonnet-5-5", False),
-        ("us.anthropic.claude-haiku-5-5", True),
-        ("us.anthropic.claude-opus-4-7", False),
-        ("us.anthropic.claude-opus-4-8", True),
+        ("us.anthropic.claude-sonnet-5-5", None, False),
+        ("us.anthropic.claude-haiku-5-5", None, True),
+        ("us.anthropic.claude-haiku-5-5", {"supports_native_structured_output": False}, False),
+        ("us.anthropic.claude-opus-4-7", None, False),
+        ("us.anthropic.claude-opus-4-8", None, True),
     ],
-    ids=["opt_in_native_output_model", "native_output_model", "opus_4_7", "opus_4_8"],
+    ids=["opt_in_native_output_model", "native_output_model", "native_output_opted_out", "opus_4_7", "opus_4_8"],
 )
 def test_json_schema_batch_record_with_thinking_uploads_native_output_only_on_models_that_always_take_it(
-    gateway: Gateway, backend: str, native_output: bool
+    gateway: Gateway, backend: str, model_info: Mapping[str, JsonValue] | None, native_output: bool
 ) -> None:
     record: Final = {
         "custom_id": "schema-record",
@@ -122,6 +125,7 @@ def test_json_schema_batch_record_with_thinking_uploads_native_output_only_on_mo
             aws_region_name="us-east-1",
             s3_bucket_name=BUCKET,
             s3_endpoint_url=wire.url,
+            model_info=model_info,
         )
         response: Final = gateway.request_multipart(
             "/v1/files",

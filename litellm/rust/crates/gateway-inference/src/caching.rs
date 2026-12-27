@@ -4,7 +4,9 @@ use axum::http::{HeaderMap, header::CACHE_CONTROL};
 
 use litellm_cache_response::{CacheOptions, CachePolicy, CacheScope, ResponseCacheService};
 use litellm_gateway_auth::Authenticated;
-use litellm_gateway_auth_core::{Caller, Credential, Rows, StoredKey, Token};
+use litellm_gateway_auth_core::{
+    Caller, Credential, DATABASE_UNAVAILABLE_KEY, Rows, StoredKey, Token,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -50,13 +52,18 @@ impl ResponseCaching {
 
 /// Whose answers a cached answer may be served to. A key is named by the hash its row is stored
 /// under, so every credential that stands for one key shares its answers. A JWT that acts as
-/// itself is named by its verified claims, so only that token shares them.
+/// itself is named by its verified claims, so only that token shares them. Callers served while
+/// the database is unavailable are one caller, apart from every other.
 fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
     let (authority, id) = match (&caller.credential, caller.hash()) {
         (Credential::Jwt { jwt, .. }, _) => {
             let claims = Value::Object(jwt.claims.clone()).to_string();
             ("litellm:jwt", Token::new(claims).hash().as_str().to_owned())
         }
+        (Credential::DatabaseUnavailable, _) => (
+            "litellm:database-unavailable",
+            DATABASE_UNAVAILABLE_KEY.to_owned(),
+        ),
         (_, Some(hash)) => ("litellm:virtual-key", hash.as_str().to_owned()),
         (_, None) => ("litellm:master-key", "master".to_owned()),
     };
@@ -148,6 +155,10 @@ mod tests {
     #[case::the_master_key(
         Caller::master_key(None),
         r#"["litellm:master-key","master","master"]"#
+    )]
+    #[case::every_caller_served_while_the_database_is_unavailable(
+        Caller::database_unavailable(),
+        r#"["litellm:database-unavailable","failed-to-connect-to-db","failed-to-connect-to-db"]"#
     )]
     #[case::a_key_by_its_stored_hash(
         key("stored", false),

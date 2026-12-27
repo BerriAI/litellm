@@ -9,13 +9,14 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.vertex_ai.audio_transcription.gemini_transcribe_transformation import (
     VertexGeminiAudioTranscriptionConfig,
 )
 from litellm.llms.vertex_ai.audio_transcription.transformation import (
     VertexAIAudioTranscriptionConfig,
 )
-from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.llms.vertex_ai.common_utils import VertexAIError, vertex_ai_keeps_speaker_labels_with_custom_vocabulary
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.utils import LlmProviders, TranscriptionUsageTokensObject
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
@@ -233,6 +234,35 @@ class TestTransformRequest:
         )
         assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
 
+    @pytest.mark.parametrize(
+        ("filename", "expected_mime_type"),
+        [
+            ("speech.webm", "audio/webm"),
+            ("speech.mp4", "audio/mp4"),
+            ("speech.mpeg", "audio/mpeg"),
+            ("speech.mov", "audio/quicktime"),
+            ("speech.flv", "audio/x-flv"),
+            ("speech.wmv", "audio/wmv"),
+            ("speech.m4v", "audio/x-m4v"),
+            ("speech.mpg", "audio/mpg"),
+            ("speech.3gpp", "audio/3gpp"),
+            ("speech.mpegps", "audio/mpegps"),
+            ("speech.wav", "audio/wav"),
+            ("speech.ogg", "audio/ogg"),
+        ],
+    )
+    def test_audio_in_a_video_container_extension_is_sent_as_audio(
+        self, config: VertexGeminiAudioTranscriptionConfig, filename: str, expected_mime_type: str
+    ) -> None:
+        request_data: Final = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=(filename, AUDIO_BYTES),
+            optional_params={},
+            litellm_params={},
+        )
+
+        assert request_data.data["contents"][0]["parts"][0]["inlineData"]["mimeType"] == expected_mime_type
+
     def test_body_round_trips_through_json(self, config):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe-preview",
@@ -243,6 +273,129 @@ class TestTransformRequest:
         round_tripped = json.loads(json.dumps(request_data.data))
         assert round_tripped["generationConfig"] == {"audioTranscriptionConfig": {"languageCodes": ["en-US"]}}
         assert round_tripped["contents"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "keywords,drop_params,expected_config",
+    [
+        (["Kubernetes", "LiteLLM"], None, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        (["Kubernetes", "LiteLLM"], True, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        ("Kubernetes", None, {"customVocabulary": ("Kubernetes",)}),
+        (["Kubernetes", " "], None, {"customVocabulary": ("Kubernetes",)}),
+        ([], None, {}),
+    ],
+)
+def test_keywords_reach_vertex_as_custom_vocabulary(
+    config: VertexGeminiAudioTranscriptionConfig,
+    keywords: str | list[str],
+    drop_params: bool | None,
+    expected_config: dict[str, tuple[str, ...]],
+) -> None:
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1",
+        custom_llm_provider="vertex_ai",
+        keywords=keywords,
+        drop_params=drop_params,
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1",
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
+
+
+def test_registered_speaker_label_flag_wins_over_the_rows_config_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment that registers the flat flag off turns the vocabulary off for word timestamps."""
+    row_key: Final = "vertex_ai/gemini-3.5-transcribe"
+    flag: Final = "vertex_ai_supports_speaker_labels_with_custom_vocabulary"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        row_key,
+        AliasedCostEntry(
+            {
+                **litellm.model_cost[row_key],
+                "vertex_ai_provider_config": {"supports_speaker_labels_with_custom_vocabulary": True},
+                flag: False,
+            },
+            (row_key,),
+            frozenset({flag}),
+        ),
+    )
+
+    assert vertex_ai_keeps_speaker_labels_with_custom_vocabulary("gemini-3.5-transcribe") is False
+
+
+@pytest.mark.parametrize(
+    "provider_config,expected_vocabulary",
+    [
+        ({"supports_speaker_labels_with_custom_vocabulary": True}, {"customVocabulary": ("Kubernetes",)}),
+        ({"supports_speaker_labels_with_custom_vocabulary": False}, {}),
+        ({}, {}),
+    ],
+    ids=["row_says_labels_survive", "row_says_labels_are_lost", "row_is_silent"],
+)
+def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
+    config: VertexGeminiAudioTranscriptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_config: dict[str, bool],
+    expected_vocabulary: dict[str, tuple[str, ...]],
+) -> None:
+    """Vocabulary goes out with word timestamps only for a model whose cost map row says it keeps speaker labels."""
+    model: Final = "gemini-3.5-transcribe"
+    row_key: Final = f"vertex_ai/{model}"
+    monkeypatch.setitem(
+        litellm.model_cost, row_key, {**litellm.model_cost[row_key], "vertex_ai_provider_config": provider_config}
+    )
+    optional_params: Final = get_optional_params_transcription(
+        model=model,
+        custom_llm_provider="vertex_ai",
+        language="en",
+        keywords=["Kubernetes"],
+        timestamp_granularities=["word"],
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model=model,
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {
+        "audioTranscriptionConfig": {
+            "languageCodes": ("en-US",),
+            **expected_vocabulary,
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "keywords,expected_config",
+    [
+        (["Kubernetes", 7], {"customVocabulary": ("Kubernetes",)}),
+        ({"term": "Kubernetes"}, {}),
+        (
+            [f"term{number}" for number in range(1001)],
+            {"customVocabulary": tuple(f"term{number}" for number in range(1000))},
+        ),
+        (["Kubernetes", "k" * 10_000, "Istio"], {"customVocabulary": ("Kubernetes",)}),
+        ("k" * 400_000, {}),
+    ],
+    ids=["non_string_entry", "not_a_list", "more_than_vertex_takes", "terms_past_the_size_held", "one_oversized_term"],
+)
+def test_keywords_vertex_would_refuse_never_fail_the_call(
+    config: VertexGeminiAudioTranscriptionConfig, keywords: object, expected_config: dict[str, tuple[str, ...]]
+) -> None:
+    """These requests returned a transcript before keywords were sent, so they still build a request Vertex takes."""
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1", audio_file=AUDIO_BYTES, optional_params=optional_params, litellm_params={}
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
 class TestTransformResponse:
@@ -360,7 +513,9 @@ class TestTransformResponse:
             config.transform_audio_transcription_response(raw_response)
 
     def test_non_json_error_omits_response_body(self, config):
-        raw_response = httpx.Response(status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive')
+        raw_response = httpx.Response(
+            status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive'
+        )
         with pytest.raises(VertexAIError) as excinfo:
             config.transform_audio_transcription_response(raw_response)
         assert "sensitive" not in str(excinfo.value)
