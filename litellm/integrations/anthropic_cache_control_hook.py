@@ -1126,7 +1126,6 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         return tuple(point for point in remaining_points if point.get("location") != "tool_config")
 
     @staticmethod
-    @staticmethod
     def _cache_control_ttl_rank(control: object) -> int:
         """Rank a cache_control value: 1 for the default / 5m TTL, 2 for 1h, 0 if absent."""
         if control is None:
@@ -1136,29 +1135,23 @@ class AnthropicCacheControlHook(CustomPromptManagement):
 
     @staticmethod
     def _max_ttl_rank_in(value: object) -> int:
-        """Highest TTL rank of any cache_control mark on a message, block, system or tools."""
+        """Highest TTL rank of any cache_control mark on a message, block, or sequence."""
         if value is None or isinstance(value, str):
             return 0
-        best = AnthropicCacheControlHook._cache_control_ttl_rank(_attribute_or_key(value, "cache_control"))
-        if isinstance(value, Mapping):
-            mapping = cast(Mapping[object, object], value)
-            for key in ("content", "tool_calls"):
-                nested = mapping.get(key)
-                if isinstance(nested, list):
-                    for item in cast(list[object], nested):
-                        best = max(best, AnthropicCacheControlHook._max_ttl_rank_in(item))
-            return best
-        if not isinstance(value, str) and hasattr(value, "role"):
-            for key in ("content", "tool_calls"):
-                nested = getattr(value, key, None)
-                if isinstance(nested, list):
-                    for item in cast(list[object], nested):
-                        best = max(best, AnthropicCacheControlHook._max_ttl_rank_in(item))
-            return best
-        items = cast(list[object], value) if isinstance(value, list) else []
-        for item in items:
-            best = max(best, AnthropicCacheControlHook._max_ttl_rank_in(item))
-        return best
+        items: Final = _as_object_list(value)
+        if items is not None:
+            return max((AnthropicCacheControlHook._max_ttl_rank_in(item) for item in items), default=0)
+        direct: Final = AnthropicCacheControlHook._cache_control_ttl_rank(_attribute_or_key(value, "cache_control"))
+        content_items: Final = _as_object_list(_attribute_or_key(value, "content")) or ()
+        tool_call_items: Final = _as_object_list(_attribute_or_key(value, "tool_calls")) or ()
+        nested: Final = max(
+            (
+                AnthropicCacheControlHook._max_ttl_rank_in(item)
+                for item in itertools.chain(content_items, tool_call_items)
+            ),
+            default=0,
+        )
+        return max(direct, nested)
 
     @staticmethod
     def _control_respecting_later_ttls(
@@ -1171,7 +1164,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         mark therefore has to use 1h as well.
         """
         if later_rank >= 2 and AnthropicCacheControlHook._cache_control_ttl_rank(control) < 2:
-            return ChatCompletionCachedContent(type="ephemeral", ttl="1h")
+            return {**control, "type": "ephemeral", "ttl": "1h"}
         return control
 
     @staticmethod
@@ -1219,13 +1212,14 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     # Client already marked this message; don't overwrite it.
                     continue
 
-                target_control = control
-                if not openai_dialect:
-                    later_rank = max(
-                        (AnthropicCacheControlHook._max_ttl_rank_in(later) for later in messages[target_index + 1 :]),
-                        default=0,
+                target_control = (
+                    control
+                    if openai_dialect
+                    else AnthropicCacheControlHook._control_respecting_later_ttls(
+                        control,
+                        AnthropicCacheControlHook._max_ttl_rank_in(messages[target_index + 1 :]),
                     )
-                    target_control = AnthropicCacheControlHook._control_respecting_later_ttls(control, later_rank)
+                )
                 messages[target_index] = AnthropicCacheControlHook._safe_insert_cache_control_in_message(
                     messages[target_index], target_control, openai_dialect
                 )
@@ -1532,13 +1526,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 _carries_cache_breakpoint(b) for b in processed_system
             )
             if not system_already_has_cc:
-                control: ChatCompletionCachedContent = system_points[0].get("control") or ChatCompletionCachedContent(
+                configured_control: Final = system_points[0].get("control") or ChatCompletionCachedContent(
                     type="ephemeral"
                 )
-                if not openai_dialect:
-                    control = AnthropicCacheControlHook._control_respecting_later_ttls(
-                        control, AnthropicCacheControlHook._max_ttl_rank_in(cast(object, processed_messages))
+                control: Final = (
+                    configured_control
+                    if openai_dialect
+                    else AnthropicCacheControlHook._control_respecting_later_ttls(
+                        configured_control, AnthropicCacheControlHook._max_ttl_rank_in(messages)
                     )
+                )
                 if isinstance(processed_system, str):
                     processed_system = [
                         AnthropicCacheControlHook._system_block_with_breakpoint(
