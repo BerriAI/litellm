@@ -1239,6 +1239,8 @@ def print_token(ctx: click.Context, otel_headers: bool = False, mcp_headers: boo
     token renews itself here first, and once a token has expired for good,
     run the same `lite login` command again.
     """
+    if otel_headers and mcp_headers:
+        raise click.UsageError("--otel-headers and --mcp-headers each print a different header, so pass only one.")
     vault: Final = context_secret_vault(ctx)
     token_data: Final = load_token(vault=vault)
     if not token_data:

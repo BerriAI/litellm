@@ -45,6 +45,7 @@ class CodexEntry(BaseModel):
     url: str
     http_headers: dict[str, str] | None = None
     http_headers_helper: str | None = None
+    env_http_headers: dict[str, str] | None = None
 
 
 _CLAUDE_SERVERS: Final = TypeAdapter(dict[str, ClaudeEntry])
@@ -305,3 +306,96 @@ def test_a_rerun_after_lite_login_keeps_the_users_own_key_and_helper_entries_and
         assert claude_helper is not None and codex_helper is not None
         for url, helper in ((claude[team_alias].url, claude_helper), (codex[team_alias].url, codex_helper)):
             assert f"{team_alias}-{tool}" in _tools_served_at(url, workstation.helper_headers(helper))
+
+
+def test_a_rerun_refuses_a_codex_file_it_would_drop_another_server_from_and_leaves_it_as_it_was(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    tool: Final = "echo" + uuid.uuid4().hex[:8]
+    with scripted_peer(echo_tool(tool)) as peer, gateway.scenario() as scenario:
+        alias: Final = "cfg" + uuid.uuid4().hex[:8]
+        server: Final = register_mcp(scenario, peer, alias)
+        caller: Final = grant(scenario, "key", (server,), (server,))
+        workstation: Final = _workstation(tmp_path)
+        split_around_another_server: Final = (
+            f'[mcp_servers.{alias}]\nurl = "{_gateway_url(gateway)}/{alias}/mcp"\n\n'
+            '[tui]\ntheme = "dark"\n\n'
+            '[mcp_servers.local]\ncommand = "local-mcp"\n\n'
+            f'[mcp_servers.{alias}.tools.{tool}]\napproval_mode = "approve"\n'
+        )
+        workstation.codex_file.write_text(split_around_another_server)
+
+        rerun: Final = workstation.lite(
+            "configure", "mcp", "--api-key", caller.key, "--gateway-url", _gateway_url(gateway)
+        )
+
+        kept: Final = tomlkit.parse(workstation.codex_file.read_text()).unwrap()["mcp_servers"]
+        assert sorted(kept) == sorted((alias, "local")), rerun.stdout + rerun.stderr
+        assert workstation.codex_file.read_text() == split_around_another_server
+        assert rerun.returncode != 0 and "sub-tables right below it" in rerun.stderr, rerun.stdout + rerun.stderr
+        assert not workstation.claude_file.exists()
+
+
+def test_a_server_the_gateway_lists_under_a_provider_pass_through_name_gets_no_entry(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with (
+        scripted_peer(echo_tool("shadowed")) as shadowed,
+        scripted_peer(echo_tool("reached")) as reached,
+        gateway.scenario() as scenario,
+    ):
+        alias: Final = "cfg" + uuid.uuid4().hex[:8]
+        servers: Final = (register_mcp(scenario, shadowed, "openai"), register_mcp(scenario, reached, alias))
+        caller: Final = grant(scenario, "key", servers, servers)
+        workstation: Final = _workstation(tmp_path)
+
+        configured: Final = workstation.lite(
+            "configure", "mcp", "--api-key", caller.key, "--gateway-url", _gateway_url(gateway)
+        )
+
+        assert configured.returncode == 0, configured.stdout + configured.stderr
+        assert "Skipped openai, since the gateway serves another of its APIs at that URL." in configured.stdout
+        claude: Final = workstation.claude_servers()
+        assert list(claude) == [alias] and list(workstation.codex_servers()) == [alias]
+        headers: Final = claude[alias].headers
+        assert headers is not None
+        assert f"{alias}-reached" in _tools_served_at(claude[alias].url, headers)
+
+
+def _headers_codex_sends(entry: CodexEntry, environment: Mapping[str, str]) -> dict[str, str]:
+    """Codex adds `env_http_headers` after `http_headers`, so a name in both takes the environment's value
+    (codex-rs `rmcp-client/src/utils.rs`, read at codex-cli 0.180.0 on 2026-12-27)."""
+    from_environment: Final = {
+        name: environment[variable]
+        for name, variable in (entry.env_http_headers or {}).items()
+        if variable in environment
+    }
+    return {**(entry.http_headers or {}), **from_environment}
+
+
+def test_a_key_rerun_connects_codex_with_the_new_key_when_the_entry_read_its_key_from_the_environment(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    tool: Final = "echo" + uuid.uuid4().hex[:8]
+    with scripted_peer(echo_tool(tool)) as peer, gateway.scenario() as scenario:
+        alias: Final = "cfg" + uuid.uuid4().hex[:8]
+        server: Final = register_mcp(scenario, peer, alias)
+        new_key: Final = grant(scenario, "key", (server,), (server,)).key
+        old_key_with_no_grant: Final = scenario.key()
+        workstation: Final = _workstation(tmp_path)
+        url: Final = f"{_gateway_url(gateway)}/{alias}/mcp"
+        workstation.codex_file.write_text(
+            f'[mcp_servers.{alias}]\nurl = "{url}"\nenv_http_headers = {{ x-litellm-api-key = "GATEWAY_KEY" }}\n'
+        )
+
+        rerun: Final = workstation.lite(
+            "configure", "mcp", "--api-key", new_key, "--gateway-url", _gateway_url(gateway)
+        )
+
+        assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+        assert f"refreshed: {alias}" in rerun.stdout
+        sent: Final = _headers_codex_sends(
+            workstation.codex_servers()[alias], {"GATEWAY_KEY": f"Bearer {old_key_with_no_grant}"}
+        )
+        assert sent == {"x-litellm-api-key": f"Bearer {new_key}"}
+        assert f"{alias}-{tool}" in _tools_served_at(url, sent)

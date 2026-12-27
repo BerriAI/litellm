@@ -1,7 +1,8 @@
 import json
 import os
+import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -12,6 +13,7 @@ import requests
 import responses
 import tomlkit
 from click.testing import CliRunner
+from starlette.routing import BaseRoute, Match
 
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
 from litellm.proxy.client.cli.commands.claude_settings import (
@@ -23,6 +25,7 @@ from litellm.proxy.client.cli.commands.codex_settings import CodexSettingsError
 from litellm.proxy.client.cli.commands.configure_mcp import codex_login_refusal, configure_mcp_servers
 from litellm.proxy.client.cli.commands.configure_profiles import setup_locks
 from litellm.proxy.client.cli.main import cli
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 from tests.unit.litellm_core_utils.fake_secret_vault import FakeSecretVault
 
 GATEWAY: Final = "https://gateway.example.com"
@@ -792,7 +795,7 @@ def test_a_name_listed_twice_that_stays_the_users_own_entry_draws_no_note_about_
         "  kept as it is, since your entry of that name is not at this URL: docs\n"
         f"Codex ({tools.codex}):\n"
         "  kept as it is, since your entry of that name is not at this URL: docs\n"
-        f"Credential: your virtual key, written as a static {HEADER} header.\n"
+        "Nothing was written, so every entry keeps the credential it had.\n"
     )
 
 
@@ -1120,8 +1123,10 @@ def _unreachable(url: str, *, headers: dict[str, str], timeout: float) -> _Answe
         ),
         (_Gateway(_Answer(403)), {"api_key": VIRTUAL_KEY}, "management routes turned off"),
         (_unreachable, {"api_key": VIRTUAL_KEY}, f"Could not connect. Is the proxy at {GATEWAY} running"),
-        (_Gateway(_Answer(302)), {"api_key": VIRTUAL_KEY}, "check that it is a LiteLLM proxy"),
-        (_Gateway(_Answer(200, {"servers": []})), {"api_key": VIRTUAL_KEY}, "check that it is a LiteLLM proxy"),
+        (_Gateway(_Answer(302)), {"api_key": VIRTUAL_KEY}, "answered HTTP 302, so check that it is a LiteLLM proxy"),
+        (_Gateway(_Answer(404)), {"api_key": VIRTUAL_KEY}, "answered HTTP 404, so check that it is a LiteLLM proxy"),
+        (_Gateway(_Answer(500)), {"api_key": VIRTUAL_KEY}, "answered HTTP 500, so check that it is a LiteLLM proxy"),
+        (_Gateway(_Answer(200, {"servers": []})), {"api_key": VIRTUAL_KEY}, "answered, so check that it is a LiteLLM"),
         (_Gateway(_Answer(200, [{"alias": 7}])), {"api_key": VIRTUAL_KEY}, "check that it is a LiteLLM proxy"),
     ],
 )
@@ -1494,3 +1499,256 @@ def test_on_linux_codex_is_written_for_a_login_only_when_the_token_file_holds_it
     assert "github" in tools.claude_servers()
     assert tools.codex.exists() is not keychain_takes_it
     assert ("cannot read a login kept in the system keyring" in capsys.readouterr().out) is keychain_takes_it
+
+
+_DOCS_URL: Final = f"{GATEWAY}/docs/mcp"
+_DOCS_TOOL_APPROVAL: Final = '[mcp_servers.docs.tools.search]\napproval_mode = "approve"\n'
+_OTHER_SERVER: Final = '[mcp_servers.github]\ncommand = "gh-mcp"\n'
+_OTHER_TABLE: Final = '[tui]\ntheme = "dark"\n'
+
+
+def _refresh_docs_with_a_key(names: tuple[str, ...] = ("docs",)) -> None:
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving(*names),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+
+def test_a_codex_entry_whose_tables_are_split_around_another_server_is_refused_and_no_server_is_lost(
+    tools: _Tools,
+) -> None:
+    before: Final = "\n".join(
+        (f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n', _OTHER_TABLE, _OTHER_SERVER, _DOCS_TOOL_APPROVAL)
+    )
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(before)
+
+    with pytest.raises(CodexSettingsError, match="with its sub-tables right below it"):
+        _refresh_docs_with_a_key()
+
+    assert tools.codex.read_text() == before
+    assert not tools.claude.exists()
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        pytest.param(("docs", _DOCS_TOOL_APPROVAL, _OTHER_TABLE, _OTHER_SERVER), id="sub-table right below its entry"),
+        pytest.param(("docs", _OTHER_SERVER, _DOCS_TOOL_APPROVAL), id="sub-table after the next server"),
+        pytest.param(("docs", _OTHER_TABLE, _OTHER_SERVER), id="servers around another table"),
+        pytest.param((_OTHER_SERVER, _OTHER_TABLE, "docs", _DOCS_TOOL_APPROVAL), id="entry last"),
+    ],
+)
+def test_a_refresh_keeps_every_other_codex_table_and_a_rerun_writes_the_same_bytes(
+    tools: _Tools, blocks: tuple[str, ...]
+) -> None:
+    entry: Final = f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n'
+    before: Final = "\n".join(entry if block == "docs" else block for block in blocks)
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(before)
+
+    _refresh_docs_with_a_key()
+    first: Final = tools.codex.read_bytes()
+    _refresh_docs_with_a_key()
+    _refresh_docs_with_a_key()
+
+    expected: Final = tomlkit.parse(before).unwrap()
+    assert tomlkit.parse(first.decode()).unwrap() == {
+        **expected,
+        "mcp_servers": {
+            **expected["mcp_servers"],
+            "docs": {**expected["mcp_servers"]["docs"], "http_headers": {HEADER: f"Bearer {VIRTUAL_KEY}"}},
+        },
+    }
+    assert tools.codex.read_bytes() == first
+
+
+@pytest.mark.parametrize("name", ["openai", "anthropic", "gemini", "cursor", "search", "vertex_ai", "eu.assemblyai"])
+def test_a_server_named_after_another_gateway_api_is_skipped_since_its_url_never_reaches_it(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    _refresh_docs_with_a_key((name, "docs"))
+
+    assert list(tools.claude_servers()) == ["docs"]
+    assert list(tools.codex_servers()) == ["docs"]
+    assert f"Skipped {name}, since the gateway serves another of its APIs at that URL." in capsys.readouterr().out
+
+
+def _first_segments_answered_by(routes: Sequence[BaseRoute]) -> frozenset[str]:
+    """The names `<gateway>/<name>/mcp` could carry that one of `routes` answers for a POST, the request every MCP
+    call makes."""
+    firsts: Final = frozenset(
+        matched.group(1)
+        for matched in (re.match(r"/([^/{}]+)/", getattr(route, "path", "")) for route in routes)
+        if matched is not None
+    )
+    return frozenset(
+        first
+        for first in firsts
+        if any(
+            route.matches({"type": "http", "method": "POST", "path": f"/{first}/mcp"})[0] is Match.FULL
+            for route in routes
+        )
+    )
+
+
+def test_no_entry_is_written_for_a_name_a_provider_pass_through_route_would_answer(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answered_elsewhere: Final = sorted(_first_segments_answered_by(llm_passthrough_router.routes))
+    assert {"openai", "anthropic"} <= set(answered_elsewhere)
+
+    _refresh_docs_with_a_key((*answered_elsewhere, "docs"))
+
+    assert list(tools.claude_servers()) == ["docs"]
+    assert list(tools.codex_servers()) == ["docs"]
+    assert f"Skipped {', '.join(answered_elsewhere)}, since the gateway serves another" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("env_headers", "kept_env_headers"),
+    [
+        pytest.param('{ "X-LiteLLM-API-Key" = "GATEWAY_KEY" }', None, id="only the gateway key"),
+        pytest.param(
+            '{ x-litellm-api-key = "GATEWAY_KEY", x-trace = "TRACE_ID" }', {"x-trace": "TRACE_ID"}, id="another header"
+        ),
+    ],
+)
+def test_a_key_refresh_drops_the_gateway_key_codex_would_read_from_the_environment_over_the_new_one(
+    tools: _Tools, env_headers: str, kept_env_headers: dict[str, str] | None
+) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(
+        f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\nenabled = false\nenv_http_headers = {env_headers}\n'
+    )
+
+    _refresh_docs_with_a_key()
+
+    assert tools.codex_servers() == {
+        "docs": {
+            "url": _DOCS_URL,
+            "http_headers": {HEADER: f"Bearer {VIRTUAL_KEY}"},
+            "enabled": False,
+            **({} if kept_env_headers is None else {"env_http_headers": kept_env_headers}),
+        }
+    }
+
+
+def test_a_claude_file_saved_by_claude_code_while_this_ran_is_left_as_saved_and_codex_is_not_written(
+    tools: _Tools,
+) -> None:
+    tools.claude.write_text(json.dumps({"numStartups": 1}))
+    saved_meanwhile: Final = json.dumps({"numStartups": 2})
+
+    def claude_code_saves_then_codex_answers() -> str | None:
+        tools.claude.write_text(saved_meanwhile)
+        return _codex_with_helpers()
+
+    with pytest.raises(ClaudeSettingsError, match="changed while this ran"):
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_serving("docs"),
+            codex_version=claude_code_saves_then_codex_answers,
+            codex_login=_login_readable,
+        )
+
+    assert tools.claude.read_text() == saved_meanwhile
+    assert list(tools.claude.parent.iterdir()) == [tools.claude]
+    assert not tools.codex.exists()
+
+
+def test_a_codex_file_saved_by_codex_while_this_ran_is_left_as_saved(tools: _Tools) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text('model = "gpt-codex"\n')
+    saved_meanwhile: Final = 'model = "another-model"\n'
+
+    def codex_saves_as_claude_code_lands(staged: str, target: str) -> None:
+        tools.codex.write_text(saved_meanwhile)
+        os.replace(staged, target)
+
+    with pytest.raises(CodexSettingsError, match="changed while this ran"):
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_serving("docs"),
+            codex_version=_codex_with_helpers,
+            codex_login=_login_readable,
+            commit=codex_saves_as_claude_code_lands,
+        )
+
+    assert tools.codex.read_text() == saved_meanwhile
+    assert list(tools.codex.parent.iterdir()) == [tools.codex]
+    assert list(tools.claude_servers()) == ["docs"]
+
+
+@pytest.fixture
+def linked_tools(tools: _Tools, tmp_path: Path) -> _Tools:
+    """Both settings files kept in a dotfiles checkout and linked into place."""
+    dotfiles: Final = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    tools.codex.parent.mkdir()
+    (dotfiles / "claude.json").write_text(json.dumps({"numStartups": 1}))
+    (dotfiles / "config.toml").write_text('model = "gpt-codex"\n')
+    tools.claude.symlink_to(dotfiles / "claude.json")
+    tools.codex.symlink_to(dotfiles / "config.toml")
+    return _Tools(dotfiles / "claude.json", dotfiles / "config.toml")
+
+
+def test_a_key_lands_in_the_files_the_settings_links_point_at_and_the_user_is_told_where_it_lives(
+    tools: _Tools, linked_tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _refresh_docs_with_a_key()
+
+    assert tools.claude.is_symlink() and tools.codex.is_symlink()
+    assert not linked_tools.claude.is_symlink() and not linked_tools.codex.is_symlink()
+    assert linked_tools.claude_servers() == {"docs": _static("docs")}
+    assert json.loads(linked_tools.claude.read_text())["numStartups"] == 1
+    assert linked_tools.codex_servers()["docs"]["http_headers"] == {HEADER: f"Bearer {VIRTUAL_KEY}"}
+    notes: Final = capsys.readouterr().err
+    for link, target in ((tools.claude, linked_tools.claude), (tools.codex, linked_tools.codex)):
+        assert f"Note: {link} is a symlink to {target}, so your key now lives in that file." in notes
+
+
+def test_a_login_writes_through_the_settings_links_and_has_no_key_to_warn_about(
+    tools: _Tools, linked_tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _run(tools, "login", "docs")
+
+    assert tools.claude.is_symlink() and tools.codex.is_symlink()
+    assert "headersHelper" in linked_tools.claude_servers()["docs"]
+    assert "http_headers_helper" in linked_tools.codex_servers()["docs"]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_login_rerun_that_keeps_every_entry_does_not_claim_the_login_is_now_the_credential(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _refresh_docs_with_a_key()
+    written: Final = (tools.claude.read_bytes(), tools.codex.read_bytes())
+    capsys.readouterr()
+
+    _run(tools, "login", "docs")
+
+    output: Final = capsys.readouterr().out
+    assert (tools.claude.read_bytes(), tools.codex.read_bytes()) == written
+    assert output.count("since your entry holds a static key: docs.") == 2
+    assert "Credential:" not in output and "No key was written" not in output
+    assert output.endswith("Nothing was written, so every entry keeps the credential it had.\n")
+
+
+def test_a_codex_file_that_is_not_utf8_is_refused_instead_of_being_rewritten_in_another_encoding(
+    tools: _Tools,
+) -> None:
+    before: Final = 'model = "gpt-codex" # caf\xe9\n'.encode("latin-1")
+    tools.codex.parent.mkdir()
+    tools.codex.write_bytes(before)
+
+    with pytest.raises(CodexSettingsError, match="Could not read Codex settings"):
+        _refresh_docs_with_a_key()
+
+    assert tools.codex.read_bytes() == before
+    assert not tools.claude.exists()

@@ -229,6 +229,8 @@ def _reload_requests_ca_bundle_into_its_preloaded_truststore_context() -> None:
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     if SDK_PACKAGE not in sys.modules:
         _install_sdk_until_first_use()
+    if os.environ.get("JSON_LOGS", "").lower() == "true":
+        importlib.import_module("litellm._logging")
     _trust_system_certificates()
 
     from litellm.proxy.client.cli.main import cli as lite

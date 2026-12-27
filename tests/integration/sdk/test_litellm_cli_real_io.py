@@ -514,7 +514,6 @@ def test_the_mcp_headers_helper_reports_an_output_it_cannot_write_for_any_other_
     [
         pytest.param(("--otel-headers",), '{{"Authorization": "Bearer {key}"}}\n', id="otel headers"),
         pytest.param((), "{key}\n", id="plain token"),
-        pytest.param(("--otel-headers", "--mcp-headers"), '{{"x-litellm-api-key": "Bearer {key}"}}\n', id="both"),
     ],
 )
 def test_every_other_way_to_print_the_stored_login_still_prints_what_it_printed(
@@ -527,6 +526,36 @@ def test_every_other_way_to_print_the_stored_login_still_prints_what_it_printed(
     run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(argv), json.dumps(())), tmp_path)
 
     assert (run["exit"], run["printed"]) == (0, printed.format(key=key))
+
+
+def test_asking_for_both_kinds_of_headers_at_once_is_refused_instead_of_printing_only_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gateway: Final = "http://gateway.invalid"
+    _stored_login(tmp_path, gateway, monkeypatch)
+    argv: Final = ("--base-url", gateway, "auth", "print-token", "--otel-headers", "--mcp-headers")
+
+    run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(argv), json.dumps(())), tmp_path)
+
+    assert (run["exit"], run["printed"]) == (2, "")
+
+
+def test_an_uncaught_error_is_one_json_log_line_when_json_logs_is_on_for_a_command_that_never_uses_the_sdk(
+    tmp_path: Path,
+):
+    unreachable: Final = ("--base-url", "http://127.0.0.1:9", "--api-key", "any-key", "http", "request", "GET", "/x")
+
+    failed: Final = subprocess.run(
+        [sys.executable, "-I", "-c", _from_this_checkout(_RUN_LITE), json.dumps(unreachable)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "HOME": str(tmp_path), "JSON_LOGS": "true", "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+    )
+
+    assert failed.returncode == 1
+    logged: Final = [json.loads(line) for line in failed.stderr.splitlines()]
+    assert [line["level"] for line in logged] == ["ERROR"]
 
 
 @pytest.fixture(scope="module")

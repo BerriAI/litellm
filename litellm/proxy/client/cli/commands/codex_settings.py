@@ -65,7 +65,9 @@ def codex_configure_state_path(settings_path: Path) -> Path:
 
 def _read(settings_path: Path) -> TOMLDocument:
     try:
-        document: Final = tomlkit.parse(settings_path.read_bytes()) if settings_path.exists() else tomlkit.document()
+        document: Final = (
+            tomlkit.parse(settings_path.read_bytes().decode("utf-8")) if settings_path.exists() else tomlkit.document()
+        )
     except (OSError, UnicodeError, TOMLKitError) as error:
         raise CodexSettingsError(
             f"Could not read Codex settings at {settings_path}; no settings were changed"
@@ -98,7 +100,7 @@ def _snapshot(document: TOMLDocument, path: str) -> str | None:
     return tomlkit.dumps(MappingProxyType({"value": values[key]}))
 
 
-def _canonical(document: TOMLDocument) -> str:
+def _canonical(document: Mapping[str, object]) -> str:
     return json.dumps(document, sort_keys=True, default=str)
 
 
@@ -146,7 +148,13 @@ def _receipt(settings_path: Path) -> _Receipt | None:
     return receipt
 
 
-def installed_codex_version(resolve: Callable[[str], str | None] = installed_executable) -> str | None:
+def installed_codex(name: str) -> str | None:
+    """The `codex` on PATH, which is the one `lite codex` starts, found by full path so one planted in the current
+    directory is never run."""
+    return installed_executable(name, scripts_dir="")
+
+
+def installed_codex_version(resolve: Callable[[str], str | None] = installed_codex) -> str | None:
     executable: Final = resolve("codex")
     if executable is None:
         return None
@@ -210,34 +218,56 @@ def read_codex_section(settings_path: Path, section: str) -> tuple[TOMLDocument,
     return document, (_mapping(parent) if parent is not None else _EMPTY)
 
 
+def _without_layout(value: object) -> object:
+    table: Final = _table(value)
+    if table is None or isinstance(table, InlineTable):
+        return value
+    return _replanted(_mapping(table))
+
+
+def _replanted(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """A sub-table read from the file carries the blank lines that followed it, which would pile up on every
+    rewrite, so it is written from its values alone."""
+    return {key: _without_layout(item) for key, item in fields.items()}
+
+
 def _set_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
     existing: Final = document.as_string()
     if section not in document:
-        appended: Final = tomlkit.dumps(MappingProxyType({section: dict(tables)})) + "\n"
+        appended: Final = (
+            tomlkit.dumps(MappingProxyType({section: {name: _replanted(table) for name, table in tables.items()}}))
+            + "\n"
+        )
         return tomlkit.parse((existing + "\n" if existing.strip() else "") + appended)
     updated: Final = tomlkit.parse(existing)
     parent: Final = _table(_mapping(updated).get(section))
     if parent is None:
         return updated
     for name, table in tables.items():
-        parent[name] = tomlkit.parse(tomlkit.dumps(MappingProxyType({"value": table})) + "\n").item("value")
+        parent[name] = tomlkit.parse(tomlkit.dumps(MappingProxyType({"value": _replanted(table)})) + "\n").item("value")
     return updated
 
 
 def with_codex_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
-    """Refuses an inline or dotted-key `section`, whose text tomlkit writes reads back as something else."""
+    """Refuses a `section` tomlkit cannot update in place: an inline or dotted-key one, whose written text reads
+    back as something else, and one whose entry has its tables split around other tables, where the assignment
+    drops a sibling entry."""
     refusal: Final = (
         f"Codex {section} is written in a form this cannot update in place; no settings were changed. "
-        f"Write each entry as its own [{section}.<name>] table, then retry."
+        f"Write each entry as its own [{section}.<name>] table with its sub-tables right below it, then retry."
     )
+    entries: Final = _table(_mapping(document).get(section))
+    expected: Final = {
+        **_mapping(document),
+        section: {**(_mapping(entries) if entries is not None else _EMPTY), **tables},
+    }
     try:
-        updated: Final = _set_tables(document, section, tables)
-        landed: Final = tomlkit.parse(updated.as_string())
-    except TOMLKitError as error:
+        landed: Final = tomlkit.parse(_set_tables(document, section, tables).as_string())
+    except (TOMLKitError, LookupError) as error:
         raise CodexSettingsError(refusal) from error
-    if _canonical(landed) != _canonical(updated):
+    if _canonical(landed) != _canonical(expected):
         raise CodexSettingsError(refusal)
-    return updated
+    return landed
 
 
 def stage_codex_settings(settings_path: Path, document: TOMLDocument) -> str:

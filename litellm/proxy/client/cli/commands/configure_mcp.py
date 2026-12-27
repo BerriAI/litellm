@@ -35,7 +35,6 @@ from .claude_settings import (
     ClaudeSettingsError,
     StaticToken,
     claude_settings_path,
-    installed_executable,
     land_claude_settings,
     lite_api_key_helper,
     load_json_or_empty,
@@ -44,6 +43,7 @@ from .claude_settings import (
 from .codex_settings import (
     CodexSettingsError,
     codex_is_at_least,
+    installed_codex,
     installed_codex_version,
     land_codex_settings,
     read_codex_section,
@@ -64,6 +64,40 @@ _HELPER_MIN_CODEX: Final = (0, 148, 0)
 _WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
 _MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
 _MISROUTED_CHARACTERS: Final = frozenset(",?#")
+_NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
+    (
+        "anthropic",
+        "assemblyai",
+        "azure",
+        "azure_ai",
+        "azure_speech",
+        "bedrock",
+        "cohere",
+        "comprehendmedical",
+        "cursor",
+        "eu.assemblyai",
+        "fal_ai",
+        "gemini",
+        "gigachat",
+        "lens",
+        "milvus",
+        "mistral",
+        "nvidia_nim",
+        "openai",
+        "openai_passthrough",
+        "openrouter",
+        "opensearch",
+        "scalar",
+        "search",
+        "swagger",
+        "tinyfish",
+        "transcribe",
+        "vertex-ai",
+        "vertex_ai",
+        "vllm",
+        "watsonx",
+    )
+)
 _STATIC_KEY_HEADERS: Final = frozenset((MCP_API_KEY_HEADER, "authorization"))
 _LITE_EXECUTABLES: Final = frozenset(("lite", "lite.exe"))
 _LITE_HELPER_ARGS: Final = ("auth", "print-token", MCP_HEADERS_FLAG)
@@ -91,9 +125,9 @@ class _CodexNames:
 
 
 _CODEX_NAMES: Final = _CodexNames(
-    re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _ and - (0.152.0 and newer also load . : and @)"
+    re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _, and - (0.152.0 and newer also load . : and @)"
 )
-_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@/.-]+"), "letters, digits and _ - . : @")
+_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@/.-]+"), "letters, digits, and _ - . : @")
 
 _SERVER_LIST: Final = TypeAdapter(tuple[_ListedServer, ...])
 _TABLE_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -159,7 +193,8 @@ def _listing_error(gateway: str, error: PiSyncError, credential: ClaudeCredentia
             f"Could not connect. Is the proxy at {gateway} running, "
             "and is --gateway-url (or LITELLM_PROXY_URL) correct?"
         )
-    return f"The proxy at {gateway} answered, so check that it is a LiteLLM proxy and is healthy."
+    answered: Final = "answered" if error.status is None else f"answered HTTP {error.status}"
+    return f"The proxy at {gateway} {answered}, so check that it is a LiteLLM proxy and is healthy."
 
 
 def _stored_login(settings: ConnectionSettings, vault: SecretVault) -> tuple[str, str]:
@@ -226,6 +261,17 @@ def _inline_table(values: Mapping[str, object]) -> InlineTable:
     return reduce(lambda table, item: table.append(*item), values.items(), tomlkit.inline_table())
 
 
+def _without_env_key(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """Codex applies `env_http_headers` after `http_headers`, so a key header left there would win over the
+    static key this run writes."""
+    from_env: Final = _table_fields(fields.get("env_http_headers"))
+    others: Final = {name: value for name, value in from_env.items() if name.lower() != MCP_API_KEY_HEADER}
+    if len(others) == len(from_env):
+        return fields
+    kept: Final = {key: value for key, value in fields.items() if key != "env_http_headers"}
+    return {**kept, "env_http_headers": _inline_table(others)} if others else kept
+
+
 def _codex_entry(url: str, credential: ClaudeCredential, existing: object) -> Mapping[str, object]:
     theirs: Final = _table_fields(existing)
     other_headers: Final = {
@@ -237,7 +283,7 @@ def _codex_entry(url: str, credential: ClaudeCredential, existing: object) -> Ma
     match credential:
         case StaticToken(token=token):
             headers: Final = _inline_table({**other_headers, MCP_API_KEY_HEADER: f"Bearer {token}"})
-            return {"url": url, "http_headers": headers, **kept}
+            return {"url": url, "http_headers": headers, **_without_env_key(kept)}
         case ApiKeyHelper(command=command) if other_headers:
             return {"url": url, "http_headers_helper": command, "http_headers": _inline_table(other_headers), **kept}
         case ApiKeyHelper(command=command):
@@ -323,7 +369,29 @@ def _sync(
     )
 
 
+def _bytes_now(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _land_if_untouched(
+    path: Path,
+    read: bytes | None,
+    refusal: Callable[[str], Exception],
+    land: Callable[[str, Callable[[str, str], None]], None],
+    staged: str,
+    commit: Callable[[str, str], None],
+) -> None:
+    """The tool itself may save its settings while this runs, and replacing the file then would undo that."""
+    if _bytes_now(path) != read:
+        raise refusal(f"{path} changed while this ran, so it was left as it is. Run `lite configure mcp` again.")
+    land(staged, commit)
+
+
 def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredential) -> _Plan:
+    read: Final = _bytes_now(path)
     settings: Final = load_json_or_empty(path)
     servers: Final = settings.get(_CLAUDE_SERVERS_KEY, {})
     if not isinstance(servers, dict):
@@ -346,11 +414,16 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
     entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
     return _Plan(
-        "Claude Code", path, sync, partial(stage_claude_settings, path, merged), partial(land_claude_settings, path)
+        "Claude Code",
+        path,
+        sync,
+        partial(stage_claude_settings, path, merged),
+        partial(_land_if_untouched, path, read, ClaudeSettingsError, partial(land_claude_settings, path)),
     )
 
 
 def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential, names: _CodexNames) -> _Plan:
+    read: Final = _bytes_now(path)
     document, servers = read_codex_section(path, _CODEX_SERVERS_KEY)
     loaded: Final = {name: entry for name, entry in servers.items() if names.pattern.fullmatch(name)}
     sync: Final = _sync(
@@ -362,7 +435,13 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
     )
     tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     updated: Final = with_codex_tables(document, _CODEX_SERVERS_KEY, tables)
-    return _Plan("Codex", path, sync, partial(stage_codex_settings, path, updated), partial(land_codex_settings, path))
+    return _Plan(
+        "Codex",
+        path,
+        sync,
+        partial(stage_codex_settings, path, updated),
+        partial(_land_if_untouched, path, read, CodexSettingsError, partial(land_codex_settings, path)),
+    )
 
 
 def codex_login_refusal(
@@ -417,10 +496,12 @@ def _plans(
 ) -> tuple[_Plan, ...]:
     claude_dir: Final = settings_path_for("claude").parent
     codex_path: Final = settings_path_for("codex")
-    claude: Final = _installed("claude", claude_dir)
+    claude: Final = (
+        (_plan_claude(claude_mcp_path(os.environ), urls, credential),) if _installed("claude", claude_dir) else ()
+    )
     codex_skipped: Final = (
         _codex_refusal(credential, codex_version, codex_login)
-        if _installed("codex", codex_path.parent, installed_executable)
+        if _installed("codex", codex_path.parent, installed_codex)
         else "Codex is not installed."
     )
     codex_names: Final = (
@@ -440,7 +521,7 @@ def _plans(
             f"{codex_names.loads}."
         )
     return (
-        *((_plan_claude(claude_mcp_path(os.environ), urls, credential),) if claude else ()),
+        *claude,
         *(
             (_plan_codex(codex_path, codex_urls, credential, codex_names),)
             if codex_skipped is None and codex_urls
@@ -517,15 +598,15 @@ def configure_mcp_servers(
         for name in listed
         if "/" not in name and (name in _MISROUTED_NAMES or not _MISROUTED_CHARACTERS.isdisjoint(name))
     )
+    taken: Final = tuple(name for name in listed if name in _NAMES_OF_OTHER_GATEWAY_APIS)
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
     if misrouted:
         click.echo(f"Skipped {', '.join(misrouted)}, since the gateway would route that URL beyond that one server.")
-    urls: Final = {
-        name: f"{gateway}/{quote(name, safe='')}/mcp"
-        for name in listed
-        if name not in unroutable and name not in misrouted
-    }
+    if taken:
+        click.echo(f"Skipped {', '.join(taken)}, since the gateway serves another of its APIs at that URL.")
+    skipped: Final = frozenset((*unroutable, *misrouted, *taken))
+    urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if name not in skipped}
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     _write(plans, commit)
     if not plans:
@@ -537,9 +618,19 @@ def configure_mcp_servers(
             f"More than one MCP server is listed as {', '.join(shared)}. The gateway routes each of those names to "
             "one server, so the others get no entry."
         )
+    if not written:
+        click.echo("Nothing was written, so every entry keeps the credential it had.")
+        return
     match credential:
         case StaticToken():
             click.echo(f"Credential: your virtual key, written as a static {MCP_API_KEY_HEADER} header.")
+            for plan in plans:
+                if plan.sync.written and plan.path.is_symlink():
+                    click.echo(
+                        f"Note: {plan.path} is a symlink to {plan.path.resolve()}, so your key now lives in that "
+                        "file. Keep it out of version control.",
+                        err=True,
+                    )
         case ApiKeyHelper():
             click.echo(
                 f"Credential: your `lite login`, read by `lite auth print-token {MCP_HEADERS_FLAG}` on each connect. "
