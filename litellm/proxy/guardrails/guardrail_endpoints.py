@@ -156,6 +156,7 @@ def _as_str_object_mapping(mapping: Mapping[str, object]) -> Mapping[str, object
 
 
 _HEADER_PARAMS: Final = frozenset({"headers", "custom_headers"})
+_NON_SECRET_PARAMS: Final = frozenset({"keyword_redaction_tag"})
 
 
 def _masked_headers(value: object) -> object:
@@ -165,7 +166,10 @@ def _masked_headers(value: object) -> object:
 
 def _masked_guardrail_params(params: Mapping[str, object]) -> Mapping[str, object]:
     masked: Final = get_masked_values(params, unmasked_length=4, number_of_asterisks=4)
-    return {key: _masked_headers(value) if key in _HEADER_PARAMS else value for key, value in masked.items()}
+    return {
+        key: params[key] if key in _NON_SECRET_PARAMS else _masked_headers(value) if key in _HEADER_PARAMS else value
+        for key, value in masked.items()
+    }
 
 
 def _stored_unless_changed(requested: object, stored: object, shown: object, depth: int = 0) -> object:

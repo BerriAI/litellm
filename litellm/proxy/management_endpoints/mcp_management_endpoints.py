@@ -3634,12 +3634,21 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    def _drop_echoed_issuer(payload: UpdateMCPServerRequest) -> None:
+    def _drop_echoed_issuer(payload: UpdateMCPServerRequest) -> str | None:
         """The edit form, and any client that reads a server and writes it back, sends the discovered issuer. A caller
-        that asks to have what it sends kept means it."""
+        that asks to have what it sends kept means it.
+
+        Returns that issuer, which the server's client was registered with. A server moving to another address keeps it,
+        since the new address may advertise none."""
         registered: Final = global_mcp_server_manager.get_registry().get(payload.server_id)
-        if not payload.preserve_explicit_oauth_settings and echoes_discovered_issuer(registered, payload.issuer):
+        if registered is None or payload.preserve_explicit_oauth_settings:
+            return None
+        if not echoes_discovered_issuer(registered, payload.issuer):
+            return None
+        moved: Final = payload.url is not None and mcp_url_key(payload.url) != mcp_url_key(registered.url)
+        if not moved:
             payload.model_fields_set.discard("issuer")
+        return payload.issuer
 
     def _with_catalog_auth_method(payload: UpdateMCPServerRequest) -> UpdateMCPServerRequest:
         registered: Final = global_mcp_server_manager.get_registry().get(payload.server_id)
@@ -3697,7 +3706,7 @@ if MCP_AVAILABLE:
         )
 
         sent_fields: Final = frozenset(payload.fields_set())  # a role is judged on these, as sent
-        _drop_echoed_issuer(payload)
+        discovered_issuer: Final = _drop_echoed_issuer(payload)
         payload_fields_set: Final = set(payload.fields_set())
 
         # Validate and normalize payload fields
@@ -3815,6 +3824,7 @@ if MCP_AVAILABLE:
             check=by_role.check if by_role else None,
             audit=audit_mcp_server("updated", user_api_key_dict, litellm_changed_by, accounts),
             accounts=accounts,
+            discovered_issuer=discovered_issuer,
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):

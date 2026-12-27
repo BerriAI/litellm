@@ -295,6 +295,11 @@ func (r *teamRoster) settingsFor(member *teamRosterMember) teamMemberSettings {
 func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
+	if recordsMemberBudgetConfigured(d) && !d.HasChangesExcept(memberBudgetConfiguredAttr) {
+		log.Printf("[INFO] Recorded %s for team member %s, nothing to send", memberBudgetConfiguredAttr, d.Id())
+		return nil
+	}
+
 	updateData := map[string]interface{}{
 		"user_id":    d.Get("user_id").(string),
 		"user_email": d.Get("user_email").(string),

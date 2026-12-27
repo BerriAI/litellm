@@ -128,6 +128,10 @@ class InMemoryCache(BaseCache):
     def for_responses(cls) -> "InMemoryCache":
         return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=content_size_kb)
 
+    def skipped_for_size(self, key: str) -> bool:
+        cache_dict: Final[Mapping[object, object]] = self.cache_dict  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
+        return self._size_kb is not None and self.max_size_in_memory != 0 and key not in cache_dict
+
     def check_value_size(self, value: object):
         """
         Check if value size exceeds max_size_per_item (1MB)
