@@ -40,30 +40,28 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
 
     def decorator(func):
         @wraps(func)
-        def wrapper(*args: object, **kwargs):
+        def wrapper(*args: object, **kwargs: object):
             async def async_func():
                 return func(*args, **kwargs)
 
             thread: Final = _LoopWrapper()
             thread.start()
             future: Final = asyncio.run_coroutine_threadsafe(async_func(), thread.loop)
-            local_timeout_duration = timeout_duration
-            if "force_timeout" in kwargs and kwargs["force_timeout"] is not None:
-                local_timeout_duration = kwargs["force_timeout"]
-            elif "request_timeout" in kwargs and kwargs["request_timeout"] is not None:
-                local_timeout_duration = kwargs["request_timeout"]
+            per_call_timeout: Final = _per_call_timeout_seconds(kwargs)
+            local_timeout_duration: Final = timeout_duration if per_call_timeout is None else per_call_timeout
             try:
-                result: Final = future.result(timeout=local_timeout_duration)
-            except futures.TimeoutError:
-                thread.stop_loop()
-                model: Final = args[0] if len(args) > 0 else kwargs["model"]
+                return future.result(timeout=local_timeout_duration)
+            except futures.TimeoutError as error:
+                model: Final = args[0] if len(args) > 0 else kwargs.get("model")
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
                     model=model,  # [TODO]: replace with logic for parsing out llm provider from model name
                     llm_provider="openai",
-                )
-            thread.stop_loop()
-            return result
+                ) from error
+            finally:
+                thread.stop_loop()
+                if future.done():
+                    thread.join(timeout=1.0)
 
         @wraps(func)
         async def async_wrapper(*args: object, **kwargs: object):
@@ -116,15 +114,18 @@ class _LoopWrapper(Thread):
     def run(self) -> None:
         try:
             self.loop.run_forever()
-            self.loop.call_soon_threadsafe(self.loop.close)
-        except Exception:
-            # Log exception here
-            pass
         finally:
             self.loop.close()
             asyncio.set_event_loop(None)
 
-    def stop_loop(self) -> None:
+    def _stop_on_loop(self) -> None:
         for task in asyncio.all_tasks(self.loop):
             task.cancel()
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.loop.stop()
+
+    def stop_loop(self) -> None:
+        if not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(self._stop_on_loop)
+            except RuntimeError:
+                pass
