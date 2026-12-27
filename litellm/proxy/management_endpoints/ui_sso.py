@@ -114,6 +114,7 @@ from litellm.proxy.common_utils.admin_ui_utils import (
     is_admin_ui_disabled,
     show_missing_vars_in_env,
 )
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.html_forms.jwt_display_template import (
     jwt_display_template,
 )
@@ -2318,6 +2319,9 @@ async def get_user_info_from_db(
             prisma_client=prisma_client,
             raise_database_outage=resolved_by_database_only,
         )
+        if user_info is not None and user_info.user_id is not None:
+            # auth serves the cached user, so a role this sign-in just changed must not outlive the update
+            await evict_and_broadcast(cache_keys=(user_info.user_id,), user_api_key_cache=user_api_key_cache)
 
         await SSOAuthenticationHandler.add_user_to_teams_from_sso_response(
             result=result,

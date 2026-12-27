@@ -2059,6 +2059,9 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
         user_id="emp-idp-1", sso_user_id="emp-idp-1", user_email="old@example.com", user_role="proxy_admin"
     )
 
+    cache: Final = DualCache()
+    await cache.async_set_cache(key="emp-idp-1", value=stored)
+
     async def lookup(user_id: str, **_: object) -> LiteLLM_UserTable | None:
         return stored if user_id == "emp-idp-1" else None
 
@@ -2075,7 +2078,7 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
         signed_in: Final = await get_user_info_from_db(
             result=CustomOpenID(id="idp-1", email="new@example.com", provider="generic", team_ids=[]),
             prisma_client=MagicMock(),
-            user_api_key_cache=MagicMock(),
+            user_api_key_cache=cache,
             proxy_logging_obj=MagicMock(),
             user_email="new@example.com",
             user_defined_values={
@@ -2090,6 +2093,7 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
         )
 
     assert signed_in is stored, "the sign-in must update the stored account, not try to create a second one"
+    assert await cache.async_get_cache(key="emp-idp-1") is None, "auth must not keep serving the role from before"
 
 
 @pytest.mark.asyncio
