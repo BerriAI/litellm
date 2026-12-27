@@ -948,6 +948,35 @@ def test_a_non_finite_provider_reported_cost_counts_as_unreported(reported: obje
     assert provider_reported_usage_cost({"cost": {"total_cost": 0.25}}, "openrouter") == 0.25
 
 
+_LIST_PRICE: Final = {"list_cost": 0.00412}
+
+
+@pytest.mark.parametrize(
+    ("provider", "bill_provider_reported_cost", "usage", "expected"),
+    (
+        pytest.param("opencode", False, {"cost": 0.0022, "opencode": _LIST_PRICE}, 0.0022, id="console-cost-first"),
+        pytest.param("opencode", False, {"opencode": _LIST_PRICE}, 0.00412, id="console-falls-back-to-the-list-price"),
+        pytest.param(
+            "opencode_go", False, {"cost": 0.0, "opencode": _LIST_PRICE}, 0.00412, id="go-bills-the-list-price"
+        ),
+        pytest.param("opencode", True, {"cost": 0.0022, "opencode": _LIST_PRICE}, 0.0022, id="opted-in-console-cost"),
+        pytest.param("opencode", True, {"cost": 0, "opencode": _LIST_PRICE}, 0.0, id="opted-in-console-keeps-a-zero"),
+        pytest.param("opencode", True, {"opencode": _LIST_PRICE}, None, id="opted-in-console-has-no-list-fallback"),
+        pytest.param(
+            "opencode", True, {"cost": -0.5, "opencode": _LIST_PRICE}, None, id="opted-in-console-refuses-negative"
+        ),
+        pytest.param("opencode_go", True, {"cost": 0.0, "opencode": _LIST_PRICE}, 0.0, id="opted-in-go-keeps-a-zero"),
+        pytest.param(
+            "opencode_go", True, {"cost": -0.5, "opencode": _LIST_PRICE}, None, id="opted-in-go-refuses-negative"
+        ),
+    ),
+)
+def test_an_opted_in_opencode_deployment_bills_usage_cost_and_never_the_list_price(
+    provider: str, bill_provider_reported_cost: bool, usage: Mapping[str, object], expected: float | None
+) -> None:
+    assert provider_reported_usage_cost(usage, provider, bill_provider_reported_cost) == expected
+
+
 @pytest.mark.parametrize("header_cost", [float("nan"), float("inf")])
 def test_a_non_finite_response_cost_header_counts_as_unreported(header_cost: float) -> None:
     response: Final = ModelResponse()
