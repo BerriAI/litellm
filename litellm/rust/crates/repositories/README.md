@@ -71,6 +71,12 @@ For a multi-statement writer that used raw SQL, use `Database::transaction_in(De
 DATABASE_URL=postgresql://... cargo test -p litellm-repositories --locked -- --include-ignored
 ```
 
+## Discovery transactions
+
+Discovery uses its own connection for each claim, renewal, and publication. The Python host resolves the current endpoint at checkout. A single transaction keeps the switch and source locks, clock, staged agents, and publication together. The stage must finish before taking locks. A read uses a repeatable read snapshot. The optional registration lookup uses a savepoint.
+
+COPY uses the SQL from the checked query macro and streams escaped text on that transaction. To describe queries against its temporary table, sqlx-prepare creates a stand-in in the disposable preparation database from the same stage.sql definition. The application only creates the temporary table. There is no deployed discovery_observed relation.
+
 ## Query metadata
 
 For daily activity, edit `src/daily_activity/templates/*.sql.in` and the source list in `crates/db-testing/src/bin/sqlx-prepare/activity.rs`. Each output names just the tables that report needs. From `litellm/rust`, run `cargo run -p litellm-db-testing --locked --bin sqlx-prepare -- --queries-only` to expand the templates without PostgreSQL. Add `--check` to verify the files without writing. The full prepare and check below also handle the generated statements.

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(s) AS \"record!: RawJson\"\nFROM \"LiteLLM_ResourceDiscoverySource\" AS s\nWHERE scan_id IS NOT NULL\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "record!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "da099e79af9d6ab9a1139c6e5f6864b2b263c402d6862197fa99aac73ddae94d"
+}

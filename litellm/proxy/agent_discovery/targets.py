@@ -6,15 +6,13 @@ from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import unquote
 
-import psycopg
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.proxy.agent_endpoints.agent_fields import SECRET_REFERENCES
+from litellm.repositories.rows.discovery import DiscoveryRowsRepository
 from litellm.types.agents import AgentResponse
-
-from .records import Connection
 
 # Params that can send a call somewhere other than the model and address an agent names.
 _REDIRECTS: Final = (
@@ -147,18 +145,11 @@ def _database_target(row: Mapping[str, object], credentials: Credentials) -> Tar
     return Target(agent.litellm_params or {}, agent.agent_card_params.get("url"), credentials=credentials)
 
 
-async def registrations(db: Connection) -> Targets | None:
+async def registrations(db: DiscoveryRowsRepository) -> Targets | None:
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry, parse_agent_litellm_params
 
-    try:
-        async with db.transaction():
-            rows: Final = await (
-                await db.execute(
-                    """SELECT a.*, to_jsonb(i) AS identity FROM "LiteLLM_AgentsTable" a
-                    LEFT JOIN "LiteLLM_AgentIdentity" i USING (agent_id)"""
-                )
-            ).fetchall()
-    except psycopg.Error:
+    rows: Final = await db.registrations()
+    if rows is None:
         return None
     # One read for every listed agent. The first credential of a name is the one a call uses.
     credentials: Final = {item.credential_name: item.credential_values for item in reversed(litellm.credential_list)}

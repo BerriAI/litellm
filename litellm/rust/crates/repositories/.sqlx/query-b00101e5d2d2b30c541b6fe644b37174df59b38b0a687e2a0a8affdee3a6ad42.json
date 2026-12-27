@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\"\nSET scan_id=NULL,expires=NULL,result=$1,error=$2,due=$3,failures=$4,crashes=$5,\n    retry_after=greatest(retry_after,$6),state=CASE WHEN $7 THEN 'paused' ELSE state END,\n    revision=revision+CASE WHEN $7 AND state<>'paused' THEN 1 ELSE 0 END,\n    successful_finish=CASE WHEN $8 THEN clock_timestamp() ELSE successful_finish END\nWHERE source_id=$9\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int4",
+        "Int4",
+        "Timestamptz",
+        "Bool",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b00101e5d2d2b30c541b6fe644b37174df59b38b0a687e2a0a8affdee3a6ad42"
+}

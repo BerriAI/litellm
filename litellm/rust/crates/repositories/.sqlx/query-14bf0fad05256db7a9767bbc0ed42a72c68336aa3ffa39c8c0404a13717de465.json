@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH first_setup AS (\n    INSERT INTO \"LiteLLM_Config\"(param_name) VALUES ($1)\n    ON CONFLICT DO NOTHING RETURNING param_name\n)\nINSERT INTO \"LiteLLM_Config\"(param_name,param_value)\n  SELECT $2,'{\"stopped\":false}'::jsonb FROM first_setup WHERE NOT EXISTS\n  (SELECT FROM \"LiteLLM_ResourceDiscoverySource\")\n  ON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14bf0fad05256db7a9767bbc0ed42a72c68336aa3ffa39c8c0404a13717de465"
+}

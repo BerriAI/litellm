@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(s) AS \"record!: RawJson\"\nFROM \"LiteLLM_ResourceDiscoverySource\" AS s\nWHERE resource_type='agent'\nORDER BY source_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "record!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f0e2aa63911e23964641d8778d1ca5a41b84f2cf46f22600ece0239831816556"
+}

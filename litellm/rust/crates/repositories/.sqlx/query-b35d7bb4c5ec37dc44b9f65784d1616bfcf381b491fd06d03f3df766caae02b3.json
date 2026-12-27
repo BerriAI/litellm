@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\" SET inventory_revision=inventory_revision+1\nWHERE source_id=$1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b35d7bb4c5ec37dc44b9f65784d1616bfcf381b491fd06d03f3df766caae02b3"
+}

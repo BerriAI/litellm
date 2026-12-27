@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\"\nSET expires=clock_timestamp()+make_interval(secs=>$1)\nWHERE source_id=$2 AND expires>clock_timestamp()\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f60bbb0082b316c9a8dca219c6b53a34bb19fe9c1ecdd541bfcca2c55270ecf"
+}

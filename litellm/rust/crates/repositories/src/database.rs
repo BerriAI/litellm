@@ -220,6 +220,13 @@ pub(crate) struct Transaction<'c> {
 }
 
 impl Transaction<'_> {
+    pub(crate) async fn copy_in(
+        &mut self,
+        query: impl sqlx::Execute<'static, Postgres>,
+    ) -> Result<sqlx::postgres::PgCopyIn<&mut PgConnection>, litellm_db::Error> {
+        Ok(self.inner.copy_in_raw(query.sql().as_str()).await?)
+    }
+
     pub(crate) async fn set_partition_args(&mut self, args: &str) -> Result<(), litellm_db::Error> {
         set_local(
             self,

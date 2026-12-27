@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\" SET due=$1 WHERE source_id=$2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aecfb0f645d06a07dbb35aa30a5276e61201d68ba174f5296e32bf0d759ffdcc"
+}

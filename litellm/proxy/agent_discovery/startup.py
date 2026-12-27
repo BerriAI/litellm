@@ -40,6 +40,8 @@ def _connection() -> tuple[str, str | None]:
     prisma, libpq = (dict(parse_qsl(urlsplit(value).query)) for value in (url, dsn))
     unchecked: Final = prisma.get("sslmode") == "disable" or prisma.get("sslaccept") in (None, "accept_invalid_certs")
     checked: Final = "sslrootcert" in libpq and libpq.get("sslmode") == "verify-full"
+    if prisma.get("channel_binding") == "require" or prisma.get("gssencmode") == "require":
+        raise Unavailable
     if "sslidentity" in prisma or not (unchecked or checked):
         # The translation dropped a client certificate or the server check. Refuse a weaker connection than Prisma's.
         raise Unavailable

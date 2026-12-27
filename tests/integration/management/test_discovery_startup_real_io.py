@@ -5,11 +5,11 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from psycopg.conninfo import conninfo_to_dict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -21,6 +21,7 @@ from litellm.proxy.agent_discovery.startup import lifespan
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from tests.integration.management._discovery import (
     AWS,
+    observer,
     saved,
 )
 from tests.integration.management._discovery_startup import isolated_store
@@ -52,10 +53,13 @@ async def test_discovery_reconnects_with_the_current_prisma_url(store: Store, mo
         assert isinstance(active, Store)
         for name in ("original", "rotated", "refreshed"):
             monkeypatch.setenv("DATABASE_URL", prefix + name)
-            async with active.transaction(read=True) as tx:
-                assert await (await tx.db.execute("SELECT current_setting('application_name') AS name")).fetchone() == {
-                    "name": name
-                }
+            async with active.transaction(read=True), observer(store) as db:
+                result: Final = await db.execute(
+                    """SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                    WHERE datname=current_database() AND application_name=%s AND xact_start IS NOT NULL) AS connected""",
+                    (name,),
+                )
+                assert await result.fetchone() == {"connected": True}
         monkeypatch.delenv("DATABASE_URL")
         with pytest.raises(Unavailable):
             async with active.transaction(read=True):
@@ -67,9 +71,8 @@ async def test_discovery_reconnects_with_the_current_prisma_url(store: Store, mo
 async def test_discovery_uses_the_public_schema_when_the_url_names_none(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    given: Final = conninfo_to_dict(os.environ["DATABASE_URL"].partition("?")[0])
-    address: Final = f"{given['user']}:{given['password']}@{given['host']}:{given['port']}/{given['dbname']}"
-    monkeypatch.setenv("DATABASE_URL", f"postgresql://{address}?options=-csearch_path%3Dpg_catalog")
+    endpoint: Final = urlsplit(os.environ["DATABASE_URL"])
+    monkeypatch.setenv("DATABASE_URL", urlunsplit(endpoint._replace(query="options=-csearch_path%3Dpg_catalog")))
     app: Final = FastAPI()
     async with lifespan(app, lambda: None):
         active: Final[object] = getattr(app.state, "discovery", None)
@@ -81,6 +84,8 @@ async def test_discovery_uses_the_public_schema_when_the_url_names_none(
     ("query", "starts"),
     [
         ("sslmode=require&sslaccept=strict", False),
+        ("channel_binding=require", False),
+        ("gssencmode=require", False),
         ("sslmode=require&sslidentity=client.p12", False),
         ("sslmode=require&sslaccept=strict&sslrootcert=ca.pem", False),
         ("sslmode=require&sslaccept=strict&sslcert=ca.pem", True),

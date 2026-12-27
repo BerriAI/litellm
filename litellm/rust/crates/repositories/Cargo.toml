@@ -23,7 +23,7 @@ macro_rules_attribute.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_with.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["uuid"] }
 strum.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true

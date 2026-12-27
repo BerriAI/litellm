@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ResourceDiscoveryInventory\" AS i\n(source_id,resource_type,external_id,name,version,first_seen,last_seen)\nSELECT $2,'agent',external_id,name,version,$1,$1 FROM discovery_observed\nON CONFLICT (source_id,resource_type,external_id) DO UPDATE\nSET name=excluded.name,version=excluded.version,last_seen=excluded.last_seen,missing_since=NULL\nWHERE (i.name,i.version) IS DISTINCT FROM (excluded.name,excluded.version) OR i.missing_since IS NOT NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a6191448aafdbb9eff99808f039fe6ea22bdd6099cef469c233d03ce1b7e4b1a"
+}

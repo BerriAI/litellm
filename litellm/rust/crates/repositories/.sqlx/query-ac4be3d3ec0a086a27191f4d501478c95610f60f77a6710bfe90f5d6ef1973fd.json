@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\" AS s SET name=$1,interval_seconds=$2,credential_name=$3,\nstate=$4,revision=revision+1,\nresult=CASE WHEN $5 THEN NULL ELSE result END,error=CASE WHEN $5 THEN NULL ELSE error END,\ndue=CASE WHEN scan_id IS NULL THEN $6 ELSE due END,crashes=0 WHERE source_id=$7\nRETURNING to_jsonb(s) AS \"record!: RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "record!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Bool",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ac4be3d3ec0a086a27191f4d501478c95610f60f77a6710bfe90f5d6ef1973fd"
+}

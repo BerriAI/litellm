@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\" SET due=$1\nWHERE resource_type='agent' AND due>$1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2926c4c471250d1ee98c7328f8999b62902819ea0817ffaaf25e19a4417ca1ea"
+}

@@ -2,7 +2,6 @@ from datetime import datetime
 from typing import Final, Literal
 from uuid import UUID, uuid4
 
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import CredentialName, DiscoverySource
@@ -40,29 +39,19 @@ async def create(store: Store, source: DiscoverySource) -> DiscoverySourceHealth
     async with store.transaction(setup=True) as tx:
         if refusal := _duplicate(tx, source):
             raise refusal
-        row: Final = await (
-            await tx.db.execute(
-                """
-            INSERT INTO "LiteLLM_ResourceDiscoverySource"
-            (source_id,name,credential_name,scope,provider,resource_type,account,project,region,
-             project_number,interval_seconds,due)
-            VALUES (%s,%s,%s,%s,%s,'agent',%s,%s,%s,%s,%s,%s) RETURNING *
-        """,
-                (
-                    uuid4(),
-                    source.name,
-                    source.credential_name,
-                    source.scope,
-                    source.provider,
-                    source.account,
-                    source.project,
-                    source.region,
-                    source.project_number,
-                    source.interval_seconds,
-                    tx.now,
-                ),
-            )
-        ).fetchone()
+        row: Final = await tx.db.create(
+            uuid4(),
+            name=source.name,
+            credential_name=source.credential_name,
+            scope=source.scope,
+            provider=source.provider,
+            account=source.account,
+            project=source.project,
+            region=source.region,
+            project_number=source.project_number,
+            interval_seconds=source.interval_seconds,
+            due=tx.now,
+        )
         if row is None:
             raise Unavailable
         return source_health(tx, Record.from_row(row))
@@ -97,17 +86,15 @@ async def edit(store: Store, source_id: UUID, patch: DiscoverySourceEdit) -> Dis
         if old.scan_id is not None and (moved or state != old.state):
             await tx.end(old, None)
         # What an old identity found says nothing about the new one.
-        row: Final = await (
-            await tx.db.execute(
-                """
-            UPDATE "LiteLLM_ResourceDiscoverySource" SET name=%s,interval_seconds=%s,credential_name=%s,
-            state=%s,revision=revision+1,
-            result=CASE WHEN %s THEN NULL ELSE result END,error=CASE WHEN %s THEN NULL ELSE error END,
-            due=CASE WHEN scan_id IS NULL THEN %s ELSE due END,crashes=0 WHERE source_id=%s RETURNING *
-        """,
-                (source.name, source.interval_seconds, source.credential_name, state, moved, moved, tx.now, source_id),
-            )
-        ).fetchone()
+        row: Final = await tx.db.edit(
+            source_id,
+            name=source.name,
+            interval_seconds=source.interval_seconds,
+            credential_name=source.credential_name,
+            state=state,
+            moved=moved,
+            due=tx.now,
+        )
         if row is None:
             raise Unavailable
         return source_health(tx, Record.from_row(row))
@@ -123,20 +110,14 @@ async def stop(store: Store, stopped: bool, actor: str) -> DiscoverySwitch:
             stopped_at=tx.now.isoformat() if stopped else None,
             resumed_at=None if stopped else tx.now.isoformat(),
         )
-        await tx.db.execute(
-            'UPDATE "LiteLLM_Config" SET param_value=%s WHERE param_name=%s', (Jsonb(setting.model_dump()), store.key)
-        )
+        await tx.db.set_switch(setting.model_dump_json(), store.key)
         if stopped:
             for record in tx.records:
                 if record.scan_id is not None:
                     await tx.end(record, None)
         else:
             # Every source is stale until its next success, which can otherwise be a week away.
-            await tx.db.execute(
-                """UPDATE "LiteLLM_ResourceDiscoverySource" SET due=%s
-              WHERE resource_type='agent' AND due>%s""",
-                (tx.now, tx.now),
-            )
+            await tx.db.schedule_all(tx.now)
         return setting
 
 
@@ -149,7 +130,5 @@ async def sync(store: Store, source_id: UUID) -> datetime:
         eligible: Final = Quotas.of(tx.switch, tx.records).eligible(queued)
         if eligible is None:
             raise Conflict("scanning_stopped" if tx.switch.stopped else "source_inactive")
-        await tx.db.execute(
-            'UPDATE "LiteLLM_ResourceDiscoverySource" SET due=%s WHERE source_id=%s', (queued.due, source_id)
-        )
+        await tx.db.schedule(queued.due, source_id)
     return eligible

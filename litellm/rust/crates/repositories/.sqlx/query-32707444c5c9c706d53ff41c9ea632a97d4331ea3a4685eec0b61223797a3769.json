@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoverySource\" SET retry_after=greatest(retry_after,$1)\nWHERE source_id=$2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32707444c5c9c706d53ff41c9ea632a97d4331ea3a4685eec0b61223797a3769"
+}

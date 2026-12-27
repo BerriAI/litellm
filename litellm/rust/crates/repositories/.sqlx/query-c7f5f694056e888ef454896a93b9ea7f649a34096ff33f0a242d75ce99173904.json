@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoveryInventory\" i\nSET missing_since=$1 WHERE source_id=$2 AND resource_type='agent' AND missing_since IS NULL\nAND NOT EXISTS (SELECT FROM discovery_observed o WHERE o.external_id=i.external_id)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7f5f694056e888ef454896a93b9ea7f649a34096ff33f0a242d75ce99173904"
+}

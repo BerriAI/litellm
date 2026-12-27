@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "COPY discovery_observed (external_id, name, version) FROM STDIN\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ffcda256b86e421f80ee7af87ba4f1b82f0ba0bd3849d173f1f8707d44024a38"
+}

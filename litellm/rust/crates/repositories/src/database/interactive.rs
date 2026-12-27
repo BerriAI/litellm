@@ -15,6 +15,7 @@ pub enum TransactionMode {
     ReadCommitted,
     Read,
     Snapshot,
+    Discovery { read: bool },
 }
 
 struct Active {
@@ -33,6 +34,7 @@ enum SchemaSource {
 pub(super) struct Scope {
     active: Arc<Mutex<Option<Active>>>,
     expires: Instant,
+    single_use: bool,
     expiry: JoinHandle<()>,
 }
 
@@ -58,6 +60,13 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn require_discovery(&self) -> Result<(), Error> {
+        if self.scope.as_ref().is_some_and(|scope| scope.single_use) {
+            return Ok(());
+        }
+        Err(invalid_state("discovery needs its dedicated transaction"))
+    }
+
     pub async fn begin_interactive(
         &self,
         mode: TransactionMode,
@@ -70,31 +79,49 @@ impl Database {
         self.run(lifecycle("begin"), || async {
             let checkout = timeout(max_wait, async {
                 match mode {
-                    TransactionMode::Write | TransactionMode::ReadCommitted => {
-                        self.pools.writer_only().await
-                    }
+                    TransactionMode::Write
+                    | TransactionMode::ReadCommitted
+                    | TransactionMode::Discovery { .. } => self.pools.writer_only().await,
                     TransactionMode::Read | TransactionMode::Snapshot => self.pools.read().await,
                 }
             })
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
             let schema = checkout.schema;
-            let (connection, lease) = checkout.into_leased_connection();
+            let (mut connection, lease) = checkout.into_leased_connection();
+            let single_use = matches!(mode, TransactionMode::Discovery { .. });
+            if single_use {
+                connection.close_on_drop();
+            }
             let statement = match mode {
                 TransactionMode::Write => None,
-                TransactionMode::ReadCommitted => Some(sqlx::SqlStr::from_static(
-                    "BEGIN ISOLATION LEVEL READ COMMITTED",
-                )),
+                TransactionMode::ReadCommitted | TransactionMode::Discovery { read: false } => {
+                    Some(sqlx::SqlStr::from_static(
+                        "BEGIN ISOLATION LEVEL READ COMMITTED",
+                    ))
+                }
                 TransactionMode::Read => Some(sqlx::SqlStr::from_static("BEGIN READ ONLY")),
-                TransactionMode::Snapshot => Some(sqlx::SqlStr::from_static(
-                    "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-                )),
+                TransactionMode::Snapshot | TransactionMode::Discovery { read: true } => Some(
+                    sqlx::SqlStr::from_static("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"),
+                ),
+            };
+            let begin = sqlx::Transaction::begin(connection, statement);
+            let (inner, start) = if single_use {
+                let start = Instant::now();
+                (
+                    timeout(lifetime, begin)
+                        .await
+                        .map_err(|_| Error::TransactionTimedOut)??,
+                    start,
+                )
+            } else {
+                (begin.await?, Instant::now())
             };
             let mut transaction = Transaction {
-                inner: sqlx::Transaction::begin(connection, statement).await?,
-                named: self.names_statements,
+                inner,
+                named: self.names_statements && !single_use,
             };
-            let expires = Instant::now()
+            let expires = start
                 .checked_add(lifetime)
                 .ok_or(Error::TransactionTimedOut)?;
             let path = if let Some(schema) = schema {
@@ -111,6 +138,9 @@ impl Database {
             for setting in [
                 statement_timeout_ms.map(|ms| format!("SET LOCAL statement_timeout = {ms}")),
                 lock_timeout_ms.map(|ms| format!("SET LOCAL lock_timeout = {ms}")),
+                single_use
+                    .then(|| "SET LOCAL idle_in_transaction_session_timeout = 15000".to_owned()),
+                single_use.then(|| "SET LOCAL TIME ZONE 'UTC'".to_owned()),
             ]
             .into_iter()
             .flatten()
@@ -126,6 +156,7 @@ impl Database {
                     _lease: lease,
                 },
                 expires,
+                single_use,
             );
             Ok(Self {
                 scope: Some(Arc::new(scope)),
@@ -147,14 +178,23 @@ impl Database {
                     return if commit { Err(scope.closed()) } else { Ok(()) };
                 };
                 scope.expiry.abort();
-                if !commit {
-                    active.transaction.inner.rollback().await?;
-                    return Ok(());
-                }
-                if Instant::now() >= scope.expires {
+                if commit && Instant::now() >= scope.expires {
                     return Err(Error::TransactionTimedOut);
                 }
-                active.transaction.inner.commit().await?;
+                let finish = async {
+                    if commit {
+                        active.transaction.inner.commit().await
+                    } else {
+                        active.transaction.inner.rollback().await
+                    }
+                };
+                if scope.single_use {
+                    timeout_at(scope.expires, finish)
+                        .await
+                        .map_err(|_| Error::TransactionTimedOut)??;
+                } else {
+                    finish.await?;
+                }
                 Ok(())
             },
         )
@@ -163,7 +203,7 @@ impl Database {
 }
 
 impl Scope {
-    fn new(transaction: Active, expires: Instant) -> Self {
+    fn new(transaction: Active, expires: Instant, single_use: bool) -> Self {
         let active = Arc::new(Mutex::new(Some(transaction)));
         let idle = Arc::downgrade(&active);
         let expiry = litellm_call_scope::spawn_detached(async move {
@@ -175,6 +215,7 @@ impl Scope {
         Self {
             active,
             expires,
+            single_use,
             expiry,
         }
     }

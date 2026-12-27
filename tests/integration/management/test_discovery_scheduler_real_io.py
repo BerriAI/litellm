@@ -15,7 +15,6 @@ import psycopg
 import pytest
 
 import litellm
-
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource, Failed
 from litellm.proxy.agent_discovery.database import Store
@@ -25,7 +24,6 @@ from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, e
 from litellm.proxy.agent_discovery.supervisor import scan as child_scan
 from litellm.proxy.agent_discovery.supervisor import supervise
 from tests.integration.management._discovery import (
-    credential,
     AWS,
     OTHER,
     ROWS,
@@ -33,10 +31,12 @@ from tests.integration.management._discovery import (
     Pooler,
     Stall,
     age,
+    credential,
     inventory_rows,
     isolated_schema,
     isolated_store,
     migrate,
+    observer,
     saved,
 )
 from tests.integration.management._discovery_cloud import Reply, aws_reply, fake_cloud
@@ -123,8 +123,8 @@ async def test_scheduler_scans_publishes_and_purges_once_the_child_can_run(
 ) -> None:
     monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
     source: Final = await create(store, AWS)
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
             (source_id,resource_type,external_id,name,first_seen,last_seen,missing_since)
             SELECT %s,'agent','expired','Old',now(),now(),now()-interval '31 days'""",
@@ -381,8 +381,8 @@ _CONNECTION: Final = {"claim": 2, "renew": 3, "finish": 3, "purge": 4}
 
 
 async def expired_row(store: Store, source_id: UUID) -> None:
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
             (source_id,resource_type,external_id,name,first_seen,last_seen,missing_since)
             VALUES (%s,'agent','expired','Old',now(),now(),now()-interval '31 days')""",

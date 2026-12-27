@@ -54,30 +54,9 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
     )
     if after and after.snapshot != snapshot:
         raise Conflict("inventory_changed")
-    ids: Final = list(records)
-    rows: Final = await (
-        await tx.db.execute(
-            """SELECT * FROM "LiteLLM_ResourceDiscoveryInventory"
-        WHERE source_id=ANY(%s::uuid[]) AND resource_type='agent' AND (missing_since IS NOT NULL)=%s
-        AND (%s::uuid IS NULL OR (source_id,external_id)>(%s::uuid,%s::text))
-        ORDER BY source_id,external_id LIMIT 101""",
-            (
-                ids,
-                missing,
-                after.source_id if after else None,
-                after.source_id if after else None,
-                after.external_id if after else None,
-            ),
-        )
-    ).fetchall()
-    counts: Final = await (
-        await tx.db.execute(
-            """SELECT source_id,count(*) AS total
-        FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=ANY(%s::uuid[])
-        AND resource_type='agent' AND (missing_since IS NOT NULL)=%s GROUP BY source_id""",
-            (ids, missing),
-        )
-    ).fetchall()
+    rows, counts = await tx.db.inventory(
+        tuple(records), missing, after.source_id if after else None, after.external_id if after else None
+    )
     fresh: Final = frozenset(r.source_id for r in selected if stale(tx, r) is None)
     targets: Final[Targets | None] = await registrations(tx.db) if rows else {}
     page: Final = tuple(
@@ -107,6 +86,6 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
         snapshot=snapshot,
         covered=len(fresh),
         configured=len(selected),
-        count=sum(int(str(r["total"])) for r in counts if r["source_id"] in fresh),
+        count=sum(total for source, total in counts if source in fresh),
         next=base64.urlsafe_b64encode(token.model_dump_json().encode()).decode() if token else None,
     )

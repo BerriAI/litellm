@@ -80,6 +80,7 @@ litellm-config.workspace = true
 litellm-gateway-auth-core.workspace = true
 litellm-auth-store.workspace = true
 chrono.workspace = true
+uuid.workspace = true
 http.workspace = true
 jiff.workspace = true
 litellm-coroutine.workspace = true
@@ -90,7 +91,7 @@ litellm-cost.workspace = true
 litellm-model-catalog-refresh.workspace = true
 litellm-token-counter = { path = "../token-counter", default-features = false }
 indexmap = "2.14.0"
-pyo3 = { workspace = true, features = ["chrono", "indexmap", "jiff-02"] }
+pyo3 = { workspace = true, features = ["chrono", "indexmap", "jiff-02", "uuid"] }
 prost.workspace = true
 pyo3-async-runtimes.workspace = true
 reqwest.workspace = true

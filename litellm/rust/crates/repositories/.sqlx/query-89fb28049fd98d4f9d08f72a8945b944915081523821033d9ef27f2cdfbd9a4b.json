@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_Config\" SET param_value=$1 WHERE param_name=$2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "89fb28049fd98d4f9d08f72a8945b944915081523821033d9ef27f2cdfbd9a4b"
+}

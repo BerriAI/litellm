@@ -70,6 +70,7 @@ mod database;
 mod deleted_team;
 mod deleted_verification_token;
 mod deprecated_verification_token;
+mod discovery;
 mod end_user;
 mod error_logs;
 mod gateway_request;
@@ -226,6 +227,10 @@ pub use database::{Database, Side, TransactionMode};
 pub use deleted_team::DeletedTeamRepository;
 pub use deleted_verification_token::DeletedVerificationTokenRepository;
 pub use deprecated_verification_token::DeprecatedVerificationTokenRepository;
+pub use discovery::{
+    DiscoveryCompletion, DiscoveryEdit, DiscoveryPage, DiscoveryRepository, DiscoveryState,
+    NewDiscoverySource, ObservedAgent,
+};
 pub use end_user::{EndUserRecord, EndUserRepository};
 pub use error_logs::ErrorLogsRepository;
 pub use gateway_request::{GatewayRequestCount, GatewayRequestRepository};

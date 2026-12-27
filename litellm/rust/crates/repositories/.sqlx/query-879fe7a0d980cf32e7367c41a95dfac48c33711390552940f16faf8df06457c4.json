@@ -1,0 +1,110 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT source_id,resource_type,external_id,name,version,first_seen,last_seen,missing_since\nFROM \"LiteLLM_ResourceDiscoveryInventory\" LIMIT 0\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "source_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "resource_type"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "external_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "external_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "first_seen",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "first_seen"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_seen",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "last_seen"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "missing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ResourceDiscoveryInventory\"",
+            "name": "missing_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "879fe7a0d980cf32e7367c41a95dfac48c33711390552940f16faf8df06457c4"
+}

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ResourceDiscoverySource\" AS s\n(source_id,name,credential_name,scope,provider,resource_type,account,project,region,\n project_number,interval_seconds,due)\nVALUES ($1,$2,$3,$4,$5,'agent',$6,$7,$8,$9,$10,$11)\nRETURNING to_jsonb(s) AS \"record!: RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "record!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "37f15afff43cbd2d98a907dbee8cbc9ac07ab280a87107202d3143d5073a905f"
+}

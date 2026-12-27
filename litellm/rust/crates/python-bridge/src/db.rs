@@ -260,6 +260,8 @@ impl RustDatabase {
             "read_committed" => TransactionMode::ReadCommitted,
             "read" => TransactionMode::Read,
             "snapshot" => TransactionMode::Snapshot,
+            "discovery_snapshot" => TransactionMode::Discovery { read: true },
+            "discovery_write" => TransactionMode::Discovery { read: false },
             _ => return Err(PyValueError::new_err("unknown database transaction mode")),
         };
         let database = self.worker()?.repository_database()?;

@@ -9,12 +9,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-
-import litellm
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.proxy.agent_discovery.contracts import Agent, Failed, Failure
 from litellm.proxy.agent_discovery.database import Store
 from litellm.proxy.agent_discovery.health import DiscoverySourceHealth, health, stale
@@ -22,7 +21,6 @@ from litellm.proxy.agent_discovery.records import Conflict, Quotas, Unavailable
 from litellm.proxy.agent_discovery.scans import Claim, Expired, claim, finish, release, renew
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, stop, sync
 from tests.integration.management._discovery import (
-    credential,
     AWS,
     OTHER,
     ROWS,
@@ -30,10 +28,12 @@ from tests.integration.management._discovery import (
     Pooler,
     Stall,
     age,
+    credential,
     inventory_rows,
     isolated_schema,
     isolated_store,
     migrate,
+    observer,
     saved,
 )
 from tests.integration.management._discovery_scans import require_claim, scan
@@ -360,12 +360,13 @@ async def test_known_wait_blocks_only_its_quota(store: Store) -> None:
 async def test_retired_source_cannot_run_but_its_longer_wait_still_applies(store: Store) -> None:
     east: Final = await create(store, AWS)
     west: Final = await create(store, WEST)
-    async with store.transaction() as tx:
-        later: Final = tx.now + timedelta(hours=2)
-        await tx.db.execute(
+    clock: Final = await now(store)
+    later: Final = clock + timedelta(hours=2)
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource"
             SET retry_after=CASE WHEN source_id=%s THEN %s ELSE %s END""",
-            (east.source_id, later, tx.now + timedelta(hours=1)),
+            (east.source_id, later, clock + timedelta(hours=1)),
         )
     await edit(store, east.source_id, DiscoverySourceEdit(revision=1, state="retired"))
     async with store.transaction(read=True) as tx:
@@ -382,8 +383,8 @@ async def test_provider_wait_does_not_enter_the_scan_order(store: Store) -> None
     await edit(store, east.source_id, DiscoverySourceEdit(revision=1, state="paused"))
     west: Final = await create(store, WEST)
     second: Final = await create(store, OTHER)
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource"
             SET due=now()-CASE WHEN source_id=%s THEN interval '100 seconds' ELSE interval '30 seconds' END,
                 retry_after=CASE WHEN source_id=%s THEN now()-interval '1 second' END""",
@@ -550,7 +551,8 @@ async def test_revisions_fence_concurrent_edits_and_invalid_settings(store: Stor
     async with store.transaction() as tx:
         assert tx.get(source.source_id).revision == 2
         assert tx.get(source.source_id).source.name == ("second" if isinstance(results[0], Conflict) else "first")
-        await tx.db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
+    async with observer(store) as db:
+        await db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
     with pytest.raises(Unavailable):
         await claim(store)
     with pytest.raises(Unavailable):
@@ -611,8 +613,8 @@ async def test_expiry_during_publication_rolls_back_inventory_and_revision(
     await scan(isolated, source, ROWS[:1])
     await sync(isolated, source.source_id)
     work: Final = await require_claim(isolated)
-    async with isolated.transaction() as tx:
-        await tx.db.execute(
+    with db.transaction():
+        db.execute(
             """CREATE FUNCTION expire_claim() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=clock_timestamp()
@@ -640,8 +642,8 @@ async def test_only_a_changed_inventory_gets_a_new_revision(store: Store) -> Non
 async def test_other_resource_claim_blocks_claims_until_it_expires(store: Store) -> None:
     first: Final = await create(store, AWS)
     work: Final = await require_claim(store)
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource" SET resource_type='mcp_server' WHERE source_id=%s""",
             (first.source_id,),
         )
@@ -650,9 +652,9 @@ async def test_other_resource_claim_blocks_claims_until_it_expires(store: Store)
     age(store, 31)
     assert await claim(store) is None
     assert (await require_claim(store)).record.source_id == second.source_id
-    async with store.transaction(read=True) as tx:
+    async with observer(store) as db:
         row: Final = await (
-            await tx.db.execute(
+            await db.execute(
                 'SELECT scan_id,error FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s', (first.source_id,)
             )
         ).fetchone()
@@ -661,9 +663,9 @@ async def test_other_resource_claim_blocks_claims_until_it_expires(store: Store)
     assert not await renew(store, work)
     await release(store, work)
     assert not await finish(store, work, Failed(failure="throttled", wait=3600))
-    async with store.transaction(read=True) as tx:
+    async with observer(store) as db:
         late: Final = await (
-            await tx.db.execute(
+            await db.execute(
                 """SELECT retry_after > now() + interval '59 minutes' AS waited
                 FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s""",
                 (first.source_id,),
@@ -675,8 +677,8 @@ async def test_other_resource_claim_blocks_claims_until_it_expires(store: Store)
 async def test_isolation_between_resource_types(store: Store) -> None:
     first: Final = await create(store, AWS)
     work: Final = await require_claim(store)
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
             (source_id, resource_type,external_id,name,first_seen,last_seen)
             VALUES (%s,'mcp_server','000','server',now(),now())""",
@@ -685,9 +687,9 @@ async def test_isolation_between_resource_types(store: Store) -> None:
     assert await finish(store, work, ROWS)
     assert len(await inventory_rows(store, first.source_id)) == len(ROWS)
     await scan(store, first, ())
-    async with store.transaction(read=True) as tx:
+    async with observer(store) as db:
         row: Final = await (
-            await tx.db.execute(
+            await db.execute(
                 """SELECT name, missing_since FROM "LiteLLM_ResourceDiscoveryInventory"
                 WHERE source_id=%s AND resource_type='mcp_server'""",
                 (first.source_id,),
@@ -850,9 +852,9 @@ class Model:
         paused: Final = result.failure == "limit" or crashes >= 3
         state: Final = "paused" if paused else source.state
         revision: Final = source.revision + (state != source.state)
-        return released.source(
-            source_id, replace(source, crashes=crashes, state=state, revision=revision)
-        ).wait(source_id, start, result.wait)
+        return released.source(source_id, replace(source, crashes=crashes, state=state, revision=revision)).wait(
+            source_id, start, result.wait
+        )
 
     def aged(self, seconds: int) -> "Model":
         passed: Final = timedelta(seconds=seconds)

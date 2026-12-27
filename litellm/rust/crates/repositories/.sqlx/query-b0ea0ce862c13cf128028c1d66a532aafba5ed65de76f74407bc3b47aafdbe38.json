@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(a) || jsonb_build_object('identity', to_jsonb(i)) AS \"registration!: RawJson\"\nFROM \"LiteLLM_AgentsTable\" a\nLEFT JOIN \"LiteLLM_AgentIdentity\" i USING (agent_id)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "registration!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b0ea0ce862c13cf128028c1d66a532aafba5ed65de76f74407bc3b47aafdbe38"
+}

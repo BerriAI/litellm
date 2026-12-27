@@ -20,6 +20,11 @@ async fn main() -> Result<ExitCode, Error> {
     let postgres = MigratedPostgres::start().await?;
     add_legacy_team_spend_key(&postgres).await?;
     add_spend_views(&postgres).await?;
+    postgres.pool().execute(concat!(
+        "BEGIN; ",
+        include_str!("../../../repositories/src/discovery/queries/stage.sql"),
+        "; CREATE TABLE public.discovery_observed (LIKE pg_temp.discovery_observed INCLUDING ALL); COMMIT;"
+    )).await?;
     let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["sqlx", "prepare"])
         .args(env::args().skip(1))

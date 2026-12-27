@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (\nDELETE FROM \"LiteLLM_ResourceDiscoveryInventory\" WHERE ctid IN (\n  SELECT i.ctid FROM \"LiteLLM_ResourceDiscoveryInventory\" i\n  JOIN \"LiteLLM_ResourceDiscoverySource\" s USING(source_id)\n  WHERE i.resource_type='agent' AND s.resource_type=i.resource_type\n  AND i.missing_since<=$1 ORDER BY i.missing_since LIMIT 500)\nRETURNING source_id)\nUPDATE \"LiteLLM_ResourceDiscoverySource\" SET inventory_revision=inventory_revision+1\nWHERE source_id IN (SELECT source_id FROM expired)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ba2547361ad85760a7d9f1121a6bfece5d6cdd2923fd20a6bf8b0d4eaef84aaa"
+}

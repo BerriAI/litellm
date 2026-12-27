@@ -21,7 +21,7 @@ from litellm.proxy.agent_discovery.registration import (
 )
 from litellm.proxy.agent_discovery.scans import finish, purge
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, stop, sync
-from tests.integration.management._discovery import AWS, ROWS, WEST, isolated_store
+from tests.integration.management._discovery import AWS, ROWS, WEST, isolated_store, observer
 from tests.integration.management._discovery_scans import require_claim, scan
 
 
@@ -77,8 +77,8 @@ async def test_failed_scan_preserves_inventory_then_empty_and_return_preserve_fi
     assert (await page(store, missing=True)).count == 201
     await scan(store, source, ROWS[:1])
     assert (await page(store)).rows[0].first_seen == before.rows[0].first_seen
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoveryInventory" SET missing_since=clock_timestamp()-interval '31 days' WHERE source_id=%s AND missing_since IS NOT NULL""",
             (source.source_id,),
         )
@@ -92,8 +92,8 @@ async def test_cleanup_removes_every_expired_row_and_invalidates_missing_page(st
     rows: Final = tuple(Agent(external_id=str(i), name="Billing") for i in range(502))
     await scan(store, source, rows)
     await scan(store, source, ())
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoveryInventory"
                SET missing_since=clock_timestamp()-interval '31 days' WHERE source_id=%s""",
             (source.source_id,),
@@ -137,8 +137,8 @@ async def test_page_link_with_a_nul_character_is_invalid_input(store: Store):
 async def test_long_successful_scan_becomes_overdue_only_after_publication(store: Store) -> None:
     source: Final = await create(store, AWS.model_copy(update={"interval_seconds": 60}))
     work: Final = await require_claim(store)
-    async with store.transaction() as tx:
-        await tx.db.execute(
+    async with observer(store) as db:
+        await db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource"
             SET attempted=clock_timestamp()-interval '3 minutes' WHERE source_id=%s""",
             (source.source_id,),

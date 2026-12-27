@@ -1,6 +1,7 @@
 import asyncio
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
@@ -10,6 +11,7 @@ import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.rows import dict_row
 
 import litellm
 from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource
@@ -101,10 +103,19 @@ async def saved(store: Store, source_id: UUID) -> Record:
         return tx.get(source_id)
 
 
+@asynccontextmanager
+async def observer(store: Store) -> AsyncIterator[psycopg.AsyncConnection[dict[str, object]]]:
+    url, schema = store.connection()
+    async with await psycopg.AsyncConnection.connect(url, row_factory=dict_row) as db:
+        if schema:
+            await db.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+        yield db
+
+
 async def inventory_rows(store: Store, source_id: UUID) -> dict[str, bool]:
     """Each stored agent ID, and whether it is missing."""
-    async with store.transaction(read=True) as tx:
-        rows: Final = await tx.db.execute(
+    async with observer(store) as db:
+        rows: Final = await db.execute(
             """SELECT external_id, missing_since IS NOT NULL AS missing FROM "LiteLLM_ResourceDiscoveryInventory"
             WHERE source_id=%s AND resource_type='agent' ORDER BY external_id""",
             (source_id,),
@@ -125,10 +136,6 @@ def age(store: Store, seconds: int) -> None:
 
 
 Point = Literal["login", "first", "later", "commit", "reply", "copy", "publish"]
-
-
-# "later" is the operation's own first statement: BEGIN, five settings and four setup reads come before it.
-_BODY: Final = 11
 
 
 @dataclass(frozen=True)
@@ -220,22 +227,25 @@ class Pooler:
 
         relaying: Final = asyncio.create_task(answers())
         self._tasks.add(relaying)
-        statements = 0
+        first = True
+        loaded = False
         try:
             server.write(startup)
             while True:
                 header = await reader.readexactly(5)
                 body = await reader.readexactly(int.from_bytes(header[1:], "big") - 4)
                 if header[:1] in (b"Q", b"P"):
-                    statements += 1
                     sql = body.split(b"\0")[0 if header[:1] == b"Q" else 1]
                     if (
-                        (point == "first" and statements == 1)
-                        or (point == "later" and statements == _BODY)
+                        (point == "first" and first)
+                        or (point == "later" and loaded)
                         or (point == "commit" and sql == b"COMMIT")
                         or (point == "publish" and sql.startswith(b'UPDATE "LiteLLM_ResourceDiscoveryInventory"'))
                     ):
+                        muted.set()
                         return await self._silence(reader)
+                    first = False
+                    loaded = loaded or sql.startswith(b"SELECT clock_timestamp()")
                     if point == "reply" and sql == b"COMMIT":
                         muted.set()
                         server.write(header + body)

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ResourceDiscoveryInventory\" SET last_seen=$1\nWHERE source_id=$2 AND resource_type='agent' AND missing_since IS NULL AND last_seen<>$1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5b6e5a49dfe7c27df20e6cf52c017ae7c955ab8a50c6b2c1f9e8df6193b20d9"
+}

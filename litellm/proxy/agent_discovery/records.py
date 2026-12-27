@@ -6,14 +6,12 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 from uuid import UUID
 
-import psycopg
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from typing_extensions import Self
 
+from litellm.repositories.rows.discovery import DiscoveryRowsRepository
+
 from .contracts import UNKNOWN_WAIT, Agent, DiscoverySource, Failed, Failure
-
-Connection: TypeAlias = psycopg.AsyncConnection[dict[str, object]]
-
 
 Result: TypeAlias = tuple[Agent, ...] | Failed
 
@@ -108,7 +106,7 @@ class Quotas:
 
 @dataclass(frozen=True, slots=True)
 class Transaction:
-    db: Connection
+    db: DiscoveryRowsRepository
     switch: DiscoverySwitch
     now: datetime
     records: tuple[Record, ...]
@@ -137,9 +135,7 @@ class Transaction:
 
     async def held(self) -> Record | None:
         """The source that holds the claim, of any resource type, expired or not."""
-        row: Final = await (
-            await self.db.execute('SELECT * FROM "LiteLLM_ResourceDiscoverySource" WHERE scan_id IS NOT NULL')
-        ).fetchone()
+        row: Final = await self.db.held()
         return Record.from_row(row) if row else None
 
     def _ending(self, record: Record, result: Result | None) -> tuple[str, datetime, int, int]:
@@ -166,23 +162,14 @@ class Transaction:
         outcome, due, failures, crashes = self._ending(record, result)
         succeeded: Final = outcome == "succeeded"
         pause: Final = failure == "limit" or (failure == "crash" and crashes >= 3)
-        await self.db.execute(
-            """UPDATE "LiteLLM_ResourceDiscoverySource"
-            SET scan_id=NULL,expires=NULL,result=%s,error=%s,due=%s,failures=%s,crashes=%s,
-                retry_after=greatest(retry_after,%s),state=CASE WHEN %s THEN 'paused' ELSE state END,
-                revision=revision+CASE WHEN %s AND state<>'paused' THEN 1 ELSE 0 END,
-                successful_finish=CASE WHEN %s THEN clock_timestamp() ELSE successful_finish END
-            WHERE source_id=%s""",
-            (
-                outcome,
-                failure,
-                min(due, record.due) if record.asked_again else due,
-                failures,
-                crashes,
-                self.now + timedelta(seconds=wait) if wait else None,
-                pause,
-                pause,
-                succeeded,
-                record.source_id,
-            ),
+        await self.db.end_scan(
+            record.source_id,
+            outcome=outcome,
+            failure=failure,
+            due=min(due, record.due) if record.asked_again else due,
+            failures=failures,
+            crashes=crashes,
+            retry_after=self.now + timedelta(seconds=wait) if wait else None,
+            pause=pause,
+            succeeded=succeeded,
         )

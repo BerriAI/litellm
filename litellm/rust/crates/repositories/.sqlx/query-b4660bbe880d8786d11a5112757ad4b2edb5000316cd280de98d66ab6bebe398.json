@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TEMPORARY TABLE discovery_observed (\n    external_id text PRIMARY KEY,\n    name text NOT NULL,\n    version text\n) ON COMMIT DROP\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b4660bbe880d8786d11a5112757ad4b2edb5000316cd280de98d66ab6bebe398"
+}

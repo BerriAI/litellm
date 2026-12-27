@@ -4,9 +4,11 @@ from functools import partial
 from typing import Final
 from uuid import UUID, uuid4
 
+from litellm.repositories.rows.discovery import DiscoveryRowsRepository
+
 from .contracts import Agent, Failed
 from .database import Store
-from .records import Connection, Quotas, Record, Result, Transaction, Unavailable
+from .records import Quotas, Record, Result, Transaction, Unavailable
 
 # Seconds a claim lasts, and how long before its end the scan is stopped.
 LEASE: Final = 30
@@ -46,13 +48,7 @@ async def claim(store: Store) -> Claim | None:
             await tx.end(record, Failed(failure="crash"))
             return None
         scan_id: Final = uuid4()
-        row: Final = await (
-            await tx.db.execute(
-                """UPDATE "LiteLLM_ResourceDiscoverySource"
-            SET scan_id=%s,expires=%s,attempted=%s WHERE source_id=%s RETURNING *""",
-                (scan_id, tx.now + timedelta(seconds=LEASE), tx.now, record.source_id),
-            )
-        ).fetchone()
+        row: Final = await tx.db.claim(scan_id, tx.now + timedelta(seconds=LEASE), tx.now, record.source_id)
         if row is None:
             raise Unavailable
         return Claim(Record.from_row(row), scan_id)
@@ -63,13 +59,7 @@ async def renew(store: Store, work: Claim, limit: float = 5.0) -> bool:
         record: Final = tx.find(work.record.source_id)
         if record is None or not tx.owns(record, work.scan_id):
             return False
-        updated: Final = await tx.db.execute(
-            """UPDATE "LiteLLM_ResourceDiscoverySource"
-            SET expires=clock_timestamp()+make_interval(secs=>%s)
-            WHERE source_id=%s AND expires>clock_timestamp()""",
-            (LEASE, record.source_id),
-        )
-    return updated.rowcount == 1
+        return await tx.db.renew(LEASE, record.source_id)
 
 
 async def release(store: Store, work: Claim) -> None:
@@ -79,42 +69,13 @@ async def release(store: Store, work: Claim) -> None:
             await tx.end(record, None)
 
 
-async def _observe(db: Connection, agents: tuple[Agent, ...]) -> None:
+async def _observe(db: DiscoveryRowsRepository, agents: tuple[Agent, ...]) -> None:
     """Load a scan's agents into the temporary table that `_publish` reads."""
-    await db.execute("""CREATE TEMP TABLE observed(
-         external_id text PRIMARY KEY, name text NOT NULL, version text) ON COMMIT DROP""")
-    async with db.cursor() as cursor, cursor.copy("COPY observed FROM STDIN") as stream:
-        for agent in agents:
-            await stream.write_row((agent.external_id, agent.name, agent.version))
+    await db.observe(tuple((agent.external_id, agent.name, agent.version) for agent in agents))
 
 
 async def _publish(tx: Transaction, record: Record) -> None:
-    missing: Final = await tx.db.execute(
-        """UPDATE "LiteLLM_ResourceDiscoveryInventory" i
-        SET missing_since=%s WHERE source_id=%s AND resource_type='agent' AND missing_since IS NULL
-        AND NOT EXISTS (SELECT FROM observed o WHERE o.external_id=i.external_id)""",
-        (tx.now, record.source_id),
-    )
-    changed: Final = await tx.db.execute(
-        """INSERT INTO "LiteLLM_ResourceDiscoveryInventory" AS i
-        (source_id,resource_type,external_id,name,version,first_seen,last_seen)
-        SELECT %s,'agent',external_id,name,version,%s,%s FROM observed
-        ON CONFLICT (source_id,resource_type,external_id) DO UPDATE
-        SET name=excluded.name,version=excluded.version,last_seen=excluded.last_seen,missing_since=NULL
-        WHERE (i.name,i.version) IS DISTINCT FROM (excluded.name,excluded.version) OR i.missing_since IS NOT NULL""",
-        (record.source_id, tx.now, tx.now),
-    )
-    await tx.db.execute(
-        """UPDATE "LiteLLM_ResourceDiscoveryInventory" SET last_seen=%s
-        WHERE source_id=%s AND resource_type='agent' AND missing_since IS NULL AND last_seen<>%s""",
-        (tx.now, record.source_id, tx.now),
-    )
-    if changed.rowcount or missing.rowcount:
-        await tx.db.execute(
-            """UPDATE "LiteLLM_ResourceDiscoverySource" SET inventory_revision=inventory_revision+1
-            WHERE source_id=%s""",
-            (record.source_id,),
-        )
+    await tx.db.publish(tx.now, record.source_id)
 
 
 class Expired(Exception):
@@ -128,20 +89,12 @@ async def finish(store: Store, work: Claim, result: Result, limit: float = 10.0)
         record: Final = tx.find(work.record.source_id)
         if record is None or not tx.owns(record, work.scan_id):
             if isinstance(result, Failed) and result.wait:
-                await tx.db.execute(
-                    """UPDATE "LiteLLM_ResourceDiscoverySource" SET retry_after=greatest(retry_after,%s)
-                    WHERE source_id=%s""",
-                    (tx.now + timedelta(seconds=result.wait), work.record.source_id),
-                )
+                await tx.db.back_off(tx.now + timedelta(seconds=result.wait), work.record.source_id)
             return False
         if isinstance(result, tuple):
             await _publish(tx, record)
         # Saving takes time, and a claim that ran out meanwhile must roll all of it back.
-        live: Final = await tx.db.execute(
-            'SELECT 1 FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s AND expires>clock_timestamp()',
-            (record.source_id,),
-        )
-        if not await live.fetchone():
+        if not await tx.db.live(record.source_id):
             raise Expired
         await tx.end(record, result)
         return True
@@ -154,16 +107,4 @@ async def purge(store: Store) -> None:
 
 async def _purge_batch(store: Store) -> bool:
     async with store.transaction() as tx:
-        purged: Final = await tx.db.execute(
-            """WITH expired AS (
-          DELETE FROM "LiteLLM_ResourceDiscoveryInventory" WHERE ctid IN (
-            SELECT i.ctid FROM "LiteLLM_ResourceDiscoveryInventory" i
-            JOIN "LiteLLM_ResourceDiscoverySource" s USING(source_id)
-            WHERE i.resource_type='agent' AND s.resource_type=i.resource_type
-            AND i.missing_since<=%s ORDER BY i.missing_since LIMIT 500)
-          RETURNING source_id)
-          UPDATE "LiteLLM_ResourceDiscoverySource" SET inventory_revision=inventory_revision+1
-          WHERE source_id IN (SELECT source_id FROM expired)""",
-            (tx.now - timedelta(days=30),),
-        )
-        return bool(purged.rowcount)
+        return await tx.db.purge(tx.now - timedelta(days=30))
