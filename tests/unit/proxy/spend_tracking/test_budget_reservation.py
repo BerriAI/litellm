@@ -1096,6 +1096,85 @@ async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("route", "path_model", "key_metadata", "request_fields", "returned_choices"),
+    [
+        pytest.param("/v1/chat/completions", None, {}, {"disable_fallbacks": True}, 1, id="claude-without-fallbacks"),
+        pytest.param(
+            "/engines/gemini-group/chat/completions",
+            "gemini-group",
+            {},
+            {"disable_fallbacks": True},
+            3,
+            id="engines-path-names-gemini",
+        ),
+        pytest.param(
+            "/openai/deployments/gemini-group/chat/completions",
+            "gemini-group",
+            {},
+            {"disable_fallbacks": True},
+            3,
+            id="deployments-path-names-gemini",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            None,
+            {"disable_fallbacks": False},
+            {"disable_fallbacks": True},
+            3,
+            id="key-turns-fallbacks-back-on",
+        ),
+        pytest.param("/v1/chat/completions", None, {"disable_fallbacks": True}, {}, 1, id="key-turns-fallbacks-off"),
+    ],
+)
+async def test_a_budget_hold_judges_the_model_and_fallbacks_the_call_runs_with(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    path_model: str | None,
+    key_metadata: Mapping[str, object],
+    request_fields: Mapping[str, object],
+    returned_choices: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", **prices}},
+        ],
+        fallbacks=[{"claude-group": ["gemini-group"]}],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    token: Final = _budgeted_token().model_copy(update={"metadata": dict(key_metadata)})
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body={**_many_outputs_body("claude-group", route, count), **request_fields},
+            route=route,
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            path_params=None if path_model is None else {"model": path_model},
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_choices - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_choices > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("route", "returned_candidates"),
     [
         pytest.param("/v1beta/models/claude-group:generateContent", 1, id="genai-route-the-router-serves"),

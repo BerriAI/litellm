@@ -404,8 +404,14 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
-_ROUTE_CHANGING_FIELDS: Final = ("custom_llm_provider", "user_config", "prompt_id")
-_CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", "prompt_id")
+_COMPLETION_REROUTE_FIELDS: Final = ("prompt_id", "deployment_id", "azure", "mock_response", "mock_tool_calls")
+_ROUTE_CHANGING_FIELDS: Final = (
+    "custom_llm_provider",
+    "user_config",
+    "litellm_credential_name",
+    *_COMPLETION_REROUTE_FIELDS,
+)
+_CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", *_COMPLETION_REROUTE_FIELDS)
 
 
 def forwards_every_choice(params: Mapping[str, object]) -> bool:
@@ -441,10 +447,13 @@ def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams
 
 def _route_returns_every_output(model: str, litellm_params: "GenericLiteLLMParams", outputs: RequestedOutputs) -> bool:
     from litellm.google_genai.main import generate_content_returns_every_candidate
+    from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 
-    if reroutes_at_call_time(litellm_params.model_extra or {}):
+    if classify_strategy_router_model(model) is not None:
         return True
     try:
+        if reroutes_at_call_time(litellm_params.model_dump(exclude_none=True)):
+            return True
         match outputs:
             case "candidates":
                 return generate_content_returns_every_candidate(model, litellm_params)
@@ -463,6 +472,10 @@ _ROUTE_FIELDS: Final = (
     "extra_body",
     "fallbacks",
     "prompt_id",
+    "deployment_id",
+    "azure",
+    "mock_response",
+    "mock_tool_calls",
 )
 
 

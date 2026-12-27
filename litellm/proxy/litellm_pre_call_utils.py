@@ -4628,9 +4628,7 @@ def _fallback_target_groups(
 def reachable_fallback_groups(
     llm_router: litellm.Router, data: Mapping[str, object], model_group: str
 ) -> frozenset[str]:
-    from litellm.router_api import fallbacks_disabled
-
-    if fallbacks_disabled(data):
+    if data.get("disable_fallbacks") is True:
         return frozenset()
     override: Final = as_str_mapping(data.get("router_settings_override"))
     entries: Final = itertools.chain.from_iterable(_fallback_lists(data, llm_router, override, None))
@@ -4644,9 +4642,7 @@ def reachable_fallback_groups(
 
 
 def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str, object]) -> bool:
-    from litellm.router_api import fallbacks_disabled
-
-    if fallbacks_disabled(data):
+    if data.get("disable_fallbacks") is True:
         return False
     override: Final = as_str_mapping(data.get("router_settings_override"))
     entries: Final = itertools.chain.from_iterable(_fallback_lists(data, llm_router, override, None))

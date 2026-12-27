@@ -1068,6 +1068,18 @@ async def _reserved_output_candidates(router: Router, model: str, request: Mappi
         pytest.param(
             {"fallbacks": [{"claude-genai": ["gemini-genai"]}]}, {"disable_fallbacks": True}, 1, id="fallbacks-disabled"
         ),
+        pytest.param(
+            {"fallbacks": [{"claude-genai": ["gemini-genai"]}]},
+            {"metadata": {"_disable_fallbacks": True}},
+            3,
+            id="metadata-opt-out-the-router-ignores",
+        ),
+        pytest.param(
+            {"fallbacks": [{"claude-genai": ["gemini-genai"]}]},
+            {"litellm_metadata": {"_disable_fallbacks": True}},
+            3,
+            id="litellm-metadata-opt-out-the-router-ignores",
+        ),
     ],
 )
 async def test_generate_content_reserves_every_candidate_a_fallback_can_return(
@@ -1180,6 +1192,33 @@ _MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "
         ),
         pytest.param(
             (_MISTRAL,), {}, {"fallbacks": [{"model": "chat-group"}]}, 1, id="request-fallback-without-params"
+        ),
+        pytest.param((_MISTRAL,), {}, {"deployment_id": "chat-deployment"}, 3, id="request-names-an-azure-deployment"),
+        pytest.param((_MISTRAL,), {}, {"azure": True}, 3, id="request-asks-for-azure"),
+        pytest.param(
+            (_MISTRAL,), {}, {"litellm_credential_name": "openai-credential"}, 3, id="request-names-a-credential"
+        ),
+        pytest.param((_MISTRAL,), {}, {"mock_response": "hi"}, 3, id="request-mocks-the-response"),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "deployment_id": "chat-deployment"}},),
+            {},
+            {},
+            3,
+            id="deployment-names-an-azure-deployment",
+        ),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "mock_response": "hi"}},),
+            {},
+            {},
+            3,
+            id="deployment-mocks-the-response",
+        ),
+        pytest.param(
+            (_MISTRAL, {"litellm_params": {**_MISTRAL["litellm_params"], "mock_response": "hi"}}),
+            {},
+            {},
+            3,
+            id="a-mocked-deployment-beside-a-real-one",
         ),
     ],
 )
@@ -1303,6 +1342,32 @@ async def test_generate_content_judges_a_deployment_id_an_alias_also_names(
     )
 
     assert await _reserved_output_candidates(router, "shared-name", {}) == returned_candidates
+
+
+@pytest.mark.asyncio
+async def test_generate_content_keeps_every_candidate_for_a_strategy_router_group() -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gemini-genai", **_GEMINI},
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "classifier_type": "heuristic",
+                        "adaptive": False,
+                        "tiers": {tier: "gemini-genai" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                    },
+                    "complexity_router_default_model": "gemini-genai",
+                },
+            },
+        ]
+    )
+
+    assert (
+        await _reserved_output_candidates(router, "smart-router", {"messages": [{"role": "user", "content": "Hello"}]})
+        == 3
+    )
 
 
 async def _reserved_chat_choices(

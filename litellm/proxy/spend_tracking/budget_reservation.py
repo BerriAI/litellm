@@ -22,7 +22,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, float_of
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
@@ -325,7 +325,15 @@ async def reserve_budget_for_request(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
     )
     sent_bodies: Final = await _with_outputs_a_reachable_route_returns(
-        reachable_bodies, request_body, route, model, llm_router, valid_token, prisma_client, proxy_logging_obj, request
+        reachable_bodies,
+        request_body,
+        route,
+        (model, *_path_models(path_params)),
+        llm_router,
+        valid_token,
+        prisma_client,
+        proxy_logging_obj,
+        request,
     )
     estimates: Final = await asyncio.gather(
         *(
@@ -387,7 +395,7 @@ async def _with_outputs_a_reachable_route_returns(
     reachable_bodies: Sequence[Mapping[str, object]],
     request_body: Mapping[str, object],
     route: str,
-    model: object,
+    models: Sequence[object],
     llm_router: Router | None,
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
@@ -395,7 +403,7 @@ async def _with_outputs_a_reachable_route_returns(
     request: Request | None,
 ) -> tuple[Mapping[str, object], ...]:
     outputs: Final = _asked_outputs(reachable_bodies, route)
-    if outputs is None or llm_router is None or not isinstance(model, str):
+    if outputs is None or llm_router is None or not all(isinstance(model, str) for model in models):
         return tuple(reachable_bodies)
     if not _router_serves(route) or _gets_a_session_id(request, request_body):
         return tuple(reachable_bodies)
@@ -406,13 +414,22 @@ async def _with_outputs_a_reachable_route_returns(
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
+    prepared_models: Final = tuple(
+        chain.from_iterable(
+            (model, caller_alias_target(model, valid_token, llm_router)) for model in models if isinstance(model, str)
+        )
+    )
     served_models: Final = tuple(
-        _served_model(prepared, valid_token, router_settings)
-        for prepared in (model, caller_alias_target(model, valid_token, llm_router))
+        _served_model(prepared, valid_token, router_settings) for prepared in dict.fromkeys(prepared_models)
     )
-    routed: Final = (
-        request_body if router_settings is None else {**request_body, "router_settings_override": router_settings}
+    key_disables_fallbacks: Final = (as_str_mapping(attribute_or_none(valid_token, "metadata")) or {}).get(
+        "disable_fallbacks"
     )
+    routed: Final = {
+        **request_body,
+        **({} if router_settings is None else {"router_settings_override": router_settings}),
+        **({"disable_fallbacks": key_disables_fallbacks} if isinstance(key_disables_fallbacks, bool) else {}),
+    }
     if any(
         not isinstance(served, str)
         or resolve_returned_outputs(llm_router, served, routed, valid_token.team_id, outputs)
@@ -420,6 +437,14 @@ async def _with_outputs_a_reachable_route_returns(
     ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _path_models(path_params: Mapping[str, object] | None) -> tuple[str, ...]:
+    return tuple(
+        model
+        for model in ((path_params or {}).get(name) for name in ("model", "model_name"))
+        if isinstance(model, str) and model
+    )
 
 
 def _router_serves(route: str) -> bool:
