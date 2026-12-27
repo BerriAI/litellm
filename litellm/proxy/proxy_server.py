@@ -18271,10 +18271,27 @@ async def _count_request_tokens(
         and tool_section is not None
         and tool_section.renders_strict_only_when_true
     )
+    from litellm.llms.anthropic.messages.typed_tools import (
+        chat_route_sends_typed_tools_as_functions,
+        tools_as_openai_sends,
+    )
+
+    sends_typed_tools_as_functions: Final = route == Target.RESPONSES or (
+        route == Target.CHAT_COMPLETIONS
+        and chat_route_sends_typed_tools_as_functions(
+            _deployment_provider(deployment_view, request.model, responses_request),
+            _deployment_api_base(deployment_view, responses_request),
+        )
+    )
+    route_tools: Final = (
+        tools_as_openai_sends(count_tools)
+        if count_tools is not None and sends_typed_tools_as_functions
+        else count_tools
+    )
     request_tools: Final = (
         None
-        if count_tools is None
-        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
+        if route_tools is None
+        else list(_with_strict_by_default(route_tools) if strict_by_default else route_tools)
     )
     host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (

@@ -968,7 +968,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 model=model,
                 llm_provider=target_provider,
             )
-            if request_tools or not tools
+            if (request_tools or not tools) and "tools" not in drop_policy(provider_kwargs).additional_drop_params
             else None
         )
         if sent_tool_choice:
@@ -1016,6 +1016,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
             default_effort=deployment_effort,
+            drops_tools="tools" in drop_policy(provider_kwargs).additional_drop_params,
         )
 
         if openai_request is None:

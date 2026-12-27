@@ -759,7 +759,7 @@ def _build_responses_kwargs(
             model=model,
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
-        if request_tools or not tools
+        if (request_tools or not tools) and "tools" not in explicitly_dropped
         else None
     )
     if sent_tool_choice:
@@ -805,6 +805,7 @@ def _build_responses_kwargs(
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
+        drops_tools="tools" in explicitly_dropped,
         default_effort=deployment_effort,
         unset_effort=unset_reasoning_effort(
             model,
