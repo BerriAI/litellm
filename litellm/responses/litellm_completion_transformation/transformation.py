@@ -1020,9 +1020,7 @@ def _is_assistant_text_item(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") in (None, "message") and input_item.get("role") == "assistant"
 
 
-def _reasoning_items_before_text(
-    input_items: Sequence[Mapping[str, object]], *, then_a_client_tool_call: bool
-) -> frozenset[int]:
+def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Mapping[str, object]]) -> frozenset[int]:
     def _text_run_ends_in_a_client_tool_call(run_from_next_item_does: bool, item: Mapping[str, object]) -> bool:
         return run_from_next_item_does if _is_assistant_text_item(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
 
@@ -1034,7 +1032,32 @@ def _reasoning_items_before_text(
         for index, (item, following) in enumerate(pairwise(input_items))
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
-        and text_runs_end_in_a_client_tool_call[index + 1] is then_a_client_tool_call
+        and text_runs_end_in_a_client_tool_call[index + 1]
+    )
+
+
+def _reasoning_items_of_a_text_only_answer(input_items: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
+        return item.get("type") == "reasoning" or _is_assistant_text_item(item)
+
+    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
+        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+    def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
+        return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
+
+    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
+    )[:0:-1]
+    text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
+    )[:0:-1]
+    return frozenset(
+        index
+        for index, item in enumerate(input_items)
+        if item.get("type") == "reasoning"
+        and text_follows_in_answer[index]
+        and not answers_end_in_a_client_tool_call[index]
     )
 
 
@@ -2512,8 +2535,8 @@ class LiteLLMCompletionResponsesConfig:
         blocks to their history. It writes several blocks in a row with no step
         between them and rejects a turn resent without any of them, so its own
         turns keep every block. A turn an older Claude model wrote is still read
-        as one that may hold a remote MCP step, except for a reasoning item ahead
-        of a text only answer. That item is replayed the same with or without a
+        as one that may hold a remote MCP step, except for a reasoning item of
+        an answer that is only text. That item is replayed the same with or without a
         remote MCP tool, since this model also rejects a block it did not see on
         an earlier turn of the same chat.
 
@@ -2550,12 +2573,12 @@ class LiteLLMCompletionResponsesConfig:
                 else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
-                _reasoning_items_before_text(input_items, then_a_client_tool_call=True)
+                _reasoning_items_before_text_and_a_client_tool_call(input_items)
                 if replay_reasoning and target_writes_thinking_blocks_apart
                 else frozenset[int]()
             )
-            reasoning_items_before_a_text_only_answer: Final = (
-                _reasoning_items_before_text(input_items, then_a_client_tool_call=False)
+            reasoning_items_of_a_text_only_answer: Final = (
+                _reasoning_items_of_a_text_only_answer(input_items)
                 if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
                 else frozenset[int]()
             )
@@ -2586,7 +2609,7 @@ class LiteLLMCompletionResponsesConfig:
                     and request_has_remote_mcp
                     and target_binds_thinking_blocks
                     and _input.get("type") == "reasoning"
-                    and index not in reasoning_items_before_a_text_only_answer
+                    and index not in reasoning_items_of_a_text_only_answer
                     and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
                 )
                 if (
