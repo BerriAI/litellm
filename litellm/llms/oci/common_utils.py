@@ -63,18 +63,6 @@ class OCIError(BaseLLMException):
 # ---------------------------------------------------------------------------
 
 
-class OCISignerProtocol(Protocol):
-    """
-    Protocol for OCI request signers (e.g., oci.signer.Signer).
-
-    Compatible with the OCI Python SDK's Signer class.
-    See: https://docs.oracle.com/en-us/iaas/tools/python/latest/api/signing.html
-    """
-
-    def do_request_sign(self, request: "OCIRequestWrapper", *, enforce_content_headers: bool = False) -> None:
-        pass
-
-
 @dataclass
 class OCIRequestWrapper:
     """

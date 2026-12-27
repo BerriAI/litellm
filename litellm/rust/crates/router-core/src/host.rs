@@ -326,6 +326,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The deployments a weighted failover after this attempt never picks.
+    pub failover_excluded: Arc<[String]>,
     /// The targets the fallback chain tried on the way here, this attempt's own included.
     pub attempted_targets: Vec<FallbackTarget>,
 }

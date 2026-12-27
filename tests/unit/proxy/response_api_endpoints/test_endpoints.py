@@ -880,11 +880,12 @@ def _nested(depth: int) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "stored"),
+    ("requested", "echoed", "stored"),
     [
-        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, {"completion_window": "8h"}, id="8h"),
         pytest.param(
             {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            None,
             {"completion_window": "2h"},
             id="extra_body",
         ),
@@ -893,31 +894,71 @@ def _nested(depth: int) -> object:
                 "background_options": {"completion_window": "8h"},
                 "extra_body": {"background_options": {"completion_window": "2h"}},
             },
+            None,
             {"completion_window": "2h"},
             id="extra_body_wins_over_top_level",
         ),
-        pytest.param({}, None, id="no_options"),
+        pytest.param({}, None, None, id="no_options"),
         pytest.param(
             {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            None,
             {"completion_window": "2h"},
-            id="only_the_window_is_kept",
+            id="nested_value_is_dropped",
         ),
-        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, {}, id="nested_window"),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            None,
+            {"continuation_id": "cont_1"},
+            id="continuation_id_without_a_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": None}}, None, {"completion_window": None}, id="null_window"
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": 8}}, None, {"completion_window": 8}, id="numeric_window"
+        ),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            {"completion_window": "2h"},
+            {"continuation_id": "cont_1"},
+            id="request_without_a_window_replaces_an_echoed_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}},
+            {"completion_window": "2h"},
+            {"completion_window": "8h"},
+            id="requested_window_replaces_an_echoed_window",
+        ),
+        pytest.param({}, {"completion_window": "2h"}, {"completion_window": "2h"}, id="echoed_window_without_request"),
+        pytest.param(
+            {"background_options": {"completion_window": "soonest", "completion_window\x00": "8h", "other": "x"}},
+            None,
+            {"completion_window": "soonest"},
+            id="only_the_defined_options_are_kept",
+        ),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
-    requested: Mapping[str, object], stored: Mapping[str, object] | None
+    requested: Mapping[str, object], echoed: Mapping[str, object] | None, stored: Mapping[str, object] | None
 ):
     """OpenAI bills a background response by the `completion_window` of its create request and reports
     `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
-    options while the client still gets the provider's response untouched."""
+    options while the client still gets the provider's response untouched. A request that sent options replaces
+    whatever the provider echoed, so an echoed window never discounts a request that asked for none."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
     queued: Final = ResponsesAPIResponse(
-        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+        id="resp_background",
+        object="response",
+        status="queued",
+        created_at=1,
+        output=[],
+        usage=None,
+        background_options=echoed,
     )
     queued._hidden_params = {"model_id": "deployment-1"}
     body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
@@ -953,7 +994,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
         )
 
     assert result is queued
-    assert result.model_dump().get("background_options") is None
+    assert result.model_dump().get("background_options") == echoed
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
     assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
@@ -1819,6 +1860,78 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
     assert billed["request_tags"] == ["nightly"]
     assert [row.file_object.get("background_options") for row in table.rows] == [{"completion_window": "2h"}]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_background_create_cut_off_unfinished_is_tracked_and_billed_once_when_it_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A streamed background create a guardrail refuses before it finishes is stored as a pending job
+    under its creator, so the cost poll or a read bills the finished response once even when the
+    caller never reads it back. A job a read already stored or billed counts as tracked, and with the
+    cost poll off the job is not stored, so the refusal keeps its partial bill."""
+    from fastapi import Response as FastAPIResponse
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
+    from litellm.proxy.response_api_endpoints.endpoints import (
+        _bill_finished_background_response,
+        _streamed_background_data_generator,
+    )
+
+    spend_events: Final = _capture_spend_events(monkeypatch)
+    table: Final = _UniqueManagedObjectTable()
+    prisma_client, proxy_logging = _managed_files_over(table)
+    response_id: Final = _proxy_issued_id("resp_refused")
+    unfinished: Final = _background_response(response_id, "incomplete", 4)
+    finished: Final = _background_response(response_id, "completed", 100)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4.1-mini",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="refused-background-create",
+        function_id="refused-background-create",
+    )
+
+    async def provider_events(**_: object):
+        yield "event: response.created\n\n"
+
+    with _proxy_over(prisma_client, proxy_logging, _configured_deployment_router(finished)):
+        async for _ in _streamed_background_data_generator(
+            provider_events,
+            proxy_logging,
+            MagicMock(completed_response=None),
+            UserAPIKeyAuth(api_key="sk-creator"),
+            {"litellm_logging_obj": logging_obj, "litellm_metadata": {"tags": ["nightly"]}},
+        ):
+            pass
+        settle: Final = logging_obj.settle_unfinished_background_response
+        assert settle is not None
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", False)
+        assert await settle(unfinished) is False
+        assert table.rows == ()
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", True)
+        assert await settle(unfinished) is True
+        assert [row.status for row in table.rows] == ["queued"]
+        assert spend_events.payloads == ()
+        for _ in range(2):
+            await _bill_finished_background_response(
+                response=finished,
+                response_id=finished.id,
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-reader"),
+                fastapi_response=FastAPIResponse(),
+                read_settles_billing=True,
+            )
+        await _drain_spend_events()
+
+        assert await settle(unfinished) is True
+
+    (billed,) = spend_events.payloads
+    assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
+    assert billed["request_tags"] == ["nightly"]
+    assert billed["total_tokens"] == 150
 
 
 @pytest.mark.asyncio
@@ -3866,6 +3979,63 @@ class TestResponsesWSFirstFrameModelAuth:
 
         assert refused.value.status_code == 403
         assert json.loads(owned.frame) == json.loads(frame)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_refuses_another_users_managed_file_and_maps_the_owners(self, nested: bool):
+        import base64
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.models.managed_files import LiteLLM_ManagedFileTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-by-user-a;target_model_names,gemini-a,gemini-b"
+                b";llm_output_file_id,gs://bucket/on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        stored: Final = LiteLLM_ManagedFileTable(
+            unified_file_id=file_id,
+            model_mappings={"deployment-a": "gs://bucket/on-a", "deployment-b": "gs://bucket/on-b"},
+            flat_model_file_ids=["gs://bucket/on-a", "gs://bucket/on-b"],
+            created_by="user-a",
+        )
+        hook: Final = PROXY_LiteLLMManagedFiles(
+            DualCache(),
+            prisma_client=SimpleNamespace(
+                db=SimpleNamespace(litellm_managedfiletable=SimpleNamespace(find_first=AsyncMock(return_value=stored)))
+            ),
+        )
+        body: Final = {
+            "input": [{"role": "user", "content": [{"type": "input_file", "file_id": file_id}]}],
+        }
+        frame: Final = json.dumps(
+            {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+        )
+
+        def guard_for(user_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gemini-b", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id=user_id),
+                proxy_logging_obj,
+                MagicMock(),
+                managed_files=lambda: hook,
+            )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard_for("user-b")(frame)
+        owned = await guard_for("user-a")(frame)
+
+        assert refused.value.status_code == 403
+        assert owned.model_file_id_mapping == {file_id: stored.model_mappings}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])

@@ -33,6 +33,8 @@ WITHOUT_ROLES_SCOPE_KEY: Final = "litellm_without_roles"
 _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
+        Permission.MCP_SERVER_CONNECTION_UPDATE,
+        Permission.MCP_SERVER_CREATE,
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SERVER_LIMITS_UPDATE,
         Permission.MCP_SERVER_METADATA_UPDATE,
@@ -40,6 +42,8 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_SERVER_DELETE,
+        Permission.MCP_SUBMISSION_DECIDE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,

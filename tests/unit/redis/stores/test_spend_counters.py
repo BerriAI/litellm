@@ -39,8 +39,7 @@ _KEYS: Final = (
     (key_window_counter("88dc28d0", "30d"), "spend:key:88dc28d0:window:30d"),
     (team_counter("team-a"), "spend:team:team-a"),
     (team_window_counter("team-a", "1h"), "spend:team:team-a:window:1h"),
-    (team_member_counter("user:with:colons", "team-a"), "spend:team_member:user:with:colons:team-a"),
-    (team_member_counter("user:with:colons", "idp:group%1"), "spend:team_member:user:with:colons:idp%3Agroup%251"),
+    (team_member_counter("user@example.com", "team-a"), "spend:team_member:user@example.com:team-a"),
     (user_counter("user@example.com"), "spend:user:user@example.com"),
     (end_user_counter("customer é 1"), "spend:end_user:customer é 1"),
     (org_counter("org-1"), "spend:org:org-1"),
@@ -70,6 +69,40 @@ def test_python_builds_every_key_the_native_store_formats(built: str, key: str) 
 
     assert built == key
     assert store.snapshot() == {key: 1.5}
+
+
+@pytest.mark.parametrize(
+    ("team_id", "built", "stored"),
+    [
+        ("idp:group%1", "spend:team_member:u:idp%3Agroup%251", "spend:team_member:u:idp:group%1"),
+        ("a%3Ab", "spend:team_member:u:a%253Ab", "spend:team_member:u:a%3Ab"),
+    ],
+)
+def test_a_team_member_counter_is_stored_under_the_key_older_releases_wrote(
+    team_id: str, built: str, stored: str
+) -> None:
+    """Python passes the escaped key so it parses back to the member, and the store holds the counter under the
+    unescaped key, which a pod on an older release reads and writes during a rolling upgrade."""
+    store: Final = SpendCounters(None)
+
+    store.set_local(team_member_counter("u", team_id), 1.5)
+
+    assert team_member_counter("u", team_id) == built
+    assert store.snapshot() == {stored: 1.5}
+    assert store.get_local(built) == 1.5
+
+
+def test_members_whose_unescaped_keys_would_match_keep_separate_counters() -> None:
+    """A colon in the user id would make the unescaped key match another member's, so that member is stored with
+    both ids escaped."""
+    store: Final = SpendCounters(None)
+
+    store.set_local(team_member_counter("u", "a:b"), 1.5)
+    store.set_local(team_member_counter("u:a", "b"), 2.5)
+
+    assert store.snapshot() == {"spend:team_member:u:a:b": 1.5, "spend:team_member:u%3Aa:b": 2.5}
+    assert store.get_local(team_member_counter("u", "a:b")) == 1.5
+    assert store.get_local(team_member_counter("u:a", "b")) == 2.5
 
 
 @pytest.mark.parametrize(

@@ -52,7 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
@@ -387,7 +387,11 @@ def _redacted_when_message_logging_is_off(
     """Redaction runs on the body that is about to be stored, after any latest_turn selection."""
     if kwargs is None:
         return request_body
-    from litellm.litellm_core_utils.redact_messages import perform_redaction, should_redact_message_logging
+    from litellm.litellm_core_utils.redact_messages import (
+        keeps_mcp_tool_arguments,
+        perform_redaction,
+        should_redact_message_logging,
+    )
 
     model_call_details: Final = {
         "litellm_params": litellm_params,
@@ -396,7 +400,9 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
+    keeps_arguments: Final = keeps_mcp_tool_arguments(kwargs.get("standard_callback_dynamic_params"))
+    call_type: Final = None if keeps_arguments else kwargs.get("call_type")
+    perform_redaction(model_call_details=redacted, result=None, call_type=call_type)
     return redacted
 
 
@@ -800,9 +806,9 @@ def logging_payload(
     # continued on a fallback or a success that bills a failed follow-up only has its own.
     # combined_usage_object holds the usage of every call the row bills, so it wins in each case.
     _combined_usage: Final = kwargs.get("combined_usage_object")
-    if (
-        not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
-    ) and isinstance(_combined_usage, litellm.Usage):
+    if (not usage or not COMBINED_USAGE_BILLING_KWARGS.isdisjoint(kwargs)) and isinstance(
+        _combined_usage, litellm.Usage
+    ):
         usage = _combined_usage.model_dump()
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)

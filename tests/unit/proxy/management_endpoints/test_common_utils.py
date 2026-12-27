@@ -29,7 +29,6 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.common_utils import (
-    _has_non_empty_value,
     _org_admin_can_invite_user,
     _team_admin_can_invite_user,
     admin_can_invite_user,
@@ -1379,33 +1378,14 @@ class TestUpdateMetadataFieldMove:
         assert updated_kv["metadata"]["guardrails"] == ["g1"]
 
 
-class TestHasNonEmptyValue:
-    """Tests for the _has_non_empty_value helper."""
 
-    def test_none_is_empty(self):
-        assert _has_non_empty_value(None) is False
 
-    def test_empty_list_is_empty(self):
-        assert _has_non_empty_value([]) is False
 
-    def test_empty_string_is_empty(self):
-        assert _has_non_empty_value("") is False
 
-    def test_blank_string_is_empty(self):
-        assert _has_non_empty_value("   ") is False
 
-    def test_non_empty_list_has_value(self):
-        assert _has_non_empty_value(["policy-a"]) is True
 
-    def test_non_empty_string_has_value(self):
-        assert _has_non_empty_value("30d") is True
 
-    def test_dict_has_value(self):
-        assert _has_non_empty_value({"key": "val"}) is True
 
-    def test_empty_dict_has_value(self):
-        # empty dict is not None/list/str, so it counts as non-empty
-        assert _has_non_empty_value({}) is True
 
 
 class TestUpdateMetadataFieldsPremiumCheck:

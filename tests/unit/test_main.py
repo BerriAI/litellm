@@ -14893,6 +14893,33 @@ def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_
 
 
 @pytest.mark.parametrize(
+    "own_reasoning",
+    [{"reasoning": {"effort": "high"}}, {"extra_body": {"reasoning": {"effort": "high"}}}],
+    ids=["reasoning-param", "extra-body-reasoning"],
+)
+def test_thinking_false_sends_one_effort_to_openrouter_when_the_call_sets_its_own_reasoning(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, own_reasoning: Mapping[str, object]
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, **own_reasoning)
+
+    assert sent["reasoning"] == {"effort": "high"}
+    assert "reasoning_effort" not in sent
+    assert sent == _chat_body_sent(respx_mock, model, None, None, **own_reasoning)
+
+
+def test_thinking_false_still_turns_thinking_off_on_openrouter_when_reasoning_is_empty(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, reasoning={})
+
+    assert sent["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
     "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
 )
 def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
@@ -16119,6 +16146,29 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
         litellm.completion(model="ollama_chat/llama3.2", messages=_pdf_messages(), api_base="http://127.0.0.1:9")
 
 
+def _model_without_pdf_input() -> str:
+    return next(
+        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+    )
+
+
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployment_named_after_a_row_without_pdf_input(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12364"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model=f"litellm_proxy/{_model_without_pdf_input()}",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
+
+
 def _azure_ai_model_without_pdf_input() -> str:
     return next(
         name
@@ -16152,6 +16202,24 @@ def test_drop_params_drops_a_pdf_a_deployments_base_model_cannot_read(respx_mock
     )
 
     assert _sent_messages(respx_mock) == [{"role": "user", "content": _SUMMARIZE_TEXT_PART["text"]}]
+
+
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployments_base_model_cannot_read(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12365"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="litellm_proxy/qa-downstream-group",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        model_info={"base_model": _azure_ai_model_without_pdf_input()},
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
 
 
 def _azure_ai_model_with_pdf_input() -> str:
@@ -17044,7 +17112,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "opencode_go":
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
-        return "with_provider_config"
+        return "bedrock_mantle"
     if custom_llm_provider == "a2a":
         return "with_provider_config"
     if custom_llm_provider == "gigachat":

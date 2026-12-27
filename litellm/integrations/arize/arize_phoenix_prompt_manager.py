@@ -3,7 +3,7 @@ Arize Phoenix prompt manager that integrates with LiteLLM's prompt management sy
 Fetches prompt versions from Arize Phoenix and provides workspace-based access control.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from typing import Final, Protocol, cast
 
 from typing_extensions import ReadOnly, TypedDict
@@ -30,15 +30,6 @@ from .arize_phoenix_client import ArizePhoenixClient
 class ArizePhoenixContentPart(TypedDict, total=False):
     type: ReadOnly[str]
     text: ReadOnly[str]
-
-
-class ArizePhoenixTemplateMessage(TypedDict, total=False):
-    role: ReadOnly[str]
-    content: ReadOnly[Sequence[ArizePhoenixContentPart]]
-
-
-class ArizePhoenixTemplateBody(TypedDict, total=False):
-    messages: ReadOnly[Sequence[ArizePhoenixTemplateMessage]]
 
 
 class ArizePhoenixPromptMetadata(TypedDict):

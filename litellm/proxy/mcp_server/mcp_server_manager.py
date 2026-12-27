@@ -117,7 +117,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, takes_profiles, verify_profile_token
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity,
@@ -216,6 +216,7 @@ from litellm.proxy.mcp_server.stdio_gate import (
     is_mcp_stdio_blocked,
     warn_if_mcp_stdio_blocked,
 )
+from litellm.proxy.mcp_server.stored_auth_profiles import try_read_stored_auth_profiles, with_stored_auth_profiles
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     BlockedTool,
     CatalogAlert,
@@ -280,7 +281,7 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
-from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     BuiltinToolServer,
@@ -748,19 +749,18 @@ def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthPr
         return ()
     if _pinned_config_server_id(config.get("server_id"), name) is None:
         raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
-    proxy_managed: Final = config.get("auth_type") == MCPAuth.oauth2 and not config.get("delegate_auth_to_upstream")
-    remote_mcp: Final = config.get("transport", MCPTransport.http) in (
-        MCPTransport.http,
-        MCPTransport.sse,
-    ) and not config.get("spec_path")
-    if not proxy_managed or not remote_mcp or _mapping_value(config, "is_byok", False):
-        raise _invalid_profile_config(name, "additional_auth requires proxy-managed OAuth over HTTP or SSE")
+    if not takes_profiles(
+        config.get("transport", MCPTransport.http),
+        spec_path=config.get("spec_path"),
+        is_byok=_mapping_value(config, "is_byok", False),
+        auth_type=config.get("auth_type"),
+    ):
+        raise _invalid_profile_config(
+            name, "additional_auth requires an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
+        )
     error: Final = profile_credentials_error(name, profiles)
     if error is not None:
         raise _invalid_profile_config(name, error.message)
-    for profile in profiles:
-        if not isinstance(profile, ClientCredentialsAuthProfile):
-            raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
     return profiles
 
 
@@ -1921,6 +1921,27 @@ def _extract_upstream_auth_failure(
     return upstream_auth_challenge(exc)
 
 
+_TOKEN_RECHECK_SECONDS: Final = 5.0
+_TOKEN_RECHECK_RESERVE_SECONDS: Final = 1.0
+
+
+async def _upstream_still_lists_tools(client: MCPClient, seconds_left: float) -> bool:
+    """Whether the upstream answers a fresh listing with the token it just refused on one tool call.
+
+    A server that refuses a single tool with 401 has not rejected the token, so signing in again cannot help.
+    ``seconds_left`` is what remains of the tool call's own timeout: the recheck stops early enough that the
+    401 still goes out, and is skipped when no time is left for it."""
+    budget: Final = min(_TOKEN_RECHECK_SECONDS, seconds_left - _TOKEN_RECHECK_RESERVE_SECONDS)
+    if budget <= 0:
+        return False
+    try:
+        with anyio.fail_after(budget):
+            await client.list_tools_page(PaginatedRequestParams())
+    except Exception:  # noqa: BLE001  # a recheck that fails for any reason keeps the sign-in challenge
+        return False
+    return True
+
+
 def _upstream_failure_suffix(exc: BaseException) -> str:
     detail: Final = describe_upstream_http_failure(exc)
     return f"\n  upstream exchange: {detail}" if detail else ""
@@ -2976,7 +2997,7 @@ class MCPServerManager:
             upstream returns empty or fails),
           - a listing as an earlier caller timed out or found no instructions
             within the longer caller cooldown, so a hung upstream does not hold
-            every initialize. A listing the upstream answers with an error starts
+            every initialize. A listing the upstream answers with a 4xx starts
             no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
@@ -3047,8 +3068,9 @@ class MCPServerManager:
             listing.result()
         except Exception as e:
             fault: Final = classify_list_exception(e)
-            # A 429 can be one caller's own rate limit, so it never quiets the server for everyone.
-            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and fault.status_code != 429:
+            # A 4xx can be the upstream refusing one caller, so it never quiets the server for everyone.
+            answered_for_every_caller: Final = fault.status_code is None or fault.status_code >= 500
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and answered_for_every_caller:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
@@ -4198,6 +4220,12 @@ class MCPServerManager:
             if initialize_mapping:
                 self.initialize_tool_name_to_mcp_server_name_mapping()
 
+    async def _with_stored_accounts(self, server: MCPServer) -> MCPServer:
+        from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # lazy: proxy_server imports this module
+
+        stored: Final = await try_read_stored_auth_profiles(prisma_client, {server.server_id: server.updated_at})
+        return with_stored_auth_profiles(server, stored, self.registry.get(server.server_id))
+
     async def add_server(self, mcp_server: LiteLLM_MCPServerTable):
         # The runtime registry is the allowlist for tool calls and health
         # probes (which spawn the underlying transport, including stdio
@@ -4214,8 +4242,8 @@ class MCPServerManager:
                 # Re-decrypting plaintext would zero the values, so build with
                 # env_vars_are_encrypted=False.
                 self.warn_if_newly_blocked_stdio(mcp_server, None)
-                new_server: Final = await self.build_mcp_server_from_table(
-                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                new_server: Final = await self._with_stored_accounts(
+                    await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False, for_registry=True)
                 )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
@@ -4246,8 +4274,8 @@ class MCPServerManager:
             if mcp_server.server_id in self.registry:
                 # See add_server: db.py helpers already decrypted env var
                 # values, so don't decrypt them a second time here.
-                new_server: Final = await self.build_mcp_server_from_table(
-                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                new_server: Final = await self._with_stored_accounts(
+                    await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False, for_registry=True)
                 )
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.
@@ -7813,6 +7841,9 @@ class MCPServerManager:
             server_label: Final = mcp_server.name or mcp_server.server_name or mcp_server.alias or ""
 
             async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
+                call_deadline: Final = anyio.current_time() + (
+                    mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
+                )
                 async with self._outbound_limit(mcp_server, persistent_session):
                     if not relays_upstream_auth and not managed_per_user:
                         return await client.call_tool(
@@ -7884,7 +7915,9 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
-                            client_reauth=True,
+                            client_reauth=not await _upstream_still_lists_tools(
+                                client, call_deadline - anyio.current_time()
+                            ),
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
