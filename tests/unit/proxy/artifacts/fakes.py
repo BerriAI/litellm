@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final
+from uuid import uuid4
 
 from prisma.errors import ForeignKeyViolationError
 
@@ -85,6 +86,39 @@ def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
         return _field_matches(getattr(row, field), condition)
 
     return all(accepts(field, condition) for field, condition in (where or {}).items())
+
+
+class FakeComments:
+    def __init__(self) -> None:
+        self.rows: list[SimpleNamespace] = []
+
+    async def create(self, data: dict[str, object]) -> SimpleNamespace:
+        row: Final = SimpleNamespace(
+            **data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None
+        )
+        self.rows.append(row)
+        return row
+
+    async def find_many(self, where: dict[str, object], **kwargs: object) -> list[SimpleNamespace]:
+        return [row for row in self.rows if matches(row, where)]
+
+    async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
+        return next(iter(await self.find_many(where)), None)
+
+    async def update_many(self, where: dict[str, object], data: dict[str, object]) -> int:
+        found: Final = await self.find_many(where)
+        for row in found:
+            vars(row).update(data)
+        return len(found)
+
+    async def count(self, where: dict[str, object]) -> int:
+        return len(await self.find_many(where))
+
+    async def delete_many(self, where: dict[str, object]) -> int:
+        found: Final = await self.find_many(where)
+        for row in found:
+            self.rows.remove(row)
+        return len(found)
 
 
 class FakeArtifacts:
@@ -322,17 +356,26 @@ class FakeTransaction:
     among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
     def __init__(self, database: SimpleNamespace, users: dict[str, dict[str, object]]) -> None:
+        self.litellm_artifactcommenttable = database.litellm_artifactcommenttable
         self.litellm_artifacttable = database.litellm_artifacttable
         self.litellm_config = database.litellm_config
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
+        self._tx_id: str | None = None
 
-    async def execute_raw(self, statement: str) -> int:
-        if "REPEATABLE READ" not in statement:
-            raise ValueError("Unsupported transaction mode")
-        self.litellm_artifacttable, self.litellm_config, self.litellm_teamtable, self.litellm_organizationmembership = (
-            deepcopy(
+    @property
+    def _engine(self) -> "FakeTransaction":
+        return self
+
+    async def start_transaction(self, *, content: str) -> str:
+        if json.loads(content)["isolation_level"] == "RepeatableRead":
+            (
+                self.litellm_artifacttable,
+                self.litellm_config,
+                self.litellm_teamtable,
+                self.litellm_organizationmembership,
+            ) = deepcopy(
                 (
                     self.litellm_artifacttable,
                     self.litellm_config,
@@ -340,7 +383,18 @@ class FakeTransaction:
                     self.litellm_organizationmembership,
                 )
             )
-        )
+        return "listing"
+
+    async def commit_transaction(self, tx_id: str) -> None:
+        return None
+
+    async def rollback_transaction(self, tx_id: str) -> None:
+        return None
+
+    async def execute_raw(self, statement: str) -> int:
+        """Postgres behind Prisma's pgbouncer mode, where Prisma has run a statement before the caller's first."""
+        if "ISOLATION LEVEL" in statement:
+            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
         return 0
 
     async def __aenter__(self) -> "FakeTransaction":
@@ -369,6 +423,11 @@ class FakeTransaction:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []
+        if "LiteLLM_ArtifactCommentTable" in query:
+            roots: Final = await self.litellm_artifactcommenttable.find_many(
+                where={"artifact_id": parameters[0], "comment_id": {"in": parameters[1]}, "parent_id": None}
+            )
+            return [{"comment_id": row.comment_id} for row in roots]
         if "FOR UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
@@ -391,6 +450,7 @@ def fake_prisma(
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
     config = FakeConfig()
     database = SimpleNamespace(
+        litellm_artifactcommenttable=FakeComments(),
         litellm_artifacttable=FakeArtifacts(people, organizations),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
@@ -401,6 +461,7 @@ def fake_prisma(
         tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database, people)
+    database._copy = transaction
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 

@@ -16,7 +16,6 @@ import pytest
 
 from litellm.a2a_protocol.card_resolver import (
     LiteLLMA2ACardResolver,
-    fix_agent_card_url,
     get_agent_card_url,
     is_localhost_or_internal_url,
     normalize_agent_card_interfaces,
@@ -84,17 +83,6 @@ def test_is_localhost_or_internal_url():
     assert is_localhost_or_internal_url(None) is False
 
 
-def test_fix_agent_card_url_replaces_localhost():
-    """Test that fix_agent_card_url replaces localhost URLs with base_url."""
-    # Create mock agent card with localhost URL
-    mock_card = MagicMock()
-    mock_card.url = "http://0.0.0.0:8001/"
-
-    # Fix the URL
-    result = fix_agent_card_url(mock_card, "https://my-public-agent.example.com")
-
-    # Verify localhost URL was replaced with base_url
-    assert result.url == "https://my-public-agent.example.com/"
 
 
 def test_set_agent_card_url_updates_top_level_and_supported_interface():
@@ -109,16 +97,6 @@ def test_set_agent_card_url_updates_top_level_and_supported_interface():
     assert card.supported_interfaces[0].url == "https://my-public-agent.example.com/"
 
 
-def test_fix_agent_card_url_updates_interface_when_top_level_is_localhost():
-    card = SimpleNamespace(
-        url="http://localhost:10001/",
-        supported_interfaces=[SimpleNamespace(url="http://0.0.0.0:10001/")],
-    )
-
-    result = fix_agent_card_url(card, "https://my-public-agent.example.com")
-
-    assert result.url == "https://my-public-agent.example.com/"
-    assert result.supported_interfaces[0].url == "https://my-public-agent.example.com/"
 
 
 @pytest.mark.parametrize(

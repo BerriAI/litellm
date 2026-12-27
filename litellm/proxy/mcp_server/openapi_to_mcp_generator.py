@@ -8,7 +8,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import (
     ClassVar,
@@ -29,6 +29,7 @@ from typing_extensions import ReadOnly, Required
 from yaml.events import AliasEvent, ScalarEvent
 from yaml.nodes import MappingNode, Node, ScalarNode
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import iter_items, require_attributes
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
 from litellm.proxy.mcp_server.exceptions import (
@@ -75,9 +76,18 @@ def sanitize_openapi_tool_name(raw_name: str) -> str:
 
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.url_utils import async_safe_get
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_safe_get,
+    hop_headers_for_request,
+    is_configured_or_allowlisted_url,
+    pinned_sni_hop_options,
+    redirect_keeps_origin,
+    validate_url,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    default_cached_client_timeout,
     get_async_httpx_client,
     header_value,
     httpxSpecialProvider,
@@ -86,7 +96,7 @@ from litellm.proxy.mcp_server.tool_outcome import JsonResult, TextResult, parse_
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
-from litellm.types.mcp import MCPAuthType, credential_redirect_hook, custom_credential_slot
+from litellm.types.mcp import MCPAuthType, credential_redirect_hook, custom_credential_slot, has_header
 
 
 class _OpenAPIJSONSchema(TypedDict, total=False):
@@ -189,6 +199,13 @@ _request_upstream_url: Final[contextvars.ContextVar[str | None]] = contextvars.C
     "_request_upstream_url", default=None
 )
 
+# Set when the tool destination passed only through validate_url: each hop then connects to the
+# checked address, as async_safe_get does. Holds (checked_url, requested_url) for the hop in flight.
+_pin_tool_destination: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "_pin_tool_destination", default=False
+)
+_pinned_hop: Final[contextvars.ContextVar[tuple[str, str] | None]] = contextvars.ContextVar("_pinned_hop", default=None)
+
 
 def _sanitize_path_parameter_value(param_value: object, param_name: str) -> str:
     """Ensure path params cannot introduce directory traversal."""
@@ -207,6 +224,10 @@ def _sanitize_path_parameter_value(param_value: object, param_name: str) -> str:
         raise ValueError(f"Path parameter '{param_name}' cannot include '.' or '..' segments")
 
     return quote(value_str, safe="")
+
+
+def _is_empty_argument(value: object) -> bool:
+    return value in (None, "", [], {})
 
 
 def load_openapi_spec(filepath: str) -> _OpenAPISpec:
@@ -515,6 +536,58 @@ async def _drop_credential_across_origin(request: httpx.Request) -> None:
         await guard(request)
 
 
+async def _keep_redirects_on_starting_origin(request: httpx.Request) -> None:
+    if not getattr(litellm, "user_url_validation", True):
+        return
+    if not redirect_keeps_origin(_request_upstream_url.get() or "", str(request.url)):
+        raise SSRFError("OpenAPI tool redirects must stay on the starting origin")
+
+
+async def _validated_tool_url(url: str) -> tuple[str, str]:
+    try:
+        return await asyncio.to_thread(validate_url, url)
+    except SSRFError:
+        raise SSRFError(
+            "OpenAPI tool destination is not allowed. If it is a legitimate internal service, "
+            "add its host to `user_url_allowed_hosts` in general_settings."
+        ) from None
+
+
+async def _check_tool_destination(url: str, configured_urls: Collection[str]) -> bool:
+    """Send to an operator-configured origin or an allowed host as typed; any other destination must pass
+    validate_url, and returns True so each hop connects to the checked address."""
+    if not getattr(litellm, "user_url_validation", True):
+        return False
+    if is_configured_or_allowlisted_url(url, configured_urls):
+        return False
+    await _validated_tool_url(url)
+    return True
+
+
+async def _connect_to_checked_address(request: httpx.Request) -> None:
+    if not _pin_tool_destination.get():
+        return
+    requested_url: Final = str(request.url)
+    checked_url, host = await _validated_tool_url(requested_url)
+    if checked_url == requested_url:
+        return
+    extensions, sni_rewritten = pinned_sni_hop_options(
+        _upstream_client(), requested_url, checked_url, request.extensions
+    )
+    request.url = httpx.URL(checked_url)  # rebind-ok: update HTTPX hop
+    request.headers.update(hop_headers_for_request({}, host, close_connection=sni_rewritten))
+    if extensions is not None:
+        request.extensions = dict(extensions)  # rebind-ok: update HTTPX hop
+    _pinned_hop.set((str(request.url), requested_url))
+
+
+async def _restore_requested_url(response: httpx.Response) -> None:
+    """Resolve redirects and report errors against the requested hostname rather than the checked address."""
+    pinned: Final = _pinned_hop.get()
+    if pinned is not None and str(response.request.url) == pinned[0]:
+        response.request.url = httpx.URL(pinned[1])  # rebind-ok: update HTTPX hop
+
+
 def _upstream_client() -> AsyncHTTPHandler:
     """The HTTP client for one upstream call, guarded when a credential rides a custom slot.
 
@@ -522,11 +595,18 @@ def _upstream_client() -> AsyncHTTPHandler:
     itself, so this arm installs the same hook the MCP client uses. Both variants come from the
     shared cache, so a guarded call reuses its connection pool like any other.
     """
-    if custom_credential_slot(request_resolved_auth_headers.get()) is None:
-        return get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)
+    guards_credential: Final = custom_credential_slot(request_resolved_auth_headers.get()) is not None
+    hooks: Final = [
+        _keep_redirects_on_starting_origin,
+        *([_drop_credential_across_origin] if guards_credential else []),
+        _connect_to_checked_address,
+    ]
     return get_async_httpx_client(
         llm_provider=httpxSpecialProvider.MCP,
-        params={"event_hooks": {"request": [_drop_credential_across_origin]}},
+        params={
+            "event_hooks": {"request": hooks, "response": [_restore_requested_url]},
+            "timeout": default_cached_client_timeout(),
+        },
     )
 
 
@@ -583,6 +663,7 @@ def _raise_for_upstream_failure(
     response: httpx.Response,
     upstream: str,
     relays_upstream_auth: bool,
+    sent_authorization: bool,
 ) -> None:
     """Turn a non-2xx upstream response into the right typed failure, or return for a 2xx.
 
@@ -601,6 +682,7 @@ def _raise_for_upstream_failure(
             status_code=response.status_code,
             www_authenticate=header_value(response.headers, "www-authenticate"),
             server_name=upstream,
+            client_reauth=sent_authorization,
         )
     raise MCPOpenApiUpstreamError(response.status_code, upstream)
 
@@ -615,6 +697,7 @@ def create_tool_function(
     relays_upstream_auth: bool = False,
     auth_type: MCPAuthType = None,
     upstream_token_header: str | None = None,
+    configured_urls: Collection[str] = (),
 ):
     """Create a tool function for an OpenAPI operation.
 
@@ -666,8 +749,8 @@ def create_tool_function(
         # Replace path parameters using original names from OpenAPI spec
         # Apply path traversal validation and URL encoding
         for param_name in path_params:
-            param_value = kwargs.get(param_name, "")
-            if param_value:
+            param_value = kwargs.get(param_name)
+            if not _is_empty_argument(param_value):
                 try:
                     # Sanitize and encode path parameter to prevent traversal attacks
                     safe_value = _sanitize_path_parameter_value(param_value, param_name)
@@ -680,8 +763,8 @@ def create_tool_function(
         # Build query params using original parameter names
         params: Final[dict[str, object]] = {}
         for param_name in query_params:
-            param_value = kwargs.get(param_name, "")
-            if param_value:
+            param_value = kwargs.get(param_name)
+            if not _is_empty_argument(param_value):
                 # Use original parameter name in query string (as expected by API)
                 params[param_name] = param_value
 
@@ -705,9 +788,12 @@ def create_tool_function(
                 except (json.JSONDecodeError, TypeError):
                     json_body = {"data": body_value}
 
+        pins_checked_address: Final = await _check_tool_destination(url, configured_urls)
         client: Final = _upstream_client()
         upstream: Final = server_label or f"{original_method.upper()} {path}"
         url_token: Final = _request_upstream_url.set(url)
+        pin_token: Final = _pin_tool_destination.set(pins_checked_address)
+        hop_token: Final = _pinned_hop.set(None)
 
         try:
             if original_method == "get":
@@ -723,12 +809,18 @@ def create_tool_function(
             else:
                 return TextResult(f"Unsupported HTTP method: {original_method}")
         except MaskedHTTPStatusError as e:
-            _raise_for_upstream_failure(e.response, upstream, relays_upstream_auth)
+            _raise_for_upstream_failure(
+                e.response, upstream, relays_upstream_auth, has_header(effective_headers, "Authorization")
+            )
             raise
         finally:
             _request_upstream_url.reset(url_token)
+            _pin_tool_destination.reset(pin_token)
+            _pinned_hop.reset(hop_token)
 
-        _raise_for_upstream_failure(response, upstream, relays_upstream_auth)
+        _raise_for_upstream_failure(
+            response, upstream, relays_upstream_auth, has_header(effective_headers, "Authorization")
+        )
         return parse_http_body(response.text)
 
     return tool_function
@@ -773,7 +865,7 @@ def register_tools_from_openapi(spec: _OpenAPISpec, base_url: str) -> None:
                 input_schema = build_input_schema(operation)
 
                 # Create tool function
-                tool_func = create_tool_function(path, method, operation, base_url)
+                tool_func = create_tool_function(path, method, operation, base_url, configured_urls=(base_url,))
                 tool_func.__name__ = tool_name
                 tool_func.__doc__ = description
 

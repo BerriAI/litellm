@@ -1,4 +1,4 @@
-"""Tests for the shared PTU rules: which deployments accrue flat cost, and what that zeroes."""
+"""Tests for the shared PTU rules: which deployments accrue flat cost, and which requests it covers."""
 
 import os
 from datetime import date, datetime, timezone
@@ -7,17 +7,11 @@ from unittest.mock import patch
 import pytest
 
 from litellm.litellm_core_utils.ptu_pricing import (
-    CUSTOM_PRICING_FIELDS,
-    PTU_EMPTIED_PRICING_FIELDS,
-    PTU_ZEROED_PRICING_FIELDS,
-    PTU_ZEROED_TABLE_FIELDS,
-    SEARCH_CONTEXT_SIZES,
     azure_spillover,
     is_spilled_over_ptu_request,
     ptu_config_error,
     ptu_identity_error,
     ptu_terms,
-    zeroed_ptu_pricing,
 )
 from litellm.types.router import ModelInfo
 
@@ -27,11 +21,6 @@ _VALID = {
     "cost_per_ptu_per_hour": 0.02,
     "ptu_effective_from": "2026-01-01T00:00:00Z",
 }
-
-
-def _with_flag(model_info, declared=None, enabled=True):
-    with patch.dict(os.environ, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True" if enabled else ""}, clear=False):
-        return zeroed_ptu_pricing(model_info, declared or {})
 
 
 def test_a_complete_reservation_is_accepted():
@@ -85,7 +74,6 @@ def test_an_incomplete_reservation_accrues_nothing(override):
     """Anything the rollup declines to charge must also decline to be zeroed, or the
     deployment serves its traffic for free with nothing charged in its place."""
     assert ptu_terms({**_VALID, **override}) is None
-    assert _with_flag({**_VALID, **override}) is None
 
 
 def test_a_naive_start_is_read_as_utc():
@@ -102,81 +90,6 @@ def test_an_offset_start_is_converted_rather_than_relabelled():
 
     assert terms is not None
     assert terms.effective_from == datetime(2026, 5, 1, 17, 0, tzinfo=timezone.utc)
-
-
-def test_nothing_is_zeroed_while_the_feature_is_off():
-    """No flat cost accrues with the flag off, so zeroing would serve the traffic free."""
-    assert _with_flag(_VALID, enabled=False) is None
-
-
-def test_the_standing_rates_are_all_zeroed():
-    override = _with_flag(_VALID)
-
-    assert override is not None
-    assert [field for field in PTU_ZEROED_PRICING_FIELDS if override[field] != 0.0] == []
-
-
-def test_tiered_pricing_is_emptied_rather_than_zeroed():
-    """A tier outranks the flat rates written beside it, so a zero there would leave the
-    cost map's tiers billing the traffic the reserved capacity already covers."""
-    override = _with_flag(_VALID, declared={"tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 0.003}]})
-
-    assert override is not None
-    for field in PTU_EMPTIED_PRICING_FIELDS:
-        assert override[field] == ()
-
-
-def test_the_search_context_table_is_zeroed_in_place_on_every_deployment():
-    """An absent table means the provider's own default rather than free, so it is written
-    even when the deployment never declared one."""
-    override = _with_flag(_VALID)
-
-    assert override is not None
-    for field in PTU_ZEROED_TABLE_FIELDS:
-        assert dict(override[field]) == dict.fromkeys(SEARCH_CONTEXT_SIZES, 0.0)
-
-
-def test_the_maps_grounding_rate_is_zeroed_on_every_deployment():
-    """An absent rate falls back to the Maps default rather than free, so it is written
-    even when the deployment never declared one."""
-    override = _with_flag(_VALID)
-
-    assert override is not None
-    assert override["google_maps_grounding_cost_per_query"] == 0.0
-
-
-def test_a_declared_table_does_not_become_a_scalar():
-    """Zeroing it as a plain 0.0 would leave the provider's reader without a table to
-    consult, which is the same as absent."""
-    override = _with_flag(_VALID, declared={"search_context_cost_per_query": {"search_context_size_medium": 0.05}})
-
-    assert override is not None
-    assert dict(override["search_context_cost_per_query"]) == dict.fromkeys(SEARCH_CONTEXT_SIZES, 0.0)
-
-
-def test_a_rate_the_deployment_declares_itself_is_zeroed_too():
-    """The standing set covers the mirrored rates. Anything else the operator wrote would
-    otherwise survive and bill the traffic the hourly charge already paid for."""
-    extra = "input_cost_per_token_above_200k_tokens"
-    assert extra in CUSTOM_PRICING_FIELDS
-    assert extra not in PTU_ZEROED_PRICING_FIELDS
-
-    override = _with_flag(_VALID, declared={extra: 9e-06})
-
-    assert override is not None
-    assert override[extra] == 0.0
-
-
-def test_a_setting_that_is_not_a_charge_is_left_alone():
-    """CustomPricingLiteLLMParams also carries configuration, and zeroing one of those
-    would break the deployment rather than stop a charge."""
-    override = _with_flag(_VALID, declared={"output_vector_size": 1536})
-
-    assert override is not None
-    assert "output_vector_size" not in override
-
-
-# --- the rule both the endpoints and config.yaml registration enforce ---------------
 
 
 def test_a_complete_reservation_has_no_error():
@@ -310,7 +223,7 @@ def test_the_spillover_header_marks_the_request_as_pay_as_you_go():
         )
 
 
-def test_no_spillover_marker_keeps_the_zeroed_ptu_rates():
+def test_no_spillover_marker_is_not_a_spillover():
     with patch.dict(os.environ, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True"}, clear=False):
         assert (
             is_spilled_over_ptu_request(
@@ -485,10 +398,3 @@ def test_the_split_is_named_after_the_deployment_when_the_caller_supplies_one():
     assert error is not None
     assert "'gpt-4.1-ptu'" in error
     assert "1 of 100 allocated" in error
-
-
-def test_a_split_reservation_is_zeroed_like_a_single_team_one():
-    zeroed = _with_flag(_SHARED)
-
-    assert zeroed["input_cost_per_token"] == 0.0
-    assert zeroed["output_cost_per_token"] == 0.0

@@ -4,6 +4,7 @@ from typing import Final
 
 from fastapi import APIRouter
 
+from litellm.proxy.management.roles.endpoints import router as roles_router
 from litellm.proxy.management.users.endpoints import router as current_user_router
 from litellm.proxy.management_endpoints.management_v1.app_groups import router as app_groups_router
 from litellm.proxy.management_endpoints.management_v1.apps import router as apps_router
@@ -40,5 +41,6 @@ router.include_router(spend_logs_router)
 router.include_router(teams_router)
 router.include_router(users_router)
 router.include_router(current_user_router)
+router.include_router(roles_router)
 
 __all__ = ["router"]
