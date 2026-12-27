@@ -64,7 +64,6 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     has_attributes,
-    int_of,
     iter_items,
     require_attributes,
     sum_of,
@@ -238,7 +237,6 @@ from litellm.proxy.utils import (
     handle_exception_on_proxy,
     hash_token_if_needed,
     is_valid_api_key,
-    query_raw_rows,
     require_enterprise_license,
 )
 from litellm.redis.stores.spend_counters import (
@@ -247,19 +245,16 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories.base_repository import BaseRepository, SupportsDict, SupportsModelDump, record_to_dict
+from litellm.repositories.base_repository import SupportsDict, SupportsModelDump, record_to_dict
 from litellm.repositories.budget_limits_repository import (
     lock_budget_limits,
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.directory_values import KeyListFilters
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.row_values import without_identity
-from litellm.repositories.table_repositories import (
-    DeletedVerificationTokenRepository,
-)
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
@@ -286,7 +281,6 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     CustomKeyPolicyRequest,
     FailedKeyUpdate,
     FailedTeamKeyMember,
-    KeySearchWhere,
     SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
@@ -301,9 +295,6 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-
-_RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
-_KeyRowT = TypeVar("_KeyRowT")
 
 
 class _UserRowLike(Protocol):
@@ -353,23 +344,6 @@ class _KeyRowDumpable(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
 
 
-def _prisma_table(
-    repository: BaseRepository[_RepositoryModelT],
-) -> TableActions[_RepositoryModelT]:
-    return cast(  # cast-ok: callers read only the field names the prisma row and repository model share
-        "TableActions[_RepositoryModelT]", repository.table
-    )
-
-
-def _writer_verification_token_table(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
-        "TableActions[prisma_models.LiteLLM_VerificationToken]",
-        prisma_client.writer_db.litellm_verificationtoken,
-    )
-
-
 class KeyProjectBindingError(HTTPException):
     pass
 
@@ -380,12 +354,6 @@ class KeyPersistenceError(HTTPException):
 
 class KeyAliasConflictError(ProxyException):
     pass
-
-
-def _deleted_verification_token_table(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_models.LiteLLM_DeletedVerificationToken]":
-    return DeletedVerificationTokenRepository(prisma_client).table
 
 
 class _CustomKeyHooksModule(Protocol):
@@ -4597,10 +4565,8 @@ async def fleet_key_list(
         raise HTTPException(status_code=403, detail="Only proxy admins can list fleet keys.")
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    rows: Final = await _writer_verification_token_table(prisma_client).find_many(
-        where={"key_id": {"not": None, **({"gt": after} if after is not None else {})}},
-        order={"key_id": "asc"},
-        take=FLEET_KEY_PAGE_SIZE + 1,
+    rows: Final = await database_rows.KeyLookupRowsRepository(prisma_client).fleet_key_page(
+        after, FLEET_KEY_PAGE_SIZE + 1, use_writer=True
     )
     page: Final = tuple(
         RegionalFleetKeyRef(key_id=row.key_id, key_alias=row.key_alias)
@@ -4626,8 +4592,9 @@ async def fleet_key_info(
         raise HTTPException(status_code=400, detail="Specify exactly one regional key selector.")
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    where: Final = {"key_alias": key_alias} if key_alias is not None else {"key_id": key_id}
-    rows: Final = await _writer_verification_token_table(prisma_client).find_many(where=where, take=2)
+    rows: Final = await database_rows.KeyLookupRowsRepository(prisma_client).fleet_key_matches(
+        key_alias, key_id, use_writer=True
+    )
     if not rows:
         raise HTTPException(status_code=404, detail="Regional key not found.")
     row: Final = rows[0]
@@ -8338,40 +8305,6 @@ async def list_keys(
         raise proxy_exception_for(e, default_status_code=fastapi.status.HTTP_500_INTERNAL_SERVER_ERROR) from e
 
 
-async def _apply_non_admin_alias_scope(
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-    query_params: list[object],
-    where_parts: list[str],
-) -> None:
-    """Append SQL scope conditions so non-admin users only see aliases for
-    keys they own or keys belonging to teams they are members of."""
-    scope_conditions: Final[list[str]] = []
-    if user_api_key_dict.user_id:
-        query_params.append(user_api_key_dict.user_id)
-        scope_conditions.append(f"user_id = ${len(query_params)}")
-
-    # Look up the user's teams from the user table
-    user_teams: list[str] = []
-    if user_api_key_dict.user_id:
-        user_row: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(
-            user_api_key_dict.user_id
-        )
-        if user_row is not None:
-            user_teams = getattr(user_row, "teams", []) or []
-
-    if user_teams:
-        team_placeholders: Final = ", ".join(f"${len(query_params) + i + 1}" for i in range(len(user_teams)))
-        query_params.extend(user_teams)
-        scope_conditions.append(f"team_id IN ({team_placeholders})")
-
-    if scope_conditions:
-        where_parts.append(f"({' OR '.join(scope_conditions)})")
-    else:
-        # No user_id and no teams — return nothing
-        where_parts.append("FALSE")
-
-
 @router.get(
     "/key/aliases",
     tags=["key management"],
@@ -8382,8 +8315,8 @@ async def key_aliases(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     page: int = Query(1, ge=1, description="Page number"),
     size: int = Query(50, ge=1, le=100, description="Page size"),
-    search: str | None = Query(None, description="Search key aliases (case-insensitive partial match)"),
-    team_id: str | None = Query(None, description="Filter aliases to keys belonging to this team"),
+    search: Annotated[str | None, Query(description="Search key aliases (case-insensitive partial match)")] = None,
+    team_id: Annotated[str | None, Query(description="Filter aliases to keys belonging to this team")] = None,
 ) -> dict[str, object]:
     """
     Lists key aliases with pagination and optional search.
@@ -8409,53 +8342,27 @@ async def key_aliases(
             verbose_proxy_logger.error("Database not connected")
             raise Exception("Database not connected")
 
-        # Build a parameterized WHERE clause to avoid loading full rows into
-        # memory. Raw SQL is used because the Prisma client wrapper does not
-        # support column-level SELECT projection on find_many.
-        #
-        # $1 is always UI_SESSION_TOKEN_TEAM_ID (filters out UI session tokens).
-        query_params: Final[list[object]] = [UI_SESSION_TOKEN_TEAM_ID]
-        where_parts: Final = [
-            "key_alias IS NOT NULL",
-            "key_alias != ''",
-            "(team_id IS NULL OR team_id != $1)",
-        ]
-
-        # Scope results for non-admin users: only show aliases for keys the
-        # user owns or keys belonging to teams they are a member of.
-        is_proxy_admin: Final = user_api_key_dict.user_role in [
+        is_proxy_admin: Final = user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN.value,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
-        ]
-        if not is_proxy_admin:
-            await _apply_non_admin_alias_scope(user_api_key_dict, prisma_client, query_params, where_parts)
-
-        if search:
-            query_params.append(f"%{search}%")
-            where_parts.append(f"key_alias ILIKE ${len(query_params)}")
-
-        if team_id:
-            query_params.append(team_id)
-            where_parts.append(f"team_id = ${len(query_params)}")
-
-        where_sql: Final = " AND ".join(where_parts)
-
-        count_sql: Final = f'SELECT COUNT(*) AS count FROM "LiteLLM_VerificationToken" WHERE {where_sql}'
-        count_rows: Final = await query_raw_rows(prisma_client.db, count_sql, *query_params)
-        total_count: Final = int_of(count_rows[0]["count"]) if count_rows else 0
-
-        aliases_params: Final = query_params + [size, (page - 1) * size]
-        limit_idx: Final = len(aliases_params) - 1
-        offset_idx: Final = len(aliases_params)
-        aliases_sql: Final = (
-            f"SELECT key_alias"
-            f' FROM "LiteLLM_VerificationToken"'
-            f" WHERE {where_sql}"
-            f" ORDER BY key_alias ASC"
-            f" LIMIT ${limit_idx} OFFSET ${offset_idx}"
         )
-        alias_rows: Final = await query_raw_rows(prisma_client.db, aliases_sql, *aliases_params)
-        aliases: Final = [row["key_alias"] for row in alias_rows if row.get("key_alias")]
+        owner: Final = None if is_proxy_admin else user_api_key_dict.user_id or None
+        user: Final = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(owner) if owner else None
+        user_teams: Final = user.teams if user is not None and user.teams else ()
+        keys: Final = database_rows.KeyLookupRowsRepository(prisma_client)
+        total_count: Final = await keys.count_visible_aliases(
+            UI_SESSION_TOKEN_TEAM_ID, is_proxy_admin, owner, user_teams, search or None, team_id or None
+        )
+        aliases: Final = await keys.visible_aliases(
+            UI_SESSION_TOKEN_TEAM_ID,
+            is_proxy_admin,
+            owner,
+            user_teams,
+            search or None,
+            team_id or None,
+            size,
+            (page - 1) * size,
+        )
 
         total_pages: Final = -(-total_count // size) if total_count > 0 else 0
         verbose_proxy_logger.debug(
@@ -8482,12 +8389,9 @@ async def key_aliases(
         raise proxy_exception_for(e, default_status_code=status.HTTP_500_INTERNAL_SERVER_ERROR) from e
 
 
-def _validate_sort_params(
-    sort_by: str | None, sort_order: str
-) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
-    if sort_by is None:
-        return None
-    # Validate sort_by is a valid column
+def _validate_sort_params(sort_by: str | None, sort_order: str) -> str:
+    if not isinstance(sort_by, str):
+        return "default"
     valid_columns: Final = (
         "spend",
         "max_budget",
@@ -8516,208 +8420,7 @@ def _validate_sort_params(
             detail={"error": "Invalid sort order. Must be 'asc' or 'desc'"},
         )
 
-    direction: Final = sort_order.lower()
-    nullable_sort_columns: Final = ("user_id", "expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
-    if sort_by == "token":
-        return {sort_by: direction}
-    return [
-        {sort_by: {"sort": direction, "nulls": "last"}} if sort_by in nullable_sort_columns else {sort_by: direction},
-        {"token": "asc"},
-    ]
-
-
-async def _find_keys_page(
-    table: TableActions[_KeyRowT],
-    *,
-    sort_by: str | None,
-    where: Mapping[str, object],
-    skip: int,
-    take: int,
-    order: Mapping[str, object] | Sequence[Mapping[str, object]],
-    ownerless_order: Sequence[Mapping[str, object]],
-    include: Mapping[str, object] | None = None,
-) -> Sequence[_KeyRowT]:
-    """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
-    if sort_by != "user_id":
-        return await table.find_many(where=where, skip=skip, take=take, order=order, include=include)
-    owned_where: Final = {"AND": [where, {"user_id": {"not": ""}}]}  # SQL `<> ''` also drops NULL
-    owned: Final = await table.find_many(where=owned_where, skip=skip, take=take, order=order, include=include)
-    if len(owned) == take:
-        return owned
-    owned_count: Final = await table.count(where=owned_where)
-    ownerless: Final = await table.find_many(
-        where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
-        skip=max(skip - owned_count, 0),
-        take=take - len(owned),
-        order=ownerless_order,
-        include=include,
-    )
-    return (*owned, *ownerless)
-
-
-def _build_expires_where_clause(expires_filter: str, now: datetime) -> dict[str, object]:
-    if expires_filter == "expired":
-        return {"AND": [{"expires": {"not": None}}, {"expires": {"lt": now}}]}
-    return {"OR": [{"expires": None}, {"expires": {"gte": now}}]}
-
-
-def _not_blocked_where_clause() -> dict[str, object]:
-    return {"OR": [{"blocked": None}, {"blocked": False}]}
-
-
-def _build_status_where_clause(status_filter: str | None, now: datetime) -> dict[str, object] | None:
-    if status_filter == "revoked":
-        return {"blocked": True}
-    if status_filter in ("expired", "active"):
-        return {"AND": [_not_blocked_where_clause(), _build_expires_where_clause(status_filter, now)]}
-    return None
-
-
-def _build_key_search_where(search: str) -> KeySearchWhere:
-    search_where: Final[KeySearchWhere] = {
-        "OR": (
-            {"token": search},
-            {"key_alias": {"contains": search, "mode": "insensitive"}},
-        )
-    }
-    return search_where
-
-
-def _build_key_filter_conditions(
-    user_id: str | None,
-    team_id: str | None,
-    organization_id: str | None,
-    key_alias: str | None,
-    key_hash: str | None,
-    exclude_team_id: str | None,
-    admin_team_ids: list[str] | None,
-    member_team_ids: list[str] | None = None,
-    include_created_by_keys: bool = False,
-    project_id: str | None = None,
-    access_group_id: str | None = None,
-    agent_id: str | None = None,
-    use_substring_matching: bool = False,
-    use_key_alias_substring_matching: bool = False,
-    expires_filter: str | None = None,
-    search: str | None = None,
-    status_filter: str | None = None,
-) -> Mapping[str, object]:
-    """Build filter conditions for key listing.
-
-    Visibility rules:
-    - Users always see their own keys (user_id match)
-    - Team admins see ALL keys for their admin teams (via admin_team_ids)
-    - Regular team members see only service accounts (user_id=NULL) for their
-      teams (via member_team_ids). This prevents leaking other members' spend data.
-    - created_by visibility is scoped to teams the user currently belongs to,
-      so former members cannot see service accounts they created after leaving.
-    """
-    # Prepare filter conditions
-    where: dict[str, object] = {}
-    where.update(_get_condition_to_filter_out_ui_session_tokens())
-
-    # Build the OR conditions for user's keys and admin team keys
-    or_conditions: Final[list[dict[str, object]]] = []
-
-    # Base conditions for user's own keys
-    user_condition: Final[dict[str, object]] = {}
-    if user_id and isinstance(user_id, str):
-        if use_substring_matching:
-            user_condition["user_id"] = {
-                "contains": user_id,
-                "mode": "insensitive",
-            }
-        else:
-            user_condition["user_id"] = user_id
-    if exclude_team_id and isinstance(exclude_team_id, str):
-        user_condition["team_id"] = {"not": exclude_team_id}
-    if organization_id and isinstance(organization_id, str):
-        user_condition["organization_id"] = organization_id
-
-    if user_condition:
-        or_conditions.append(user_condition)
-
-    # Add condition for created_by keys, scoped to user's current teams
-    if include_created_by_keys and user_id:
-        if member_team_ids is not None:
-            if member_team_ids:
-                # Scope created_by keys to teams user is still a member of,
-                # or keys that have no team (personal keys)
-                or_conditions.append(
-                    {
-                        "AND": [
-                            {"created_by": user_id},
-                            {
-                                "OR": [
-                                    {"team_id": {"in": member_team_ids}},
-                                    {"team_id": None},
-                                ]
-                            },
-                        ]
-                    }
-                )
-            else:
-                # User is not a member of any team, only show non-team created_by keys
-                or_conditions.append({"AND": [{"created_by": user_id}, {"team_id": None}]})
-        else:
-            # No team membership info provided (backward compatibility for
-            # direct _list_key_helper callers like Prometheus)
-            or_conditions.append({"created_by": user_id})
-
-    # Add condition for admin team keys (admins see ALL team keys)
-    if admin_team_ids:
-        or_conditions.append({"team_id": {"in": admin_team_ids}})
-
-    # Add condition for member team service accounts (members only see keys with user_id=NULL)
-    if member_team_ids:
-        # Exclude teams where user is already admin (those are covered above with full visibility)
-        member_only_team_ids: Final = [tid for tid in member_team_ids if tid not in (admin_team_ids or [])]
-        if member_only_team_ids:
-            or_conditions.append(
-                {
-                    "AND": [
-                        {"team_id": {"in": member_only_team_ids}},
-                        {"user_id": None},
-                    ]
-                }
-            )
-
-    # Combine conditions with OR if we have multiple conditions
-    if len(or_conditions) > 1:
-        where = {"AND": [where, {"OR": or_conditions}]}
-    elif len(or_conditions) == 1:
-        where.update(or_conditions[0])
-
-    # Apply team_id, project_id and access_group_id as global AND filters so they
-    # narrow results across all visibility conditions (own keys, team keys, etc.)
-    now: Final = datetime.now(timezone.utc)
-    status_where: Final = _build_status_where_clause(status_filter, now)
-    global_filters: Final[tuple[Mapping[str, object], ...]] = (
-        *(
-            (
-                {"key_alias": {"contains": key_alias, "mode": "insensitive"}}
-                if use_key_alias_substring_matching
-                else {"key_alias": key_alias},
-            )
-            if key_alias and isinstance(key_alias, str)
-            else ()
-        ),
-        *(({"token": key_hash},) if key_hash and isinstance(key_hash, str) else ()),
-        *((_build_key_search_where(search),) if isinstance(search, str) and search else ()),
-        *(({"team_id": team_id},) if team_id and isinstance(team_id, str) else ()),
-        *(({"project_id": project_id},) if project_id else ()),
-        *(({"access_group_ids": {"hasSome": [access_group_id]}},) if access_group_id else ()),
-        *(({"agent_id": agent_id},) if agent_id and isinstance(agent_id, str) else ()),
-        *(
-            (_build_expires_where_clause(expires_filter, now),)
-            if expires_filter is not None and expires_filter in VALID_EXPIRES_FILTER_VALUES
-            else ()
-        ),
-        *((status_where,) if status_where is not None else ()),
-    )
-    combined_where: Final[Mapping[str, object]] = {"AND": [where, *global_filters]} if global_filters else where
-    verbose_proxy_logger.debug("Filter conditions: %s", combined_where)
-    return combined_where
+    return f"-{sort_by}" if sort_order.lower() == "desc" else sort_by
 
 
 async def list_key_helper(
@@ -8769,84 +8472,38 @@ async def list_key_helper(
             "total_pages": int,
         }
     """
-    where: Final = _build_key_filter_conditions(
-        user_id=user_id,
-        team_id=team_id,
-        organization_id=organization_id,
-        key_alias=key_alias,
-        key_hash=key_hash,
-        exclude_team_id=exclude_team_id,
-        admin_team_ids=admin_team_ids,
-        member_team_ids=member_team_ids,
+    filters: Final = KeyListFilters(
+        session_team=UI_SESSION_TOKEN_TEAM_ID,
+        user_id=user_id or None,
+        team_id=team_id or None,
+        organization_id=organization_id or None,
+        key_alias=key_alias or None,
+        key_hash=key_hash or None,
+        exclude_team_id=exclude_team_id or None,
+        admin_team_ids=tuple(admin_team_ids or ()),
+        member_team_ids=tuple(member_team_ids) if member_team_ids is not None else None,
         include_created_by_keys=include_created_by_keys,
-        project_id=project_id,
-        access_group_id=access_group_id,
-        agent_id=agent_id,
-        use_substring_matching=use_substring_matching,
-        use_key_alias_substring_matching=use_key_alias_substring_matching,
+        project_id=project_id or None,
+        access_group_id=access_group_id or None,
+        agent_id=agent_id or None,
+        user_substring=use_substring_matching,
+        alias_substring=use_key_alias_substring_matching,
         expires_filter=expires_filter,
-        search=search,
-        status_filter=status,
+        search=search or None,
+        status=status,
+        checked_at=datetime.now(timezone.utc),
     )
-
-    # Calculate skip for pagination
     skip: Final = (page - 1) * size
-
-    verbose_proxy_logger.debug("Pagination: skip=%s, take=%s", skip, size)
-
-    order_by: Final = (
-        _validate_sort_params(sort_by, sort_order) if sort_by is not None and isinstance(sort_by, str) else None
-    )
-
-    # Determine which table to query based on status
+    ordering: Final = _validate_sort_params(sort_by, sort_order)
     use_deleted_table: Final = status == "deleted"
-
-    # Fetch keys with pagination
     if use_deleted_table:
-        keys = await _find_keys_page(
-            DeletedVerificationTokenRepository(prisma_client).table,
-            sort_by=sort_by,
-            where=where,
-            skip=skip,
-            take=size,
-            order=[
-                *(
-                    ([order_by] if isinstance(order_by, Mapping) else order_by)
-                    if order_by
-                    else [{"created_at": "desc"}, {"token": "desc"}]
-                ),
-                {"id": "asc"},
-            ],
-            ownerless_order=[{"token": "asc"}, {"id": "asc"}],
-        )
+        archives: Final = database_rows.DeletedVerificationTokenRowsRepository(prisma_client)
+        keys = await archives.listed_deleted_keys(filters, ordering, size, skip)
+        total_count = await archives.count_listed_deleted_keys(filters)
     else:
-        keys = await _find_keys_page(
-            VerificationTokenRepository(prisma_client).table,
-            sort_by=sort_by,
-            where=where,
-            skip=skip,
-            take=size,
-            order=(
-                order_by
-                if order_by
-                else [
-                    {"created_at": "desc"},
-                    {"token": "desc"},  # fallback sort
-                ]
-            ),
-            ownerless_order=[{"token": "asc"}],
-            include={"object_permission": True, "litellm_budget_table": True},
-        )
-
-    verbose_proxy_logger.debug("Fetched %s keys", len(keys))
-
-    # Get total count of keys
-    if use_deleted_table:
-        total_count = await _deleted_verification_token_table(prisma_client).count(where=where)
-    else:
-        total_count = await _prisma_table(VerificationTokenRepository(prisma_client)).count(where=where)
-
-    verbose_proxy_logger.debug("Total count of keys: %s", total_count)
+        current: Final = database_rows.KeyLookupRowsRepository(prisma_client)
+        keys = await current.listed_keys(filters, ordering, size, skip)
+        total_count = await current.count_listed_keys(filters)
 
     # Calculate total pages
     total_pages: Final = -(-total_count // size)  # Ceiling division
@@ -8912,18 +8569,6 @@ async def list_key_helper(
 
 
 _list_key_helper: Final = list_key_helper
-
-
-def _get_condition_to_filter_out_ui_session_tokens() -> Mapping[str, object]:
-    """
-    Condition to filter out UI session tokens
-    """
-    return {
-        "OR": [
-            {"team_id": None},  # Include records where team_id is null
-            {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},  # Include records where team_id != UI_SESSION_TOKEN_TEAM_ID
-        ]
-    }
 
 
 async def _check_key_admin_access(

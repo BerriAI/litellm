@@ -854,6 +854,11 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await client.db.litellm_proxymodeltable.find_many(where={"model_name": {"startswith": args[0]}})
     if name == "delete_team_deployments":
         return await client.db.litellm_proxymodeltable.delete_many(where={"model_id": {"in": list(args[0])}})
+    if name in ("count_visible_aliases", "visible_aliases"):
+        aliases: Final = await _statement(client.db, "key_lookup", name, args, False)
+        if name == "count_visible_aliases":
+            return int(aliases[0]["count"]) if aliases else 0
+        return [row["key_alias"] for row in aliases if row.get("key_alias")]
     if name == "legacy_access_counts":
         return await _statement(client.db, "key_lookup", name, args, False)
     if name == "model_alias_warnings":
@@ -1502,6 +1507,18 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         if name == "create_team_aliases":
             return await rows.create(data=aliases_payload)
         return await rows.upsert(where={"id": args[2]}, data={"create": aliases_payload, "update": aliases_payload})
+    if name in ("listed_keys", "listed_deleted_keys"):
+        return await rows.find_many(where=args[0], order=args[1], take=args[2], skip=args[3])
+    if name in ("count_listed_keys", "count_listed_deleted_keys"):
+        return await rows.count(where=args[0])
+    if name == "fleet_key_matches":
+        return await rows.find_many(where={"key_id": args[1]} if args[0] is None else {"key_alias": args[0]}, take=2)
+    if name == "fleet_key_page":
+        return await rows.find_many(
+            where={"key_id": {"not": None, **({"gt": args[0]} if args[0] is not None else {})}},
+            order={"key_id": "asc"},
+            take=args[1],
+        )
     if name in ("listed_teams", "listed_archives", "listed_users", "team_suggestions"):
         options: Final = {"include": {"litellm_model_table": True}} if name == "listed_teams" else {}
         return await rows.find_many(where=args[0], order=args[1], take=args[2], skip=args[3], **options)

@@ -1274,6 +1274,116 @@ pub(super) async fn change_fleet_limits(
     .rows_affected())
 }
 
+pub(super) async fn fleet_key_matches(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_alias: Option<&str>,
+    key_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/fleet_key_matches.sql",
+        key_alias,
+        key_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn fleet_key_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/fleet_key_page.sql", after, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_visible_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CountVisibleAliasesParams<'_>,
+) -> Result<i64, litellm_db::Error> {
+    let super::CountVisibleAliasesParams {
+        session_team,
+        admin,
+        user_id,
+        teams,
+        search,
+        team_id,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/count_visible_aliases.sql",
+        session_team,
+        admin,
+        user_id,
+        teams,
+        search,
+        team_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn visible_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::VisibleAliasesParams<'_>,
+) -> Result<Vec<String>, litellm_db::Error> {
+    let super::VisibleAliasesParams {
+        session_team,
+        admin,
+        user_id,
+        teams,
+        search,
+        team_id,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/visible_aliases.sql",
+        session_team,
+        admin,
+        user_id,
+        teams,
+        search,
+        team_id,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn listed_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+    ordering: &str,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/listed_keys.sql",
+        sqlx::types::Json(filters) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_listed_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/count_listed_keys.sql",
+        sqlx::types::Json(filters) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 from pydantic import TypeAdapter
 
 from litellm.repositories import rust_database
+from litellm.repositories.directory_values import KeyListFilters
 from litellm.repositories.row_values import encode_fields
 from litellm.repositories.rust_database import utc
 from litellm.rust_bridge._rust import RustKeyLookupRepository
@@ -1075,4 +1076,78 @@ class KeyLookupRowsRepository:
             token,
             encode_fields(changes, ("tpm_limit", "rpm_limit", "models", "max_budget", "settings_updated_at")),
             key_id,
+        )
+
+    async def fleet_key_matches(
+        self, key_alias: str | None, key_id: str | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.fleet_key_matches(
+            key_alias, key_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def fleet_key_page(
+        self, after: str | None, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.fleet_key_page(
+            after, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def count_visible_aliases(
+        self,
+        session_team: str,
+        admin: bool,
+        user_id: str | None,
+        teams: Sequence[str],
+        search: str | None,
+        team_id: str | None,
+        *,
+        use_writer: bool = False,
+    ) -> int:
+        return await self._repository.count_visible_aliases(
+            (session_team, admin, user_id, list(teams)),
+            search,
+            team_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+
+    async def visible_aliases(
+        self,
+        session_team: str,
+        admin: bool,
+        user_id: str | None,
+        teams: Sequence[str],
+        search: str | None,
+        team_id: str | None,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> list[str]:
+        return await self._repository.visible_aliases(
+            (session_team, admin, user_id, list(teams)),
+            search,
+            team_id,
+            (take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+
+    async def listed_keys(
+        self, filters: KeyListFilters, ordering: str, take: int, skip: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.listed_keys(
+            filters.model_dump_json(), ordering, take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def count_listed_keys(self, filters: KeyListFilters, *, use_writer: bool = False) -> int:
+        return await self._repository.count_listed_keys(
+            filters.model_dump_json(), use_writer=rust_database.read_from_writer(use_writer)
         )

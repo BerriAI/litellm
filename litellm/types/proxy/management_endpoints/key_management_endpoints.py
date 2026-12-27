@@ -3,31 +3,15 @@ from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
-from typing_extensions import ReadOnly, TypedDict
 
 from litellm.models.verification_token import LiteLLM_VerificationToken
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
-from litellm.types.proxy.management_endpoints.internal_user_endpoints import InsensitiveContains
 from litellm.types.proxy.management_endpoints.key_requests import (
     GenerateKeyRequest,
     RegenerateKeyRequest,
     UpdateKeyRequest,
 )
 from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
-
-
-class KeyTokenWhere(TypedDict):
-    token: ReadOnly[str]
-
-
-class KeyAliasContainsWhere(TypedDict):
-    key_alias: ReadOnly[InsensitiveContains]
-
-
-class KeySearchWhere(TypedDict):
-    """Prisma filter behind `/key/list?search=`: exact token or case-insensitive alias substring."""
-
-    OR: ReadOnly[tuple[KeyTokenWhere, KeyAliasContainsWhere]]
 
 
 class BulkUpdateKeyRequestItem(LiteLLMBaseModel):

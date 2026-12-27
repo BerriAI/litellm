@@ -229,6 +229,8 @@ pub use inserted::Inserted;
 pub use invitation_link::InvitationLinkRepository;
 pub use jwt_key_mapping::{JwtKeyMappingRepository, MappedClaim, NewKeyMapping};
 pub use key::{FetchedKey, KeyRepository, KeyView};
+pub use key_lookup::CountVisibleAliasesParams;
+pub use key_lookup::VisibleAliasesParams;
 pub use key_lookup::{KeyLimits, KeyLookupRepository};
 pub use key_owners::{KeyOwnerIds, KeyOwners, KeyOwnersRepository};
 pub use managed_file::ManagedFileRepository;

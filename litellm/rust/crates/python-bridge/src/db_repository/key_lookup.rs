@@ -1973,4 +1973,168 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (key_alias, key_id, *, use_writer=false))]
+    fn fleet_key_matches<'py>(
+        &self,
+        py: Python<'py>,
+        key_alias: Option<String>,
+        key_id: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .fleet_key_matches(
+                        key_alias.as_deref(),
+                        key_id.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (after, take, *, use_writer=false))]
+    fn fleet_key_page<'py>(
+        &self,
+        py: Python<'py>,
+        after: Option<String>,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .fleet_key_page(after.as_deref(), take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (scope, search, team_id, *, use_writer=false))]
+    fn count_visible_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        scope: (String, bool, Option<String>, Vec<String>),
+        search: Option<String>,
+        team_id: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (session_team, admin, user_id, teams) = scope;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_visible_aliases(
+                        litellm_repositories::CountVisibleAliasesParams {
+                            session_team: &session_team,
+                            admin,
+                            user_id: user_id.as_deref(),
+                            teams: &teams,
+                            search: search.as_deref(),
+                            team_id: team_id.as_deref(),
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (scope, search, team_id, page, *, use_writer=false))]
+    fn visible_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        scope: (String, bool, Option<String>, Vec<String>),
+        search: Option<String>,
+        team_id: Option<String>,
+        page: (i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (session_team, admin, user_id, teams) = scope;
+        let (take, skip) = page;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .visible_aliases(
+                        litellm_repositories::VisibleAliasesParams {
+                            session_team: &session_team,
+                            admin,
+                            user_id: user_id.as_deref(),
+                            teams: &teams,
+                            search: search.as_deref(),
+                            team_id: team_id.as_deref(),
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, ordering, take, skip, *, use_writer=false))]
+    fn listed_keys<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        ordering: String,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .listed_keys(&filters, &ordering, take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, *, use_writer=false))]
+    fn count_listed_keys<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_listed_keys(&filters, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

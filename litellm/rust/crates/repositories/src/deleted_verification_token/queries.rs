@@ -59,6 +59,36 @@ pub(super) async fn archive_keys(
     .rows_affected())
 }
 
+pub(super) async fn listed_deleted_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+    ordering: &str,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_verification_token/queries/listed_deleted_keys.sql",
+        sqlx::types::Json(filters) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_listed_deleted_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_verification_token/queries/count_listed_deleted_keys.sql",
+        sqlx::types::Json(filters) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

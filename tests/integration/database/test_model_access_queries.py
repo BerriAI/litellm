@@ -526,3 +526,194 @@ async def test_user_filters_intersect_organization_scope_selected_ids_and_nullab
         with pytest.raises(HTTPException) as conflict:
             await _check_duplicate_user_email(" TEST_1@example.invalid ", client)
         assert conflict.value.status_code == 409
+
+
+@pytest.fixture(scope="module")
+def key_directory() -> Iterator[str]:
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+
+    with migrated_database() as url:
+        write_rows(
+            """INSERT INTO "LiteLLM_ProjectTable" (project_id,created_by,updated_by)
+               VALUES ('linked','creator','creator')""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_VerificationToken"
+               (token, user_id, team_id, created_by, key_alias, agent_id, project_id, access_group_ids, expires, blocked)
+               VALUES
+               ('a','Alice',NULL,'other','First alias',NULL,NULL,'{}',NULL,FALSE),
+               ('b','other','admin','other','Second alias','agent','linked','{group}',NULL,NULL),
+               ('c','other','member','Alice','Third alias','agent',NULL,'{group}',now()-interval '2 days',NULL),
+               ('d',NULL,'member','other','Fourth','agent','linked','{}',now()+interval '2 days',FALSE),
+               ('e','other','former','Alice','Fifth alias','agent','linked','{group}',NULL,TRUE),
+               ('f','other',NULL,'Alice','Sixth',NULL,NULL,'{}',now()-interval '2 days',TRUE),
+               ('g','other','member','other','Seventh alias','agent',NULL,'{}',NULL,FALSE),
+               ('h',NULL,'admin','other','Eighth',NULL,NULL,'{}',NULL,NULL),
+               ('i','Alice',%s,'Alice','Hidden',NULL,NULL,'{}',NULL,FALSE),
+               ('j','Alice','personal','other','',NULL,NULL,'{}',NULL,FALSE),
+               ('k','','member','other',NULL,NULL,NULL,'{}',NULL,NULL)""",
+            (UI_SESSION_TOKEN_TEAM_ID,),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by)
+               VALUES ('directory-budget','owner','owner')""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_OrganizationTable" (organization_id,organization_alias,budget_id,created_by,updated_by)
+               VALUES ('directory-org','directory','directory-budget','owner','owner')""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """UPDATE "LiteLLM_VerificationToken" SET organization_id='directory-org' WHERE token IN ('a','g')""",
+            (),
+            database_url=url,
+        )
+        yield url
+
+
+@pytest.mark.asyncio
+async def test_key_visibility_and_global_filters_agree_on_the_page_and_count(key_directory: str) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import list_key_helper
+
+    async with connected_proxy_database(key_directory) as client:
+
+        async def visible(
+            *,
+            team: str | None = None,
+            exclude: str | None = None,
+            organization: str | None = None,
+            creator: bool = False,
+            admins: tuple[str, ...] = ("admin",),
+            members: tuple[str, ...] | None = ("member", "admin"),
+            agent: str | None = None,
+            project: str | None = None,
+            group: str | None = None,
+            alias: str | None = None,
+            partial: bool = False,
+            token: str | None = None,
+            search: str | None = None,
+            owner: str | None = "Alice",
+        ) -> list[str]:
+            page: Final = await list_key_helper(
+                prisma_client=client,
+                page=1,
+                size=20,
+                user_id=owner,
+                team_id=team,
+                organization_id=organization,
+                key_alias=alias,
+                key_hash=token,
+                exclude_team_id=exclude,
+                sort_by="token",
+                sort_order="asc",
+                admin_team_ids=list(admins),
+                member_team_ids=list(members) if members is not None else None,
+                include_created_by_keys=creator,
+                agent_id=agent,
+                project_id=project,
+                access_group_id=group,
+                use_substring_matching=partial,
+                use_key_alias_substring_matching=partial,
+                search=search,
+            )
+            tokens: Final = [key for key in page["keys"] if isinstance(key, str)]
+            assert page["total_count"] == len(tokens)
+            return tokens
+
+        assert await visible() == ["a", "b", "d", "h", "j"]
+        assert await visible(team="member") == ["d"]
+        assert await visible(team="admin") == ["b", "h"]
+        assert await visible(owner=None) == ["b", "d", "h"]
+        assert await visible(exclude="personal") == ["b", "d", "h"]
+        assert await visible(creator=True) == ["a", "b", "c", "d", "f", "h", "j"]
+        assert await visible(creator=True, members=(), admins=()) == ["a", "f", "j"]
+        assert await visible(creator=True, members=None, admins=()) == ["a", "c", "e", "f", "j"]
+        assert await visible(organization="directory-org", admins=(), members=()) == ["a"]
+        assert await visible(organization="directory-org", admins=(), members=None, creator=True) == [
+            "a",
+            "c",
+            "e",
+            "f",
+        ]
+        assert await visible(creator=True, exclude="personal", admins=(), members=None, alias="Sixth", token="f") == [
+            "f"
+        ]
+        assert await visible(creator=True, exclude="personal", admins=(), members=None, alias="Sixth", token="c") == []
+        assert await visible(creator=True, agent="agent") == ["b", "c", "d"]
+        assert await visible(creator=True, project="linked") == ["b", "d"]
+        assert await visible(creator=True, group="group") == ["b", "c"]
+        assert await visible(creator=True, project="linked", group="group") == ["b"]
+        assert await visible(alias="Second alias") == ["b"]
+        assert await visible(alias="ALIAS") == []
+        assert await visible(alias="ALIAS", partial=True) == ["a", "b"]
+        assert await visible(owner="LIC", admins=(), members=()) == []
+        assert await visible(owner="LIC", admins=(), members=(), partial=True) == ["a", "j"]
+        assert await visible(token="d") == ["d"]
+        assert await visible(token="e") == []
+        assert await visible(search="b") == ["b"]
+        assert await visible(search="aLIAS") == ["a", "b"]
+        assert await visible(search="Fifth") == []
+
+
+@pytest.mark.asyncio
+async def test_key_status_excludes_revoked_keys_from_live_status_but_expiration_filters_them(
+    key_directory: str,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import list_key_helper
+
+    async with connected_proxy_database(key_directory) as client:
+
+        async def visible(status: str | None, expires: str | None = None) -> list[str]:
+            page: Final = await list_key_helper(
+                prisma_client=client,
+                page=1,
+                size=20,
+                user_id=None,
+                team_id=None,
+                organization_id=None,
+                key_alias=None,
+                key_hash=None,
+                status=status,
+                expires_filter=expires,
+                sort_by="token",
+                sort_order="asc",
+            )
+            tokens: Final = [key for key in page["keys"] if isinstance(key, str)]
+            assert page["total_count"] == len(tokens)
+            return tokens
+
+        assert await visible("active") == ["a", "b", "d", "g", "h", "j", "k"]
+        assert await visible("expired") == ["c"]
+        assert await visible("revoked") == ["e", "f"]
+        assert await visible("revoked", "active") == ["e"]
+        assert await visible("revoked", "expired") == ["f"]
+        assert await visible(None, "expired") == ["c", "f"]
+        assert await visible(None, "active") == ["a", "b", "d", "e", "g", "h", "j", "k"]
+        assert await visible(None, "unrecognized") == await visible(None)
+        assert await visible("deleted") == []
+
+
+@pytest.mark.asyncio
+async def test_alias_queries_deny_missing_identity_and_do_not_leak_session_tokens(key_directory: str) -> None:
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+
+    async with connected_proxy_database(key_directory) as client:
+        keys: Final = rows.KeyLookupRowsRepository(client)
+        assert await keys.count_visible_aliases(UI_SESSION_TOKEN_TEAM_ID, False, None, (), None, None) == 0
+        assert await keys.visible_aliases(UI_SESSION_TOKEN_TEAM_ID, False, None, (), None, None, 10, 0) == []
+        assert await keys.count_visible_aliases(UI_SESSION_TOKEN_TEAM_ID, True, None, (), None, None) == 8
+        assert (
+            await keys.count_visible_aliases(UI_SESSION_TOKEN_TEAM_ID, False, "Alice", ["member"], "ALIAS", None) == 3
+        )
+        assert await keys.visible_aliases(
+            UI_SESSION_TOKEN_TEAM_ID, False, "Alice", ["member"], "ALIAS", None, 1, 1
+        ) == ["Seventh alias"]
+        assert (
+            await keys.visible_aliases(UI_SESSION_TOKEN_TEAM_ID, False, "Alice", ["member"], None, "former", 5, 0) == []
+        )

@@ -108,4 +108,46 @@ impl DeletedVerificationTokenRepository {
             })
             .await
     }
+    pub async fn listed_deleted_keys(
+        &self,
+        filters: &serde_json::value::RawValue,
+        ordering: &str,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_DeletedVerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::listed_deleted_keys(db, filters, ordering, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_listed_deleted_keys(
+        &self,
+        filters: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_DeletedVerificationToken"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_listed_deleted_keys(db, filters).await
+                    })
+            })
+            .await
+    }
 }

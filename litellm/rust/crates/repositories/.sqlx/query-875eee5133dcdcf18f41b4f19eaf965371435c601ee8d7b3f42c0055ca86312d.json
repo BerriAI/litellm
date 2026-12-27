@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT key_alias AS \"alias!\"\nFROM \"LiteLLM_VerificationToken\"\nWHERE key_alias IS NOT NULL AND key_alias <> ''\n  AND team_id IS DISTINCT FROM $1\n  AND ($2::boolean OR user_id = $3 OR team_id = ANY($4::text[]))\n  AND ($5::text IS NULL OR key_alias ILIKE '%' || $5 || '%')\n  AND ($6::text IS NULL OR team_id = $6)\nORDER BY key_alias ASC LIMIT $7 OFFSET $8\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alias!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_VerificationToken\"",
+            "name": "key_alias"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "875eee5133dcdcf18f41b4f19eaf965371435c601ee8d7b3f42c0055ca86312d"
+}

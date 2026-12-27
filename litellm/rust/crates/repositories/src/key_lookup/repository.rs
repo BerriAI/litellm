@@ -1994,4 +1994,152 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn fleet_key_matches(
+        &self,
+        key_alias: Option<&str>,
+        key_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::fleet_key_matches(db, key_alias, key_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn fleet_key_page(
+        &self,
+        after: Option<&str>,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::fleet_key_page(db, after, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_visible_aliases(
+        &self,
+        input: CountVisibleAliasesParams<'_>,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::count_visible_aliases(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn visible_aliases(
+        &self,
+        input: VisibleAliasesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::visible_aliases(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn listed_keys(
+        &self,
+        filters: &serde_json::value::RawValue,
+        ordering: &str,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::listed_keys(db, filters, ordering, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_listed_keys(
+        &self,
+        filters: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_listed_keys(db, filters).await
+                    })
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CountVisibleAliasesParams<'a> {
+    pub session_team: &'a str,
+    pub admin: bool,
+    pub user_id: Option<&'a str>,
+    pub teams: &'a [String],
+    pub search: Option<&'a str>,
+    pub team_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct VisibleAliasesParams<'a> {
+    pub session_team: &'a str,
+    pub admin: bool,
+    pub user_id: Option<&'a str>,
+    pub teams: &'a [String],
+    pub search: Option<&'a str>,
+    pub team_id: Option<&'a str>,
+    pub take: i64,
+    pub skip: i64,
 }

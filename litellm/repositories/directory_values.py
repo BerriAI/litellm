@@ -1,8 +1,9 @@
 import json
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
 from typing import Final, Literal
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 Order = Mapping[str, object] | Sequence[Mapping[str, object]]
 Directory = Literal["user", "team", "deleted_team"]
@@ -88,3 +89,25 @@ def _groups(criteria: Mapping[str, object], directory: Directory) -> Iterator[tu
 
 def filter_json(criteria: Mapping[str, object], directory: Directory) -> str:
     return json.dumps(tuple(_groups(criteria, directory)), ensure_ascii=False, separators=(",", ":"))
+
+
+class KeyListFilters(BaseModel, frozen=True):
+    session_team: str
+    user_id: str | None
+    team_id: str | None
+    organization_id: str | None
+    key_alias: str | None
+    key_hash: str | None
+    exclude_team_id: str | None
+    admin_team_ids: tuple[str, ...]
+    member_team_ids: tuple[str, ...] | None
+    include_created_by_keys: bool
+    project_id: str | None
+    access_group_id: str | None
+    agent_id: str | None
+    user_substring: bool
+    alias_substring: bool
+    expires_filter: str | None
+    search: str | None
+    status: str | None
+    checked_at: datetime

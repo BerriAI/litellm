@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.directory_values import KeyListFilters
 from litellm.repositories.row_values import encode_records
 from litellm.rust_bridge._rust import RustDeletedVerificationTokenRepository
 
@@ -121,4 +122,19 @@ class DeletedVerificationTokenRowsRepository:
                     "router_settings",
                 ),
             )
+        )
+
+    async def listed_deleted_keys(
+        self, filters: KeyListFilters, ordering: str, take: int, skip: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_DeletedVerificationToken]":
+        from prisma.models import LiteLLM_DeletedVerificationToken
+
+        stored: Final = await self._repository.listed_deleted_keys(
+            filters.model_dump_json(), ordering, take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_DeletedVerificationToken.model_validate_json(row) for row in stored]
+
+    async def count_listed_deleted_keys(self, filters: KeyListFilters, *, use_writer: bool = False) -> int:
+        return await self._repository.count_listed_deleted_keys(
+            filters.model_dump_json(), use_writer=rust_database.read_from_writer(use_writer)
         )

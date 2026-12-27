@@ -111,4 +111,48 @@ impl RustDeletedVerificationTokenRepository {
             })?,
         )
     }
+    #[pyo3(signature = (filters, ordering, take, skip, *, use_writer=false))]
+    fn listed_deleted_keys<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        ordering: String,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .listed_deleted_keys(&filters, &ordering, take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, *, use_writer=false))]
+    fn count_listed_deleted_keys<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_listed_deleted_keys(&filters, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }
