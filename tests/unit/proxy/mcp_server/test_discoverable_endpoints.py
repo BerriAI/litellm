@@ -18000,3 +18000,78 @@ async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when
     )
 
     assert (result, server.client_id) == ("reused", "winner")
+
+
+@pytest.mark.parametrize(
+    ("token_issuer", "expected"),
+    (
+        ("https://acct-one.tokens.sts.global.api.aws", True),
+        ("https://idp.example.com", True),
+        ("https://*.tokens.sts.global.api.aws", False),
+        ("https://a.b.tokens.sts.global.api.aws", False),
+    ),
+)
+def test_mcp_jwt_issuer_may_be_litellm_matches_aws_sts_wildcard_when_global_issuer_set(
+    monkeypatch: pytest.MonkeyPatch,
+    token_issuer: str,
+    expected: bool,
+) -> None:
+    import base64
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+    from litellm.proxy.mcp_server.bridge_token_flow import jwt_issuer_may_be_litellm
+
+    def _b64(obj: dict[str, str]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+    token: Final = ".".join((_b64({"alg": "RS256", "typ": "JWT"}), _b64({"iss": token_issuer}), "sig"))
+    monkeypatch.setenv("JWT_ISSUER", "https://idp.example.com")
+    monkeypatch.setattr(
+        proxy_server,
+        "litellm_jwtauth",
+        LiteLLM_JWTAuth(
+            issuers=[
+                JWTIssuerConfig(
+                    issuer="https://*.tokens.sts.global.api.aws",
+                    audience="https://litellm.example.com",
+                    aws_org_id="o-abc1234567",
+                )
+            ]
+        ),
+    )
+
+    assert jwt_issuer_may_be_litellm(token) is expected
+
+
+def test_mcp_protected_resource_metadata_omits_wildcard_jwt_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+    from litellm.proxy.mcp_server.discoverable_endpoints import _jwt_auth_issuers
+
+    monkeypatch.setenv("JWT_ISSUER", "https://idp.example.com")
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "litellm_jwtauth": LiteLLM_JWTAuth(
+                issuers=[
+                    JWTIssuerConfig(
+                        issuer="https://*.tokens.sts.global.api.aws",
+                        audience="https://litellm.example.com",
+                        aws_org_id="o-abc1234567",
+                    ),
+                    JWTIssuerConfig(
+                        issuer="https://prod-1.tokens.sts.global.api.aws",
+                        audience="https://litellm.example.com",
+                        aws_org_id="o-abc1234567",
+                    ),
+                ]
+            )
+        },
+    )
+
+    assert _jwt_auth_issuers() == [
+        "https://idp.example.com",
+        "https://prod-1.tokens.sts.global.api.aws",
+    ]

@@ -546,7 +546,7 @@ impl JwtAuthSettings {
         let issuers = self.issuers.as_deref()?;
         issuers
             .iter()
-            .find(|config| config.issuer == issuer)
+            .find(|config| config.issuer != AWS_STS_WILDCARD_ISSUER && config.issuer == issuer)
             .or_else(|| {
                 issuers
                     .iter()
@@ -607,7 +607,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::{JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior};
+    use super::{
+        AWS_STS_WILDCARD_ISSUER, JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior,
+    };
 
     fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
         serde_json::from_value::<JwtIssuerConfig>(
@@ -840,6 +842,7 @@ mod tests {
                 .map(|c| c.issuer.as_str()),
             Some("https://*.tokens.sts.global.api.aws")
         );
+        assert!(settings.issuer(Some(AWS_STS_WILDCARD_ISSUER)).is_none());
     }
 
     #[rstest]

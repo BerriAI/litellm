@@ -636,6 +636,7 @@ def test_aws_sts_wildcard_issuer_loads_and_matches_single_label_accounts() -> No
     assert wildcard_match is not None
     assert wildcard_match.issuer == "https://*.tokens.sts.global.api.aws"
 
+    assert jwt_auth.get_issuer_config("https://*.tokens.sts.global.api.aws") is None
     assert jwt_auth.get_issuer_config("https://a.b.tokens.sts.global.api.aws") is None
     assert jwt_auth.get_issuer_config("https://evil.com@.tokens.sts.global.api.aws") is None
     assert jwt_auth.get_issuer_config("http://dev-2.tokens.sts.global.api.aws") is None

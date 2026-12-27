@@ -3211,8 +3211,12 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::subdomain("https://evil.sub.tokens.sts.global.api.aws")]
+    #[case::literal_wildcard("https://*.tokens.sts.global.api.aws")]
     #[tokio::test]
-    async fn aws_sts_wildcard_rejects_disallowed_issuer_without_fetching_discovery() {
+    async fn aws_sts_wildcard_rejects_disallowed_issuer_without_fetching_discovery(
+        #[case] iss: &str,
+    ) {
         let settings = aws_sts_settings();
         let host = host(&[]);
         let tok = token(
@@ -3220,7 +3224,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             Signer::Ec,
             Some("aws-k1"),
             json!({
-                "iss": "https://evil.sub.tokens.sts.global.api.aws",
+                "iss": iss,
                 "sub": "arn:aws:iam::111111111111:role/AppRoleA",
                 "aud": "https://litellm.example.com",
                 "exp": AT.as_second() + 300,
@@ -3232,6 +3236,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
         assert!(result.is_err());
         assert!(fetches(&host).is_empty());
+        assert!(!managed_issuer_is_trusted(&json!(iss), &settings));
     }
 
     #[rstest]

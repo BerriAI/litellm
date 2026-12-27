@@ -5824,12 +5824,16 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
         if issuer is None or self.issuers is None:
             return None
-        exact: Final = next((config for config in self.issuers if config.issuer == issuer), None)
+        wildcard: Final = "https://*.tokens.sts.global.api.aws"
+        exact: Final = next(
+            (config for config in self.issuers if config.issuer != wildcard and config.issuer == issuer),
+            None,
+        )
         if exact is not None:
             return exact
         if re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tokens\.sts\.global\.api\.aws", issuer):
             return next(
-                (config for config in self.issuers if config.issuer == "https://*.tokens.sts.global.api.aws"),
+                (config for config in self.issuers if config.issuer == wildcard),
                 None,
             )
         return None
