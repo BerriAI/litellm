@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_Alert\"\n    (detection_key, type, resource_type, resource_id, window_start, window_end, evidence, created_at, updated_at)\nSELECT detection_key, type, resource_type, resource_id, window_start, window_end, evidence,\n    now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS rows(detection_key text, type text, resource_type text,\n    resource_id text, window_start timestamp, window_end timestamp, evidence jsonb)\nWHERE NOT EXISTS (SELECT 1 FROM \"LiteLLM_Alert\" a WHERE a.detection_key = rows.detection_key)\nORDER BY resource_type, resource_id, type\nLIMIT $2\nON CONFLICT (detection_key) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c827df8a22a17b5dad9791ca87eeb26db61a4a05a1121988fe3df7c4941cdf2b"
+}

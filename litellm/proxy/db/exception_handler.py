@@ -472,6 +472,8 @@ class PrismaDBExceptionHandler:
     @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``statement_timeout`` (SQLSTATE 57014)."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate == _STATEMENT_TIMEOUT_SQLSTATE
         try:
             import prisma
         except ImportError:

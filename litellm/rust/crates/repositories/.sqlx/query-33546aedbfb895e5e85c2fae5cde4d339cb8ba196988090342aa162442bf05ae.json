@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_Alert\" SET status = $1, updated_by = $2,\n    updated_at = now() AT TIME ZONE 'UTC'\nWHERE status = 'open' AND\n    ($3::text IS NULL OR type = $3 OR ($3 = 'performance' AND type = ANY($4::text[])))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33546aedbfb895e5e85c2fae5cde4d339cb8ba196988090342aa162442bf05ae"
+}

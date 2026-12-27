@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_Alert\" AS r (\"type\", \"resource_type\", \"resource_id\", \"window_start\", \"window_end\", \"evidence\", \"detection_key\", \"updated_at\")\nSELECT v.\"type\",\n        v.\"resource_type\",\n        v.\"resource_id\",\n        v.\"window_start\",\n        v.\"window_end\",\n        ($1::jsonb ->> 'evidence')::jsonb,\n        v.\"detection_key\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_Alert\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'window_start', to_char(r.\"window_start\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'window_end', to_char(r.\"window_end\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'evidence', r.\"evidence\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "18c623c33c2b87549045c43a59412bd08fddbfe6447ef47f173bcbdd0e0050ff"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nINSERT INTO \"LiteLLM_PerformanceAlertState\" (id, owner, next_run_at, updated_at)\nVALUES (1, $1, now() + $2::text::interval, now() AT TIME ZONE 'UTC')\nON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, next_run_at = EXCLUDED.next_run_at,\n    updated_at = now() AT TIME ZONE 'UTC'\nWHERE \"LiteLLM_PerformanceAlertState\".next_run_at <= now() + interval '30 seconds'\nRETURNING day, scope, resume_after AS cursor, wrapped, checked, skipped, completed_at IS NOT NULL AS completed,\n    start_scope, start_after\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "34b6d4880e02777806e38c9fced7eb036cfc1894d185056f8d2c987323c97267"
+}

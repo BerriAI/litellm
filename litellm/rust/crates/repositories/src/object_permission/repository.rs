@@ -288,4 +288,47 @@ impl ObjectPermissionRepository {
             })
             .await
     }
+    pub async fn permissions_for_agents(
+        &self,
+        agent_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::permissions_for_agents(db, agent_ids).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn replace_agent_grants(
+        &self,
+        permission_id: &str,
+        snapshot: &[String],
+        translated: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::replace_agent_grants(db, permission_id, snapshot, translated).await
+                    },
+                )
+            })
+            .await
+    }
 }

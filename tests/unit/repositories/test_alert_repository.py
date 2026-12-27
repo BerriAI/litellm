@@ -130,11 +130,11 @@ _METRIC_ALERT: Final = Alert(
 @pytest.mark.parametrize(
     ("read", "rows", "limit"),
     (
-        (lambda repository: repository.latest_id(), ({"id": 1},), "2s"),
-        (lambda repository: repository.recipients(""), (), "2s"),
-        (lambda repository: repository.summaries(0, 5), (), "2s"),
-        (lambda repository: repository.set_open_status(AlertBulkUpdate(status="dismissed"), "admin"), (), "6s"),
-        (lambda repository: repository.enrich((_METRIC_ALERT,)), (), "2s"),
+        (lambda repository: repository.latest_id(), ({"id": 1},), "2000ms"),
+        (lambda repository: repository.recipients(""), (), "2000ms"),
+        (lambda repository: repository.summaries(0, 5), (), "2000ms"),
+        (lambda repository: repository.set_open_status(AlertBulkUpdate(status="dismissed"), "admin"), (), "6000ms"),
+        (lambda repository: repository.enrich((_METRIC_ALERT,)), (), "2000ms"),
     ),
     ids=("latest_id", "recipients", "summaries", "set_open_status", "enrich"),
 )

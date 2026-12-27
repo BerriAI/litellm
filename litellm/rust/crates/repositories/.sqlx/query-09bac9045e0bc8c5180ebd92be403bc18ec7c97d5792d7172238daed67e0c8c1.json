@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_PerformanceAlertState\"\nSET alerts_used = LEAST($1, alerts_used + $2) WHERE id = 1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09bac9045e0bc8c5180ebd92be403bc18ec7c97d5792d7172238daed67e0c8c1"
+}

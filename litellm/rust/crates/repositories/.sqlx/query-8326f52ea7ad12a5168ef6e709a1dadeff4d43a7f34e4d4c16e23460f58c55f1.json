@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MemoryTable\" AS r\nSET (\"value\", \"metadata\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'value' THEN v.\"value\" ELSE r.\"value\" END,\n        CASE WHEN $2::jsonb ? 'metadata' THEN ($2::jsonb ->> 'metadata')::jsonb ELSE r.\"metadata\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_MemoryTable\", $2::jsonb) AS v\n)\nWHERE r.\"memory_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'embedding', COALESCE(to_jsonb(r.\"embedding\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8326f52ea7ad12a5168ef6e709a1dadeff4d43a7f34e4d4c16e23460f58c55f1"
+}

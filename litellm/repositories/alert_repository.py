@@ -1,18 +1,11 @@
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Sequence
 from datetime import date as Date
 from datetime import timedelta
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    Protocol,
-    cast,  # noqa: TID251  # Prisma exposes generated table actions dynamically
-)
+from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.alert import (
@@ -25,26 +18,17 @@ from litellm.models.alert import (
     AlertHistoryPoint,
     AlertPage,
     AlertRecipient,
-    AlertResourceType,
     AlertStatus,
     AlertSummary,
     AlertSummaryGroup,
     AlertView,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
+from litellm.repositories import transactions
+from litellm.repositories.prisma_protocols import PrismaRecord
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
-
-
-class _HistoryTransaction(Protocol):
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
-    async def execute_raw(self, query: str, *args: object) -> int: ...
-
-
-class _HistoryDatabase(Protocol):
-    def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[_HistoryTransaction]: ...
 
 
 class _HistoryRow(BaseModel):
@@ -83,52 +67,6 @@ class _LatestAlert(BaseModel):
 
 
 _LATEST_ALERT: Final = TypeAdapter(tuple[_LatestAlert, ...])
-_HISTORY_SOURCES: Final[
-    Mapping[AlertResourceType, tuple[LiteralString, LiteralString, LiteralString, LiteralString, LiteralString]]
-] = {
-    "gateway": ('"LiteLLM_DailyModelUsage"', "'gateway'", "request_count", "", "'Gateway'"),
-    "model": ('"LiteLLM_DailyModelUsage"', "d.model_group", "request_count", "", "r.resource_id"),
-    "team": (
-        '"LiteLLM_DailyTeamSpend"',
-        "d.team_id",
-        "api_requests",
-        'LEFT JOIN "LiteLLM_TeamTable" m ON m.team_id = r.resource_id',
-        "m.team_alias",
-    ),
-    "user": (
-        '"LiteLLM_DailyUserSpend"',
-        "d.user_id",
-        "api_requests",
-        'LEFT JOIN "LiteLLM_UserTable" m ON m.user_id = r.resource_id',
-        "COALESCE(NULLIF(TRIM(m.user_email), ''), m.user_alias)",
-    ),
-    "key": (
-        '"LiteLLM_DailyUserSpend"',
-        "d.api_key",
-        "api_requests",
-        'LEFT JOIN "LiteLLM_VerificationToken" m ON m.token = r.resource_id',
-        "m.key_alias",
-    ),
-}
-
-
-def _history_sql(scope: AlertResourceType) -> LiteralString:
-    table, resource, requests, metadata, name = _HISTORY_SOURCES[scope]
-    return f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date,
-        COALESCE(SUM(d.spend), 0)::float8 AS spend,
-        COALESCE(SUM(d.{requests}), 0)::bigint AS requests,
-        COALESCE(SUM(d.failed_requests), 0)::bigint AS failed,
-        COALESCE(SUM(d.total_response_time_ms), 0)::bigint AS response_ms,
-        COALESCE(SUM(d.timed_requests), 0)::bigint AS timed
-    FROM requested r
-    LEFT JOIN {table} d ON {resource} = r.resource_id AND d.date BETWEEN r.start AND r.day
-    {metadata}
-    WHERE r.resource_type = '{scope}'
-    GROUP BY r.id, LEFT({name}, 1024), d.date"""
-
-
-class AlertTransaction(Protocol):
-    async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
 def _detection_key(detection: AlertDetection) -> str:
@@ -136,21 +74,11 @@ def _detection_key(detection: AlertDetection) -> str:
 
 
 async def record_alerts(
-    transaction: AlertTransaction, detections: Sequence[AlertDetection], limit: int | None = None
+    transaction: transactions.QueryTransaction, detections: Sequence[AlertDetection], limit: int | None = None
 ) -> int:
     if not detections:
         return 0
-    return await transaction.execute_raw(
-        """INSERT INTO "LiteLLM_Alert"
-            (detection_key, type, resource_type, resource_id, window_start, window_end, evidence, created_at, updated_at)
-        SELECT detection_key, type, resource_type, resource_id, window_start, window_end, evidence,
-            now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
-        FROM jsonb_to_recordset($1::jsonb) AS rows(detection_key text, type text, resource_type text,
-            resource_id text, window_start timestamp, window_end timestamp, evidence jsonb)
-        WHERE NOT EXISTS (SELECT 1 FROM "LiteLLM_Alert" a WHERE a.detection_key = rows.detection_key)
-        ORDER BY resource_type, resource_id, type
-        LIMIT $2
-        ON CONFLICT (detection_key) DO NOTHING""",
+    return await database_rows.AlertRowsRepository(transaction).record_detections(
         json.dumps(
             tuple(
                 {**detection.model_dump(mode="json"), "detection_key": _detection_key(detection)}
@@ -171,96 +99,68 @@ def _alert(row: PrismaRecord) -> Alert:
 class AlertRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
         self._prisma_client: Final = prisma_client
-        self._database: Final = cast(  # cast-ok: Prisma transaction exposes bounded raw query methods
-            _HistoryDatabase, prisma_client.writer_db
-        )
-        self._table = cast(  # cast-ok: the generated Prisma client delegates typed table actions dynamically
-            TableActions[PrismaRecord], prisma_client.writer_db.litellm_alert
-        )
 
     async def latest_id(self) -> int:
-        async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
+        async with transactions.transaction(
+            self._prisma_client, timeout_ms=5000, statement_timeout_ms=2000
+        ) as transaction:
             rows: Final = _LATEST_ALERT.validate_python(
-                await transaction.query_raw('SELECT COALESCE(MAX(id), 0) AS id FROM "LiteLLM_Alert"')
+                await database_rows.AlertRowsRepository(transaction).latest_alert_id()
             )
         return rows[0].id
 
     async def recipients(self, after: str) -> tuple[AlertRecipient, ...]:
-        async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
-            rows: Final = await transaction.query_raw(
-                """SELECT user_id, LOWER(TRIM(user_email)) AS email FROM "LiteLLM_UserTable"
-                WHERE user_role = 'proxy_admin' AND user_id > $1 AND LENGTH(TRIM(user_email)) BETWEEN 3 AND 320
-                ORDER BY user_id LIMIT 100""",
-                after,
-            )
+        async with transactions.transaction(
+            self._prisma_client, timeout_ms=5000, statement_timeout_ms=2000
+        ) as transaction:
+            rows: Final = await database_rows.AlertRowsRepository(transaction).alert_recipients(after)
         return _RECIPIENTS.validate_python(rows)
 
     async def summaries(self, after: int, through: int, group: AlertSummaryGroup = "all") -> tuple[AlertSummary, ...]:
-        async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
-            rows: Final = await transaction.query_raw(
-                """SELECT a.id::text, a.type, a.resource_type, a.created_at AT TIME ZONE 'UTC' AS created_at,
-                    LEFT(COALESCE(k.key_alias, t.team_alias, u.user_alias, a.evidence->>'provider_model',
-                        CASE WHEN a.resource_type = 'model' THEN a.resource_id ELSE a.resource_type END), 120) AS resource_name,
-                    CASE WHEN a.type = 'prompt_cache' THEN NULL ELSE jsonb_build_object(
-                        'value', a.evidence->'value', 'baseline', a.evidence->'baseline',
-                        'unit', a.evidence->'unit', 'sample_size', a.evidence->'sample_size') END AS evidence,
-                    (a.evidence->>'consecutive_misses')::bigint AS misses
-                FROM "LiteLLM_Alert" a
-                LEFT JOIN "LiteLLM_VerificationToken" k ON a.resource_type = 'key' AND k.token = a.resource_id
-                LEFT JOIN "LiteLLM_TeamTable" t ON a.resource_type = 'team' AND t.team_id = a.resource_id
-                LEFT JOIN "LiteLLM_UserTable" u ON a.resource_type = 'user' AND u.user_id = a.resource_id
-                WHERE a.id > $1 AND a.id <= $2 AND a.status = 'open' AND a.type = ANY($3::text[])
-                ORDER BY a.id DESC LIMIT 5""",
-                after,
-                through,
-                list(SUMMARY_ALERT_TYPES[group]),
+        async with transactions.transaction(
+            self._prisma_client, timeout_ms=5000, statement_timeout_ms=2000
+        ) as transaction:
+            rows: Final = await database_rows.AlertRowsRepository(transaction).alert_summaries(
+                after, through, list(SUMMARY_ALERT_TYPES[group])
             )
         return _SUMMARIES.validate_python(rows)
 
     async def record(self, detection: AlertDetection) -> Alert:
-        from prisma import Json
-        from prisma.errors import UniqueViolationError
-
         key: Final = _detection_key(detection)
+        values: Final = {
+            **detection.model_dump(exclude={"evidence"}),
+            "detection_key": key,
+            "evidence": detection.evidence.model_dump(mode="json"),
+        }
         try:
-            row: Final = await self._table.create(
-                data={
-                    **detection.model_dump(exclude={"evidence"}),
-                    "detection_key": key,
-                    "evidence": Json(detection.evidence.model_dump(mode="json")),
-                }
-            )
-            return _alert(row)
-        except UniqueViolationError:
+            row: Final = await database_rows.AlertRowsRepository(self._prisma_client).create_alert(values)
+        except transactions.QueryFailure as error:
+            if error.sqlstate != "23505":
+                raise
             existing: Final = await database_rows.AlertRowsRepository(self._prisma_client).record_by_detection_key(
                 key, use_writer=True
             )
             if existing is None:
                 raise
             return _alert(existing)
+        return _alert(row)
 
     async def list(
         self, status: AlertStatus, limit: int, cursor: int | None, alert_type: AlertFilter | None = None
     ) -> AlertPage:
         size: Final = max(1, min(limit, 100))
-        # bounded-ok: METRIC_ALERT_TYPES is the fixed four metric categories
-        category: Final = {"in": list(METRIC_ALERT_TYPES)} if alert_type == "performance" else alert_type
-        rows: Final = await self._table.find_many(
-            where={
-                "status": status,
-                **({"id": {"lt": cursor}} if cursor is not None else {}),
-                **({"type": category} if category is not None else {}),
-            },
-            order={"id": "desc"},
-            take=size + 1,
+        categories: Final = (
+            tuple(METRIC_ALERT_TYPES)
+            if alert_type == "performance"
+            else (alert_type,)
+            if alert_type is not None
+            else None
         )
-        return AlertPage(
-            data=tuple(_alert(row) for row in rows[:size]),
-            next_cursor=str(rows[size - 1].dict()["id"]) if len(rows) > size else None,
+        rows: Final = await database_rows.AlertRowsRepository(self._prisma_client).alert_page(
+            status, cursor, categories, size + 1
         )
+        data: Final = tuple(_alert(row) for row in rows[:size])
+        return AlertPage(data=data, next_cursor=data[-1].id if len(rows) > size else None)
 
     async def get(self, alert_id: int) -> Alert | None:
         row: Final = await database_rows.AlertRowsRepository(self._prisma_client).record_by_id(
@@ -275,21 +175,14 @@ class AlertRepository:
         return None if row is None else _alert(row)
 
     async def set_open_status(self, data: AlertBulkUpdate, actor: str) -> int:
-        async with self._database.tx(timeout=timedelta(seconds=10)) as transaction:
-            await transaction.execute_raw("SET LOCAL statement_timeout = '6s'")
-            return await transaction.execute_raw(
-                """UPDATE "LiteLLM_Alert" SET status = $1, updated_by = $2,
-                    updated_at = now() AT TIME ZONE 'UTC'
-                WHERE status = 'open' AND
-                    ($3::text IS NULL OR type = $3 OR ($3 = 'performance' AND type = ANY($4::text[])))""",
-                data.status,
-                actor,
-                data.type,
-                list(METRIC_ALERT_TYPES),
+        async with transactions.transaction(
+            self._prisma_client, timeout_ms=10000, statement_timeout_ms=6000
+        ) as transaction:
+            return await database_rows.AlertRowsRepository(transaction).set_open_status(
+                data.status, actor, data.type, list(METRIC_ALERT_TYPES)
             )
 
     async def enrich(self, alerts: tuple[Alert, ...]) -> tuple[AlertView, ...]:
-        from prisma.errors import PrismaError
 
         requested: Final = tuple(
             {
@@ -304,22 +197,17 @@ class AlertRepository:
         )
         if not requested:
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
-        scopes: Final = frozenset[AlertResourceType](
-            alert.resource_type for alert in alerts if alert.type in METRIC_ALERT_TYPES
-        )
-        histories: Final = " UNION ALL ".join(_history_sql(scope) for scope in scopes)
-        query: Final = f"""WITH requested AS (
-            SELECT * FROM jsonb_to_recordset($1::jsonb)
-            AS r(id text, resource_id text, resource_type text, day text, start text)
-        ) {histories} ORDER BY id, date"""
+
         try:
-            async with self._database.tx(timeout=timedelta(seconds=3)) as transaction:
-                await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
-                await transaction.execute_raw("SET LOCAL work_mem = '1MB'")
-                await transaction.execute_raw("SET LOCAL max_parallel_workers_per_gather = 0")
-                rows: Final = _HISTORY_ROWS.validate_python(await transaction.query_raw(query, json.dumps(requested)))
+            async with transactions.transaction(
+                self._prisma_client, timeout_ms=3000, statement_timeout_ms=2000
+            ) as transaction:
+                await database_rows.PerformanceAlertStateRowsRepository(transaction).limit_scan_resources()
+                rows: Final = _HISTORY_ROWS.validate_python(
+                    await database_rows.AlertRowsRepository(transaction).alert_history(json.dumps(requested))
+                )
             return tuple(_view(alert, rows) for alert in alerts)
-        except (PrismaError, TimeoutError, ValueError) as error:
+        except (transactions.QueryFailure, TimeoutError, ValueError) as error:
             verbose_proxy_logger.warning("Alert Usage history unavailable (%s)", type(error).__name__)
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
 

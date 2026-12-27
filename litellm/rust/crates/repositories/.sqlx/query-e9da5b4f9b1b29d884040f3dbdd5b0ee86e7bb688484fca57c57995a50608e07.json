@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_PerformanceAlertState\" SET alerts_used = (\n    SELECT COUNT(*) FROM (SELECT 1 FROM \"LiteLLM_Alert\"\n    WHERE type = ANY($2::text[]) LIMIT $1) existing\n) WHERE id = 1 AND alerts_used IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e9da5b4f9b1b29d884040f3dbdd5b0ee86e7bb688484fca57c57995a50608e07"
+}

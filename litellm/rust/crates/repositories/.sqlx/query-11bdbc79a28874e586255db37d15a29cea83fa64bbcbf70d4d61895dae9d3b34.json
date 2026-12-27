@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_MemoryTable\" AS r (\"key\", \"value\", \"user_id\", \"team_id\", \"created_by\", \"updated_by\", \"metadata\", \"memory_id\", \"updated_at\")\nSELECT v.\"key\",\n        v.\"value\",\n        v.\"user_id\",\n        v.\"team_id\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        ($1::jsonb ->> 'metadata')::jsonb,\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_MemoryTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'embedding', COALESCE(to_jsonb(r.\"embedding\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "11bdbc79a28874e586255db37d15a29cea83fa64bbcbf70d4d61895dae9d3b34"
+}

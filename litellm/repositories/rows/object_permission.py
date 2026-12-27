@@ -124,3 +124,16 @@ class ObjectPermissionRowsRepository:
                 ("mcp_tool_permissions",),
             ),
         )
+
+    async def permissions_for_agents(
+        self, agent_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ObjectPermissionTable]":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.permissions_for_agents(
+            list(agent_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in stored]
+
+    async def replace_agent_grants(self, permission_id: str, snapshot: Sequence[str], translated: Sequence[str]) -> int:
+        return await self._repository.replace_agent_grants(permission_id, list(snapshot), list(translated))

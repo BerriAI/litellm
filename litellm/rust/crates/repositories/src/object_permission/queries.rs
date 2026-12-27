@@ -202,6 +202,35 @@ pub(super) async fn edit_permissions(
     .rows_affected())
 }
 
+pub(super) async fn permissions_for_agents(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/permissions_for_agents.sql",
+        agent_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn replace_agent_grants(
+    executor: impl sqlx::PgExecutor<'_>,
+    permission_id: &str,
+    snapshot: &[String],
+    translated: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/replace_agent_grants.sql",
+        permission_id,
+        snapshot,
+        translated
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

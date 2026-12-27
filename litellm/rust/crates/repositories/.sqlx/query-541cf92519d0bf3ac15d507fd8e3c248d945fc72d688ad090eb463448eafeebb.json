@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT api_key AS resource_id FROM \"LiteLLM_DailyUserSpend\"\nWHERE date BETWEEN $2 AND $1 AND api_key > $4 AND ($5::text IS NULL OR api_key <= $5) AND api_key <> '' AND octet_length(api_key) <= 1024 AND api_key ~ '^[0-9a-f]{64}$'\nORDER BY api_key LIMIT $3::int\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "541cf92519d0bf3ac15d507fd8e3c248d945fc72d688ad090eb463448eafeebb"
+}

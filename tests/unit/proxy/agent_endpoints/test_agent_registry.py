@@ -479,7 +479,9 @@ async def test_migrate_legacy_grant_ids_persists_stable_ids_into_grant_rows():
     table.find_many = AsyncMock(return_value=[row])
     table.update_many = AsyncMock(return_value=1)
 
-    assert await registry.migrate_legacy_grant_ids(table=table) == GrantMigrationResult(rewritten=1, missed=0)
+    assert await registry.migrate_legacy_grant_ids(
+        SimpleNamespace(writer_db=SimpleNamespace(litellm_objectpermissiontable=table))
+    ) == GrantMigrationResult(rewritten=1, missed=0)
     table.find_many.assert_awaited_once_with(where={"agents": {"has_some": (legacy_id,)}})
     table.update_many.assert_awaited_once_with(
         where={"object_permission_id": "op-1", "agents": {"equals": (legacy_id, "unrelated-id", agent.agent_id)}},
@@ -505,7 +507,9 @@ async def test_migrate_legacy_grant_ids_reports_compare_and_swap_misses():
     table.find_many = AsyncMock(return_value=[row])
     table.update_many = AsyncMock(return_value=0)
 
-    assert await registry.migrate_legacy_grant_ids(table=table) == GrantMigrationResult(rewritten=0, missed=1)
+    assert await registry.migrate_legacy_grant_ids(
+        SimpleNamespace(writer_db=SimpleNamespace(litellm_objectpermissiontable=table))
+    ) == GrantMigrationResult(rewritten=0, missed=1)
 
 
 @pytest.mark.asyncio
@@ -515,7 +519,9 @@ async def test_migrate_legacy_grant_ids_no_ops_without_config_agents():
     table: Final = MagicMock()
     table.find_many = AsyncMock()
 
-    assert await registry.migrate_legacy_grant_ids(table=table) == GrantMigrationResult(rewritten=0, missed=0)
+    assert await registry.migrate_legacy_grant_ids(
+        SimpleNamespace(writer_db=SimpleNamespace(litellm_objectpermissiontable=table))
+    ) == GrantMigrationResult(rewritten=0, missed=0)
     table.find_many.assert_not_awaited()
 
 

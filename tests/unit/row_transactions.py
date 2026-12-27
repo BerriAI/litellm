@@ -129,6 +129,7 @@ _DOMAINS: Final = MappingProxyType(
 )
 _CHANGES: Final = MappingProxyType(
     {
+        "create_alert": ("create", (), None),
         "insert_inviter": ("create", (), None),
         "insert_invitation": ("create", (), None),
         "snapshot_plugin": ("create", (), "content"),
@@ -145,6 +146,37 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "alert_history": ("alert", "writer", False),
+        "latest_alert_id": ("alert", "writer", False),
+        "alert_recipients": ("alert", "writer", False),
+        "set_open_status": ("alert", "writer", True),
+        "alert_summaries": ("alert", "writer", False),
+        "record_detections": ("alert", "writer", True),
+        "count_new_alerts": ("performance_alert_state", "writer", True),
+        "start_monitoring": ("performance_alert_state", "writer", True),
+        "initialize_alert_usage": ("performance_alert_state", "writer", True),
+        "advance_sweep": ("performance_alert_state", "writer", True),
+        "index_ready": ("performance_alert_state", "writer", False),
+        "set_monitoring": ("performance_alert_state", "writer", True),
+        "claim_sweep": ("performance_alert_state", "writer", False),
+        "monitor": ("performance_alert_state", "writer", False),
+        "monitor_lock": ("performance_alert_state", "writer", False),
+        "gateway_page": ("performance_alert_state", "writer", False),
+        "key_page": ("performance_alert_state", "writer", False),
+        "key_next": ("performance_alert_state", "writer", False),
+        "model_page": ("performance_alert_state", "writer", False),
+        "model_next": ("performance_alert_state", "writer", False),
+        "team_page": ("performance_alert_state", "writer", False),
+        "team_next": ("performance_alert_state", "writer", False),
+        "user_page": ("performance_alert_state", "writer", False),
+        "user_next": ("performance_alert_state", "writer", False),
+        "agent_key": ("memory", "client", False),
+        "remove_fact": ("memory", "client", False),
+        "visible_fact": ("memory", "client", False),
+        "insert_fact": ("memory", "client", False),
+        "update_fact": ("memory", "client", False),
+        "search_facts": ("memory", "client", False),
+        "list_spaces": ("memory", "client", False),
         "chat_for_update": ("chat_ui_conversation", "writer", False),
         "chat_for_share": ("chat_ui_conversation", "writer", False),
         "delete_owned_chat": ("chat_ui_conversation", "writer", True),
@@ -359,6 +391,27 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await _target(client, "writer", True).litellm_verifiedsubject.upsert(
             where={"issuer_tenant_id_oid": key}, data={"create": subject, "update": {}}
         )
+    if name == "limit_scan_resources":
+        return ()
+    if name in {"remove_fact", "visible_fact", "agent_key", "insert_fact", "update_fact"}:
+        stmt: Final = (_SOURCE / "memory" / "queries" / f"{name}.sql").read_text().strip()
+        return await _target(client, "client", use_writer).query_first(stmt, *args)
+    if name == "replace_agent_grants":
+        return await client.writer_db.litellm_objectpermissiontable.update_many(
+            where={"object_permission_id": args[0], "agents": {"equals": args[1]}}, data={"agents": args[2]}
+        )
+    if name == "alert_page":
+        status, cursor, categories, take = args
+        category: Final = ({"in": list(categories)} if len(categories) > 1 else categories[0]) if categories else None
+        return await _target(client, "writer", True).litellm_alert.find_many(
+            where={
+                "status": status,
+                **({"id": {"lt": cursor}} if cursor is not None else {}),
+                **({"type": category} if category is not None else {}),
+            },
+            order={"id": "desc"},
+            take=take,
+        )
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
@@ -394,6 +447,36 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
                 return await rows.create(data=data)
             return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data)
     match name:
+        case "create_memory" | "edit_memory" | "delete_memory":
+            with _translate_failure():
+                if name == "create_memory":
+                    return await rows.create(data=args[0])
+                if name == "edit_memory":
+                    return await rows.update(where={"memory_id": args[0]}, data=args[1])
+                return await rows.delete(where={"memory_id": args[0]})
+        case "legacy_page" | "count_legacy" | "legacy_by_key":
+            admin, user, team = args[:3]
+            search, prefix, key = (None, None, args[3]) if name == "legacy_by_key" else args[3:6]
+            owners: Final = [{field: value} for field, value in (("user_id", user), ("team_id", team)) if value]
+            visible: Final = {
+                "scope": None,
+                **({} if admin else {"OR": owners} if owners else {"memory_id": "__no_match__"}),
+            }
+            keys: Final = (
+                {"OR": ({"key": {"startsWith": search}}, {"memory_id": search})}
+                if search
+                else {"key": {"startsWith": prefix}}
+                if prefix
+                else {"key": key}
+                if key
+                else None
+            )
+            filters: Final = visible if keys is None else {"AND": [keys, visible]}
+            if name == "count_legacy":
+                return await rows.count(where=filters)
+            if name == "legacy_by_key":
+                return next(iter(await rows.find_many(where=filters, take=1, order={"updated_at": "desc"})), None)
+            return await rows.find_many(where=filters, order={"updated_at": "desc"}, take=args[6], skip=args[7])
         case "matching_identifiers":
             return await rows.find_many(
                 where={"OR": [{key: {"in": args[0]}} for key in ("server_id", "alias", "server_name")]}

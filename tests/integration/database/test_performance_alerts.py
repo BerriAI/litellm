@@ -21,13 +21,13 @@ from litellm.models.performance_alert import (
     SweepOwnershipLostError,
     SweepState,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.performance_alerts import run_performance_alerts
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.proxy.utils import PrismaClient
 from litellm.repositories.alert_repository import AlertRepository
 from litellm.repositories.performance_alert_repository import PerformanceAlertRepository
 from tests.integration._support.client import Gateway
 from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 DAY: Final = date(2026, 1, 8)
 NOW: Final = datetime(2026, 1, 9, 2, 0, tzinfo=timezone.utc)
@@ -126,14 +126,14 @@ class Fixture:
 @pytest_asyncio.fixture(loop_scope="function")
 async def fixture() -> AsyncIterator[Fixture]:
     prefix: Final = f"perf-{uuid.uuid4().hex[:12]}"
-    client: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(UserApiKeyCache()))
-    await client.connect()
-    write_rows('DELETE FROM "LiteLLM_PerformanceAlertState"', ())
-    built: Final = Fixture(prefix, PerformanceAlertRepository(client, enterprise=True), AlertRepository(client), client)
-    try:
-        yield built
-    finally:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+        write_rows('DELETE FROM "LiteLLM_PerformanceAlertState"', ())
+        built: Final = Fixture(
+            prefix, PerformanceAlertRepository(client, enterprise=True), AlertRepository(client), client
+        )
         try:
+            yield built
+        finally:
             pattern = f"{prefix}%"
             write_rows('DELETE FROM "LiteLLM_DailyTeamSpend" WHERE team_id LIKE %s', (pattern,))
             write_rows(
@@ -148,8 +148,6 @@ async def fixture() -> AsyncIterator[Fixture]:
                 (pattern, built.key("slow"), DAY.isoformat()),
             )
             write_rows('DELETE FROM "LiteLLM_PerformanceAlertState"', ())
-        finally:
-            await client.disconnect()
 
 
 @pytest.mark.asyncio
@@ -314,13 +312,9 @@ async def test_retries_status_changes_deletion_and_reconnect_do_not_restore_allo
     write_rows('DELETE FROM "LiteLLM_Alert" WHERE id = %s', (saved["id"],))
     await free.set_enabled(False)
     await free.set_enabled(True)
-    client: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(UserApiKeyCache()))
-    await client.connect()
-    try:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         restarted: Final = PerformanceAlertRepository(client)
         assert (await restarted.monitoring()).alerts_used == 1
-    finally:
-        await client.disconnect()
 
 
 @pytest.mark.asyncio

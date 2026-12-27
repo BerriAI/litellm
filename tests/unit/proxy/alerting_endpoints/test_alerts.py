@@ -19,6 +19,8 @@ from litellm.repositories.performance_alert_repository import PerformanceAlertRe
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests._support.native_database import native_database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class StoredAlert(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -136,6 +138,7 @@ def test_deprecation_preference_updates_without_changing_performance(app: FastAP
             MagicMock(param_value=enabled) if where["param_name"] == "model_deprecation_alerts_enabled" else None
         )
     )
+    prisma.db = prisma.writer_db
     prisma.writer_db.litellm_config.upsert = AsyncMock()
     transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[{"enabled": False, "alerts_used": 3}])
@@ -201,6 +204,7 @@ def test_prompt_cache_alerts_read_as_off_and_reject_writes_while_the_flag_is_off
             MagicMock(param_value=True) if where["param_name"] == "prompt_cache_alerts_enabled" else None
         )
     )
+    prisma.db = prisma.writer_db
     prisma.writer_db.litellm_config.upsert = AsyncMock()
     transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[{"enabled": True, "alerts_used": 0}])
@@ -253,6 +257,7 @@ def test_config_opt_out_cannot_be_enabled_from_the_api(app: FastAPI) -> None:
 def test_only_enterprise_admins_can_save_thresholds(app: FastAPI, enterprise: bool, role: LitellmUserRoles) -> None:
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+    prisma.db = prisma.writer_db
     prisma.writer_db.litellm_config.upsert = AsyncMock()
     transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[{"enabled": True, "alerts_used": 0}])

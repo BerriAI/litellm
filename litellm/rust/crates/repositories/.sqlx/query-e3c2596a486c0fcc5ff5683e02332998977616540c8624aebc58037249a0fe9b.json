@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_PerformanceAlertState\" (id, owner, next_run_at, updated_at)\nVALUES (1, '', now(), now() AT TIME ZONE 'UTC') ON CONFLICT (id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "e3c2596a486c0fcc5ff5683e02332998977616540c8624aebc58037249a0fe9b"
+}

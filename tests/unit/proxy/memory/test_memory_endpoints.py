@@ -7,6 +7,7 @@ We patch the endpoint module's `_require_prisma` helper so we never need the
 real proxy_server import chain (which pulls heavy optional deps).
 """
 
+import pytest
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -18,6 +19,8 @@ from fastapi.testclient import TestClient
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.memory.memory_endpoints import _visibility_filter, router
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _make_row(

@@ -279,4 +279,45 @@ impl RustObjectPermissionRepository {
             })?,
         )
     }
+    #[pyo3(signature = (agent_ids, *, use_writer=false))]
+    fn permissions_for_agents<'py>(
+        &self,
+        py: Python<'py>,
+        agent_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .permissions_for_agents(&agent_ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn replace_agent_grants<'py>(
+        &self,
+        py: Python<'py>,
+        permission_id: String,
+        snapshot: Vec<String>,
+        translated: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .replace_agent_grants(&permission_id, &snapshot, &translated)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

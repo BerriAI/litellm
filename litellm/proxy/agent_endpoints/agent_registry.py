@@ -36,25 +36,14 @@ from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions
 from litellm.repositories.base_repository import is_unique_violation
-from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     AgentsRepository,
-    ObjectPermissionRepository,
 )
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig, identity_config_model
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-
-
-def object_permission_table(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]":
-    table: Final[TableActions[prisma_models.LiteLLM_ObjectPermissionTable]] = ObjectPermissionRepository(
-        prisma_client
-    ).table
-    return table
 
 
 class AgentPermissionWrite(NamedTuple):
@@ -635,9 +624,7 @@ class AgentRegistry:
         self.load_agents_from_config(agent_config if agent_config is not None else self.config_agents)
         return self.agent_list
 
-    async def migrate_legacy_grant_ids(
-        self, table: "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]"
-    ) -> GrantMigrationResult:
+    async def migrate_legacy_grant_ids(self, client: PrismaClient) -> GrantMigrationResult:
         """
         Rewrite object_permission.agents rows holding a legacy full-entry hash to the
         stable name-derived id.
@@ -655,7 +642,8 @@ class AgentRegistry:
         legacy_ids: Final = tuple(legacy for legacy, stable in self.config_agent_legacy_ids.items() if legacy != stable)
         if not legacy_ids:
             return GrantMigrationResult(rewritten=0, missed=0)
-        rows: Final = await table.find_many(where={"agents": {"has_some": legacy_ids}})
+        permissions: Final = database_rows.ObjectPermissionRowsRepository(client)
+        rows: Final = await permissions.permissions_for_agents(legacy_ids, use_writer=True)
         updates: Final = tuple(
             (
                 row.object_permission_id,
@@ -666,10 +654,7 @@ class AgentRegistry:
         )
         counts: Final = await asyncio.gather(
             *(
-                table.update_many(
-                    where={"object_permission_id": object_permission_id, "agents": {"equals": snapshot_agents}},
-                    data={"agents": translated_agents},
-                )
+                permissions.replace_agent_grants(object_permission_id, snapshot_agents, translated_agents)
                 for object_permission_id, snapshot_agents, translated_agents in updates
             )
         )

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH caller AS (\n    SELECT $1::text AS user_id, $2::text AS agent_id, $3::text AS team_id\n    WHERE $2::text IS NULL OR $5::boolean OR EXISTS (\n        SELECT 1 FROM \"LiteLLM_AgentsTable\" WHERE agent_id=$2 AND enabled\n    )\n), teams AS (\n    SELECT t.team_id, t.team_alias, t.organization_id,\n           t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id,'role','admin')) AS admin\n    FROM caller c JOIN \"LiteLLM_UserTable\" u USING(user_id)\n    JOIN \"LiteLLM_TeamTable\" t ON t.team_id=ANY(u.teams)\n    WHERE (c.agent_id IS NULL OR t.team_id=c.team_id) AND NOT t.blocked\n      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id))\n), spaces(scope, scope_id, name, admin) AS (\n    SELECT 'personal', user_id, 'Personal', true FROM caller JOIN \"LiteLLM_UserTable\" USING(user_id)\n    WHERE agent_id IS NULL\n    UNION ALL\n    SELECT 'agent', agent_id, 'Agent', true FROM caller\n    WHERE agent_id IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))\n    UNION ALL\n    SELECT 'agent', g.key, coalesce(g.value, a.agent_name), true\n    FROM caller c CROSS JOIN jsonb_each_text($4::text::jsonb) g\n    LEFT JOIN \"LiteLLM_AgentsTable\" a ON a.agent_id=g.key AND a.enabled AND NOT a.identity_managed\n    WHERE c.agent_id IS NULL AND (g.value IS NOT NULL OR a.agent_id IS NOT NULL)\n      AND (c.team_id IS NULL OR EXISTS (SELECT 1 FROM teams WHERE team_id=c.team_id))\n    UNION ALL\n    SELECT 'team', team_id, coalesce(team_alias,team_id), admin FROM teams\n    UNION ALL\n    SELECT 'org', m.organization_id, o.organization_alias, coalesce(m.user_role='org_admin',false)\n    FROM caller c JOIN \"LiteLLM_OrganizationMembership\" m USING(user_id)\n    JOIN \"LiteLLM_OrganizationTable\" o USING(organization_id)\n    WHERE c.agent_id IS NULL OR m.organization_id IN (SELECT organization_id FROM teams)\n)\n\nINSERT INTO \"LiteLLM_MemoryTable\" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding, vector_key)\nSELECT $6, 'fact/' || $6, $7, scope, scope_id, coalesce($1,$2), coalesce($1,$2), NOW() AT TIME ZONE 'UTC', $10, $11::text::float8[], $12\nFROM spaces WHERE scope=$8 AND scope_id=$9\n  AND CASE scope\n    WHEN 'personal' THEN EXISTS (SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id=$9 FOR KEY SHARE)\n    WHEN 'team' THEN EXISTS (SELECT 1 FROM \"LiteLLM_TeamTable\" WHERE team_id=$9 FOR KEY SHARE)\n    WHEN 'org' THEN EXISTS (SELECT 1 FROM \"LiteLLM_OrganizationTable\" WHERE organization_id=$9 FOR KEY SHARE)\n    ELSE true\n  END\nRETURNING NULL::text AS old_vector\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4edbfff837c37282c5e316dccbe0cef7a3299202eec75e609fb93852357f1080"
+}

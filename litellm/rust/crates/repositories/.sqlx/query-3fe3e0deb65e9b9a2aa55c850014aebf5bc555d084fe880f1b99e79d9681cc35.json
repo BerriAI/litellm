@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ObjectPermissionTable\" SET \"agents\" = $3::text[]\nWHERE \"object_permission_id\" = $1 AND \"agents\" = $2::text[]\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3fe3e0deb65e9b9a2aa55c850014aebf5bc555d084fe880f1b99e79d9681cc35"
+}

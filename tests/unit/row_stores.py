@@ -111,6 +111,8 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "MemoryRowsRepository": ("litellm_memorytable", MappingProxyType({})),
+        "PerformanceAlertStateRowsRepository": ("litellm_performancealertstate", MappingProxyType({})),
         "ChatUiMessageRowsRepository": ("litellm_chatuimessage", MappingProxyType({})),
         "SpendLogGuardrailIndexRowsRepository": ("litellm_spendlogguardrailindex", MappingProxyType({})),
         "DailyGuardrailUsageUnitsRowsRepository": ("litellm_dailyguardrailusageunits", MappingProxyType({})),
@@ -804,6 +806,7 @@ _STORES: Final = MappingProxyType(
             "litellm_objectpermissiontable",
             MappingProxyType(
                 {
+                    "permissions_for_agents": _Read("find_many", ("agents.has_some",)),
                     "records_by_object_permission_id_in": _Read("find_many", ("object_permission_id.in",)),
                     "record_by_object_permission_id": _Read("find_unique", ("object_permission_id",)),
                     "records": _Read("find_many"),

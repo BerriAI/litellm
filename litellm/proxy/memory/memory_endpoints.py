@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -38,8 +37,9 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.memory import scoped
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import MemoryRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.memory_management import (
     LiteLLM_MemoryRow,
@@ -80,75 +80,33 @@ def _require_legacy_access(request: Request) -> None:
         raise HTTPException(403, "This credential cannot access key-value entries.")
 
 
-def _memory_table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_MemoryTable"]:
-    return MemoryRepository(prisma_client).table
-
-
-def _serialize_metadata_for_prisma(metadata: object) -> str:
-    """
-    Encode a `metadata` payload for the `Json?` column.
-
-    `metadata` is typed `Optional[Any]`, so callers may send dicts, lists,
-    or JSON scalars (including plain Python strings like `"hello"`).
-    prisma-client-python rejects raw Python values on `Json?` columns
-    (`MissingRequiredValueError` / `DataError`), and Postgres `jsonb`
-    rejects bare-word strings as invalid JSON — so always `json.dumps`,
-    regardless of input type. Roundtrip on read deserializes back to the
-    original Python value.
-    """
-    return json.dumps(metadata)
-
-
 def _is_admin(user_api_key_dict: UserAPIKeyAuth) -> bool:
     return user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
-def _visibility_filter(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object] | None:
-    """
-    Prisma `where` fragment restricting rows to those the caller can see.
-    Returns None for admins (no restriction).
-    """
-    if user_api_key_has_admin_view(user_api_key_dict):
+def _visibility_filter(auth: UserAPIKeyAuth) -> tuple[str | None, str | None] | None:
+    if user_api_key_has_admin_view(auth):
         return None
-    ors: Final = [
-        {field: value}
-        for field, value in (("user_id", user_api_key_dict.user_id), ("team_id", user_api_key_dict.team_id))
-        if value
-    ]
-    if not ors:
-        # Caller has neither user_id nor team_id — match nothing.
-        return {"memory_id": "__no_match__"}
-    return {"OR": ors}
+    return (auth.user_id or None, auth.team_id or None)
 
 
-class _StartsWith(TypedDict):
-    startsWith: ReadOnly[str]
+def _viewer(auth: UserAPIKeyAuth) -> tuple[bool, str | None, str | None]:
+    scope: Final = _visibility_filter(auth)
+    return (True, None, None) if scope is None else (False, *scope)
 
 
-class _MemoryKeyWhere(TypedDict):
-    key: ReadOnly[str | _StartsWith]
-
-
-class _MemoryIdWhere(TypedDict):
-    memory_id: ReadOnly[str]
-
-
-class _MemorySearchWhere(TypedDict):
-    OR: ReadOnly[tuple[_MemoryKeyWhere, _MemoryIdWhere]]
-
-
-def _key_filter(search: str | None, key_prefix: str | None, key: str | None) -> Mapping[str, object] | None:
-    """`search` matches a key prefix or an exact memory_id; otherwise `key_prefix` wins over `key`."""
-    if search is not None:
-        search_where: Final[_MemorySearchWhere] = {"OR": ({"key": {"startsWith": search}}, {"memory_id": search})}
-        return search_where
-    if key_prefix is not None:
-        prefix_where: Final[_MemoryKeyWhere] = {"key": {"startsWith": key_prefix}}
-        return prefix_where
-    if key is not None:
-        exact_where: Final[_MemoryKeyWhere] = {"key": key}
-        return exact_where
-    return None
+def _new_memory(
+    key: str, value: str, metadata: object, user_id: str | None, team_id: str | None, actor: str | None
+) -> Mapping[str, object]:
+    return {
+        "key": key,
+        "value": value,
+        "user_id": user_id,
+        "team_id": team_id,
+        "created_by": actor,
+        "updated_by": actor,
+        **({"metadata": json.dumps(metadata)} if metadata is not None else {}),
+    }
 
 
 def _row_to_model(row: "prisma_models.LiteLLM_MemoryTable") -> LiteLLM_MemoryRow:
@@ -248,18 +206,9 @@ async def _is_team_admin_for(prisma_client: "PrismaClient", user_api_key_dict: U
 
 
 def _is_unique_violation(exc: Exception) -> bool:
-    """
-    Detect a Prisma unique-constraint violation.
-
-    Prefer the typed error code `P2002` from `PrismaClientKnownRequestError`;
-    fall back to string matching so we stay robust across Prisma versions
-    where the typed class may be unavailable or differently named.
-    """
-    code: Final = getattr(exc, "code", None)
-    if code == "P2002":
-        return True
-    msg: Final = str(exc)
-    return "P2002" in msg or "Unique" in msg or "unique" in msg or "UniqueViolation" in msg
+    if isinstance(exc, transactions.QueryFailure):
+        return exc.sqlstate == "23505"
+    return is_unique_violation(exc) or "unique" in str(exc).lower() or "P2002" in str(exc)
 
 
 def _resolve_scope(
@@ -328,22 +277,10 @@ async def create_memory(
     prisma_client: Final = _require_prisma()
     user_id, team_id = _resolve_scope(user_api_key_dict, body.user_id, body.team_id)
 
-    # `metadata` is a `Json?` column — prisma-client-python rejects raw
-    # Python values, so JSON-encode any non-null payload and omit the field
-    # entirely when None so the column defaults to SQL NULL.
-    create_data: Final[dict[str, object]] = {
-        "key": body.key,
-        "value": body.value,
-        "user_id": user_id,
-        "team_id": team_id,
-        "created_by": user_api_key_dict.user_id,
-        "updated_by": user_api_key_dict.user_id,
-    }
-    if body.metadata is not None:
-        create_data["metadata"] = _serialize_metadata_for_prisma(body.metadata)
+    create_data: Final = _new_memory(body.key, body.value, body.metadata, user_id, team_id, user_api_key_dict.user_id)
 
     try:
-        row: Final = await _memory_table(prisma_client).create(data=create_data)
+        row: Final = await database_rows.MemoryRowsRepository(prisma_client).create_memory(create_data)
     except Exception as e:
         # Key is globally unique. Any duplicate → 409.
         if _is_unique_violation(e):
@@ -403,21 +340,17 @@ async def list_memory(
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
-    # AND the key filter with the visibility filter via an explicit top-level
-    # "AND": both sides can carry an "OR" key (`search`, non-admin visibility),
-    # so merging them by key would let one clobber the other and leak rows.
-    key_filter: Final = _key_filter(search=search, key_prefix=key_prefix, key=key)
-
-    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
-    where: Final[Mapping[str, object]] = vis if key_filter is None else {"AND": [key_filter, vis]}
+    filters: Final = (
+        *_viewer(user_api_key_dict),
+        search,
+        key_prefix if search is None else None,
+        key if search is None and key_prefix is None else None,
+    )
 
     try:
-        total: Final = await _memory_table(prisma_client).count(where=where)
-        rows: Final = await _memory_table(prisma_client).find_many(
-            where=where,
-            order={"updated_at": "desc"},
-            skip=(page - 1) * page_size,
-            take=page_size,
+        total: Final = await database_rows.MemoryRowsRepository(prisma_client).count_legacy(*filters)
+        rows: Final = await database_rows.MemoryRowsRepository(prisma_client).legacy_page(
+            *filters, page_size, (page - 1) * page_size
         )
     except Exception as e:
         raise _internal_error("Error listing memory: %s", e, "Internal error listing memory entries.")
@@ -429,13 +362,10 @@ async def _find_memory_for_caller(
     prisma_client: "PrismaClient", key: str, user_api_key_dict: UserAPIKeyAuth
 ) -> "prisma_models.LiteLLM_MemoryTable":
     """Look up a memory row by key, scoped to the caller's visibility."""
-    key_filter: Final[Mapping[str, object]] = {"key": key}
-    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
-    where: Final[Mapping[str, object]] = {"AND": [key_filter, vis]}
-    rows = await _memory_table(prisma_client).find_many(where=where, take=1, order={"updated_at": "desc"})
-    if not rows:
+    row: Final = await database_rows.MemoryRowsRepository(prisma_client).legacy_by_key(*_viewer(user_api_key_dict), key)
+    if row is None:
         raise HTTPException(status_code=404, detail=f"Memory with key '{key}' not found")
-    return rows[0]
+    return row
 
 
 async def _find_visible_memory_or_none(
@@ -498,32 +428,16 @@ async def upsert_memory(
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
-    # `metadata` is a `Json?` column. prisma-client-python has no
-    # `JsonNull`/`DbNull` sentinel for writing a true SQL NULL
-    # (RobertCraigie/prisma-client-py#714), so an explicit `metadata: null`
-    # is encoded as the JSON literal `null` instead — stored as Postgres
-    # `jsonb 'null'`, which prisma deserializes back to Python `None` on
-    # read. From a caller's perspective `PUT {"metadata": null}` clears
-    # the field (subsequent reads return `metadata: null`), matching the
-    # natural expectation. Callers wanting a strict SQL NULL must use
-    # raw SQL — there is no typed-client path.
-    #
-    # When `metadata` is omitted from the request body entirely (not in
-    # `model_fields_set`), the column is preserved as-is.
-    fields_sent: Final = body.model_fields_set
-    metadata_in_payload: Final = "metadata" in fields_sent
-
-    data: Final[dict[str, object]] = {}
-    if body.value is not None:
-        data["value"] = body.value
-    if metadata_in_payload:
-        data["metadata"] = _serialize_metadata_for_prisma(body.metadata)
-    if not data:
+    changes: Final = {
+        **({"value": body.value} if body.value is not None else {}),
+        **({"metadata": json.dumps(body.metadata)} if "metadata" in body.model_fields_set else {}),
+    }
+    if not changes:
         raise HTTPException(
             status_code=400,
             detail="Request body must include at least one of: value, metadata.",
         )
-    data["updated_by"] = user_api_key_dict.user_id
+    data: Final = {**changes, "updated_by": user_api_key_dict.user_id}
 
     try:
         existing: Final = await _find_visible_memory_or_none(prisma_client, key, user_api_key_dict)
@@ -533,10 +447,7 @@ async def upsert_memory(
             # their team) — otherwise a teammate could overwrite a personal
             # entry through the OR-based visibility filter.
             await _assert_write_access(prisma_client, existing, user_api_key_dict)
-            row = await _memory_table(prisma_client).update(
-                where={"memory_id": existing.memory_id},
-                data=data,
-            )
+            row = await database_rows.MemoryRowsRepository(prisma_client).edit_memory(existing.memory_id, data)
         else:
             if body.value is None:
                 raise HTTPException(
@@ -545,21 +456,11 @@ async def upsert_memory(
                 )
             # PUT-create must honor admin scope override, matching POST semantics.
             user_id, team_id = _resolve_scope(user_api_key_dict, body.user_id, body.team_id)
-            # Omit `metadata` when None so the column defaults to SQL NULL;
-            # otherwise JSON-encode for Prisma — same pattern as
-            # `create_memory` above.
-            create_data: Final[dict[str, object]] = {
-                "key": key,
-                "value": body.value,
-                "user_id": user_id,
-                "team_id": team_id,
-                "created_by": user_api_key_dict.user_id,
-                "updated_by": user_api_key_dict.user_id,
-            }
-            if body.metadata is not None:
-                create_data["metadata"] = _serialize_metadata_for_prisma(body.metadata)
+            create_data: Final = _new_memory(
+                key, body.value, body.metadata, user_id, team_id, user_api_key_dict.user_id
+            )
             try:
-                row = await _memory_table(prisma_client).create(data=create_data)
+                row = await database_rows.MemoryRowsRepository(prisma_client).create_memory(create_data)
             except Exception as e:
                 # Race: a concurrent PUT/POST created the row after our check.
                 # Re-read and fall back to an update so the PUT stays idempotent
@@ -576,9 +477,8 @@ async def upsert_memory(
                     )
                 # Same write-authorization check as the non-race path.
                 await _assert_write_access(prisma_client, existing_after_race, user_api_key_dict)
-                row = await _memory_table(prisma_client).update(
-                    where={"memory_id": existing_after_race.memory_id},
-                    data=data,
+                row = await database_rows.MemoryRowsRepository(prisma_client).edit_memory(
+                    existing_after_race.memory_id, data
                 )
     except HTTPException:
         raise
@@ -612,7 +512,7 @@ async def delete_memory(
     # Visibility != write authority — see the upsert handler for the rationale.
     await _assert_write_access(prisma_client, row, user_api_key_dict)
     try:
-        deleted: Final = await _memory_table(prisma_client).delete(where={"memory_id": row.memory_id})
+        deleted: Final = await database_rows.MemoryRowsRepository(prisma_client).delete_memory(row.memory_id)
     except Exception as e:
         raise _internal_error("Error deleting memory: %s", e, "Internal error deleting memory entry.")
 

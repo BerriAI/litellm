@@ -14,6 +14,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
+from litellm.repositories import rows as database_rows
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
 
 if TYPE_CHECKING:
@@ -62,125 +63,6 @@ class MemorySearchResponse(BaseModel, frozen=True):
 _SPACE_LIST: Final = TypeAdapter(tuple[MemorySpace, ...])
 
 # Check membership in the statement that reads or modifies the row, even for cached keys and JWTs.
-_SPACES: Final = """
-WITH caller AS (
-    SELECT $1::text AS user_id, $2::text AS agent_id, $3::text AS team_id
-    WHERE $2::text IS NULL OR $5::boolean OR EXISTS (
-        SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=$2 AND enabled
-    )
-), teams AS (
-    SELECT t.team_id, t.team_alias, t.organization_id,
-           t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id,'role','admin')) AS admin
-    FROM caller c JOIN "LiteLLM_UserTable" u USING(user_id)
-    JOIN "LiteLLM_TeamTable" t ON t.team_id=ANY(u.teams)
-    WHERE (c.agent_id IS NULL OR t.team_id=c.team_id) AND NOT t.blocked
-      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id))
-), spaces(scope, scope_id, name, admin) AS (
-    SELECT 'personal', user_id, 'Personal', true FROM caller JOIN "LiteLLM_UserTable" USING(user_id)
-    WHERE agent_id IS NULL
-    UNION ALL
-    SELECT 'agent', agent_id, 'Agent', true FROM caller
-    WHERE agent_id IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))
-    UNION ALL
-    SELECT 'agent', g.key, coalesce(g.value, a.agent_name), true
-    FROM caller c CROSS JOIN jsonb_each_text($4::text::jsonb) g
-    LEFT JOIN "LiteLLM_AgentsTable" a ON a.agent_id=g.key AND a.enabled AND NOT a.identity_managed
-    WHERE c.agent_id IS NULL AND (g.value IS NOT NULL OR a.agent_id IS NOT NULL)
-      AND (c.team_id IS NULL OR EXISTS (SELECT 1 FROM teams WHERE team_id=c.team_id))
-    UNION ALL
-    SELECT 'team', team_id, coalesce(team_alias,team_id), admin FROM teams
-    UNION ALL
-    SELECT 'org', m.organization_id, o.organization_alias, coalesce(m.user_role='org_admin',false)
-    FROM caller c JOIN "LiteLLM_OrganizationMembership" m USING(user_id)
-    JOIN "LiteLLM_OrganizationTable" o USING(organization_id)
-    WHERE c.agent_id IS NULL OR m.organization_id IN (SELECT organization_id FROM teams)
-)
-"""
-_VISIBLE: Final = (
-    _SPACES
-    + """
-, visible AS NOT MATERIALIZED (
-    SELECT m.*, s.admin OR coalesce(m.created_by=$1,false) AS can_edit
-    FROM "LiteLLM_MemoryTable" m JOIN spaces s USING(scope,scope_id) WHERE m.scope IS NOT NULL
-)
-"""
-)
-_FIELDS: Final = "memory_id, key, value, scope, scope_id, updated_at, can_edit"
-
-
-_SEARCH: Final = (
-    _VISIBLE
-    + """
-, candidates AS NOT MATERIALIZED (
-    SELECT * FROM visible WHERE ($6::text IS NULL OR scope=$6) AND ($7::text IS NULL OR scope_id=$7)
-), query AS MATERIALIZED (
-    SELECT $9::text::float8[] AS vector
-), words AS (
-    SELECT memory_id, ts_rank_cd(to_tsvector('english',value),q) AS score
-    FROM candidates, plainto_tsquery('english',$8) q
-    WHERE $8<>'' AND to_tsvector('english',value) @@ q
-    ORDER BY score DESC, memory_id LIMIT 20
-), nearest AS (
-    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,query.vector) AS pair(x,y)) AS score
-    FROM candidates, query WHERE embedding_model=$10 AND cardinality(embedding)=cardinality(query.vector)
-    UNION ALL
-    SELECT c.memory_id, -hit.value::float8 FROM jsonb_each_text($11::text::jsonb) hit JOIN candidates c ON c.vector_key=hit.key
-    ORDER BY score DESC, memory_id LIMIT 20
-), ranks AS (
-    SELECT memory_id, rank() OVER (ORDER BY score DESC) AS position FROM words
-    UNION ALL SELECT memory_id, rank() OVER (ORDER BY score DESC) FROM nearest
-    UNION ALL SELECT memory_id, 1 FROM candidates WHERE $8=''
-), scores AS (
-    SELECT memory_id, sum(1.0/(60+position)) AS score FROM ranks GROUP BY memory_id
-), page AS (
-    SELECT """
-    + _FIELDS
-    + """, score FROM candidates JOIN scores USING(memory_id)
-    ORDER BY score DESC, updated_at DESC, memory_id LIMIT $12 OFFSET $13
-)
-SELECT page.*, totals.total, totals.spaces FROM (
-    SELECT count(*) AS total,
-           (SELECT jsonb_agg(jsonb_build_object('scope', scope, 'scope_id', scope_id, 'name', name)
-                             ORDER BY scope,name) FROM spaces) AS spaces
-    FROM scores
-) totals
-LEFT JOIN page ON true ORDER BY score DESC, updated_at DESC, memory_id
-"""
-)
-
-
-_INSERT: Final = (
-    _SPACES
-    + """
-INSERT INTO "LiteLLM_MemoryTable" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding, vector_key)
-SELECT $6, 'fact/' || $6, $7, scope, scope_id, coalesce($1,$2), coalesce($1,$2), NOW() AT TIME ZONE 'UTC', $10, $11::text::float8[], $12
-FROM spaces WHERE scope=$8 AND scope_id=$9
-  AND CASE scope
-    WHEN 'personal' THEN EXISTS (SELECT 1 FROM "LiteLLM_UserTable" WHERE user_id=$9 FOR KEY SHARE)
-    WHEN 'team' THEN EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id=$9 FOR KEY SHARE)
-    WHEN 'org' THEN EXISTS (SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE organization_id=$9 FOR KEY SHARE)
-    ELSE true
-  END
-RETURNING NULL::text AS old_vector
-"""
-)
-_UPDATE: Final = (
-    _VISIBLE
-    + """
-UPDATE "LiteLLM_MemoryTable" m SET value=$7, updated_by=coalesce($1,$2), updated_at=NOW() AT TIME ZONE 'UTC',
-    embedding_model=$10, embedding=$11::text::float8[], vector_key=$12
-FROM visible v WHERE m.memory_id=v.memory_id AND v.memory_id=$6 AND v.scope=$8 AND v.scope_id=$9 AND v.can_edit
-  AND m.vector_key IS NOT DISTINCT FROM v.vector_key
-RETURNING v.vector_key AS old_vector
-"""
-)
-_DELETE: Final = (
-    _VISIBLE
-    + """
-DELETE FROM "LiteLLM_MemoryTable" m USING visible v
-WHERE m.memory_id=v.memory_id AND v.key=$6 AND v.can_edit RETURNING m.vector_key
-"""
-)
 
 
 def has_identity(auth: UserAPIKeyAuth) -> bool:
@@ -335,7 +217,7 @@ class MemoryStore:
     config_agent: bool
     encode: Embedder | None
 
-    async def _caller(self, *, include_agents: bool) -> tuple[str | bool | None, ...]:
+    async def _caller(self, *, include_agents: bool) -> tuple[str | None, str | None, str | None, str, bool]:
         from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
         # Resolve grants at each query, including after embedding calls and MCP output checks.
@@ -356,8 +238,8 @@ class MemoryStore:
         return auth.authenticated_user_id, auth.agent_id, auth.team_id, json.dumps(granted), self.config_agent
 
     async def spaces(self, *, include_agents: bool) -> tuple[MemorySpace, ...]:
-        rows: Final = await self.db.query_raw(
-            _SPACES + "SELECT * FROM spaces ORDER BY scope,name", *await self._caller(include_agents=include_agents)
+        rows: Final = await database_rows.MemoryRowsRepository(self.db).list_spaces(
+            *await self._caller(include_agents=include_agents)
         )
         return tuple(MemorySpace.model_validate(row) for row in rows)
 
@@ -369,19 +251,17 @@ class MemoryStore:
         fact: Final = MemoryFact.model_validate(row)
         return fact.model_copy(update={"can_edit": False}) if self._view_only else fact
 
-    async def _caller_for_key(self, key: str) -> tuple[str | bool | None, ...]:
+    async def _caller_for_key(self, key: str) -> tuple[str | None, str | None, str | None, str, bool]:
         async with db_span("find_unique", "LiteLLM_MemoryTable"):
-            agent: Final = await self.db.query_first(
-                """SELECT 1 FROM "LiteLLM_MemoryTable" WHERE key=$1 AND scope='agent'""", key
-            )
+            agent: Final = await database_rows.MemoryRowsRepository(self.db).agent_key(key)
         return await self._caller(include_agents=agent is not None)
 
     async def get(self, key: str) -> MemoryFact | None:
         if not key.startswith("fact/"):
             return None
         async with db_span("find_unique", "LiteLLM_MemoryTable"):
-            row: Final = await self.db.query_first(
-                _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$6", *await self._caller_for_key(key), key
+            row: Final = await database_rows.MemoryRowsRepository(self.db).visible_fact(
+                *await self._caller_for_key(key), key
             )
         return self._fact(row) if row else None
 
@@ -412,14 +292,13 @@ class MemoryStore:
             else None
         )
         async with db_span("find_many", "LiteLLM_MemoryTable"):
-            rows: Final = await self.db.query_raw(
-                _SEARCH,
+            rows: Final = await database_rows.MemoryRowsRepository(self.db).search_facts(
                 *await self._caller(include_agents=request.scope == "agent"),
                 request.scope,
                 request.scope_id,
                 query,
                 pg_vector(vector if not remote else ()),
-                litellm.memory_embedding_model if vector and not remote else None,
+                litellm.memory_embedding_model if vector and (not remote) else None,
                 json.dumps({h.key: h.distance for h in hits.vectors} if hits else {}),
                 request.page_size,
                 (request.page - 1) * request.page_size,
@@ -475,8 +354,9 @@ class MemoryStore:
             async with db_span(
                 "upsert", "LiteLLM_MemoryTable", "insert" if isinstance(request, SaveMemory) else "update"
             ):
-                result: Final = await self.db.query_first(
-                    _INSERT if isinstance(request, SaveMemory) else _UPDATE,
+                facts: Final = database_rows.MemoryRowsRepository(self.db)
+                write: Final = facts.insert_fact if isinstance(request, SaveMemory) else facts.update_fact
+                result: Final = await write(
                     *await self._caller(include_agents=scope == "agent"),
                     memory_id,
                     request.content,
@@ -506,7 +386,9 @@ class MemoryStore:
     async def delete(self, key: str) -> MemoryDeleteResponse:
         self._require_writer()
         async with db_span("delete", "LiteLLM_MemoryTable"):
-            row: Final = await self.db.query_first(_DELETE, *await self._caller_for_key(key), key)
+            row: Final = await database_rows.MemoryRowsRepository(self.db).remove_fact(
+                *await self._caller_for_key(key), key
+            )
         if not row:
             raise HTTPException(404, "Memory not found or not editable.")
         if row.get("vector_key"):

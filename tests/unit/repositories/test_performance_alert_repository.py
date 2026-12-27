@@ -14,9 +14,11 @@ pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _raw_query_error(message: str, code: str = "") -> Exception:
-    from prisma.errors import RawQueryError
+    from litellm.repositories.transactions import QueryFailure
 
-    return RawQueryError({"user_facing_error": {"is_panic": False, "message": message, "meta": {"code": code}}})
+    error: Final = QueryFailure(message)
+    error.sqlstate = code or None
+    return error
 
 
 @pytest.mark.asyncio
@@ -25,7 +27,7 @@ def _raw_query_error(message: str, code: str = "") -> Exception:
     (
         ("ERROR: canceling statement due to statement timeout", "57014", True),
         ("Query canceled", "57014", True),
-        ("ERROR: canceling statement due to statement timeout", "", True),
+        ("ERROR: canceling statement due to statement timeout", "", False),
         ("FATAL: sorry, too many clients already", "53300", False),
         ("FATAL: terminating connection due to administrator command", "57P01", False),
         ("ERROR: deadlock detected", "40P01", False),
@@ -164,7 +166,7 @@ async def test_skipping_an_unreadable_resource_saves_progress_without_counting_i
     )
     result: Final = await repository.skip_next("worker-a", state)
     assert result == state.model_copy(update={"cursor": "team-b", "skipped": 1})
-    query.assert_awaited_with(ANY, "2026-01-08", "2026-01-01", 1, "team-a", *(("team-z",) if wrapped else ()))
+    query.assert_awaited_with(ANY, "2026-01-08", "2026-01-01", 1, "team-a", "team-z" if wrapped else None)
     execute.assert_awaited_once_with(
         ANY, "worker-a", "2026-01-08", "team", "team-b", wrapped, 0, 1, False, "team", "team-z"
     )
@@ -234,9 +236,9 @@ async def test_enterprise_keeps_saving_alerts_after_the_free_allowance(spend_win
 @pytest.mark.parametrize(
     ("run", "statement_limit", "lock_limit"),
     (
-        (lambda repository: repository.monitoring(), "2s", "100ms"),
-        (lambda repository: repository.set_enabled(True), "6s", "5s"),
-        (lambda repository: repository.claim(timedelta(minutes=5)), "2s", "100ms"),
+        (lambda repository: repository.monitoring(), "2000ms", "100ms"),
+        (lambda repository: repository.set_enabled(True), "6000ms", "5000ms"),
+        (lambda repository: repository.claim(timedelta(minutes=5)), "2000ms", "100ms"),
     ),
     ids=("monitoring", "set_enabled", "claim"),
 )

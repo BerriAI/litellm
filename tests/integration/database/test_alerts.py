@@ -20,13 +20,11 @@ from litellm.models.alert import (
     AlertView,
     AlertViewPage,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.alert_repository import AlertRepository
 from litellm.repositories.config_repository import ConfigRepository
 from tests.integration._support.client import Gateway
 from tests.integration._support.database import read_rows, write_rows
-
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 PROMPT_CACHE_EVIDENCE: Final = {
     "config_fingerprint": "config-1",
@@ -96,17 +94,13 @@ class Alerts:
 @pytest_asyncio.fixture(loop_scope="function")
 async def alerts() -> AsyncIterator[Alerts]:
     resource_id: Final = f"alerts-test-{uuid.uuid4().hex}"
-    client: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(UserApiKeyCache()))
-    await client.connect()
-    try:
-        yield Alerts(AlertRepository(client), ConfigRepository(client, use_writer=True), resource_id)
-    finally:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         try:
+            yield Alerts(AlertRepository(client), ConfigRepository(client, use_writer=True), resource_id)
+        finally:
             write_rows('DELETE FROM "LiteLLM_Alert" WHERE resource_id=%s', (resource_id,))
             receipt: Final = "performance_alert_digest:" + hashlib.sha256(f"test:{resource_id}".encode()).hexdigest()
             write_rows('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (receipt,))
-        finally:
-            await client.disconnect()
 
 
 @pytest.mark.parametrize("kind", ("spend", "traffic", "latency", "reliability", "model_deprecation", "prompt_cache"))
@@ -160,7 +154,12 @@ async def test_gateway_alert_round_trips_without_colliding_with_resource_alerts(
     finally:
         write_rows(
             'DELETE FROM "LiteLLM_Alert" WHERE resource_id=%s AND type=%s AND window_start=%s AND window_end=%s',
-            ("gateway", kind, detection.window_start, detection.window_end),
+            (
+                "gateway",
+                kind,
+                detection.window_start.astimezone(timezone.utc).replace(tzinfo=None),
+                detection.window_end.astimezone(timezone.utc).replace(tzinfo=None),
+            ),
         )
 
 

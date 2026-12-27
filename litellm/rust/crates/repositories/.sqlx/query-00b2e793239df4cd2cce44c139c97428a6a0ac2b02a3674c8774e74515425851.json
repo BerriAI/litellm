@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_PerformanceAlertState\"\nSET day = $2, scope = $3, resume_after = $4, wrapped = $5, checked = $6, skipped = $7,\n    start_scope = $9, start_after = $10, completed_at = CASE WHEN $8 THEN now() AT TIME ZONE 'UTC' END, updated_at = now() AT TIME ZONE 'UTC'\nWHERE id = 1 AND owner = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "00b2e793239df4cd2cce44c139c97428a6a0ac2b02a3674c8774e74515425851"
+}

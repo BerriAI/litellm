@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_PerformanceAlertState\" SET enabled = $1,\nupdated_at = now() AT TIME ZONE 'UTC' WHERE id = 1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a1ad0e96974866245f21868b962448991c23f10a25afb4ddb89864fe8379cc47"
+}

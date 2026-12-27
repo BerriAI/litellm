@@ -37,6 +37,119 @@ pub(super) async fn set_alert_status(
     .await?)
 }
 
+pub(super) async fn alert_history(
+    executor: impl sqlx::PgExecutor<'_>,
+    requested: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/alert/queries/alert_history.sql",
+        sqlx::types::Json(requested) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn latest_alert_id(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/alert/queries/latest_alert_id.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn alert_recipients(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/alert/queries/alert_recipients.sql", after)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn set_open_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    status: &str,
+    actor: &str,
+    alert_type: Option<&str>,
+    categories: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/alert/queries/set_open_status.sql",
+        status,
+        actor,
+        alert_type,
+        categories
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn alert_summaries(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: i64,
+    through: i64,
+    categories: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/alert/queries/alert_summaries.sql",
+        after,
+        through,
+        categories
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_detections(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+    remaining: Option<i64>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/alert/queries/record_detections.sql",
+        sqlx::types::Json(rows) as _,
+        remaining
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn alert_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    status: &str,
+    before: Option<i64>,
+    categories: Option<&[String]>,
+    limit: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/alert/queries/alert_page.sql",
+        status,
+        before,
+        categories,
+        limit
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn create_alert(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/alert/queries/create_alert.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};
