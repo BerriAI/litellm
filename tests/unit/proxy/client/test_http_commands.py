@@ -251,7 +251,6 @@ def _sent_body(request: requests.PreparedRequest) -> bytes:
     [
         ('{"model": "gpt-4", "messages": [{"role": "user", "content": "héllo"}]}', "application/json"),
         ('[{"id": 1}, 2, "three"]', "application/json"),
-        ("[1, 2]", "application/json"),
         ("42", "application/json"),
         ("true", "application/json"),
         ('"quoted text"', "application/json"),
