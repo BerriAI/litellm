@@ -1,11 +1,9 @@
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Final
 
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
-from integration._support.wire import Reply
 from integration.translation.case import TranslationTestCase
 from integration.translation.chat_completions.params.table import CHAT_COMPLETIONS_PARAMS
 from integration.translation.runner import assert_translation
@@ -57,12 +55,8 @@ def assert_param_contract(
             provider,
         )
         return
-    provider.expect(Reply(body=json.dumps(base.mock_provider_response).encode()))
-    try:
-        response: Final = gateway.request("POST", base.litellm_endpoint, litellm_request)
-        assert provider.received() == ()
-    finally:
-        provider.replies.clear()
+    response: Final = gateway.request("POST", base.litellm_endpoint, litellm_request)
+    assert provider.received() == ()
     unsupported: Final = list(outcome.unsupported_params)
     assert (response.status_code, response.json()) == (
         400,
