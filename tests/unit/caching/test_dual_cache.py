@@ -1117,3 +1117,16 @@ async def test_a_large_value_in_a_cache_without_the_reply_size_limit_keeps_the_r
     dual_cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
 
     assert set((await _redis_ttls_after_writes(dual_cache, redis_writes)).values()) == {None}
+
+
+@pytest.mark.asyncio
+async def test_a_small_reply_keeps_the_redis_default_ttl_when_the_in_memory_tier_stores_nothing():
+    redis_writes: Final = _RedisWrites()
+    memory: Final = InMemoryCache.for_responses()
+    memory.max_size_in_memory = 0
+    dual_cache: Final = DualCache(in_memory_cache=memory, redis_cache=redis_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
+
+    dual_cache.set_cache("sync_small", _SMALL_REPLY)
+    await dual_cache.async_set_cache("async_small", _SMALL_REPLY)
+
+    assert redis_writes.ttls == {"sync_small": None, "async_small": None}

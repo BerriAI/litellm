@@ -147,13 +147,6 @@ class DualCache(BaseCache):
         return kwargs if ttl is None else {**kwargs, "ttl": ttl}
 
     def _redis_reply_write_kwargs(self, key: str, kwargs: Mapping[str, _KwargT]) -> Mapping[str, _KwargT | float]:
-        """
-        Kwargs for writing one value to the Redis tier.
-
-        Call it after the in-memory write. A value the in-memory tier skipped for its size has only
-        Redis to serve it, so with no TTL set anywhere Redis keeps it for as long as the in-memory
-        tier would have.
-        """
         redis_kwargs: Final = self._redis_write_kwargs(kwargs)
         if redis_kwargs.get("ttl") is None and self.in_memory_cache.skipped_for_size(key):
             return {**redis_kwargs, "ttl": self.in_memory_cache.default_ttl}
