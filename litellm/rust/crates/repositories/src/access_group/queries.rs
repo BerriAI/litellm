@@ -206,7 +206,7 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_access_group_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_access_group_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "access_group_id",
             &id,
         )?;

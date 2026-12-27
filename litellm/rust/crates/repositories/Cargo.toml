@@ -21,7 +21,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_with.workspace = true
 sqlx.workspace = true
 strum.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 veil.workspace = true

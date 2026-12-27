@@ -151,7 +151,12 @@ mod record_reads {
         );
         projected_record(super::records(&mut *tx).await?, "guardrail_id", &id)?;
         projected_record(
-            super::records_by_guardrail_name_in_and_status(&mut *tx, &[key.clone()], &key).await?,
+            super::records_by_guardrail_name_in_and_status(
+                &mut *tx,
+                std::slice::from_ref(&key),
+                &key,
+            )
+            .await?,
             "guardrail_id",
             &id,
         )?;

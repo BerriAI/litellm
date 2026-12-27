@@ -130,8 +130,12 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(
-            super::records_by_credential_name_in_and_user_id(&mut *tx, &[key.clone()], &key)
-                .await?,
+            super::records_by_credential_name_in_and_user_id(
+                &mut *tx,
+                std::slice::from_ref(&key),
+                &key,
+            )
+            .await?,
             "id",
             &id,
         )?;

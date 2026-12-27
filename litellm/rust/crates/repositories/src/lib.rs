@@ -113,7 +113,7 @@ pub use customer_hierarchy::{
 pub use customer_member::CustomerMemberRepository;
 pub use customer_organization::CustomerOrganizationRepository;
 pub use daily_team_spend::DailyTeamSpendRepository;
-pub use database::{Database, Side};
+pub use database::{Database, Side, TransactionMode};
 pub use deleted_team::DeletedTeamRepository;
 pub use deleted_verification_token::DeletedVerificationTokenRepository;
 pub use deprecated_verification_token::DeprecatedVerificationTokenRepository;

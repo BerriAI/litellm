@@ -655,7 +655,7 @@ mod record_reads {
         assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
         assert!(super::record_by_token(&mut *tx, "missing").await?.is_none());
         projected_record(
-            super::records_by_agent_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_agent_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "key_id",
             &id,
         )?;
@@ -686,7 +686,7 @@ mod record_reads {
             .is_empty()
         );
         projected_record(
-            super::records_by_token_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_token_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "key_id",
             &id,
         )?;
@@ -734,17 +734,18 @@ mod record_reads {
                 .is_none()
         );
         projected_record(
-            super::records_by_team_id_and_token_in(&mut *tx, &key, &[key.clone()]).await?,
+            super::records_by_team_id_and_token_in(&mut *tx, &key, std::slice::from_ref(&key))
+                .await?,
             "key_id",
             &id,
         )?;
         assert!(
-            super::records_by_team_id_and_token_in(&mut *tx, "missing", &[key.clone()])
+            super::records_by_team_id_and_token_in(&mut *tx, "missing", std::slice::from_ref(&key))
                 .await?
                 .is_empty()
         );
         projected_record(
-            super::records_by_key_alias_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_key_alias_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "key_id",
             &id,
         )?;
@@ -775,13 +776,14 @@ mod record_reads {
                 .is_none()
         );
         let row = projected_record(
-            super::records_by_key_alias_in_with_budget(&mut *tx, &[key.clone()]).await?,
+            super::records_by_key_alias_in_with_budget(&mut *tx, std::slice::from_ref(&key))
+                .await?,
             "key_id",
             &id,
         )?;
         assert_eq!(row["litellm_budget_table"]["budget_id"], key);
         projected_record(
-            super::records_by_team_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_team_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "key_id",
             &id,
         )?;
@@ -811,8 +813,12 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(
-            super::records_by_team_id_in_by_created_at_desc_take(&mut *tx, &[key.clone()], 100000)
-                .await?,
+            super::records_by_team_id_in_by_created_at_desc_take(
+                &mut *tx,
+                std::slice::from_ref(&key),
+                100000,
+            )
+            .await?,
             "key_id",
             &id,
         )?;

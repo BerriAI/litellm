@@ -113,7 +113,8 @@ mod record_reads {
                 RETURNING "vector_store_id"::text
             "#, &key).await?;
         let row = projected_record(
-            super::records_by_vector_store_id_in_take(&mut *tx, &[key.clone()], 100000).await?,
+            super::records_by_vector_store_id_in_take(&mut *tx, std::slice::from_ref(&key), 100000)
+                .await?,
             "vector_store_id",
             &id,
         )?;
@@ -154,7 +155,7 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_vector_store_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_vector_store_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "vector_store_id",
             &id,
         )?;

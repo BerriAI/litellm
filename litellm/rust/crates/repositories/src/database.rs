@@ -1,5 +1,9 @@
 //! The pools, metrics sink and per-operation deadline every repository runs its queries through.
 
+mod interactive;
+
+use interactive::Scope;
+pub use interactive::TransactionMode;
 use std::{sync::Arc, time::Duration};
 
 use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
@@ -24,6 +28,7 @@ pub struct Database {
     events: Arc<dyn Observer>,
     socket_timeout: Option<Duration>,
     names_statements: bool,
+    scope: Option<Arc<Scope>>,
 }
 
 impl Database {
@@ -38,6 +43,7 @@ impl Database {
             events,
             socket_timeout,
             names_statements,
+            scope: None,
         }
     }
 
@@ -59,7 +65,7 @@ impl Database {
             litellm_db::within(self.socket_timeout, async {
                 match operation().await {
                     Err(error) if self.pools.recycle_after(&error) => {
-                        if error.kind() == ErrorKind::StalePlan {
+                        if error.kind() == ErrorKind::StalePlan && self.scope.is_none() {
                             operation().await
                         } else {
                             Err(error)
@@ -78,6 +84,11 @@ impl Database {
         default: DefaultSchema,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
+        if let Some(scope) = &self.scope {
+            return scope
+                .with(default, async |tx| step(tx.executor()).await)
+                .await;
+        }
         self.open_session(side).await?.query(default, step).await
     }
 
@@ -87,12 +98,16 @@ impl Database {
         &self,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
+        if let Some(scope) = &self.scope {
+            return scope.with(DefaultSchema::Public, steps).await;
+        }
         let mut session = self.open_session(Side::Writer).await?;
         session.transaction(DefaultSchema::Public, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
     pub(crate) async fn open_session(&self, side: Side) -> Result<Session<'_>, litellm_db::Error> {
+        self.ensure_unbound()?;
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
@@ -197,6 +212,20 @@ fn search_path_statement(schema: &str) -> String {
     )
 }
 
+async fn set_path(
+    transaction: &mut Transaction<'_>,
+    statement: String,
+) -> Result<(), litellm_db::Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "A session setting is independent of the migrated tables"
+    )]
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(transaction.executor())
+        .await?;
+    Ok(())
+}
+
 /// Runs `steps` in a transaction opened on `connection`, committed only when they return `Ok`.
 async fn in_transaction<T>(
     connection: &mut PgConnection,
@@ -209,13 +238,7 @@ async fn in_transaction<T>(
         named,
     };
     if let Some(schema) = schema {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "A session setting is independent of the migrated tables"
-        )]
-        sqlx::query(sqlx::AssertSqlSafe(search_path_statement(schema)))
-            .execute(transaction.executor())
-            .await?;
+        set_path(&mut transaction, search_path_statement(schema)).await?;
     }
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;

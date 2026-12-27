@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
@@ -120,7 +123,14 @@ impl DatabaseEndpoint {
 }
 
 #[pyclass(frozen)]
-pub(crate) struct RustDatabase {
+pub(crate) struct RustDatabase(Handle);
+
+enum Handle {
+    Worker(Box<Worker>),
+    Transaction(litellm_repositories::Database),
+}
+
+struct Worker {
     writer_endpoint: ConnectOptions,
     reader_endpoint: Option<ConnectOptions>,
     pools: Pools,
@@ -151,6 +161,11 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
+        value.setattr("sqlstate", error.sqlstate().as_deref())?;
+        value.setattr(
+            "transaction_expired",
+            matches!(error, litellm_db::Error::TransactionTimedOut),
+        )?;
         value.setattr("unavailable", error.is_unavailable())?;
         value.setattr("requeue_safe", error.is_requeue_safe())?;
         value.setattr("tls_rejected", error.is_tls_rejection())
@@ -161,7 +176,7 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     }
 }
 
-impl RustDatabase {
+impl Worker {
     /// What a Rust repository needs to run its queries on these pools. Statements are named only when both
     /// sides name them, since a read can land on either.
     pub(crate) fn repository_database(&self) -> PyResult<litellm_repositories::Database> {
@@ -179,6 +194,24 @@ impl RustDatabase {
     }
 }
 
+impl RustDatabase {
+    fn worker(&self) -> PyResult<&Worker> {
+        match &self.0 {
+            Handle::Worker(worker) => Ok(worker),
+            Handle::Transaction(_) => {
+                Err(PyValueError::new_err("operation needs the owning database"))
+            }
+        }
+    }
+
+    pub(crate) fn repository_database(&self) -> PyResult<litellm_repositories::Database> {
+        match &self.0 {
+            Handle::Worker(worker) => worker.repository_database(),
+            Handle::Transaction(database) => Ok(database.clone()),
+        }
+    }
+}
+
 #[pymethods]
 impl RustDatabase {
     #[staticmethod]
@@ -193,24 +226,79 @@ impl RustDatabase {
         let reader = reader.map(|reader| reader.0.clone());
         crate::execution::run_async_value(py, async move {
             let pools = Pools::new(&writer, reader.as_ref()).map_err(map_error)?;
-            Ok(RustDatabase {
+            Ok(RustDatabase(Handle::Worker(Box::new(Worker {
                 writer_endpoint: writer,
                 reader_endpoint: reader,
                 pools,
                 events: Arc::new(PythonEvents(Arc::new(events))),
-            })
+            }))))
         })
     }
 
-    fn set_writer_password(&self, password: String) {
+    fn begin_transaction<'py>(
+        &self,
+        py: Python<'py>,
+        mode: &str,
+        max_wait_ms: u32,
+        timeout_ms: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use litellm_repositories::TransactionMode;
+        let mode = match mode {
+            "write" => TransactionMode::Write,
+            "read" => TransactionMode::Read,
+            "snapshot" => TransactionMode::Snapshot,
+            _ => return Err(PyValueError::new_err("unknown database transaction mode")),
+        };
+        let database = self.worker()?.repository_database()?;
+        crate::execution::run_async_value(
+            py,
+            Box::pin(async move {
+                let transaction = database
+                    .begin_interactive(
+                        mode,
+                        Duration::from_millis(max_wait_ms.into()),
+                        Duration::from_millis(timeout_ms.into()),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(RustDatabase(Handle::Transaction(transaction)))
+            }),
+        )
+    }
+
+    fn finish_transaction<'py>(
+        &self,
+        py: Python<'py>,
+        commit: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Handle::Transaction(transaction) = &self.0 else {
+            return Err(PyValueError::new_err("no active transaction"));
+        };
+        let transaction = transaction.clone();
+        crate::execution::run_async(
+            py,
+            async move { transaction.finish_interactive(commit).await },
+            map_error,
+        )
+    }
+
+    fn set_writer_password(&self, password: String) -> PyResult<()> {
         let endpoint = self
+            .worker()?
             .writer_endpoint
             .with_password(SecretValue::new(password));
-        self.pools.writer().set_connect_options((&endpoint).into());
+        self.worker()?
+            .pools
+            .writer()
+            .set_connect_options((&endpoint).into());
+        Ok(())
     }
 
     fn set_reader_password(&self, password: String) -> PyResult<()> {
-        let (Some(endpoint), Some(pool)) = (&self.reader_endpoint, self.pools.reader_pool()) else {
+        let (Some(endpoint), Some(pool)) = (
+            &self.worker()?.reader_endpoint,
+            self.worker()?.pools.reader_pool(),
+        ) else {
             return Err(PyValueError::new_err("no read replica is configured"));
         };
         let endpoint = endpoint.with_password(SecretValue::new(password));
@@ -219,9 +307,13 @@ impl RustDatabase {
     }
 
     fn health_check<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let pools = self.pools.clone();
-        let events = Arc::clone(&self.events);
-        let socket_timeout = self.writer_endpoint.socket_timeout().map_err(map_error)?;
+        let pools = self.worker()?.pools.clone();
+        let events = Arc::clone(&self.worker()?.events);
+        let socket_timeout = self
+            .worker()?
+            .writer_endpoint
+            .socket_timeout()
+            .map_err(map_error)?;
         // Boxed so each future wrapper between here and the tokio worker holds a pointer instead of a copy of
         // the SQLx connect state, which overflowed the worker's 2 MiB stack in unoptimized builds
         crate::execution::run_async(
@@ -240,7 +332,7 @@ impl RustDatabase {
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let pools = self.pools.clone();
+        let pools = self.worker()?.pools.clone();
         crate::execution::run_async(
             py,
             async move {

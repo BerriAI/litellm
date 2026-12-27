@@ -45,7 +45,8 @@ mod record_reads {
                 SELECT "customer_member_id"::text FROM customer_member_row
             "#, &key).await?;
         projected_record(
-            super::records_by_parent_team_ids_has_some(&mut *tx, &[key.clone()]).await?,
+            super::records_by_parent_team_ids_has_some(&mut *tx, std::slice::from_ref(&key))
+                .await?,
             "customer_member_id",
             &id,
         )?;

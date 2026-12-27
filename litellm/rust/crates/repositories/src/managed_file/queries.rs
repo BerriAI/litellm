@@ -146,7 +146,7 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_unified_file_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_unified_file_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "id",
             &id,
         )?;

@@ -358,7 +358,7 @@ mod record_reads {
                 .is_none()
         );
         projected_record(
-            super::records_by_organization_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_organization_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "organization_id",
             &id,
         )?;

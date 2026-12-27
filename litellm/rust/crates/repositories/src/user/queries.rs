@@ -1833,7 +1833,7 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_user_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_user_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "user_id",
             &id,
         )?;
@@ -1879,7 +1879,8 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_user_id_in_and_user_email(&mut *tx, &[key.clone()], &key).await?,
+            super::records_by_user_id_in_and_user_email(&mut *tx, std::slice::from_ref(&key), &key)
+                .await?,
             "user_id",
             &id,
         )?;

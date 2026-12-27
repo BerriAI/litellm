@@ -117,7 +117,7 @@ mod record_reads {
         );
         projected_record(super::records(&mut *tx).await?, "server_id", &id)?;
         projected_record(
-            super::records_by_server_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_server_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "server_id",
             &id,
         )?;

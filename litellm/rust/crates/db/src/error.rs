@@ -30,6 +30,13 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    pub fn sqlstate(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Query(sqlx::Error::Database(error)) => error.code(),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::ConnectProbe(_) | Self::Query(sqlx::Error::Io(_) | sqlx::Error::Tls(_)) => {

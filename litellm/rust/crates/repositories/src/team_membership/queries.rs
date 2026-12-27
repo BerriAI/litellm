@@ -1348,8 +1348,12 @@ mod record_reads {
                 .is_empty()
         );
         let row = projected_record(
-            super::records_by_team_id_in_and_user_id_with_budget(&mut *tx, &[key.clone()], &key)
-                .await?,
+            super::records_by_team_id_in_and_user_id_with_budget(
+                &mut *tx,
+                std::slice::from_ref(&key),
+                &key,
+            )
+            .await?,
             "user_id",
             &id,
         )?;

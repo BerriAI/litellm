@@ -227,8 +227,11 @@ mod record_reads {
             &id,
         )?;
         projected_record(
-            super::records_by_version_status_in_by_created_at_desc(&mut *tx, &[key.clone()])
-                .await?,
+            super::records_by_version_status_in_by_created_at_desc(
+                &mut *tx,
+                std::slice::from_ref(&key),
+            )
+            .await?,
             "policy_id",
             &id,
         )?;

@@ -228,7 +228,7 @@ mod record_reads {
                 .is_none()
         );
         projected_record(
-            super::records_by_server_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_server_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "server_id",
             &id,
         )?;
@@ -253,14 +253,23 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(
-            super::records_by_updated_by_and_auth_type_in(&mut *tx, &key, &[key.clone()]).await?,
+            super::records_by_updated_by_and_auth_type_in(
+                &mut *tx,
+                &key,
+                std::slice::from_ref(&key),
+            )
+            .await?,
             "server_id",
             &id,
         )?;
         assert!(
-            super::records_by_updated_by_and_auth_type_in(&mut *tx, "missing", &[key.clone()])
-                .await?
-                .is_empty()
+            super::records_by_updated_by_and_auth_type_in(
+                &mut *tx,
+                "missing",
+                std::slice::from_ref(&key)
+            )
+            .await?
+            .is_empty()
         );
         projected_record(
             super::first_record_by_auth_type(&mut *tx, &key).await?,

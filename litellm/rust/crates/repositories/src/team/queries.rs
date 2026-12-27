@@ -950,7 +950,7 @@ mod record_reads {
         );
         assert_eq!(super::count_records(&mut *tx).await?, before + 1);
         projected_record(
-            super::records_by_team_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_team_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "team_id",
             &id,
         )?;
@@ -961,7 +961,8 @@ mod record_reads {
         );
         projected_record(super::records(&mut *tx).await?, "team_id", &id)?;
         let row = projected_record(
-            super::records_by_organization_id_in_with_model(&mut *tx, &[key.clone()]).await?,
+            super::records_by_organization_id_in_with_model(&mut *tx, std::slice::from_ref(&key))
+                .await?,
             "team_id",
             &id,
         )?;
@@ -1002,7 +1003,7 @@ mod record_reads {
             &id,
         )?;
         let row = projected_record(
-            super::records_by_team_id_in_with_model(&mut *tx, &[key.clone()]).await?,
+            super::records_by_team_id_in_with_model(&mut *tx, std::slice::from_ref(&key)).await?,
             "team_id",
             &id,
         )?;
@@ -1035,7 +1036,7 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(
-            super::records_by_organization_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_organization_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "team_id",
             &id,
         )?;

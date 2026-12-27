@@ -124,7 +124,7 @@ impl FailFastPool {
 }
 
 /// Counts a connection as checked out of its pool until dropped.
-struct Lease(Arc<AtomicU32>);
+pub struct Lease(Arc<AtomicU32>);
 
 impl Lease {
     fn take(checked_out: &Arc<AtomicU32>) -> Self {
@@ -144,6 +144,12 @@ pub struct Checkout<'a> {
     pub connection: Connection,
     pub schema: Option<&'a str>,
     _lease: Option<Lease>,
+}
+
+impl Checkout<'_> {
+    pub fn into_leased_connection(self) -> (PoolConnection<Postgres>, Option<Lease>) {
+        (self.connection, self._lease)
+    }
 }
 
 impl Checkout<'static> {

@@ -61,6 +61,8 @@ class StsFailure:
 
 class RustDatabaseFailure(Exception):
     kind: str
+    sqlstate: str | None
+    transaction_expired: bool
     unavailable: bool
     requeue_safe: bool
     tls_rejected: bool
@@ -2335,6 +2337,10 @@ class RustDatabase:
     def connect(
         events: NativeDatabaseEvents, writer: DatabaseEndpoint, reader: DatabaseEndpoint | None = None
     ) -> Future[RustDatabase]: ...
+    def begin_transaction(
+        self, mode: Literal["write", "read", "snapshot"], max_wait_ms: int, timeout_ms: int
+    ) -> Future[RustDatabase]: ...
+    def finish_transaction(self, commit: bool) -> Future[None]: ...
     def set_writer_password(self, password: str) -> None: ...
     def set_reader_password(self, password: str) -> None: ...
     def health_check(self) -> Future[None]: ...

@@ -175,7 +175,7 @@ mod record_reads {
                 .is_none()
         );
         projected_record(
-            super::records_by_agent_id_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_agent_id_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "agent_id",
             &id,
         )?;

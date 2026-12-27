@@ -331,7 +331,7 @@ mod record_reads {
         projected_record(
             super::records_by_status_in_and_file_purpose_by_created_at_asc_take(
                 &mut *tx,
-                &[key.clone()],
+                std::slice::from_ref(&key),
                 &key,
                 100000,
             )
@@ -362,15 +362,23 @@ mod record_reads {
                 .is_none()
         );
         projected_record(
-            super::records_by_file_purpose_and_created_by_in(&mut *tx, &key, &[key.clone()])
-                .await?,
+            super::records_by_file_purpose_and_created_by_in(
+                &mut *tx,
+                &key,
+                std::slice::from_ref(&key),
+            )
+            .await?,
             "id",
             &id,
         )?;
         assert!(
-            super::records_by_file_purpose_and_created_by_in(&mut *tx, "missing", &[key.clone()])
-                .await?
-                .is_empty()
+            super::records_by_file_purpose_and_created_by_in(
+                &mut *tx,
+                "missing",
+                std::slice::from_ref(&key)
+            )
+            .await?
+            .is_empty()
         );
         projected_record(
             super::record_by_model_object_id(&mut *tx, &key).await?,

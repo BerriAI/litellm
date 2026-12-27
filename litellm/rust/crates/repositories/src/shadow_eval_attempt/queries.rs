@@ -34,7 +34,7 @@ mod record_reads {
         projected_record(
             super::first_record_by_job_id_in_and_outcome_by_created_at_desc(
                 &mut *tx,
-                &[key.clone()],
+                std::slice::from_ref(&key),
                 &key,
             )
             .await?,

@@ -21,6 +21,8 @@ from litellm.proxy.mcp_server.db import (
 from litellm.proxy.mcp_server.toolset_db import get_mcp_toolset, get_mcp_toolset_by_name
 from litellm.proxy.moyai_endpoints import _MOYAI_NONCE_CONFIG_PREFIX, _claim_connect_nonce
 from litellm.proxy.proxy_server import TUNING_BASELINE_PARAM_NAME, ProxyStartupEvent
+from litellm.repositories import rust_database
+from litellm.repositories.rows import ConfigRowsRepository, McpServerOauthClientRowsRepository
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database import read_rows, write_rows
@@ -116,3 +118,116 @@ async def test_one_pod_claims_a_reload_and_stale_snapshots_cannot_overwrite_admi
         assert changed and changed.interval_hours == 7 and changed.last_run_at == claimed.last_run_at
         await clear_reload_interval(client, key)
         assert not await claim_shared_run(client, key, changed, now + timedelta(hours=10))
+
+
+@pytest.mark.asyncio
+async def test_cross_repository_writes_roll_back_together_and_only_a_successful_exit_commits(writer: str) -> None:
+    name: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        async with rust_database.transaction(client) as tx:
+            await ConfigRowsRepository(tx).upsert_setting(name, "1")
+            assert await ConfigRowsRepository(client).record_by_param_name(name) is None
+        observer: Final = ConfigRowsRepository(client)
+        committed: Final = await observer.record_by_param_name(name)
+        assert committed and committed.param_value == 1
+
+        async def abort_changes() -> None:
+            async with rust_database.transaction(client) as pending:
+                await ConfigRowsRepository(pending).upsert_setting(name, "2")
+                clients: Final = McpServerOauthClientRowsRepository(pending)
+                assert await clients.insert_if_absent(name, "{}")
+                assert await clients.record_by_server_id(name)
+                raise RuntimeError("abort both changes")
+
+        with pytest.raises(RuntimeError, match="abort both changes"):
+            await abort_changes()
+        assert await observer.record_by_param_name(name) == committed
+        assert await McpServerOauthClientRowsRepository(client).record_by_server_id(name) is None
+        with pytest.raises(rust_database.QueryFailure):
+            await ConfigRowsRepository(tx).record_by_param_name(name)
+
+
+@pytest.mark.asyncio
+async def test_read_only_snapshot_keeps_the_first_version_and_refuses_a_write(writer: str) -> None:
+    key: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        changes: Final = ConfigRowsRepository(client)
+        original: Final = await changes.upsert_setting(key, "false")
+
+        async def attempt_snapshot_write() -> None:
+            async with rust_database.transaction(client, mode="snapshot") as snapshot:
+                reads: Final = ConfigRowsRepository(snapshot)
+                assert await reads.record_by_param_name(key) == original
+                await changes.upsert_setting(key, "true")
+                assert await reads.record_by_param_name(key) == original
+                await reads.delete_by_param_name(key)
+
+        with pytest.raises(rust_database.QueryFailure) as denied:
+            await attempt_snapshot_write()
+        assert denied.value.sqlstate == "25006"
+        restored: Final = await changes.record_by_param_name(key)
+        assert restored and restored.param_value is True
+
+
+@pytest.mark.asyncio
+async def test_an_expired_transaction_cannot_commit_even_when_no_query_is_in_flight(writer: str) -> None:
+    key: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+
+        async def hold_until_released() -> None:
+            async with rust_database.transaction(client, timeout_ms=150) as tx:
+                await ConfigRowsRepository(tx).upsert_setting(key, "1")
+                competing: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "2"), 5)
+                assert competing and competing.param_value == 2
+
+        with pytest.raises(rust_database.QueryFailure) as expired:
+            await hold_until_released()
+        assert expired.value.transaction_expired
+        current: Final = await ConfigRowsRepository(client).record_by_param_name(key)
+        assert current and current.param_value == 2
+
+
+@pytest.mark.asyncio
+async def test_a_late_constraint_error_keeps_the_original_sqlstate_and_rolls_back_earlier_writes(writer: str) -> None:
+    key: Final = uuid.uuid4().hex
+    write_rows(
+        """ALTER TABLE "LiteLLM_MCPServerOAuthClient"
+           ADD CONSTRAINT reject_invalid_client CHECK (credentials <> 'false'::jsonb)""",
+        (),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+
+        async def violate_constraint() -> None:
+            async with rust_database.transaction(client) as tx:
+                await ConfigRowsRepository(tx).upsert_setting(key, "1")
+                await McpServerOauthClientRowsRepository(tx).insert_if_absent(key, "false")
+
+        with pytest.raises(rust_database.QueryFailure) as failure:
+            await violate_constraint()
+        assert failure.value.sqlstate == "23514"
+        assert await ConfigRowsRepository(client).record_by_param_name(key) is None
+        assert await McpServerOauthClientRowsRepository(client).record_by_server_id(key) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_owner_releases_its_uncommitted_key(writer: str) -> None:
+    key: Final = uuid.uuid4().hex
+    held: Final = asyncio.Event()
+    async with connected_proxy_database(writer) as client:
+
+        async def owner() -> None:
+            async with rust_database.transaction(client) as tx:
+                await ConfigRowsRepository(tx).upsert_setting(key, "false")
+                held.set()
+                await asyncio.Event().wait()
+
+        task: Final = asyncio.create_task(owner())
+        try:
+            await asyncio.wait_for(held.wait(), 5)
+        finally:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        replacement: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "true"), 3)
+        assert replacement and replacement.param_value is True

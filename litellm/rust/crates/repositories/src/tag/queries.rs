@@ -222,7 +222,7 @@ mod record_reads {
         )
         .await?;
         let row = projected_record(
-            super::records_by_tag_name_in_with_budget(&mut *tx, &[key.clone()]).await?,
+            super::records_by_tag_name_in_with_budget(&mut *tx, std::slice::from_ref(&key)).await?,
             "tag_name",
             &id,
         )?;
@@ -236,7 +236,7 @@ mod record_reads {
                 .is_empty()
         );
         projected_record(
-            super::records_by_tag_name_in(&mut *tx, &[key.clone()]).await?,
+            super::records_by_tag_name_in(&mut *tx, std::slice::from_ref(&key)).await?,
             "tag_name",
             &id,
         )?;

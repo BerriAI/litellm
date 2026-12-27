@@ -872,7 +872,7 @@ class PolicyRegistry:
 
             row: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id)
             if row is None:
-                raise Exception(f"Policy with ID {policy_id} not found")
+                raise LookupError(f"Policy with ID {policy_id} not found")
 
             current: Final = getattr(row, "version_status", "production")
             policy_name: Final = row.policy_name
@@ -885,7 +885,7 @@ class PolicyRegistry:
                     policy_id, "published", now, now, updated_by
                 )
                 if published is None:
-                    raise Exception(f"Policy with ID {policy_id} not found")
+                    raise LookupError(f"Policy with ID {policy_id} not found")
                 return _row_to_policy_db_response(published)
 
             # new_status == "production"
@@ -908,7 +908,7 @@ class PolicyRegistry:
             )
 
             if updated is None:
-                raise Exception(f"Policy with ID {policy_id} not found")
+                raise LookupError(f"Policy with ID {policy_id} not found")
 
             # Update in-memory registry: remove old production (by name), add this one
             self.remove_policy(policy_name)
