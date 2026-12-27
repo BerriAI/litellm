@@ -19030,8 +19030,12 @@ def _enrich_model_info_with_litellm_data(
     shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
         model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
     )
-    derives_from_own_limits: Final = filled_model_info.get("max_tokens") is None and derives_max_tokens_from_own_limits(
-        model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+    derives_from_own_limits: Final = (
+        filled_model_info.get("max_tokens") is None
+        and filled_model_info.get(COST_MAP_LOOKUP_KEY) is not None
+        and derives_max_tokens_from_own_limits(
+            model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+        )
     )
     merged_model_info: Final = (
         {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}

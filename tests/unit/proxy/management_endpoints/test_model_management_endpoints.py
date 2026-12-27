@@ -4271,6 +4271,33 @@ def test_saving_the_model_info_page_keeps_a_typed_max_tokens_equal_to_the_deploy
     assert (displayed["max_tokens"], stored.get("max_tokens")) == (4096, 50)
 
 
+def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_provider_set_deployment_with_only_an_input_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="provider-set-input-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}", custom_llm_provider="groq", api_key="fake-key"
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed.get("max_tokens"), stored.get("max_tokens")) == (None, None)
+
+
 def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_for_a_provider_set_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
