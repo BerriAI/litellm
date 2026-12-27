@@ -31,11 +31,9 @@ mod claude_code_plugin_download;
 mod config;
 mod config_overrides;
 mod credential;
-mod customer_budget_increase_request;
 mod customer_hierarchy;
 mod customer_member;
 mod customer_organization;
-mod customer_team;
 mod daily_team_spend;
 mod database;
 mod deleted_team;
@@ -109,13 +107,11 @@ pub use claude_code_plugin_download::ClaudeCodePluginDownloadRepository;
 pub use config::{ConfigParam, ConfigRepository};
 pub use config_overrides::ConfigOverridesRepository;
 pub use credential::{Credential, CredentialRepository, StoredCredential};
-pub use customer_budget_increase_request::CustomerBudgetIncreaseRequestRepository;
 pub use customer_hierarchy::{
     CustomerHierarchyRepository, CustomerMemberRow, CustomerOrgRow, CustomerPolicy, CustomerTeamRow,
 };
 pub use customer_member::CustomerMemberRepository;
 pub use customer_organization::CustomerOrganizationRepository;
-pub use customer_team::CustomerTeamRepository;
 pub use daily_team_spend::DailyTeamSpendRepository;
 pub use database::{Database, Side};
 pub use deleted_team::DeletedTeamRepository;

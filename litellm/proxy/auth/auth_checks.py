@@ -14,16 +14,16 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Optional, Protocol, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, Required, TypedDict, Unpack
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -167,6 +167,7 @@ from litellm.redis.stores.spend_counters import (
     user_counter,
     user_window_counter,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -179,7 +180,6 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
-from litellm.repositories.rows.managed_vector_stores import ManagedVectorStoresRowsRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
@@ -223,14 +223,6 @@ else:
     Span = Any
 
 
-class _PrismaVectorStoreRow(Protocol):
-    def dict(self) -> Mapping[str, object]: ...
-
-    def model_dump(self) -> Mapping[str, object]: ...
-
-    def __iter__(self) -> Iterator[tuple[str, object]]: ...
-
-
 class _PrismaAuthTable(Protocol[RowT_co]):
     async def find_unique(
         self, *, where: Mapping[str, object], include: Mapping[str, object] | None = None
@@ -253,11 +245,6 @@ class _PrismaAuthTable(Protocol[RowT_co]):
     async def create(self, *, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> RowT_co: ...
 
 
-class _PrismaTableHolder(Protocol[RowT_co]):
-    @property
-    def table(self) -> _PrismaAuthTable[RowT_co]: ...
-
-
 class _FindOneKwargs(TypedDict):
     where: ReadOnly[Required[Mapping[str, object]]]
     include: ReadOnly[NotRequired[Mapping[str, object] | None]]
@@ -267,46 +254,6 @@ class _FindManyKwargs(TypedDict):
     where: ReadOnly[NotRequired[Mapping[str, object] | None]]
     include: ReadOnly[NotRequired[Mapping[str, object] | None]]
     take: ReadOnly[NotRequired[int | None]]
-
-
-class _DeadlineBoundedTable(Generic[RowT_co]):
-    """Every read on the wrapped table fails with ``DBLookupDeadlineExceeded`` once
-    ``PROXY_DB_LOOKUP_DEADLINE_SECONDS`` passes, so a stalled database fails the
-    request fast instead of parking it in the pod until it fills its memory."""
-
-    __slots__ = ("_lookup", "_table")
-
-    def __init__(self, table: _PrismaAuthTable[RowT_co], lookup: str) -> None:
-        self._table: Final = table
-        self._lookup: Final = lookup
-
-    async def find_unique(
-        self,
-        **kwargs: Unpack[_FindOneKwargs],  # kwargs-ok: typed pass-through that forwards exactly what the caller passed
-    ) -> RowT_co | None:
-        return await bounded_db_lookup(self._table.find_unique(**kwargs), name=self._lookup)
-
-    async def find_first(
-        self,
-        **kwargs: Unpack[_FindOneKwargs],  # kwargs-ok: typed pass-through that forwards exactly what the caller passed
-    ) -> RowT_co | None:
-        return await bounded_db_lookup(self._table.find_first(**kwargs), name=self._lookup)
-
-    async def find_many(
-        self,
-        **kwargs: Unpack[_FindManyKwargs],  # kwargs-ok: typed pass-through that forwards exactly what the caller passed
-    ) -> Sequence[RowT_co]:
-        return await bounded_db_lookup(self._table.find_many(**kwargs), name=self._lookup)
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> RowT_co | None:
-        return await self._table.update(where=where, data=data)
-
-    async def create(self, *, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> RowT_co:
-        return await self._table.create(data=data, include=include)
-
-
-def _vector_store_table(repo: _PrismaTableHolder[_PrismaVectorStoreRow]) -> _PrismaAuthTable[_PrismaVectorStoreRow]:
-    return _DeadlineBoundedTable(repo.table, "vector_store")
 
 
 GrantLayer = Literal["key", "team", "user"]
@@ -4833,17 +4780,15 @@ async def get_managed_vector_store_rows_by_uuids(
     if not cache_misses:
         return result
 
-    rows: Final = await ManagedVectorStoresRowsRepository().records_by_vector_store_id_in_take(
-        cache_misses, len(cache_misses)
+    rows: Final = await bounded_db_lookup(
+        database_rows.ManagedVectorStoresRowsRepository(prisma_client).records_by_vector_store_id_in_take(
+            cache_misses, len(cache_misses)
+        ),
+        name="vector_store",
     )
 
     for row in rows:
-        row_dict = row.model_dump() if hasattr(row, "model_dump") else (row.dict() if hasattr(row, "dict") else None)
-        if not isinstance(row_dict, dict) or not row_dict:
-            row_dict = dict(row) if hasattr(row, "__dict__") else {}
-        if not row_dict:
-            continue
-        cached_obj = LiteLLM_ManagedVectorStoresTable.model_validate(row_dict)
+        cached_obj: Final = LiteLLM_ManagedVectorStoresTable.model_validate(row.model_dump())
         await user_api_key_cache.async_set_cache(
             key=AuthObject.managed_vector_store(cached_obj.vector_store_id),
             value=cached_obj,

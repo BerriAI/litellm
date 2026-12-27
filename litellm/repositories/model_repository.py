@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Final
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.models.model import LiteLLM_ProxyModelTable
+from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
@@ -95,17 +95,21 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
 
     async def find_by_name(self, model_name: str) -> list[LiteLLM_ProxyModelTable]:
         """Find models by name."""
-        records: Final = await ProxyModelRowsRepository().records_by_model_name(model_name)
+        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_name(
+            model_name
+        )
         return self._to_model_list(records)
 
     async def find_all(self) -> list[LiteLLM_ProxyModelTable]:
         """Find all models."""
-        records: Final = await ProxyModelRowsRepository().records()
+        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records()
         return self._to_model_list(records)
 
     async def find_all_except(self, model_id: str) -> Sequence[LiteLLM_ProxyModelTable]:
         """Find every model except the row currently being updated."""
-        records: Final = await ProxyModelRowsRepository().records_by_model_id_not(model_id)
+        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_id_not(
+            model_id
+        )
         return tuple(self._to_model_list(records))
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_ProxyModelTable]:

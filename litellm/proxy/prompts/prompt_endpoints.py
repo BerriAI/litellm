@@ -36,7 +36,7 @@ from litellm.proxy.prompts.prompt_registry import (
     prompt_environment_or_default,
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.repositories.rows.prompt import PromptRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PromptRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.prompts.init_prompts import (
@@ -137,7 +137,9 @@ async def get_next_version_for_prompt(
     Returns:
         Next version number (1 if no versions exist, max_version + 1 otherwise)
     """
-    existing_prompts: Final = await PromptRowsRepository().records_by_prompt_id_and_environment(prompt_id, environment)
+    existing_prompts: Final = await database_rows.PromptRowsRepository(
+        prisma_client
+    ).records_by_prompt_id_and_environment(prompt_id, environment)
 
     if existing_prompts:
         max_version: Final = max(p.version for p in existing_prompts)
@@ -749,7 +751,7 @@ async def update_prompt(
         )
 
         # Check if any version of this prompt exists (in any environment)
-        existing_prompts = await PromptRowsRepository().records_by_prompt_id(base_prompt_id)
+        existing_prompts = await database_rows.PromptRowsRepository(prisma_client).records_by_prompt_id(base_prompt_id)
 
         if not existing_prompts:
             raise HTTPException(

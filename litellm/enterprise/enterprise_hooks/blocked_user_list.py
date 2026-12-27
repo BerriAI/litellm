@@ -20,7 +20,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_EndUserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.rows.end_user import EndUserRowsRepository
+from litellm.repositories import rows as database_rows
 
 _REQUEST_BODY_VALUE: Final = TypeAdapter(object)
 
@@ -91,7 +91,9 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
                 if end_user_cache_obj is None and self.prisma_client is not None:
                     # check db
                     end_user_id: Final = _REQUEST_BODY_VALUE.validate_python(user)
-                    end_user_obj = await EndUserRowsRepository().record_by_user_id(end_user_id)
+                    end_user_obj = await database_rows.EndUserRowsRepository(self.prisma_client).record_by_user_id(
+                        end_user_id
+                    )
                     if end_user_obj is None:  # user not in db - assume not blocked
                         end_user_obj = LiteLLM_EndUserTable(user_id=user, blocked=False)
                     cache.set_cache(key=cache_key, value=end_user_obj, ttl=60)

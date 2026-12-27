@@ -8,10 +8,11 @@ if TYPE_CHECKING:
 
 
 class SsoConfigRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustSsoConfigRepository, client)
+
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_SSOConfig | None":
         from prisma.models import LiteLLM_SSOConfig
 
-        row: Final = await rust_database.required_repository(RustSsoConfigRepository).record_by_id(
-            id_value, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(LiteLLM_SSOConfig, row)

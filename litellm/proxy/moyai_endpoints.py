@@ -29,12 +29,11 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
     UI_SETTINGS_CACHE_KEY,
     UI_SETTINGS_CACHE_TTL,
-    _ui_settings_db,
     normalize_moyai_url,
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
 from litellm.repositories.table_repositories import UISettingsRepository
 
 if TYPE_CHECKING:
@@ -220,12 +219,12 @@ async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str
 async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> None:
     from litellm.proxy.proxy_server import ui_settings_cache
 
-    db_existing: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
+    db_existing: Final = await database_rows.UiSettingsRowsRepository(prisma_client).record_by_id("ui_settings")
     raw: Final = db_existing.ui_settings if db_existing else None
     existing: Final[Mapping[str, object]] = (json.loads(raw) if isinstance(raw, str) else dict(raw)) if raw else {}
 
     ui_settings: Final = {**existing, "moyai_url": moyai_url}
-    await _ui_settings_db(UISettingsRepository(prisma_client)).upsert(
+    await UISettingsRepository(prisma_client).table.upsert(
         where={"id": "ui_settings"},
         data={
             "create": {"id": "ui_settings", "ui_settings": json.dumps(ui_settings)},

@@ -22,7 +22,7 @@ from litellm.llms.litellm_proxy.skills.constants import (
     MAX_SKILLS_PER_SEARCH,
 )
 from litellm.models.skills import LiteLLM_SkillsTable, NewSkillRequest
-from litellm.repositories.rows.skills import SkillsRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import SkillsRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -161,8 +161,8 @@ class LiteLLMSkillsHandler:
         if cached is not None:
             return cached
 
-        _ = await LiteLLMSkillsHandler._get_prisma_client()
-        skill: Final = await SkillsRowsRepository().record_by_skill_id(skill_id)
+        prisma_client: Final = await LiteLLMSkillsHandler._get_prisma_client()
+        skill: Final = await database_rows.SkillsRowsRepository(prisma_client).record_by_skill_id(skill_id)
         _SKILL_CACHE.set_cache(skill_id, skill if skill is not None else _NEGATIVE_SKILL_SENTINEL)
         return skill
 

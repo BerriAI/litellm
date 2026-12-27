@@ -23,13 +23,11 @@ impl UiSettingsRepository {
     }
 
     /// The `ui_settings` column of the `ui_settings` row exactly as stored, or `None` when the UI never saved one.
-    /// Read from the replica when one is configured, as Python's `sync_ui_settings_to_general_settings` does at
-    /// startup and on each config reload.
-    pub async fn find(&self) -> Result<Option<RawJson>, litellm_db::Error> {
+    pub async fn find(&self, side: Side) -> Result<Option<RawJson>, litellm_db::Error> {
         self.database
             .run(FIND_UI_SETTINGS, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(side, DefaultSchema::Public, async |db| {
                         queries::find_ui_settings(db).await
                     })
             })

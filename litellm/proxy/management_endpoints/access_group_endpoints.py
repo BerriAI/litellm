@@ -42,7 +42,7 @@ from litellm.proxy.management_helpers.resource_display_names import (
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.repositories.rows.access_group import AccessGroupRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import TeamRepository
 from litellm.types.access_group import (
     AccessGroupCreateRequest,
@@ -641,7 +641,7 @@ async def list_access_groups(
     _require_admin_view(user_api_key_dict)
     prisma_client: Final = get_prisma_client_or_throw(CommonProxyErrors.db_not_connected_error.value)
 
-    records: Final = await AccessGroupRowsRepository().records_by_created_at_desc()
+    records: Final = await database_rows.AccessGroupRowsRepository(prisma_client).records_by_created_at_desc()
     return await _responses_for(prisma_client, records)
 
 
@@ -656,7 +656,9 @@ async def get_access_group(
     _require_admin_view(user_api_key_dict)
     prisma_client: Final = get_prisma_client_or_throw(CommonProxyErrors.db_not_connected_error.value)
 
-    record: Final = await AccessGroupRowsRepository().record_by_access_group_id(access_group_id)
+    record: Final = await database_rows.AccessGroupRowsRepository(prisma_client).record_by_access_group_id(
+        access_group_id
+    )
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

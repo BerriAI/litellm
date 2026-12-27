@@ -31,10 +31,9 @@ from litellm.proxy.db.exception_handler import (
 )
 from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
 from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert, tool_upsert_chunks
+from litellm.repositories import rows as database_rows
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.object_permission import ObjectPermissionRowsRepository
-from litellm.repositories.rows.tool import ToolRowsRepository
 from litellm.repositories.table_repositories import ToolRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -283,7 +282,7 @@ async def get_tool(
 ) -> LiteLLM_ToolTableRow | None:
     """Return a single tool row by tool_name, with the user owning the key that discovered it."""
     try:
-        row: Final = await ToolRowsRepository().record_by_tool_name(tool_name)
+        row: Final = await database_rows.ToolRowsRepository(prisma_client).record_by_tool_name(tool_name)
         if row is None:
             return None
         return (await _with_owners(prisma_client, (_row_to_model(row),)))[0]
@@ -348,7 +347,7 @@ async def get_tools_by_names(
     if not tool_names:
         return {}
     try:
-        rows: Final = await ToolRowsRepository().records_by_tool_name_in(tool_names)
+        rows: Final = await database_rows.ToolRowsRepository(prisma_client).records_by_tool_name_in(tool_names)
         return {
             row.tool_name: (
                 getattr(row, "input_policy", "untrusted") or "untrusted",
@@ -371,11 +370,9 @@ async def list_overrides_for_tool(
     """
     out: Final[list[ToolPolicyOverrideRow]] = []
     try:
-        perms: Final = (
-            await ObjectPermissionRowsRepository().records_by_blocked_tools_has_with_verification_tokens_and_teams(
-                tool_name
-            )
-        )
+        perms: Final = await database_rows.ObjectPermissionRowsRepository(
+            prisma_client
+        ).records_by_blocked_tools_has_with_verification_tokens_and_teams(tool_name)
         for perm in perms:
             op_id = getattr(perm, "object_permission_id", None) or ""
             tokens: Sequence[object] = getattr(perm, "verification_tokens", []) or []
@@ -432,7 +429,7 @@ class ToolPolicyRegistry:
         try:
             tools: Final = await call_with_db_reconnect_retry(
                 prisma_client,
-                lambda: ToolRowsRepository().records(),
+                lambda: database_rows.ToolRowsRepository(prisma_client).records(),
                 reason="sync_tool_policy_from_db_tools_lookup_failure",
             )
             self._tool_input_policies = {
@@ -444,7 +441,7 @@ class ToolPolicyRegistry:
 
             perms: Final = await call_with_db_reconnect_retry(
                 prisma_client,
-                lambda: ObjectPermissionRowsRepository().records(),
+                lambda: database_rows.ObjectPermissionRowsRepository(prisma_client).records(),
                 reason="sync_tool_policy_from_db_perms_lookup_failure",
             )
             self._blocked_tools_by_op_id = {}
@@ -514,7 +511,9 @@ async def add_tool_to_object_permission_blocked(
     if not object_permission_id or not tool_name:
         return False
     try:
-        row: Final = await ObjectPermissionRowsRepository().record_by_object_permission_id(object_permission_id)
+        row: Final = await database_rows.ObjectPermissionRowsRepository(prisma_client).record_by_object_permission_id(
+            object_permission_id
+        )
         if row is None:
             return False
         current: Final[Sequence[str]] = getattr(row, "blocked_tools", []) or []
@@ -539,7 +538,9 @@ async def remove_tool_from_object_permission_blocked(
     if not object_permission_id or not tool_name:
         return False
     try:
-        row: Final = await ObjectPermissionRowsRepository().record_by_object_permission_id(object_permission_id)
+        row: Final = await database_rows.ObjectPermissionRowsRepository(prisma_client).record_by_object_permission_id(
+            object_permission_id
+        )
         if row is None:
             return False
         current: Final[Sequence[str]] = getattr(row, "blocked_tools", []) or []

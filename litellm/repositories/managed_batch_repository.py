@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.types.utils import LiteLLMBatch
 
@@ -44,6 +44,6 @@ class ManagedBatchRepository(PrismaTableRepository["prisma_models.LiteLLM_Manage
         )
 
     async def _find_row(self, unified_batch_id: str) -> "prisma_models.LiteLLM_ManagedObjectTable | None":
-        return await ManagedObjectRowsRepository().first_record_by_unified_object_id(
+        return await database_rows.ManagedObjectRowsRepository(self._prisma_client).first_record_by_unified_object_id(
             unified_batch_id, use_writer=self._use_writer
         )

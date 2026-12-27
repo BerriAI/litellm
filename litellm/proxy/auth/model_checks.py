@@ -38,7 +38,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_map,
     dispatched_model,
 )
-from litellm.repositories.rows.object_permission import ObjectPermissionRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
 from litellm.router_api import RouterRegistry, fallback_chain
@@ -239,9 +239,9 @@ async def get_mcp_server_ids(
 
     # Make a direct SQL query to get just the mcp_servers
     try:
-        result: Final = await ObjectPermissionRowsRepository().record_by_object_permission_id(
-            user_api_key_dict.object_permission_id
-        )
+        result: Final = await database_rows.ObjectPermissionRowsRepository(
+            prisma_client
+        ).record_by_object_permission_id(user_api_key_dict.object_permission_id)
         if result and result.mcp_servers:
             return result.mcp_servers
         return []

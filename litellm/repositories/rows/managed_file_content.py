@@ -8,12 +8,13 @@ if TYPE_CHECKING:
 
 
 class ManagedFileContentRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustManagedFileContentRepository, client)
+
     async def record_by_id(
         self, id_value: str, *, use_writer: bool = False
     ) -> "LiteLLM_ManagedFileContentTable | None":
         from prisma.models import LiteLLM_ManagedFileContentTable
 
-        row: Final = await rust_database.required_repository(RustManagedFileContentRepository).record_by_id(
-            id_value, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ManagedFileContentTable, row)

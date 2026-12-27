@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,30 +9,29 @@ if TYPE_CHECKING:
 
 
 class ObjectPermissionRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustObjectPermissionRepository, client)
+
     async def record_by_object_permission_id(
         self, object_permission_id: str, *, use_writer: bool = False
     ) -> "LiteLLM_ObjectPermissionTable | None":
         from prisma.models import LiteLLM_ObjectPermissionTable
 
-        row: Final = await rust_database.required_repository(
-            RustObjectPermissionRepository
-        ).record_by_object_permission_id(object_permission_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_object_permission_id(object_permission_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ObjectPermissionTable, row)
 
-    async def records(self, *, use_writer: bool = False) -> list["LiteLLM_ObjectPermissionTable"]:
+    async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ObjectPermissionTable"]:
         from prisma.models import LiteLLM_ObjectPermissionTable
 
-        rows: Final = await rust_database.required_repository(RustObjectPermissionRepository).records(
-            use_writer=use_writer
-        )
+        rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in rows]
 
     async def records_by_blocked_tools_has_with_verification_tokens_and_teams(
         self, blocked_tools_has: str, *, use_writer: bool = False
-    ) -> list["LiteLLM_ObjectPermissionTable"]:
+    ) -> Sequence["LiteLLM_ObjectPermissionTable"]:
         from prisma.models import LiteLLM_ObjectPermissionTable
 
-        rows: Final = await rust_database.required_repository(
-            RustObjectPermissionRepository
-        ).records_by_blocked_tools_has_with_verification_tokens_and_teams(blocked_tools_has, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_blocked_tools_has_with_verification_tokens_and_teams(
+            blocked_tools_has, use_writer=use_writer
+        )
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in rows]

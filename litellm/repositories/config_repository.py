@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, FallbackRulesEditor, SavedFallbackRule
-from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -127,7 +127,9 @@ class ConfigRepository:
 
     async def get_param(self, param_name: str) -> ConfigParam | None:
         """Get a config parameter from the database."""
-        record: Final = await ConfigRowsRepository().record_by_param_name(param_name, use_writer=self._use_writer)
+        record: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
+            param_name, use_writer=self._use_writer
+        )
         if record is None:
             return None
         param_value: object = record.param_value
@@ -180,7 +182,7 @@ class ConfigRepository:
         return bool(rows)
 
     async def saved_rules(self, fallback_key: str) -> Sequence[SavedFallbackRule] | None:
-        row: Final = await ConfigRowsRepository().record_by_param_name(
+        row: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
             ROUTER_SETTINGS_PARAM, use_writer=self._use_writer
         )
         if row is None:

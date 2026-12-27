@@ -240,7 +240,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
 )
-from litellm.repositories.rows.user import UserRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.router_api import (
     RoutingContext,
     fallbacks_disabled,
@@ -1814,7 +1814,7 @@ async def fetch_global_spend_with_event_coordination(
 
     async def _load_global_spend() -> float | None:
         proxy_budget_row: Final = await bounded_db_lookup(
-            UserRowsRepository().record_by_user_id(LITELLM_PROXY_BUDGET_NAME),
+            database_rows.UserRowsRepository(prisma_client).record_by_user_id(LITELLM_PROXY_BUDGET_NAME),
             name="proxy_budget",
         )
         return float(proxy_budget_row.spend) if proxy_budget_row is not None else None

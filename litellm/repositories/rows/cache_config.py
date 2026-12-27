@@ -8,10 +8,11 @@ if TYPE_CHECKING:
 
 
 class CacheConfigRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustCacheConfigRepository, client)
+
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_CacheConfig | None":
         from prisma.models import LiteLLM_CacheConfig
 
-        row: Final = await rust_database.required_repository(RustCacheConfigRepository).record_by_id(
-            id_value, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(LiteLLM_CacheConfig, row)

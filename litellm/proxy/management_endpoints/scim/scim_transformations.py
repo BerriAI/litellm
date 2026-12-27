@@ -10,7 +10,7 @@ from litellm.proxy._types import (
     Member,
     NewUserResponse,
 )
-from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.scim_v2 import *
 
 T = TypeVar("T")
@@ -45,7 +45,7 @@ class ScimTransformations:
         groups: Final[list[SCIMUserGroup]] = []
         team_ids: Final[list[str]] = user.teams or []  # mutable-ok: scim reads the user row's team ids
         for team_id in team_ids:
-            team = await TeamRowsRepository().record_by_team_id(team_id)
+            team = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
             if team:
                 team_alias = getattr(team, "team_alias", team.team_id)
                 groups.append(SCIMUserGroup(value=team.team_id, display=team_alias))

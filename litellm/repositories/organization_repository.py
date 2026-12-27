@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.models.organization import LiteLLM_OrganizationTable
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.organization import OrganizationRowsRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustOrganizationRepository
@@ -60,7 +60,9 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         return organizations[0] if organizations else None
 
     async def for_email_delivery(self, organization_id: str) -> "prisma_models.LiteLLM_OrganizationTable | None":
-        return await OrganizationRowsRepository().record_by_organization_id(organization_id, use_writer=True)
+        return await database_rows.OrganizationRowsRepository(self._prisma_client).record_by_organization_id(
+            organization_id, use_writer=True
+        )
 
     async def create_organization(
         self,

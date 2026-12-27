@@ -132,7 +132,7 @@ from litellm.proxy.openai_files_endpoints.general_upload_validation import (
     raise_upload_validation_failure,
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging, is_known_model
-from litellm.repositories.rows.managed_file import ManagedFileRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.router import Router
 from litellm.types.llms.openai import (
     CREATE_FILE_REQUESTS_PURPOSE,
@@ -1213,7 +1213,9 @@ async def get_file_content(
                 and managed_files_obj.prisma_client
             ):
                 prisma_client: Final = managed_files_obj.prisma_client
-                db_file: Final = await ManagedFileRowsRepository().first_record_by_unified_file_id(file_id)
+                db_file: Final = await database_rows.ManagedFileRowsRepository(
+                    prisma_client
+                ).first_record_by_unified_file_id(file_id)
                 if db_file and db_file.storage_backend and db_file.storage_url:
                     # File is stored in a storage backend, download it
                     from litellm.llms.base_llm.files.storage_backend_factory import (

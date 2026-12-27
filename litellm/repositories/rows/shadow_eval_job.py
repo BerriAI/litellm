@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -10,20 +11,23 @@ if TYPE_CHECKING:
 
 
 class ShadowEvalJobRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustShadowEvalJobRepository, client)
+
     async def records_by_stopped_at_null_and_ends_at_gt(
         self, ends_at_gt: datetime, *, use_writer: bool = False
-    ) -> list["LiteLLM_ShadowEvalJob"]:
+    ) -> Sequence["LiteLLM_ShadowEvalJob"]:
         from prisma.models import LiteLLM_ShadowEvalJob
 
-        rows: Final = await rust_database.required_repository(
-            RustShadowEvalJobRepository
-        ).records_by_stopped_at_null_and_ends_at_gt(utc(ends_at_gt), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_stopped_at_null_and_ends_at_gt(
+            utc(ends_at_gt), use_writer=use_writer
+        )
         return [LiteLLM_ShadowEvalJob.model_validate_json(row) for row in rows]
 
-    async def records_by_group_id(self, group_id: str, *, use_writer: bool = False) -> list["LiteLLM_ShadowEvalJob"]:
+    async def records_by_group_id(
+        self, group_id: str, *, use_writer: bool = False
+    ) -> Sequence["LiteLLM_ShadowEvalJob"]:
         from prisma.models import LiteLLM_ShadowEvalJob
 
-        rows: Final = await rust_database.required_repository(RustShadowEvalJobRepository).records_by_group_id(
-            group_id, use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_group_id(group_id, use_writer=use_writer)
         return [LiteLLM_ShadowEvalJob.model_validate_json(row) for row in rows]

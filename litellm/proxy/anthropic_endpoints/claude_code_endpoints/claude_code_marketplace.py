@@ -63,8 +63,8 @@ from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_import import read_import_source
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories import rows as database_rows
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
-from litellm.repositories.rows.claude_code_plugin import ClaudeCodePluginRowsRepository
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.proxy.claude_code_endpoints import (
@@ -791,9 +791,11 @@ async def get_plugin(
         Plugin details including source and metadata.
     """
     try:
-        _ = await get_prisma_client()
+        prisma_client: Final = await get_prisma_client()
 
-        plugin: Final[_PluginRecord | None] = await ClaudeCodePluginRowsRepository().record_by_name(plugin_name)
+        plugin: Final[_PluginRecord | None] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).record_by_name(plugin_name)
 
         if not plugin:
             raise HTTPException(
@@ -900,9 +902,9 @@ async def update_plugin(
 
         prisma_client: Final = await get_prisma_client()
 
-        existing: Final[_PluginRecord | None] = await ClaudeCodePluginRowsRepository().record_by_name(
-            plugin_name, use_writer=True
-        )
+        existing: Final[_PluginRecord | None] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).record_by_name(plugin_name, use_writer=True)
         if not existing:
             raise _error_response(404, f"Plugin '{plugin_name}' not found")
         if request.expected_updated_at is not None and request.expected_updated_at != existing.updated_at:
@@ -980,7 +982,9 @@ async def enable_plugin(
 
         prisma_client: Final = await get_prisma_client()
 
-        plugin: Final[_PluginRecord | None] = await ClaudeCodePluginRowsRepository().record_by_name(plugin_name)
+        plugin: Final[_PluginRecord | None] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).record_by_name(plugin_name)
         if not plugin:
             raise HTTPException(
                 status_code=404,
@@ -1027,7 +1031,9 @@ async def disable_plugin(
 
         prisma_client: Final = await get_prisma_client()
 
-        plugin: Final[_PluginRecord | None] = await ClaudeCodePluginRowsRepository().record_by_name(plugin_name)
+        plugin: Final[_PluginRecord | None] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).record_by_name(plugin_name)
         if not plugin:
             raise HTTPException(
                 status_code=404,
@@ -1074,7 +1080,9 @@ async def delete_plugin(
 
         prisma_client: Final = await get_prisma_client()
 
-        plugin: Final[_PluginRecord | None] = await ClaudeCodePluginRowsRepository().record_by_name(plugin_name)
+        plugin: Final[_PluginRecord | None] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).record_by_name(plugin_name)
         if not plugin:
             raise HTTPException(
                 status_code=404,

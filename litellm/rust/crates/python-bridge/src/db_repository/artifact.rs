@@ -17,27 +17,6 @@ impl RustArtifactRepository {
         ))))
     }
 
-    #[pyo3(signature = (artifact_id, *, use_writer=false))]
-    fn record_by_artifact_id<'py>(
-        &self,
-        py: Python<'py>,
-        artifact_id: String,
-        use_writer: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let repository = Arc::clone(&self.0);
-
-        crate::execution::run_async_value(
-            py,
-            crate::db::for_caller(py, async move {
-                let row = repository
-                    .record_by_artifact_id(&artifact_id, super::side(use_writer))
-                    .await
-                    .map_err(map_error)?;
-                Ok(row.map(super::record_json))
-            })?,
-        )
-    }
-
     #[pyo3(signature = (user_id, *, use_writer=false))]
     fn count_records_by_user_id<'py>(
         &self,

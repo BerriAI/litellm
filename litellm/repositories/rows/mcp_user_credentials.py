@@ -9,32 +9,31 @@ if TYPE_CHECKING:
 
 
 class McpUserCredentialsRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustMcpUserCredentialsRepository, client)
+
     async def records_by_user_id_and_server_id_in(
         self, user_id: str, server_id_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_MCPUserCredentials"]:
+    ) -> Sequence["LiteLLM_MCPUserCredentials"]:
         from prisma.models import LiteLLM_MCPUserCredentials
 
-        rows: Final = await rust_database.required_repository(
-            RustMcpUserCredentialsRepository
-        ).records_by_user_id_and_server_id_in(user_id, list(server_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id_and_server_id_in(
+            user_id, list(server_id_in), use_writer=use_writer
+        )
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]
 
     async def records_by_server_id(
         self, server_id: str, *, use_writer: bool = False
-    ) -> list["LiteLLM_MCPUserCredentials"]:
+    ) -> Sequence["LiteLLM_MCPUserCredentials"]:
         from prisma.models import LiteLLM_MCPUserCredentials
 
-        rows: Final = await rust_database.required_repository(RustMcpUserCredentialsRepository).records_by_server_id(
-            server_id, use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_server_id(server_id, use_writer=use_writer)
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]
 
     async def records_by_server_id_in(
         self, server_id_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_MCPUserCredentials"]:
+    ) -> Sequence["LiteLLM_MCPUserCredentials"]:
         from prisma.models import LiteLLM_MCPUserCredentials
 
-        rows: Final = await rust_database.required_repository(RustMcpUserCredentialsRepository).records_by_server_id_in(
-            list(server_id_in), use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_server_id_in(list(server_id_in), use_writer=use_writer)
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]

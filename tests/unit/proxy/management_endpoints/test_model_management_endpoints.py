@@ -73,7 +73,7 @@ from litellm.types.router import (
 from litellm.rust_bridge._rust import RustProxyModelRepository
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
 
-pytestmark = pytest.mark.usefixtures("rust_auth_stores")
+pytestmark = pytest.mark.usefixtures('rust_auth_stores', "row_stores")
 
 
 async def _passthrough_row(update_data):

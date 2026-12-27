@@ -1,6 +1,6 @@
 import math
 
-from litellm.repositories.rows.organization import OrganizationRowsRepository
+from litellm.repositories import rows as database_rows
 
 """
 Endpoints for /organization operations
@@ -831,9 +831,9 @@ async def update_organization(
         prisma_client=prisma_client,
     )
 
-    existing_organization_row: Final = await OrganizationRowsRepository().record_by_organization_id(
-        data.organization_id
-    )
+    existing_organization_row: Final = await database_rows.OrganizationRowsRepository(
+        prisma_client
+    ).record_by_organization_id(data.organization_id)
 
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")

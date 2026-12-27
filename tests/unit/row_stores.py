@@ -1,0 +1,795 @@
+"""Serve endpoint tests from their injected table doubles. Database contract tests use real repositories."""
+
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from functools import partial
+from types import MappingProxyType
+from typing import Final
+
+import pytest
+
+from litellm.repositories import rows
+
+
+@dataclass(frozen=True, slots=True)
+class _Read:
+    operation: str
+    fields: tuple[str, ...] = ()
+    order: tuple[tuple[str, str], ...] = ()
+    page: tuple[str, ...] = ()
+    include: tuple[str, ...] = ()
+    settings: bool = False
+
+    async def answer(
+        self,
+        client: object,
+        table: str,
+        *args: object,
+        use_writer: bool = False,
+        prefer_writer: bool = False,
+    ) -> object:
+        from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+
+        database: Final = getattr(client, "writer_db" if use_writer else "db")
+        selected: Final = WriterPinnedClient(database).db if prefer_writer and not use_writer else database
+        values: Final = iter(("ui_settings",) if self.settings else args)
+        where: dict[str, object] = {}
+        for expression in self.fields:
+            field, _, operator = expression.removesuffix(".null").partition(".")
+            value: Final = None if expression.endswith(".null") else next(values)
+            earlier: Final = where.get(field)
+            operands: Final = earlier if isinstance(earlier, dict) else {}
+            where[field] = {**operands, operator: value} if operator else value
+        options: Final = {
+            **({"where": where} if where else {}),
+            **({"include": dict.fromkeys(self.include, True)} if self.include else {}),
+            **({"order": dict(self.order)} if self.order else {}),
+            **dict(zip(self.page, values, strict=True)),
+        }
+        answer: Final = await getattr(getattr(selected, table), self.operation)(**options)
+        if self.settings:
+            return answer.ui_settings if answer else None
+        return answer
+
+
+@dataclass(frozen=True, slots=True)
+class _Table:
+    client: object
+    table: str
+    methods: Mapping[str, _Read]
+
+    def __getattr__(self, name: str) -> Callable[..., Awaitable[object]]:
+        if name not in self.methods:
+            raise AttributeError(name)
+        return partial(self.methods[name].answer, self.client, self.table)
+
+
+_STORES: Final = MappingProxyType(
+    {
+        "AccessGroupRowsRepository": (
+            "litellm_accessgrouptable",
+            MappingProxyType(
+                {
+                    "record_by_access_group_id": _Read("find_unique", ("access_group_id",)),
+                    "record_by_access_group_name": _Read("find_unique", ("access_group_name",)),
+                    "records_by_access_group_id_in": _Read("find_many", ("access_group_id.in",)),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                }
+            ),
+        ),
+        "AdaptiveRouterStateRowsRepository": (
+            "litellm_adaptiverouterstate",
+            MappingProxyType(
+                {
+                    "records_by_router_name": _Read("find_many", ("router_name",)),
+                }
+            ),
+        ),
+        "AgentRowsRepository": (
+            "litellm_agentstable",
+            MappingProxyType(
+                {
+                    "record_by_agent_id": _Read("find_unique", ("agent_id",)),
+                    "record_by_agent_id_with_identity": _Read("find_unique", ("agent_id",), include=("identity",)),
+                    "record_by_agent_id_with_object_permission_and_identity": _Read(
+                        "find_unique", ("agent_id",), include=("object_permission", "identity")
+                    ),
+                    "records": _Read("find_many"),
+                    "records_by_agent_id_in": _Read("find_many", ("agent_id.in",)),
+                    "records_by_created_by": _Read("find_many", ("created_by",)),
+                    "records_with_object_permission_and_identity_by_created_at_desc": _Read(
+                        "find_many", order=(("created_at", "desc"),), include=("object_permission", "identity")
+                    ),
+                }
+            ),
+        ),
+        "AlertRowsRepository": (
+            "litellm_alert",
+            MappingProxyType(
+                {
+                    "record_by_detection_key": _Read("find_unique", ("detection_key",)),
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "AppGroupRowsRepository": (
+            "litellm_appgrouptable",
+            MappingProxyType(
+                {
+                    "record_by_app_group_id": _Read("find_unique", ("app_group_id",)),
+                }
+            ),
+        ),
+        "AppRowsRepository": (
+            "litellm_apptable",
+            MappingProxyType(
+                {
+                    "record_by_app_id": _Read("find_unique", ("app_id",)),
+                }
+            ),
+        ),
+        "ArtifactRowsRepository": (
+            "litellm_artifacttable",
+            MappingProxyType(
+                {
+                    "count_records_by_user_id": _Read("count", ("user_id",)),
+                }
+            ),
+        ),
+        "AuditLogRowsRepository": (
+            "litellm_auditlog",
+            MappingProxyType(
+                {
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "AutoRouterSessionRowsRepository": (
+            "litellm_autoroutersession",
+            MappingProxyType(
+                {
+                    "first_record_by_api_key_and_session_id_by_last_turn_at_desc": _Read(
+                        "find_first", ("api_key", "session_id"), order=(("last_turn_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "BudgetRowsRepository": (
+            "litellm_budgettable",
+            MappingProxyType(
+                {
+                    "first_record_by_budget_id": _Read("find_first", ("budget_id",)),
+                    "record_by_budget_id": _Read("find_unique", ("budget_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_budget_id_in": _Read("find_many", ("budget_id.in",)),
+                }
+            ),
+        ),
+        "CacheConfigRowsRepository": (
+            "litellm_cacheconfig",
+            MappingProxyType(
+                {
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "ClaudeCodePluginDownloadRowsRepository": (
+            "litellm_claudecodeplugindownload",
+            MappingProxyType(
+                {
+                    "count_records_by_plugin_id": _Read("count", ("plugin_id",)),
+                }
+            ),
+        ),
+        "ClaudeCodePluginRowsRepository": (
+            "litellm_claudecodeplugintable",
+            MappingProxyType(
+                {
+                    "record_by_name": _Read("find_unique", ("name",)),
+                    "records_by_enabled": _Read("find_many", ("enabled",)),
+                }
+            ),
+        ),
+        "ConfigOverridesRowsRepository": (
+            "litellm_configoverrides",
+            MappingProxyType(
+                {
+                    "record_by_config_type": _Read("find_unique", ("config_type",)),
+                }
+            ),
+        ),
+        "ConfigRowsRepository": (
+            "litellm_config",
+            MappingProxyType(
+                {
+                    "find_many": _Read("find_many", ("param_name.in",)),
+                    "first_record_by_param_name": _Read("find_first", ("param_name",)),
+                    "record_by_param_name": _Read("find_unique", ("param_name",)),
+                    "records": _Read("find_many"),
+                }
+            ),
+        ),
+        "CustomerMemberRowsRepository": (
+            "litellm_customermembertable",
+            MappingProxyType(
+                {
+                    "records_by_parent_team_ids_has_some": _Read("find_many", ("parent_team_ids.has_some",)),
+                }
+            ),
+        ),
+        "CustomerOrganizationRowsRepository": (
+            "litellm_customerorganizationtable",
+            MappingProxyType(
+                {
+                    "count_records_by_budget_template_ids_has": _Read("count", ("budget_template_ids.has",)),
+                    "record_by_customer_org_id_with_budget": _Read(
+                        "find_unique", ("customer_org_id",), include=("budget",)
+                    ),
+                    "records_by_budget_id": _Read("find_many", ("budget_id",)),
+                }
+            ),
+        ),
+        "DailyTeamSpendRowsRepository": (
+            "litellm_dailyteamspend",
+            MappingProxyType(
+                {
+                    "records_by_api_key_and_date": _Read("find_many", ("api_key", "date")),
+                }
+            ),
+        ),
+        "DeletedTeamRowsRepository": (
+            "litellm_deletedteamtable",
+            MappingProxyType(
+                {
+                    "first_record_by_team_id_by_deleted_at_desc": _Read(
+                        "find_first", ("team_id",), order=(("deleted_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "DeletedVerificationTokenRowsRepository": (
+            "litellm_deletedverificationtoken",
+            MappingProxyType(
+                {
+                    "first_record_by_key_id_by_deleted_at_asc": _Read(
+                        "find_first", ("key_id",), order=(("deleted_at", "asc"),)
+                    ),
+                    "first_record_by_token_by_deleted_at_desc": _Read(
+                        "find_first", ("token",), order=(("deleted_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "DeprecatedVerificationTokenRowsRepository": (
+            "litellm_deprecatedverificationtoken",
+            MappingProxyType(
+                {
+                    "record_by_token": _Read("find_unique", ("token",)),
+                }
+            ),
+        ),
+        "EndUserRowsRepository": (
+            "litellm_endusertable",
+            MappingProxyType(
+                {
+                    "first_record_by_user_id_with_budget": _Read(
+                        "find_first", ("user_id",), include=("litellm_budget_table",)
+                    ),
+                    "first_record_by_user_id_with_budget_and_object_permission": _Read(
+                        "find_first", ("user_id",), include=("litellm_budget_table", "object_permission")
+                    ),
+                    "record_by_user_id": _Read("find_unique", ("user_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_budget_id_in": _Read("find_many", ("budget_id.in",)),
+                    "records_by_user_id_in": _Read("find_many", ("user_id.in",)),
+                }
+            ),
+        ),
+        "GuardrailRowsRepository": (
+            "litellm_guardrailstable",
+            MappingProxyType(
+                {
+                    "record_by_guardrail_id": _Read("find_unique", ("guardrail_id",)),
+                    "record_by_guardrail_name": _Read("find_unique", ("guardrail_name",)),
+                    "records": _Read("find_many"),
+                    "records_by_status_by_created_at_desc": _Read(
+                        "find_many", ("status",), order=(("created_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "InvitationLinkRowsRepository": (
+            "litellm_invitationlink",
+            MappingProxyType(
+                {
+                    "record_by_id": _Read("find_unique", ("id",)),
+                    "records_by_user_id_by_created_at_desc": _Read(
+                        "find_many", ("user_id",), order=(("created_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "JwtKeyMappingRowsRepository": (
+            "litellm_jwtkeymapping",
+            MappingProxyType(
+                {
+                    "count_records": _Read("count"),
+                    "record_by_id": _Read("find_unique", ("id",)),
+                    "records_by_created_at_desc_take_skip": _Read(
+                        "find_many", order=(("created_at", "desc"),), page=("take", "skip")
+                    ),
+                }
+            ),
+        ),
+        "KeyLookupRowsRepository": (
+            "litellm_verificationtoken",
+            MappingProxyType(
+                {
+                    "record_by_key_id": _Read("find_unique", ("key_id",)),
+                    "record_by_key_id_with_object_permission": _Read(
+                        "find_unique", ("key_id",), include=("object_permission",)
+                    ),
+                    "record_by_token": _Read("find_unique", ("token",)),
+                    "record_by_token_with_budget": _Read("find_unique", ("token",), include=("litellm_budget_table",)),
+                    "record_by_token_with_object_permission": _Read(
+                        "find_unique", ("token",), include=("object_permission",)
+                    ),
+                    "records_by_agent_id_in": _Read("find_many", ("agent_id.in",)),
+                    "records_by_created_at_desc_take": _Read(
+                        "find_many", order=(("created_at", "desc"),), page=("take",)
+                    ),
+                    "records_by_key_alias": _Read("find_many", ("key_alias",)),
+                    "records_by_key_alias_in": _Read("find_many", ("key_alias.in",)),
+                    "records_by_key_alias_in_with_budget": _Read(
+                        "find_many", ("key_alias.in",), include=("litellm_budget_table",)
+                    ),
+                    "records_by_key_alias_take": _Read("find_many", ("key_alias",), page=("take",)),
+                    "records_by_organization_id": _Read("find_many", ("organization_id",)),
+                    "records_by_team_id": _Read("find_many", ("team_id",)),
+                    "records_by_team_id_and_expires_lt_take": _Read(
+                        "find_many", ("team_id", "expires.lt"), page=("take",)
+                    ),
+                    "records_by_team_id_and_token_in": _Read("find_many", ("team_id", "token.in")),
+                    "records_by_team_id_in": _Read("find_many", ("team_id.in",)),
+                    "records_by_team_id_in_by_created_at_desc_take": _Read(
+                        "find_many", ("team_id.in",), order=(("created_at", "desc"),), page=("take",)
+                    ),
+                    "records_by_team_id_with_budget_take": _Read(
+                        "find_many", ("team_id",), page=("take",), include=("litellm_budget_table",)
+                    ),
+                    "records_by_token_in": _Read("find_many", ("token.in",)),
+                    "records_by_user_id": _Read("find_many", ("user_id",)),
+                    "records_by_user_id_with_budget": _Read(
+                        "find_many", ("user_id",), include=("litellm_budget_table",)
+                    ),
+                }
+            ),
+        ),
+        "ManagedFileContentRowsRepository": (
+            "litellm_managedfilecontenttable",
+            MappingProxyType(
+                {
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "ManagedFileRowsRepository": (
+            "litellm_managedfiletable",
+            MappingProxyType(
+                {
+                    "first_record_by_flat_model_file_ids_has": _Read("find_first", ("flat_model_file_ids.has",)),
+                    "first_record_by_unified_file_id": _Read("find_first", ("unified_file_id",)),
+                    "records_by_flat_model_file_ids_has": _Read("find_many", ("flat_model_file_ids.has",)),
+                    "records_by_flat_model_file_ids_has_by_created_at_asc": _Read(
+                        "find_many", ("flat_model_file_ids.has",), order=(("created_at", "asc"),)
+                    ),
+                }
+            ),
+        ),
+        "ManagedObjectRowsRepository": (
+            "litellm_managedobjecttable",
+            MappingProxyType(
+                {
+                    "first_record_by_file_purpose_and_batch_processed": _Read(
+                        "find_first", ("file_purpose", "batch_processed")
+                    ),
+                    "first_record_by_model_object_id": _Read("find_first", ("model_object_id",)),
+                    "first_record_by_model_object_id_and_file_purpose": _Read(
+                        "find_first", ("model_object_id", "file_purpose")
+                    ),
+                    "first_record_by_unified_object_id": _Read("find_first", ("unified_object_id",)),
+                    "first_record_by_unified_object_id_and_file_purpose": _Read(
+                        "find_first", ("unified_object_id", "file_purpose")
+                    ),
+                    "record_by_model_object_id": _Read("find_unique", ("model_object_id",)),
+                    "records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take": _Read(
+                        "find_many",
+                        ("file_purpose", "batch_processed", "status.not_in"),
+                        order=(("created_at", "desc"),),
+                        page=("take",),
+                    ),
+                    "records_by_file_purpose_and_created_by_in": _Read("find_many", ("file_purpose", "created_by.in")),
+                    "records_by_status_in_and_file_purpose_by_created_at_asc_take": _Read(
+                        "find_many", ("status.in", "file_purpose"), order=(("created_at", "asc"),), page=("take",)
+                    ),
+                }
+            ),
+        ),
+        "ManagedVectorStoreIndexRowsRepository": (
+            "litellm_managedvectorstoreindextable",
+            MappingProxyType(
+                {
+                    "record_by_index_name": _Read("find_unique", ("index_name",)),
+                    "records": _Read("find_many"),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                }
+            ),
+        ),
+        "ManagedVectorStoresRowsRepository": (
+            "litellm_managedvectorstorestable",
+            MappingProxyType(
+                {
+                    "record_by_vector_store_id": _Read("find_unique", ("vector_store_id",)),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                    "records_by_vector_store_id_in_take": _Read("find_many", ("vector_store_id.in",), page=("take",)),
+                    "records_by_vector_store_name_by_created_at_desc": _Read(
+                        "find_many", ("vector_store_name",), order=(("created_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "McpServerOauthClientRowsRepository": (
+            "litellm_mcpserveroauthclient",
+            MappingProxyType(
+                {
+                    "record_by_server_id": _Read("find_unique", ("server_id",)),
+                    "records": _Read("find_many"),
+                }
+            ),
+        ),
+        "McpServerRowsRepository": (
+            "litellm_mcpservertable",
+            MappingProxyType(
+                {
+                    "first_record_by_auth_type": _Read("find_first", ("auth_type",)),
+                    "record_by_server_id": _Read("find_unique", ("server_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_auth_type_and_oauth2_flow_null": _Read("find_many", ("auth_type", "oauth2_flow.null")),
+                    "records_by_server_id_in": _Read("find_many", ("server_id.in",)),
+                    "records_by_submitted_at_set_by_submitted_at_desc_take": _Read(
+                        "find_many", ("submitted_at.not.null",), order=(("submitted_at", "desc"),), page=("take",)
+                    ),
+                    "records_by_updated_by_and_auth_type_in": _Read("find_many", ("updated_by", "auth_type.in")),
+                }
+            ),
+        ),
+        "McpToolsetRowsRepository": (
+            "litellm_mcptoolsettable",
+            MappingProxyType(
+                {
+                    "first_record_by_toolset_name": _Read("find_first", ("toolset_name",)),
+                    "record_by_toolset_id": _Read("find_unique", ("toolset_id",)),
+                }
+            ),
+        ),
+        "McpUserCredentialsRowsRepository": (
+            "litellm_mcpusercredentials",
+            MappingProxyType(
+                {
+                    "records_by_server_id": _Read("find_many", ("server_id",)),
+                    "records_by_server_id_in": _Read("find_many", ("server_id.in",)),
+                    "records_by_user_id_and_server_id_in": _Read("find_many", ("user_id", "server_id.in")),
+                }
+            ),
+        ),
+        "ModelRowsRepository": (
+            "litellm_modeltable",
+            MappingProxyType(
+                {
+                    "records_with_team": _Read("find_many", include=("team",)),
+                }
+            ),
+        ),
+        "ObjectPermissionRowsRepository": (
+            "litellm_objectpermissiontable",
+            MappingProxyType(
+                {
+                    "record_by_object_permission_id": _Read("find_unique", ("object_permission_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_blocked_tools_has_with_verification_tokens_and_teams": _Read(
+                        "find_many", ("blocked_tools.has",), include=("verification_tokens", "teams")
+                    ),
+                }
+            ),
+        ),
+        "OrganizationMembershipRowsRepository": (
+            "litellm_organizationmembership",
+            MappingProxyType(
+                {
+                    "records_by_user_id": _Read("find_many", ("user_id",)),
+                    "records_by_user_id_and_organization_id_and_user_role": _Read(
+                        "find_many", ("user_id", "organization_id", "user_role")
+                    ),
+                    "records_by_user_id_and_user_role": _Read("find_many", ("user_id", "user_role")),
+                    "records_by_user_id_in": _Read("find_many", ("user_id.in",)),
+                }
+            ),
+        ),
+        "OrganizationRowsRepository": (
+            "litellm_organizationtable",
+            MappingProxyType(
+                {
+                    "count_records": _Read("count"),
+                    "record_by_organization_id": _Read("find_unique", ("organization_id",)),
+                    "record_by_organization_id_with_budget": _Read(
+                        "find_unique", ("organization_id",), include=("litellm_budget_table",)
+                    ),
+                    "record_by_organization_id_with_budget_and_members_and_teams": _Read(
+                        "find_unique", ("organization_id",), include=("litellm_budget_table", "members", "teams")
+                    ),
+                    "records_with_budget_by_created_at_desc_take_skip": _Read(
+                        "find_many",
+                        order=(("created_at", "desc"),),
+                        page=("take", "skip"),
+                        include=("litellm_budget_table",),
+                    ),
+                }
+            ),
+        ),
+        "PolicyAttachmentRowsRepository": (
+            "litellm_policyattachmenttable",
+            MappingProxyType(
+                {
+                    "record_by_attachment_id": _Read("find_unique", ("attachment_id",)),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                }
+            ),
+        ),
+        "PolicyRowsRepository": (
+            "litellm_policytable",
+            MappingProxyType(
+                {
+                    "first_record_by_policy_name_and_version_status": _Read(
+                        "find_first", ("policy_name", "version_status")
+                    ),
+                    "first_record_by_policy_name_by_version_number_desc": _Read(
+                        "find_first", ("policy_name",), order=(("version_number", "desc"),)
+                    ),
+                    "record_by_policy_id": _Read("find_unique", ("policy_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_policy_name_by_version_number_desc": _Read(
+                        "find_many", ("policy_name",), order=(("version_number", "desc"),)
+                    ),
+                    "records_by_version_status_in_by_created_at_desc": _Read(
+                        "find_many", ("version_status.in",), order=(("created_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "ProjectRowsRepository": (
+            "litellm_projecttable",
+            MappingProxyType(
+                {
+                    "record_by_project_id": _Read("find_unique", ("project_id",)),
+                    "record_by_project_id_with_budget_and_object_permission": _Read(
+                        "find_unique", ("project_id",), include=("litellm_budget_table", "object_permission")
+                    ),
+                    "records_by_team_id": _Read("find_many", ("team_id",)),
+                    "records_with_budget_and_object_permission": _Read(
+                        "find_many", include=("litellm_budget_table", "object_permission")
+                    ),
+                }
+            ),
+        ),
+        "PromptRowsRepository": (
+            "litellm_prompttable",
+            MappingProxyType(
+                {
+                    "records": _Read("find_many"),
+                    "records_by_prompt_id": _Read("find_many", ("prompt_id",)),
+                    "records_by_prompt_id_and_environment": _Read("find_many", ("prompt_id", "environment")),
+                }
+            ),
+        ),
+        "ProxyModelRowsRepository": (
+            "litellm_proxymodeltable",
+            MappingProxyType(
+                {
+                    "record_by_model_id": _Read("find_unique", ("model_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_model_id_in": _Read("find_many", ("model_id.in",)),
+                    "records_by_model_id_not": _Read("find_many", ("model_id.not",)),
+                    "records_by_model_name": _Read("find_many", ("model_name",)),
+                    "records_by_model_name_in": _Read("find_many", ("model_name.in",)),
+                }
+            ),
+        ),
+        "SearchToolsRowsRepository": (
+            "litellm_searchtoolstable",
+            MappingProxyType(
+                {
+                    "record_by_search_tool_id": _Read("find_unique", ("search_tool_id",)),
+                    "records": _Read("find_many"),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                }
+            ),
+        ),
+        "ShadowEvalAttemptRowsRepository": (
+            "litellm_shadowevalattempt",
+            MappingProxyType(
+                {
+                    "first_record_by_job_id_in_and_outcome_by_created_at_desc": _Read(
+                        "find_first", ("job_id.in", "outcome"), order=(("created_at", "desc"),)
+                    ),
+                }
+            ),
+        ),
+        "ShadowEvalJobRowsRepository": (
+            "litellm_shadowevaljob",
+            MappingProxyType(
+                {
+                    "records_by_group_id": _Read("find_many", ("group_id",)),
+                    "records_by_stopped_at_null_and_ends_at_gt": _Read("find_many", ("stopped_at.null", "ends_at.gt")),
+                }
+            ),
+        ),
+        "SkillsRowsRepository": (
+            "litellm_skillstable",
+            MappingProxyType(
+                {
+                    "record_by_skill_id": _Read("find_unique", ("skill_id",)),
+                }
+            ),
+        ),
+        "SpendLogRowsRepository": (
+            "litellm_spendlogs",
+            MappingProxyType(
+                {
+                    "record_by_request_id": _Read("find_unique", ("request_id",)),
+                    "records_by_request_id_in": _Read("find_many", ("request_id.in",)),
+                    "records_by_start_time_desc": _Read("find_many", order=(("startTime", "desc"),)),
+                }
+            ),
+        ),
+        "SsoConfigRowsRepository": (
+            "litellm_ssoconfig",
+            MappingProxyType(
+                {
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "SsoIdentityAssertionRowsRepository": (
+            "litellm_ssoidentityassertion",
+            MappingProxyType(
+                {
+                    "record_by_user_id": _Read("find_unique", ("user_id",)),
+                    "records": _Read("find_many"),
+                }
+            ),
+        ),
+        "TagRowsRepository": (
+            "litellm_tagtable",
+            MappingProxyType(
+                {
+                    "records_by_tag_name_in_with_budget": _Read(
+                        "find_many", ("tag_name.in",), include=("litellm_budget_table",)
+                    ),
+                }
+            ),
+        ),
+        "TeamMembershipRowsRepository": (
+            "litellm_teammembership",
+            MappingProxyType(
+                {
+                    "records_by_team_id": _Read("find_many", ("team_id",)),
+                    "records_by_team_id_and_budget_id_not_with_budget": _Read(
+                        "find_many", ("team_id", "budget_id.not"), include=("litellm_budget_table",)
+                    ),
+                    "records_by_team_id_in_and_user_id_with_budget": _Read(
+                        "find_many", ("team_id.in", "user_id"), include=("litellm_budget_table",)
+                    ),
+                }
+            ),
+        ),
+        "TeamRowsRepository": (
+            "litellm_teamtable",
+            MappingProxyType(
+                {
+                    "count_records": _Read("count"),
+                    "first_record_by_team_id": _Read("find_first", ("team_id",)),
+                    "record_by_team_id": _Read("find_unique", ("team_id",)),
+                    "record_by_team_id_with_model": _Read(
+                        "find_unique", ("team_id",), include=("litellm_model_table",)
+                    ),
+                    "record_by_team_id_with_model_and_object_permission_and_organization": _Read(
+                        "find_unique",
+                        ("team_id",),
+                        include=("litellm_model_table", "object_permission", "litellm_organization_table"),
+                    ),
+                    "records": _Read("find_many"),
+                    "records_by_created_at_desc_take": _Read(
+                        "find_many", order=(("created_at", "desc"),), page=("take",)
+                    ),
+                    "records_by_organization_id_in_with_model": _Read(
+                        "find_many", ("organization_id.in",), include=("litellm_model_table",)
+                    ),
+                    "records_by_team_alias": _Read("find_many", ("team_alias",)),
+                    "records_by_team_alias_asc_take_skip": _Read(
+                        "find_many", order=(("team_alias", "asc"),), page=("take", "skip")
+                    ),
+                    "records_by_team_id_in": _Read("find_many", ("team_id.in",)),
+                    "records_by_team_id_in_with_model": _Read(
+                        "find_many", ("team_id.in",), include=("litellm_model_table",)
+                    ),
+                    "records_take": _Read("find_many", page=("take",)),
+                    "records_with_model": _Read("find_many", include=("litellm_model_table",)),
+                }
+            ),
+        ),
+        "ToolRowsRepository": (
+            "litellm_tooltable",
+            MappingProxyType(
+                {
+                    "record_by_tool_name": _Read("find_unique", ("tool_name",)),
+                    "records": _Read("find_many"),
+                    "records_by_tool_name_in": _Read("find_many", ("tool_name.in",)),
+                }
+            ),
+        ),
+        "UiSettingsRowsRepository": (
+            "litellm_uisettings",
+            MappingProxyType(
+                {
+                    "find": _Read("find_unique", ("id",), settings=True),
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
+        "UserNotificationsRowsRepository": (
+            "litellm_usernotifications",
+            MappingProxyType(
+                {
+                    "records": _Read("find_many"),
+                }
+            ),
+        ),
+        "UserProviderCredentialsRowsRepository": (
+            "litellm_userprovidercredentials",
+            MappingProxyType(
+                {
+                    "records_by_credential_name": _Read("find_many", ("credential_name",)),
+                    "records_by_user_id": _Read("find_many", ("user_id",)),
+                }
+            ),
+        ),
+        "UserRowsRepository": (
+            "litellm_usertable",
+            MappingProxyType(
+                {
+                    "count_records": _Read("count"),
+                    "first_record_by_user_email": _Read("find_first", ("user_email",)),
+                    "first_record_by_user_id": _Read("find_first", ("user_id",)),
+                    "record_by_user_id": _Read("find_unique", ("user_id",)),
+                    "record_by_user_id_with_object_permission": _Read(
+                        "find_unique", ("user_id",), include=("object_permission",)
+                    ),
+                    "record_by_user_id_with_organization_memberships": _Read(
+                        "find_unique", ("user_id",), include=("organization_memberships",)
+                    ),
+                    "records_by_created_at_desc": _Read("find_many", order=(("created_at", "desc"),)),
+                    "records_by_created_at_desc_take_skip": _Read(
+                        "find_many", order=(("created_at", "desc"),), page=("take", "skip")
+                    ),
+                    "records_by_password_set": _Read("find_many", ("password.not.null",)),
+                    "records_by_user_id_in": _Read("find_many", ("user_id.in",)),
+                }
+            ),
+        ),
+    }
+)
+
+
+def install_row_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, (table, methods) in _STORES.items():
+        monkeypatch.setattr(rows, name, partial(_Table, table=table, methods=methods))

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,20 +9,19 @@ if TYPE_CHECKING:
 
 
 class SsoIdentityAssertionRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustSsoIdentityAssertionRepository, client)
+
     async def record_by_user_id(
         self, user_id: str, *, use_writer: bool = False
     ) -> "LiteLLM_SSOIdentityAssertion | None":
         from prisma.models import LiteLLM_SSOIdentityAssertion
 
-        row: Final = await rust_database.required_repository(RustSsoIdentityAssertionRepository).record_by_user_id(
-            user_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_user_id(user_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_SSOIdentityAssertion, row)
 
-    async def records(self, *, use_writer: bool = False) -> list["LiteLLM_SSOIdentityAssertion"]:
+    async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_SSOIdentityAssertion"]:
         from prisma.models import LiteLLM_SSOIdentityAssertion
 
-        rows: Final = await rust_database.required_repository(RustSsoIdentityAssertionRepository).records(
-            use_writer=use_writer
-        )
+        rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_SSOIdentityAssertion.model_validate_json(row) for row in rows]

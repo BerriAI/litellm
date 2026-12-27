@@ -8,12 +8,13 @@ if TYPE_CHECKING:
 
 
 class ConfigOverridesRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustConfigOverridesRepository, client)
+
     async def record_by_config_type(
         self, config_type: str, *, use_writer: bool = False
     ) -> "LiteLLM_ConfigOverrides | None":
         from prisma.models import LiteLLM_ConfigOverrides
 
-        row: Final = await rust_database.required_repository(RustConfigOverridesRepository).record_by_config_type(
-            config_type, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_config_type(config_type, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ConfigOverrides, row)

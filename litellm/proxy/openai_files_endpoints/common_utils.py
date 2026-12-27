@@ -45,10 +45,8 @@ from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.repositories import rows as database_rows
 from litellm.repositories.managed_file_repository import ManagedFileRepository
-from litellm.repositories.rows.managed_file import ManagedFileRowsRepository
-from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
-from litellm.repositories.rows.spend_log import SpendLogRowsRepository
 from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
@@ -1752,9 +1750,9 @@ async def resolve_input_file_id_to_unified(response: "LiteLLMBatch", prisma_clie
         and prisma_client
     ):
         try:
-            managed_file: Final = await ManagedFileRowsRepository().first_record_by_flat_model_file_ids_has(
-                response.input_file_id
-            )
+            managed_file: Final = await database_rows.ManagedFileRowsRepository(
+                prisma_client
+            ).first_record_by_flat_model_file_ids_has(response.input_file_id)
             if managed_file:
                 response.input_file_id = managed_file.unified_file_id
         except Exception:
@@ -1774,7 +1772,9 @@ async def resolve_output_file_ids_to_unified(response: "LiteLLMBatch", prisma_cl
         if not raw_id or is_base64_encoded_unified_file_id(raw_id):
             continue
         try:
-            managed_file = await ManagedFileRowsRepository().first_record_by_flat_model_file_ids_has(raw_id)
+            managed_file = await database_rows.ManagedFileRowsRepository(
+                prisma_client
+            ).first_record_by_flat_model_file_ids_has(raw_id)
             if managed_file:
                 setattr(response, attr, managed_file.unified_file_id)
         except Exception:
@@ -1901,7 +1901,9 @@ async def get_batch_from_database(
         if not prisma_client:
             return None, None
 
-        db_batch_object: Final = await ManagedObjectRowsRepository().first_record_by_unified_object_id(batch_id)
+        db_batch_object: Final = await database_rows.ManagedObjectRowsRepository(
+            prisma_client
+        ).first_record_by_unified_object_id(batch_id)
 
         if not db_batch_object or not db_batch_object.file_object:
             return None, None
@@ -1993,9 +1995,9 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     if not poller.tracks_unmanaged_batch_cost:
         return False
     try:
-        batch_row: Final = await ManagedObjectRowsRepository().first_record_by_unified_object_id_and_file_purpose(
-            batch_id, "batch"
-        )
+        batch_row: Final = await database_rows.ManagedObjectRowsRepository(
+            prisma_client
+        ).first_record_by_unified_object_id_and_file_purpose(batch_id, "batch")
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
         verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
         return False
@@ -2048,7 +2050,7 @@ async def recorded_unmanaged_batch_cost(
     if prisma_client is None:
         return None
     try:
-        cost_row: Final = await SpendLogRowsRepository().record_by_request_id(
+        cost_row: Final = await database_rows.SpendLogRowsRepository(prisma_client).record_by_request_id(
             f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
         )
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to price the batch as before
@@ -2140,7 +2142,9 @@ async def update_batch_in_database(
         effective_db_batch_object: Final = (
             db_batch_object
             if db_batch_object is not None
-            else await ManagedObjectRowsRepository().first_record_by_unified_object_id(batch_id)
+            else await database_rows.ManagedObjectRowsRepository(prisma_client).first_record_by_unified_object_id(
+                batch_id
+            )
         )
 
         # Always normalize the response's file IDs to unified managed IDs

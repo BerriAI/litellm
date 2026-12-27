@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import ValidationError
 
 from litellm.models.user_banner import UserBanner
-from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ class UserBannerRepository(PrismaTableRepository["prisma_models.LiteLLM_UISettin
         await self.upsert_settings(json.dumps(banner.model_dump()))
 
     async def get_raw_settings(self) -> object:
-        db_record: Final = await UiSettingsRowsRepository().record_by_id(
+        db_record: Final = await database_rows.UiSettingsRowsRepository(self._prisma_client).record_by_id(
             USER_BANNER_ROW_ID, use_writer=self._use_writer
         )
         return db_record.ui_settings if db_record is not None else None

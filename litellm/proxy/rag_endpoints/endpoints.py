@@ -79,7 +79,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
 from litellm.rag.ingestion.vertex_ai_ingestion import DEFAULT_VERTEX_RAG_LOCATION
 from litellm.rag.main import get_ingestion_class
 from litellm.rag.rag_query import RAGQuery
-from litellm.repositories.rows.managed_vector_stores import ManagedVectorStoresRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import ManagedVectorStoresRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_str
@@ -632,9 +632,9 @@ async def _save_vector_store_to_db_from_rag_ingest(
 
     try:
         # Check if vector store already exists in database
-        existing_vector_store: Final = await ManagedVectorStoresRowsRepository().record_by_vector_store_id(
-            vector_store_id
-        )
+        existing_vector_store: Final = await database_rows.ManagedVectorStoresRowsRepository(
+            prisma_client
+        ).record_by_vector_store_id(vector_store_id)
 
         if existing_vector_store is None and store_is_managed:
             verbose_proxy_logger.info("Vector store %s is config-registered, skipping database save", vector_store_id)

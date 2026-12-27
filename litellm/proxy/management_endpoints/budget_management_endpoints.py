@@ -66,13 +66,11 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
 from litellm.proxy.management_helpers.utils import validate_budget_windows_update
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, lock_budget_limits
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
-from litellm.repositories.rows.budget import BudgetRowsRepository
-from litellm.repositories.rows.customer_member import CustomerMemberRowsRepository
-from litellm.repositories.rows.customer_organization import CustomerOrganizationRowsRepository
 from litellm.repositories.table_repositories import (
     CustomerMemberRepository,
     CustomerTeamRepository,
@@ -415,13 +413,15 @@ async def update_budget(
         await forget_customer_hierarchies(
             tuple(
                 member.customer_member_id
-                for member in await CustomerMemberRowsRepository().records_by_parent_team_ids_has_some(
-                    team_ids[offset : offset + IN_LIST_CHUNK_SIZE]
-                )
+                for member in await database_rows.CustomerMemberRowsRepository(
+                    prisma_client
+                ).records_by_parent_team_ids_has_some(team_ids[offset : offset + IN_LIST_CHUNK_SIZE])
             ),
             user_api_key_cache,
         )
-    organizations: Final = await CustomerOrganizationRowsRepository().records_by_budget_id(budget_obj.budget_id)
+    organizations: Final = await database_rows.CustomerOrganizationRowsRepository(prisma_client).records_by_budget_id(
+        budget_obj.budget_id
+    )
     await forget_customer_organization_aliases(
         tuple(organization.alias for organization in organizations), user_api_key_cache
     )
@@ -489,7 +489,7 @@ async def info_budget(data: BudgetRequest):
             status_code=400,
             detail={"error": f"Specify list of budget id's to query. Passed in={data.budgets}"},
         )
-    response: Final = await BudgetRowsRepository().records_by_budget_id_in(data.budgets)
+    response: Final = await database_rows.BudgetRowsRepository(prisma_client).records_by_budget_id_in(data.budgets)
 
     return tuple(_budget_response(row) for row in response)
 
@@ -526,7 +526,7 @@ async def budget_settings(
         )
 
     ## get budget item from db
-    db_budget_row: Final = await BudgetRowsRepository().first_record_by_budget_id(budget_id)
+    db_budget_row: Final = await database_rows.BudgetRowsRepository(prisma_client).first_record_by_budget_id(budget_id)
 
     if db_budget_row is not None:
         db_budget_row_dict = db_budget_row.model_dump(exclude_none=True)
@@ -589,7 +589,7 @@ async def list_budget(
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    response: Final = await BudgetRowsRepository().records()
+    response: Final = await database_rows.BudgetRowsRepository(prisma_client).records()
 
     return tuple(_budget_response(row) for row in response)
 
@@ -631,9 +631,9 @@ async def delete_budget(
             raise HTTPException(
                 status_code=409, detail={"error": f"Remove this group through {scope.value.removesuffix('_ids')}s."}
             )
-    customer_org_count: Final = await CustomerOrganizationRowsRepository().count_records_by_budget_template_ids_has(
-        data.id
-    )
+    customer_org_count: Final = await database_rows.CustomerOrganizationRowsRepository(
+        prisma_client
+    ).count_records_by_budget_template_ids_has(data.id)
     if customer_org_count:
         raise HTTPException(
             status_code=409,

@@ -9,28 +9,25 @@ if TYPE_CHECKING:
 
 
 class SpendLogRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustSpendLogRepository, client)
+
     async def record_by_request_id(self, request_id: str, *, use_writer: bool = False) -> "LiteLLM_SpendLogs | None":
         from prisma.models import LiteLLM_SpendLogs
 
-        row: Final = await rust_database.required_repository(RustSpendLogRepository).record_by_request_id(
-            request_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_request_id(request_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_SpendLogs, row)
 
     async def records_by_request_id_in(
         self, request_id_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_SpendLogs"]:
+    ) -> Sequence["LiteLLM_SpendLogs"]:
         from prisma.models import LiteLLM_SpendLogs
 
-        rows: Final = await rust_database.required_repository(RustSpendLogRepository).records_by_request_id_in(
-            list(request_id_in), use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_request_id_in(list(request_id_in), use_writer=use_writer)
         return [LiteLLM_SpendLogs.model_validate_json(row) for row in rows]
 
-    async def records_by_start_time_desc(self, *, use_writer: bool = False) -> list["LiteLLM_SpendLogs"]:
+    async def records_by_start_time_desc(self, *, use_writer: bool = False) -> Sequence["LiteLLM_SpendLogs"]:
         from prisma.models import LiteLLM_SpendLogs
 
-        rows: Final = await rust_database.required_repository(RustSpendLogRepository).records_by_start_time_desc(
-            use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_start_time_desc(use_writer=use_writer)
         return [LiteLLM_SpendLogs.model_validate_json(row) for row in rows]

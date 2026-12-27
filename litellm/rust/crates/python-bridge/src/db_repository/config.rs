@@ -75,23 +75,30 @@ impl RustConfigRepository {
         )
     }
 
-    #[pyo3(signature = (param_name_in, *, use_writer=false))]
-    fn records_by_param_name_in<'py>(
+    fn find_many<'py>(
         &self,
         py: Python<'py>,
-        param_name_in: Vec<String>,
-        use_writer: bool,
+        param_names: Vec<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
 
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
-                    .records_by_param_name_in(&param_name_in, super::side(use_writer))
+                let rows = repository
+                    .find_many(&param_names)
                     .await
                     .map_err(map_error)?;
-                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+                Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.param_name,
+                            row.param_value.map(super::record_json),
+                            row.reload_revision,
+                        )
+                    })
+                    .collect::<Vec<_>>())
             })?,
         )
     }

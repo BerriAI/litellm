@@ -74,17 +74,14 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
     is_ptu_cost_attribution_enabled,
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
+from litellm.repositories import rows as database_rows
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.config import ConfigRowsRepository
-from litellm.repositories.rows.sso_config import SsoConfigRowsRepository
-from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
 from litellm.repositories.table_repositories import (
     SSOConfigRepository,
-    UISettingsRepository,
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret
@@ -128,17 +125,6 @@ class JsonSchemaPropertyEntry(TypedDict):
     items: NotRequired[ReadOnly["JsonSchemaItems"]]
 
 
-class _SsoSettingsMappingRow(Protocol):
-    @property
-    def sso_settings(self) -> Mapping[str, object] | None: ...
-
-
-def _sso_settings_mapping_db(repo: SSOConfigRepository) -> TableActions[_SsoSettingsMappingRow]:
-    return cast(  # cast-ok: prisma types Json columns as str; the client hands back the deserialized value
-        "TableActions[_SsoSettingsMappingRow]", repo.table
-    )
-
-
 class _StoredSsoSettingsRow(Protocol):
     @property
     def sso_settings(self) -> object: ...
@@ -151,12 +137,6 @@ def _stored_sso_settings_db(repo: SSOConfigRepository) -> TableActions[_StoredSs
 class _UiSettingsRow(Protocol):
     @property
     def ui_settings(self) -> str | Mapping[str, JsonValue] | None: ...
-
-
-def _ui_settings_db(repo: UISettingsRepository) -> TableActions[_UiSettingsRow]:
-    return cast(  # cast-ok: prisma types Json columns as str; the client hands back the deserialized value
-        "TableActions[_UiSettingsRow]", repo.table
-    )
 
 
 class _ConfigParamRow(Protocol):
@@ -1382,7 +1362,7 @@ async def get_sso_settings():
     # Resolve the effective SSO config: the stored row wins, else the process
     # environment, else each field's default. Unlike the legacy read path this
     # does not write os.environ; a GET has no business mutating the environment.
-    sso_db_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
+    sso_db_record: Final = await database_rows.SsoConfigRowsRepository(prisma_client).record_by_id("sso_config")
     sso_db_settings: Final = dict(sso_db_record.sso_settings) if sso_db_record and sso_db_record.sso_settings else None
     resolved: Final = resolve_sso_config(sso_db_settings, os.environ)
 
@@ -1427,7 +1407,7 @@ async def _load_environment_variables_param(
     from prisma.errors import PrismaError
 
     try:
-        entry: Final = await ConfigRowsRepository().record_by_param_name(
+        entry: Final = await database_rows.ConfigRowsRepository(repo.prisma_client).record_by_param_name(
             "environment_variables", use_writer=repo.use_writer
         )
         param_value: Final = None if entry is None else _parse_environment_variables_param(entry.param_value)
@@ -1498,7 +1478,7 @@ async def update_sso_settings(
     # before-snapshot has the same shape as after_value, and rely on
     # create_config_audit_log's secret-name redaction to mask the
     # *_client_secret fields before the audit row is written.
-    existing_sso_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
+    existing_sso_record: Final = await database_rows.SsoConfigRowsRepository(prisma_client).record_by_id("sso_config")
     before_sso_data: dict[str, JsonValue] | None = None
     if existing_sso_record and existing_sso_record.sso_settings:
         stored = existing_sso_record.sso_settings
@@ -1977,9 +1957,12 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
 
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def ui_settings_from_primary(prisma_client: object) -> Mapping[str, JsonValue]:
-    record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings", use_writer=True)
-    stored: Final = record.ui_settings if record else None
-    return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
+    stored: Final = await database_rows.UiSettingsRowsRepository(prisma_client).find(use_writer=True)
+    return (
+        _UI_SETTINGS_OBJECT.validate_json(stored)
+        if isinstance(stored, str)
+        else _UI_SETTINGS_OBJECT.validate_python(stored or {})
+    )
 
 
 async def _ui_setting_value(name: str, *, from_primary: bool = False) -> object:
@@ -2027,11 +2010,12 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     if prisma_client is None:
         return {}
 
-    db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
+    raw: Final = await database_rows.UiSettingsRowsRepository(prisma_client).find()
     ui_settings: dict[str, JsonValue] = {}
-    if db_record and db_record.ui_settings:
-        raw: Final = db_record.ui_settings
-        ui_settings = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    if raw:
+        ui_settings = dict(
+            _UI_SETTINGS_OBJECT.validate_json(raw) if isinstance(raw, str) else _UI_SETTINGS_OBJECT.validate_python(raw)
+        )
 
     # Sanitize
     ui_settings = {k: v for k, v in ui_settings.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
@@ -2085,8 +2069,9 @@ async def sync_ui_settings_to_general_settings(
     and fail closed if the current settings cannot be read.
     """
     try:
-        db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings", use_writer=require_fresh)
-        stored: Final = (db_record.ui_settings if db_record else None) or "{}"
+        stored: Final = (
+            await database_rows.UiSettingsRowsRepository(prisma_client).find(use_writer=require_fresh) or "{}"
+        )
         parsed: Final = (
             _UI_SETTINGS_OBJECT.validate_json(stored)
             if isinstance(stored, str)
@@ -2183,10 +2168,12 @@ async def update_background_chat_settings(
 
 
 async def _refresh_stored_ui_settings(prisma_client: object) -> Mapping[str, JsonValue]:
-    db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
-
-    stored: Final = (db_record.ui_settings if db_record else None) or "{}"
-    parsed: Final = json.loads(stored) if isinstance(stored, str) else stored
+    stored: Final = await database_rows.UiSettingsRowsRepository(prisma_client).find() or "{}"
+    parsed: Final = (
+        _UI_SETTINGS_OBJECT.validate_json(stored)
+        if isinstance(stored, str)
+        else _UI_SETTINGS_OBJECT.validate_python(stored)
+    )
 
     # Sanitize any unexpected keys from persisted config before returning
     ui_settings: Final = {k: v for k, v in parsed.items() if k in ALLOWED_UI_SETTINGS_FIELDS}

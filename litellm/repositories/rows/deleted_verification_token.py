@@ -8,14 +8,15 @@ if TYPE_CHECKING:
 
 
 class DeletedVerificationTokenRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustDeletedVerificationTokenRepository, client)
+
     async def first_record_by_token_by_deleted_at_desc(
         self, token: str, *, use_writer: bool = False
     ) -> "LiteLLM_DeletedVerificationToken | None":
         from prisma.models import LiteLLM_DeletedVerificationToken
 
-        row: Final = await rust_database.required_repository(
-            RustDeletedVerificationTokenRepository
-        ).first_record_by_token_by_deleted_at_desc(token, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_token_by_deleted_at_desc(token, use_writer=use_writer)
         return rust_database.decode(LiteLLM_DeletedVerificationToken, row)
 
     async def first_record_by_key_id_by_deleted_at_asc(
@@ -23,7 +24,5 @@ class DeletedVerificationTokenRowsRepository:
     ) -> "LiteLLM_DeletedVerificationToken | None":
         from prisma.models import LiteLLM_DeletedVerificationToken
 
-        row: Final = await rust_database.required_repository(
-            RustDeletedVerificationTokenRepository
-        ).first_record_by_key_id_by_deleted_at_asc(key_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_key_id_by_deleted_at_asc(key_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_DeletedVerificationToken, row)

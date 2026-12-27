@@ -17,15 +17,8 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLI_SESSION_KEY_PREFIX
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.rows.deleted_team import DeletedTeamRowsRepository
-from litellm.repositories.rows.deleted_verification_token import DeletedVerificationTokenRowsRepository
-from litellm.repositories.rows.deprecated_verification_token import DeprecatedVerificationTokenRowsRepository
-from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
-from litellm.repositories.rows.organization import OrganizationRowsRepository
-from litellm.repositories.rows.tag import TagRowsRepository
-from litellm.repositories.rows.team import TeamRowsRepository
-from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
     DeprecatedVerificationTokenRepository,
@@ -289,12 +282,16 @@ class ManagedObjectCreatorAttribution:
         tags: Final = _string_tags(getattr(job, "request_tags", None))
         try:
             organization: Final = (
-                await OrganizationRowsRepository().record_by_organization_id_with_budget(org_id) if org_id else None
+                await database_rows.OrganizationRowsRepository(
+                    self._prisma_client
+                ).record_by_organization_id_with_budget(org_id)
+                if org_id
+                else None
             )
             tag_rows: Final = tuple(
                 chain.from_iterable(
                     [
-                        await TagRowsRepository().records_by_tag_name_in_with_budget(
+                        await database_rows.TagRowsRepository(self._prisma_client).records_by_tag_name_in_with_budget(
                             (tags or [])[start : start + IN_LIST_CHUNK_SIZE]
                         )
                         for start in range(0, len(tags or []), IN_LIST_CHUNK_SIZE)
@@ -318,16 +315,22 @@ class ManagedObjectCreatorAttribution:
             return {}
         current_token: Final = await self._token_rotated_to(api_key, _MAX_ROTATION_HOPS)
         current_key: Final = (
-            await KeyLookupRowsRepository().record_by_token(current_token) if current_token != api_key else None
+            await database_rows.KeyLookupRowsRepository(self._prisma_client).record_by_token(current_token)
+            if current_token != api_key
+            else None
         )
         if current_key is not None:
             return row_metadata(current_key)
         return row_metadata(
-            await DeletedVerificationTokenRowsRepository().first_record_by_token_by_deleted_at_desc(current_token)
+            await database_rows.DeletedVerificationTokenRowsRepository(
+                self._prisma_client
+            ).first_record_by_token_by_deleted_at_desc(current_token)
         )
 
     async def _token_rotated_to(self, token: str, hops_left: int) -> str:
-        rotation: Final = await DeprecatedVerificationTokenRowsRepository().record_by_token(token)
+        rotation: Final = await database_rows.DeprecatedVerificationTokenRowsRepository(
+            self._prisma_client
+        ).record_by_token(token)
         if rotation is None or hops_left == 0:
             return token
         return await self._token_rotated_to(rotation.active_token_id, hops_left - 1)
@@ -335,7 +338,11 @@ class ManagedObjectCreatorAttribution:
     async def _deleted_team_metadata(self, team_id: str | None) -> Mapping[str, object]:
         if not team_id:
             return {}
-        return row_metadata(await DeletedTeamRowsRepository().first_record_by_team_id_by_deleted_at_desc(team_id))
+        return row_metadata(
+            await database_rows.DeletedTeamRowsRepository(
+                self._prisma_client
+            ).first_record_by_team_id_by_deleted_at_desc(team_id)
+        )
 
     async def _rows(self, job: ManagedObjectRow, object_id: str) -> _CreatorRows:
         return _CreatorRows(
@@ -350,7 +357,7 @@ class ManagedObjectCreatorAttribution:
         if not user_id:
             return None
         try:
-            return await UserRowsRepository().record_by_user_id(user_id)
+            return await database_rows.UserRowsRepository(self._prisma_client).record_by_user_id(user_id)
         except Exception as e:
             verbose_proxy_logger.error(f"{self._poller_name}: could not look up user {user_id} for {object_id}: {e}")
             return None
@@ -389,7 +396,7 @@ class ManagedObjectCreatorAttribution:
     ) -> prisma_models.LiteLLM_TeamTable | None:
         if not team_id:
             return None
-        team: Final = await TeamRowsRepository().record_by_team_id(team_id)
+        team: Final = await database_rows.TeamRowsRepository(self._prisma_client).record_by_team_id(team_id)
         created_at: Final = team.created_at if team is not None and hasattr(team, "created_at") else None
         if created_at is not None and created_before is not None and created_at > created_before:
             return None

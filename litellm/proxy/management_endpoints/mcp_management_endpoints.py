@@ -56,8 +56,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.repositories.rows.mcp_server import McpServerRowsRepository
-from litellm.repositories.rows.mcp_user_credentials import McpUserCredentialsRowsRepository
+from litellm.repositories import rows as database_rows
 
 try:
     from prisma.errors import RecordNotFoundError, UniqueViolationError
@@ -1190,7 +1189,7 @@ if MCP_AVAILABLE:
             try:
                 mcp_servers: Final[
                     Sequence[prisma_models.LiteLLM_MCPServerTable]
-                ] = await McpServerRowsRepository().records()
+                ] = await database_rows.McpServerRowsRepository(prisma_client).records()
                 for server in mcp_servers:
                     if hasattr(server, "mcp_access_groups") and server.mcp_access_groups:
                         access_groups.update(server.mcp_access_groups)
@@ -1546,9 +1545,9 @@ if MCP_AVAILABLE:
             if byok_server_ids:
                 cred_rows: Final[
                     Sequence[prisma_models.LiteLLM_MCPUserCredentials]
-                ] = await McpUserCredentialsRowsRepository().records_by_user_id_and_server_id_in(
-                    caller_user_id, byok_server_ids
-                )
+                ] = await database_rows.McpUserCredentialsRowsRepository(
+                    _byok_prisma_client
+                ).records_by_user_id_and_server_id_in(caller_user_id, byok_server_ids)
                 cred_set: Final = {r.server_id for r in cred_rows}
                 for server in redacted_mcp_servers:
                     if getattr(server, "is_byok", False):

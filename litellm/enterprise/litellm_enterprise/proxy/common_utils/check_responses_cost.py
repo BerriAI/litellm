@@ -51,7 +51,7 @@ from litellm.constants import (
     TERMINAL_RESPONSE_STATUSES,
 )
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
-from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -459,9 +459,9 @@ class CheckResponsesCost:
         return charge
 
     async def _job_for_provider_id(self, provider_response_id: str) -> ManagedObjectRow | None:
-        return await ManagedObjectRowsRepository().first_record_by_model_object_id_and_file_purpose(
-            provider_response_id, "response"
-        )
+        return await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).first_record_by_model_object_id_and_file_purpose(provider_response_id, "response")
 
     async def _rekey_by_provider_id(self, job: ManagedObjectRow) -> None:
         await _managed_object_table(self.prisma_client).update_many(
@@ -471,11 +471,9 @@ class CheckResponsesCost:
     async def _tracked_job(self, response_id: str) -> ManagedObjectRow | None:
         if tracked := await self._job_for_provider_id(decrypted_response_id(response_id)):
             return tracked
-        stored_by_issued_id: Final = (
-            await ManagedObjectRowsRepository().first_record_by_unified_object_id_and_file_purpose(
-                response_id, "response"
-            )
-        )
+        stored_by_issued_id: Final = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).first_record_by_unified_object_id_and_file_purpose(response_id, "response")
         if stored_by_issued_id is not None and _keyed_by_issued_id(stored_by_issued_id):
             await self._rekey_by_provider_id(stored_by_issued_id)
         return stored_by_issued_id
@@ -553,7 +551,9 @@ class CheckResponsesCost:
                 f"CheckResponsesCost: stale cleanup failed (poll will continue): {cleanup_err}"
             )
 
-        jobs = await ManagedObjectRowsRepository().records_by_status_in_and_file_purpose_by_created_at_asc_take(
+        jobs = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).records_by_status_in_and_file_purpose_by_created_at_asc_take(
             list(PENDING_RESPONSE_STATUSES), "response", MAX_OBJECTS_PER_POLL_CYCLE
         )
 

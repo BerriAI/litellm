@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,20 +9,19 @@ if TYPE_CHECKING:
 
 
 class ClaudeCodePluginRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustClaudeCodePluginRepository, client)
+
     async def record_by_name(self, name: str, *, use_writer: bool = False) -> "LiteLLM_ClaudeCodePluginTable | None":
         from prisma.models import LiteLLM_ClaudeCodePluginTable
 
-        row: Final = await rust_database.required_repository(RustClaudeCodePluginRepository).record_by_name(
-            name, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_name(name, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ClaudeCodePluginTable, row)
 
     async def records_by_enabled(
         self, enabled: bool, *, use_writer: bool = False
-    ) -> list["LiteLLM_ClaudeCodePluginTable"]:
+    ) -> Sequence["LiteLLM_ClaudeCodePluginTable"]:
         from prisma.models import LiteLLM_ClaudeCodePluginTable
 
-        rows: Final = await rust_database.required_repository(RustClaudeCodePluginRepository).records_by_enabled(
-            enabled, use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_enabled(enabled, use_writer=use_writer)
         return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in rows]

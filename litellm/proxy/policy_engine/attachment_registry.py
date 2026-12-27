@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.repositories.rows.policy_attachment import PolicyAttachmentRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PolicyAttachmentRepository
 from litellm.types.proxy.policy_engine import (
     PolicyAttachment,
@@ -350,7 +350,7 @@ class AttachmentRegistry:
             # Get attachment before deleting
             attachment: Final[
                 LiteLLM_PolicyAttachmentTable | None
-            ] = await PolicyAttachmentRowsRepository().record_by_attachment_id(attachment_id)
+            ] = await database_rows.PolicyAttachmentRowsRepository(prisma_client).record_by_attachment_id(attachment_id)
 
             if attachment is None:
                 raise Exception(f"Attachment with ID {attachment_id} not found")
@@ -385,7 +385,7 @@ class AttachmentRegistry:
         try:
             attachment: Final[
                 LiteLLM_PolicyAttachmentTable | None
-            ] = await PolicyAttachmentRowsRepository().record_by_attachment_id(attachment_id)
+            ] = await database_rows.PolicyAttachmentRowsRepository(prisma_client).record_by_attachment_id(attachment_id)
 
             if attachment is None:
                 return None
@@ -425,7 +425,7 @@ class AttachmentRegistry:
         try:
             attachments: Final[
                 Sequence[LiteLLM_PolicyAttachmentTable]
-            ] = await PolicyAttachmentRowsRepository().records_by_created_at_desc()
+            ] = await database_rows.PolicyAttachmentRowsRepository(prisma_client).records_by_created_at_desc()
 
             return [
                 PolicyAttachmentDBResponse(

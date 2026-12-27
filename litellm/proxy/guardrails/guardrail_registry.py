@@ -52,8 +52,8 @@ from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
 )
 from litellm.proxy.types_utils.utils import get_instance_fn, load_local_module
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.guardrail import GuardrailRowsRepository
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
@@ -364,7 +364,9 @@ async def _rotate_guardrail_row(
             row.guardrail_id,
         )
         return 0
-    latest_row: Final = await GuardrailRowsRepository().record_by_guardrail_id(row.guardrail_id)
+    latest_row: Final = await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(
+        row.guardrail_id
+    )
     return await _rotate_guardrail_row(prisma_client, latest_row, encryption_key, attempts_left - 1)
 
 
@@ -685,7 +687,12 @@ class GuardrailRegistry:
         )
         if saved is not None:
             return saved
-        if await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id, use_writer=True) is None:
+        if (
+            await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(
+                guardrail_id, use_writer=True
+            )
+            is None
+        ):
             raise GuardrailNotFoundError(
                 f"Error updating guardrail in DB: Guardrail not found, passed guardrail_id={guardrail_id}"
             )
@@ -705,7 +712,9 @@ class GuardrailRegistry:
             return saved
         table: Final = _guardrail_table(prisma_client, use_writer=True)
         for _ in range(_SAME_MILLISECOND_ATTEMPTS):
-            stored = await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id, use_writer=True)
+            stored = await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(
+                guardrail_id, use_writer=True
+            )
             if stored is None:
                 return None
             moved_on = await table.update(
@@ -725,7 +734,9 @@ class GuardrailRegistry:
         Only rows with status == "active" are returned (pending_review and rejected are excluded).
         """
         try:
-            guardrails_from_db: Final = await GuardrailRowsRepository().records_by_status_by_created_at_desc("active")
+            guardrails_from_db: Final = await database_rows.GuardrailRowsRepository(
+                prisma_client
+            ).records_by_status_by_created_at_desc("active")
 
             guardrails: Final[list[Guardrail]] = []
             for guardrail in guardrails_from_db:
@@ -742,7 +753,7 @@ class GuardrailRegistry:
         Get a guardrail by its ID from the database
         """
         try:
-            guardrail: Final = await GuardrailRowsRepository().record_by_guardrail_id(
+            guardrail: Final = await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(
                 guardrail_id, use_writer=use_writer
             )
 
@@ -759,7 +770,7 @@ class GuardrailRegistry:
         rotation (LITELLM_SALT_KEY when set, otherwise new_master_key). Returns the number of rows rewritten."""
         salt_key: Final = os.environ.get(SALT_KEY_ENV_VAR)
         encryption_key: Final = new_master_key if salt_key is None else salt_key
-        rows: Final = await GuardrailRowsRepository().records()
+        rows: Final = await database_rows.GuardrailRowsRepository(prisma_client).records()
         rotated = [await _rotate_guardrail_row(prisma_client, row, encryption_key) for row in rows]
         return sum(rotated)
 

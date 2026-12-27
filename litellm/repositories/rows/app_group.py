@@ -8,12 +8,13 @@ if TYPE_CHECKING:
 
 
 class AppGroupRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustAppGroupRepository, client)
+
     async def record_by_app_group_id(
         self, app_group_id: str, *, use_writer: bool = False
     ) -> "LiteLLM_AppGroupTable | None":
         from prisma.models import LiteLLM_AppGroupTable
 
-        row: Final = await rust_database.required_repository(RustAppGroupRepository).record_by_app_group_id(
-            app_group_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_app_group_id(app_group_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_AppGroupTable, row)

@@ -26,9 +26,9 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broad
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
-from litellm.repositories.rows.object_permission import ObjectPermissionRowsRepository
 from litellm.repositories.table_repositories import MCPServerRepository
 
 if TYPE_CHECKING:
@@ -68,7 +68,9 @@ async def attach_object_permission_to_dict(
 
     object_permission_id: Final = data_dict.get("object_permission_id")
     if object_permission_id:
-        object_permission = await ObjectPermissionRowsRepository().record_by_object_permission_id(object_permission_id)
+        object_permission = await database_rows.ObjectPermissionRowsRepository(
+            prisma_client
+        ).record_by_object_permission_id(object_permission_id)
         if object_permission:
             # Convert to dict if needed
             try:
@@ -107,9 +109,9 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
-    existing_object_permission: Final = await ObjectPermissionRowsRepository().record_by_object_permission_id(
-        object_permission_id
-    )
+    existing_object_permission: Final = await database_rows.ObjectPermissionRowsRepository(
+        prisma_client
+    ).record_by_object_permission_id(object_permission_id)
     existing_fields: Final[dict[str, object]] = (
         existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)
         if existing_object_permission is not None
@@ -525,7 +527,9 @@ async def _existing_object_permission_mcp_servers(
 ) -> list[str]:
     if not object_permission_id or prisma_client is None:
         return []
-    existing: Final = await ObjectPermissionRowsRepository().record_by_object_permission_id(object_permission_id)
+    existing: Final = await database_rows.ObjectPermissionRowsRepository(prisma_client).record_by_object_permission_id(
+        object_permission_id
+    )
     if existing is None:
         return []
     return existing.mcp_servers or []

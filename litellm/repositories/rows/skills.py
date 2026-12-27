@@ -8,10 +8,11 @@ if TYPE_CHECKING:
 
 
 class SkillsRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustSkillsRepository, client)
+
     async def record_by_skill_id(self, skill_id: str, *, use_writer: bool = False) -> "LiteLLM_SkillsTable | None":
         from prisma.models import LiteLLM_SkillsTable
 
-        row: Final = await rust_database.required_repository(RustSkillsRepository).record_by_skill_id(
-            skill_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_skill_id(skill_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_SkillsTable, row)

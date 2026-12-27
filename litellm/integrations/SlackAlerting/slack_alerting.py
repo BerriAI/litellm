@@ -58,10 +58,8 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.models.alert import AlertSummaryGroup
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.rows.invitation_link import InvitationLinkRowsRepository
-from litellm.repositories.rows.team import TeamRowsRepository
-from litellm.repositories.rows.user import UserRowsRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
@@ -1407,7 +1405,9 @@ Model Info:
 
         try:
             existing_invitations: Final = TypeAdapter(list[InvitationModel]).validate_python(
-                await InvitationLinkRowsRepository().records_by_user_id_by_created_at_desc(recipient_user_id),
+                await database_rows.InvitationLinkRowsRepository(prisma_client).records_by_user_id_by_created_at_desc(
+                    recipient_user_id
+                ),
                 from_attributes=True,
             )
             invitation: Final = TypeAdapter(InvitationModel).validate_python(
@@ -1455,7 +1455,7 @@ Model Info:
             recipient_email = webhook_event.user_email
             recipient_user_id: Final = webhook_event.user_id
             if recipient_email is None and recipient_user_id is not None and prisma_client is not None:
-                user_row = await UserRowsRepository().record_by_user_id(recipient_user_id)
+                user_row = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(recipient_user_id)
 
                 if user_row is not None:
                     recipient_email = user_row.user_email
@@ -1485,7 +1485,7 @@ Model Info:
                 team_id: Final = webhook_event.team_id
                 team_name = "Default Team"
                 if team_id is not None and prisma_client is not None:
-                    team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
+                    team_row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
                     if team_row is not None:
                         team_name = team_row.team_alias or "-"
                 invitation_link: Final = await self._construct_user_invitation_link(

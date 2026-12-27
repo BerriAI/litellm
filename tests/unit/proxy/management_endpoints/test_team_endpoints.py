@@ -112,6 +112,8 @@ from tests.unit.proxy.rust_auth_stores import (
 )
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # Setup TestClient
 client = TestClient(app)
 
@@ -14198,9 +14200,8 @@ async def test_team_info_hydrates_member_names_and_emails_from_the_user_table():
     with (
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
         patch.object(team_endpoints, "get_all_team_memberships", AsyncMock(return_value=[])),
-        patch.object(team_endpoints, "UserRepository") as repo,
     ):
-        repo.return_value.table.find_many = find_many
+        mock_prisma.db.litellm_usertable.find_many = find_many
 
         response = await team_endpoints.team_info(
             http_request=MagicMock(spec=Request),
@@ -15378,17 +15379,16 @@ async def test_resolve_existing_member_user_ids_matches_caller_supplied_user_ids
         return_value=[LiteLLM_UserTable(user_id="by-id", max_budget=None, spend=0.0, user_email=None, models=[])]
     )
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = find_many
+    prisma_client.db.litellm_usertable.find_many = find_many
 
-        resolved = await _resolve_existing_member_user_ids(
-            members=[
-                Member(user_id="by-id", role="user"),
-                Member(user_id="missing", role="user"),
-                Member(user_email="someone@example.com", role="user"),
-            ],
-            prisma_client=prisma_client,
-        )
+    resolved = await _resolve_existing_member_user_ids(
+        members=[
+            Member(user_id="by-id", role="user"),
+            Member(user_id="missing", role="user"),
+            Member(user_email="someone@example.com", role="user"),
+        ],
+        prisma_client=prisma_client,
+    )
 
     assert resolved == frozenset({"by-id"})
     # one round-trip, and email-only members contribute no id to look up
@@ -15403,16 +15403,16 @@ async def test_resolve_existing_member_user_ids_skips_the_query_when_no_user_ids
         _resolve_existing_member_user_ids,
     )
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = AsyncMock()
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock()
 
-        resolved = await _resolve_existing_member_user_ids(
-            members=[Member(user_email="a@example.com", role="user")],
-            prisma_client=MagicMock(),
-        )
+    resolved = await _resolve_existing_member_user_ids(
+        members=[Member(user_email="a@example.com", role="user")],
+        prisma_client=prisma_client,
+    )
 
     assert resolved == frozenset()
-    repo.return_value.table.find_many.assert_not_awaited()
+    prisma_client.db.litellm_usertable.find_many.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -15549,13 +15549,13 @@ async def test_hydrate_member_user_details_attaches_alias_and_fills_in_missing_e
 
     find_many = AsyncMock(return_value=[_user_row("by-id", "found@example.com", "Found Person")])
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = find_many
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = find_many
 
-        hydrated = await _hydrate_member_user_details(
-            prisma_client=MagicMock(),
-            members=[Member(user_id="by-id", role="admin")],
-        )
+    hydrated = await _hydrate_member_user_details(
+        prisma_client=prisma_client,
+        members=[Member(user_id="by-id", role="admin")],
+    )
 
     assert [(m.user_id, m.user_email, m.user_alias, m.role) for m in hydrated] == [
         ("by-id", "found@example.com", "Found Person", "admin")
@@ -15569,15 +15569,15 @@ async def test_hydrate_member_user_details_never_overwrites_a_stored_email():
     """The snapshot wins wherever it has a value - hydration only fills blanks."""
     from litellm.proxy.management_endpoints.team_endpoints import _hydrate_member_user_details
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = AsyncMock(
-            return_value=[_user_row("has-email", "current@example.com", "Current Name")]
-        )
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[_user_row("has-email", "current@example.com", "Current Name")]
+    )
 
-        hydrated = await _hydrate_member_user_details(
-            prisma_client=MagicMock(),
-            members=[Member(user_id="has-email", user_email="stored@example.com", role="user")],
-        )
+    hydrated = await _hydrate_member_user_details(
+        prisma_client=prisma_client,
+        members=[Member(user_id="has-email", user_email="stored@example.com", role="user")],
+    )
 
     assert (hydrated[0].user_email, hydrated[0].user_alias) == ("stored@example.com", "Current Name")
 
@@ -15587,17 +15587,17 @@ async def test_hydrate_member_user_details_leaves_blanks_when_the_user_row_is_ba
     """A user row with no email or alias, or no user row at all, must not invent values."""
     from litellm.proxy.management_endpoints.team_endpoints import _hydrate_member_user_details
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = AsyncMock(return_value=[_user_row("bare", None)])
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[_user_row("bare", None)])
 
-        hydrated = await _hydrate_member_user_details(
-            prisma_client=MagicMock(),
-            members=[
-                Member(user_id="bare", role="user"),
-                Member(user_id="deleted", user_email="gone@example.com", role="user"),
-                Member(user_email="e@example.com", role="user"),
-            ],
-        )
+    hydrated = await _hydrate_member_user_details(
+        prisma_client=prisma_client,
+        members=[
+            Member(user_id="bare", role="user"),
+            Member(user_id="deleted", user_email="gone@example.com", role="user"),
+            Member(user_email="e@example.com", role="user"),
+        ],
+    )
 
     assert [(m.user_id, m.user_email, m.user_alias) for m in hydrated] == [
         ("bare", None, None),
@@ -15611,16 +15611,16 @@ async def test_hydrate_member_user_details_skips_the_query_when_no_member_has_a_
     """Email-only roster entries give nothing to look up, so /team/info pays for no query."""
     from litellm.proxy.management_endpoints.team_endpoints import _hydrate_member_user_details
 
-    with patch("litellm.proxy.management_endpoints.team_endpoints.UserRepository") as repo:
-        repo.return_value.table.find_many = AsyncMock()
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock()
 
-        hydrated = await _hydrate_member_user_details(
-            prisma_client=MagicMock(),
-            members=[Member(user_email="a@example.com", role="user")],
-        )
+    hydrated = await _hydrate_member_user_details(
+        prisma_client=prisma_client,
+        members=[Member(user_email="a@example.com", role="user")],
+    )
 
     assert [(m.user_email, m.user_alias) for m in hydrated] == [("a@example.com", None)]
-    repo.return_value.table.find_many.assert_not_awaited()
+    prisma_client.db.litellm_usertable.find_many.assert_not_awaited()
 
 
 @pytest.mark.asyncio

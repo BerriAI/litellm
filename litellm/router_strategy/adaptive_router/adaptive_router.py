@@ -24,7 +24,7 @@ from litellm._logging import verbose_router_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_last_user_message,
 )
-from litellm.repositories.rows.adaptive_router_state import AdaptiveRouterStateRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.router_strategy.adaptive_router.bandit import (
     BanditCell,
     apply_delta,
@@ -144,7 +144,9 @@ class AdaptiveRouter:
         if prisma_client is None:
             return
         try:
-            rows: Final = await AdaptiveRouterStateRowsRepository().records_by_router_name(self.router_name)
+            rows: Final = await database_rows.AdaptiveRouterStateRowsRepository(prisma_client).records_by_router_name(
+                self.router_name
+            )
             loaded = 0
             for row in rows:
                 try:

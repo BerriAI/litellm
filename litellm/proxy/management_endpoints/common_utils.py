@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Optional, Union
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories import rows as database_rows
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -489,7 +489,7 @@ async def user_has_admin_privileges(
         # Check if user is team admin for any team
         if user_obj.teams is not None and len(user_obj.teams) > 0:
             # Get all teams user is in
-            teams = await TeamRowsRepository().records_by_team_id_in(user_obj.teams)
+            teams = await database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(user_obj.teams)
 
             for team in teams:
                 team_obj = LiteLLM_TeamTable.model_validate(team.model_dump())
@@ -561,7 +561,7 @@ async def _team_admin_can_invite_user(
     if not target_user_obj.teams or len(target_user_obj.teams) == 0:
         return False
 
-    teams: Final = await TeamRowsRepository().records_by_team_id_in(admin_user_obj.teams)
+    teams: Final = await database_rows.TeamRowsRepository(prisma_client).records_by_team_id_in(admin_user_obj.teams)
     admin_team_ids: Final = [
         team.team_id
         for team in teams

@@ -31,8 +31,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.authorize import may, role_route
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN, name_for_role
+from litellm.repositories import rows as database_rows
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.audit_log import AuditLogRowsRepository
 from litellm.repositories.table_repositories import AuditLogRepository
 
 if TYPE_CHECKING:
@@ -327,7 +327,7 @@ async def get_audit_log_by_id(id: str, user_api_key_dict: UserAPIKeyAuth = Depen
         )
 
     # Get the audit log by ID
-    audit_log: Final = await AuditLogRowsRepository().record_by_id(id)
+    audit_log: Final = await database_rows.AuditLogRowsRepository(prisma_client).record_by_id(id)
 
     if audit_log is None or (hidden is not None and audit_log.table_name not in _MCP_TABLES):
         raise HTTPException(status_code=404, detail={"message": f"Audit log with ID {id} not found"})

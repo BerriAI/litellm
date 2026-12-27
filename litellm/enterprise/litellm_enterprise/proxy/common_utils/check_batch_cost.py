@@ -32,8 +32,7 @@ from litellm.constants import (
     UNPOLLED_BATCH_STATUSES,
 )
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
-from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
-from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.utils import SpecialEnums
@@ -159,7 +158,9 @@ class CheckBatchCost:
         inline for a batch the first poll cycle then accounts again.
         """
         try:
-            await ManagedObjectRowsRepository().first_record_by_file_purpose_and_batch_processed("batch", False)
+            await database_rows.ManagedObjectRowsRepository(
+                self.prisma_client
+            ).first_record_by_file_purpose_and_batch_processed("batch", False)
         except Exception as probe_err:
             if not self._is_missing_batch_processed_column_error(probe_err):
                 verbose_proxy_logger.debug(
@@ -1137,7 +1138,11 @@ class CheckBatchCost:
             api_key is not None and is_valid_sha256_hash(api_key) and not creator_used_oauth2_introspection(job)
         )
         try:
-            key_row: Final = await KeyLookupRowsRepository().record_by_token(api_key) if has_key_row else None
+            key_row: Final = (
+                await database_rows.KeyLookupRowsRepository(self.prisma_client).record_by_token(api_key)
+                if has_key_row
+                else None
+            )
             team_row: Final = await self._creator_attribution.live_team_row(
                 team_id, creator_team_auth_started_at(job) or (job.created_at if hasattr(job, "created_at") else None)
             )

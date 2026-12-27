@@ -19,7 +19,7 @@ import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, TypeAdapter
 
-from litellm.repositories.rows.end_user import EndUserRowsRepository
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetTable as PrismaBudgetRow
@@ -542,7 +542,7 @@ async def resolve_customer_daily_activity_scope(
     end_user_aliases: Final = await unless_database_fails(
         find_many_in(end_user_table, "user_id", end_user_ids)
         if end_user_ids is not None
-        else EndUserRowsRepository().records(),
+        else database_rows.EndUserRowsRepository(prisma_client).records(),
         (),
         "its customer aliases",
     )
@@ -600,9 +600,9 @@ async def end_user_info(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
 
-        user_info: Final = await EndUserRowsRepository().first_record_by_user_id_with_budget_and_object_permission(
-            end_user_id
-        )
+        user_info: Final = await database_rows.EndUserRowsRepository(
+            prisma_client
+        ).first_record_by_user_id_with_budget_and_object_permission(end_user_id)
 
         if user_info is None:
             raise ProxyException(
@@ -706,7 +706,9 @@ async def update_end_user(
         }
 
         ## Get end user table data ##
-        end_user_table_data: Final = await EndUserRowsRepository().first_record_by_user_id_with_budget(data.user_id)
+        end_user_table_data: Final = await database_rows.EndUserRowsRepository(
+            prisma_client
+        ).first_record_by_user_id_with_budget(data.user_id)
 
         if end_user_table_data is None:
             raise ProxyException(
@@ -848,7 +850,9 @@ async def delete_end_user(
         verbose_proxy_logger.debug("/customer/delete: Received data = %s", data)
         if data.user_ids is not None and isinstance(data.user_ids, list) and len(data.user_ids) > 0:
             # First check if all users exist
-            existing_users: Final = await EndUserRowsRepository().records_by_user_id_in(data.user_ids)
+            existing_users: Final = await database_rows.EndUserRowsRepository(prisma_client).records_by_user_id_in(
+                data.user_ids
+            )
             existing_user_ids: Final = {user.user_id for user in existing_users}
             missing_user_ids: Final = [user_id for user_id in data.user_ids if user_id not in existing_user_ids]
 

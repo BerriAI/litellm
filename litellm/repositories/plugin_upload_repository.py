@@ -28,10 +28,9 @@ from litellm.models.plugin_upload import (
     PublishedPlugin,
     has_agent_skill_metadata,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.plugin_publication import PluginPublicationTransaction, publish_plugin, verified_archive
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.claude_code_plugin import ClaudeCodePluginRowsRepository
-from litellm.repositories.rows.claude_code_plugin_download import ClaudeCodePluginDownloadRowsRepository
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 
 if TYPE_CHECKING:
@@ -80,6 +79,7 @@ class _PublicationDatabase(PluginPublicationTransaction, Protocol):
 
 class PluginUploadRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
+        self._prisma_client: Final = prisma_client
         self._db = cast(  # cast-ok: the generated Prisma transaction delegate is untyped at this boundary
             _PublicationDatabase, prisma_client.writer_db
         )
@@ -168,7 +168,9 @@ class PluginUploadRepository:
         return verified_archive(version.content.decode(), version.manifest_json)
 
     async def get_plugin(self, name: str) -> PluginSnapshot | None:
-        row: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
+        row: Final = await database_rows.ClaudeCodePluginRowsRepository(self._prisma_client).record_by_name(
+            name, use_writer=True
+        )
         if row is None:
             return None
         return PluginSnapshot(
@@ -184,7 +186,9 @@ class PluginUploadRepository:
         )
 
     async def get_metadata(self, name: str) -> PluginArchiveMetadata | None:
-        plugin: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
+        plugin: Final = await database_rows.ClaudeCodePluginRowsRepository(self._prisma_client).record_by_name(
+            name, use_writer=True
+        )
         if plugin is None:
             return None
         return _archive_metadata(plugin)
@@ -260,12 +264,14 @@ class PluginUploadRepository:
         return PluginDownloadResult.RECORDED
 
     async def downloads(self, name: str, limit: int, cursor: int | None) -> PluginDownloadsResponse | None:
-        plugin: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
+        plugin: Final = await database_rows.ClaudeCodePluginRowsRepository(self._prisma_client).record_by_name(
+            name, use_writer=True
+        )
         if plugin is None:
             return None
-        total: Final = await ClaudeCodePluginDownloadRowsRepository().count_records_by_plugin_id(
-            plugin.id, use_writer=True
-        )
+        total: Final = await database_rows.ClaudeCodePluginDownloadRowsRepository(
+            self._prisma_client
+        ).count_records_by_plugin_id(plugin.id, use_writer=True)
         rows: Final = await self._downloads.find_many(
             where={"plugin_id": plugin.id, **({"id": {"lt": cursor}} if cursor is not None else {})},
             order={"id": "desc"},

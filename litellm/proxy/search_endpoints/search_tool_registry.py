@@ -21,7 +21,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.rows.search_tools import SearchToolsRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import SearchToolsRepository
 from litellm.types.search import SearchTool
 from litellm.types.utils import SearchProviders
@@ -155,7 +155,7 @@ async def rotate_search_tools_master_key(prisma_client: PrismaClient, new_master
     salt_key: Final = os.environ.get(SALT_KEY_ENV_VAR)
     encryption_key: Final = new_master_key if salt_key is None else salt_key
     table: Final = _search_tools_table(prisma_client)
-    for row in await SearchToolsRowsRepository().records():
+    for row in await database_rows.SearchToolsRowsRepository(prisma_client).records():
         stored_litellm_params = _stored_litellm_params(row)
         if stored_litellm_params is not None:
             await _rotate_search_tool_row(table, row.search_tool_id, stored_litellm_params, encryption_key)
@@ -291,7 +291,9 @@ class SearchToolRegistry:
         """
         try:
             # Get search tool before deletion for response
-            existing_tool: Final = await SearchToolsRowsRepository().record_by_search_tool_id(search_tool_id)
+            existing_tool: Final = await database_rows.SearchToolsRowsRepository(
+                prisma_client
+            ).record_by_search_tool_id(search_tool_id)
 
             if not existing_tool:
                 raise Exception(f"Search tool with ID {search_tool_id} not found")
@@ -359,7 +361,7 @@ class SearchToolRegistry:
         try:
             search_tools_from_db: Final = await call_with_db_reconnect_retry(
                 prisma_client,
-                lambda: SearchToolsRowsRepository().records_by_created_at_desc(),
+                lambda: database_rows.SearchToolsRowsRepository(prisma_client).records_by_created_at_desc(),
                 reason="get_all_search_tools_from_db_lookup_failure",
             )
 
@@ -388,7 +390,9 @@ class SearchToolRegistry:
             Search tool configuration or None if not found
         """
         try:
-            search_tool: Final = await SearchToolsRowsRepository().record_by_search_tool_id(search_tool_id)
+            search_tool: Final = await database_rows.SearchToolsRowsRepository(prisma_client).record_by_search_tool_id(
+                search_tool_id
+            )
 
             if not search_tool:
                 return None

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,10 +9,11 @@ if TYPE_CHECKING:
 
 
 class ModelRowsRepository:
-    async def records_with_team(self, *, use_writer: bool = False) -> list["LiteLLM_ModelTable"]:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustModelRepository, client)
+
+    async def records_with_team(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ModelTable"]:
         from prisma.models import LiteLLM_ModelTable
 
-        rows: Final = await rust_database.required_repository(RustModelRepository).records_with_team(
-            use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_with_team(use_writer=use_writer)
         return [LiteLLM_ModelTable.model_validate_json(row) for row in rows]

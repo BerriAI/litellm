@@ -30,9 +30,8 @@ from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import MCP_OAUTH2_TOKEN_CACHE_MAX_SIZE, MCP_SSO_ASSERTION_CACHE_TTL_SECONDS
-from litellm.repositories.rows.mcp_server import McpServerRowsRepository
-from litellm.repositories.rows.sso_identity_assertion import SsoIdentityAssertionRowsRepository
-from litellm.repositories.table_repositories import MCPServerRepository, PrismaTableRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -65,12 +64,6 @@ class _SSOAssertionTable(Protocol):
     async def update(self, *, where: Mapping[str, str], data: Mapping[str, str]) -> object: ...
 
 
-class _MCPServerTable(Protocol):
-    """The ``LiteLLM_MCPServerTable`` lookup the retention gate calls."""
-
-    async def find_first(self, *, where: Mapping[str, str]) -> object | None: ...
-
-
 class _SSOAssertionRepository(PrismaTableRepository["LiteLLM_SSOIdentityAssertion"]):
     table_name = "litellm_ssoidentityassertion"
 
@@ -78,11 +71,6 @@ class _SSOAssertionRepository(PrismaTableRepository["LiteLLM_SSOIdentityAssertio
 def _assertion_table(prisma_client: PrismaClient) -> _SSOAssertionTable:
     """The SSO assertion table, typed so the untyped prisma client surface stops here."""
     return _SSOAssertionRepository(prisma_client).table
-
-
-def _mcp_server_table(prisma_client: PrismaClient) -> _MCPServerTable:
-    """The MCP server table, typed so the untyped prisma client surface stops here."""
-    return MCPServerRepository(prisma_client).table
 
 
 class SSOIdentityAssertion(LiteLLMBaseModel):
@@ -312,7 +300,9 @@ async def ema_assertion_retention_enabled() -> bool:
         return True
     if prisma_client is None:
         return False
-    row: Final = await McpServerRowsRepository().first_record_by_auth_type(MCPAuth.oauth2_id_jag.value)
+    row: Final = await database_rows.McpServerRowsRepository(prisma_client).first_record_by_auth_type(
+        MCPAuth.oauth2_id_jag.value
+    )
     return row is not None
 
 
@@ -368,7 +358,7 @@ async def _read_assertion_from_db(user_id: str) -> SSOIdentityAssertion | None:
 
     if prisma_client is None:
         return None
-    row: Final = await SsoIdentityAssertionRowsRepository().record_by_user_id(user_id)
+    row: Final = await database_rows.SsoIdentityAssertionRowsRepository(prisma_client).record_by_user_id(user_id)
     if row is None:
         return None
     raw: Final = _MAYBE_STR_ADAPTER.validate_python(
@@ -498,7 +488,7 @@ async def rotate_sso_identity_assertions_master_key(prisma_client: PrismaClient,
         )
         return True
 
-    rows: Final = await SsoIdentityAssertionRowsRepository().records()
+    rows: Final = await database_rows.SsoIdentityAssertionRowsRepository(prisma_client).records()
     outcomes: Final = [await _rotate_row(row) for row in rows]
     verbose_proxy_logger.info(
         "rotate_sso_identity_assertions_master_key: rotated %d row(s), skipped %d",

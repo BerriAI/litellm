@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories.rows.managed_file_content import ManagedFileContentRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
@@ -19,7 +19,9 @@ class ManagedFileContentRepository(PrismaTableRepository["prisma_models.LiteLLM_
     async def load(self, row_id: str) -> bytes | None:
         row: Final[
             prisma_models.LiteLLM_ManagedFileContentTable | None
-        ] = await ManagedFileContentRowsRepository().record_by_id(row_id, use_writer=self._use_writer)
+        ] = await database_rows.ManagedFileContentRowsRepository(self._prisma_client).record_by_id(
+            row_id, use_writer=self._use_writer
+        )
         return None if row is None else row.content.decode()
 
     async def delete(self, row_id: str) -> None:

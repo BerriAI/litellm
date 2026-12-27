@@ -20,7 +20,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories import rows as database_rows
 
 router = APIRouter()
 
@@ -33,7 +33,9 @@ async def _get_email_settings(prisma_client) -> Dict[str, bool]:
     """Helper function to get email settings from general_settings in db"""
     try:
         # Get general settings from db
-        general_settings_entry = await ConfigRowsRepository().record_by_param_name("general_settings")
+        general_settings_entry = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
+            "general_settings"
+        )
 
         # Initialize with default email settings
         settings_dict = DefaultEmailSettings.get_defaults()
@@ -71,7 +73,9 @@ async def _save_email_settings(prisma_client, settings: Dict[str, bool]):
         verbose_proxy_logger.debug(f"Saving email settings to general_settings: {settings}")
 
         # Get current general settings
-        general_settings_entry = await ConfigRowsRepository().record_by_param_name("general_settings")
+        general_settings_entry = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
+            "general_settings"
+        )
 
         # Initialize general settings dict
         general_settings: Final = (

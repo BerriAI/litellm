@@ -39,7 +39,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     resolve_vector_store_fallback_plan,
     with_managed_search_file_ids,
 )
-from litellm.repositories.rows.managed_vector_store_index import ManagedVectorStoreIndexRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import ManagedVectorStoreIndexRepository
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
@@ -710,9 +710,9 @@ async def index_create(
             detail=CommonProxyErrors.db_not_connected_error.value,
         )
     ## 1. check if index already exists
-    existing_index: Final = await ManagedVectorStoreIndexRowsRepository().record_by_index_name(
-        index_create_request.index_name
-    )
+    existing_index: Final = await database_rows.ManagedVectorStoreIndexRowsRepository(
+        prisma_client
+    ).record_by_index_name(index_create_request.index_name)
 
     ## 2. set created_by and updated_by
 

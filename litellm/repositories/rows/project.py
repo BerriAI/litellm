@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,22 +9,21 @@ if TYPE_CHECKING:
 
 
 class ProjectRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustProjectRepository, client)
+
     async def record_by_project_id(self, project_id: str, *, use_writer: bool = False) -> "LiteLLM_ProjectTable | None":
         from prisma.models import LiteLLM_ProjectTable
 
-        row: Final = await rust_database.required_repository(RustProjectRepository).record_by_project_id(
-            project_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_project_id(project_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ProjectTable, row)
 
     async def records_with_budget_and_object_permission(
         self, *, use_writer: bool = False
-    ) -> list["LiteLLM_ProjectTable"]:
+    ) -> Sequence["LiteLLM_ProjectTable"]:
         from prisma.models import LiteLLM_ProjectTable
 
-        rows: Final = await rust_database.required_repository(
-            RustProjectRepository
-        ).records_with_budget_and_object_permission(use_writer=use_writer)
+        rows: Final = await self._repository.records_with_budget_and_object_permission(use_writer=use_writer)
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in rows]
 
     async def record_by_project_id_with_budget_and_object_permission(
@@ -31,15 +31,13 @@ class ProjectRowsRepository:
     ) -> "LiteLLM_ProjectTable | None":
         from prisma.models import LiteLLM_ProjectTable
 
-        row: Final = await rust_database.required_repository(
-            RustProjectRepository
-        ).record_by_project_id_with_budget_and_object_permission(project_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_project_id_with_budget_and_object_permission(
+            project_id, use_writer=use_writer
+        )
         return rust_database.decode(LiteLLM_ProjectTable, row)
 
-    async def records_by_team_id(self, team_id: str, *, use_writer: bool = False) -> list["LiteLLM_ProjectTable"]:
+    async def records_by_team_id(self, team_id: str, *, use_writer: bool = False) -> Sequence["LiteLLM_ProjectTable"]:
         from prisma.models import LiteLLM_ProjectTable
 
-        rows: Final = await rust_database.required_repository(RustProjectRepository).records_by_team_id(
-            team_id, use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_team_id(team_id, use_writer=use_writer)
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in rows]

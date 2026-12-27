@@ -155,15 +155,12 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
     is_ptu_cost_attribution_enabled,
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.rows.model import ModelRowsRepository
-from litellm.repositories.rows.project import ProjectRowsRepository
-from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
-from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.repositories.table_repositories import ModelTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
@@ -487,7 +484,9 @@ def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedMod
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient, *, from_writer: bool = False) -> Deployment | None:
-    db_model: Final = await ProxyModelRowsRepository().record_by_model_id(model_id, prefer_writer=from_writer)
+    db_model: Final = await database_rows.ProxyModelRowsRepository(prisma_client).record_by_model_id(
+        model_id, prefer_writer=from_writer
+    )
 
     if not db_model:
         return None
@@ -1281,7 +1280,7 @@ async def _raise_if_team_write_leaves_projects_short(
     policy: Final = _quota_policy(general_settings, ENFORCE_PROJECT_MODEL_QUOTA_SETTING)
     if policy is None or not exempts_any_route(policy):
         return
-    projects: Final = await ProjectRowsRepository().records_by_team_id(team_id)
+    projects: Final = await database_rows.ProjectRowsRepository(prisma_client).records_by_team_id(team_id)
     listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
     served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))
     shortfall: Final = next(
@@ -1901,7 +1900,9 @@ async def compare_fleet_model(
         raise HTTPException(status_code=403, detail="Only proxy administrators can compare fleet deployments.")
     if prisma_client is None or not store_model_in_db:
         raise HTTPException(status_code=503, detail="Database-backed model management is required.")
-    row: Final = await ProxyModelRowsRepository().record_by_model_id(model_id, prefer_writer=True)
+    row: Final = await database_rows.ProxyModelRowsRepository(prisma_client).record_by_model_id(
+        model_id, prefer_writer=True
+    )
     if row is None:
         if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
             raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
@@ -2871,7 +2872,7 @@ async def _remove_unbacked_team_models(
     if not names_to_remove:
         return
 
-    existing_team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
+    existing_team_row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
     if existing_team_row is None:
         return
 
@@ -2983,7 +2984,7 @@ class ModelManagementAuthChecks:
                 status_code=403,
                 detail={"error": CommonProxyErrors.not_premium_user.value},
             )
-        row: Final = await TeamRowsRepository().record_by_team_id(team_id)
+        row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
         if row is None:
             raise HTTPException(status_code=400, detail={"error": f"Team id={team_id} does not exist in db"})
         team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
@@ -3217,7 +3218,9 @@ class ModelManagementAuthChecks:
 
         ## Check team model auth
         if model_params.model_info.team_id is not None:
-            team_obj_row: Final = await TeamRowsRepository().record_by_team_id(model_params.model_info.team_id)
+            team_obj_row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(
+                model_params.model_info.team_id
+            )
             if team_obj_row is None:
                 # The team was deleted. Callers that opt in (e.g. model deletion) may
                 # act on the orphaned model, but only as a proxy admin -- without the
@@ -3362,7 +3365,9 @@ async def delete_model(
                 },
             )
 
-        model_in_db: Final = await ProxyModelRowsRepository().record_by_model_id(model_info.id)
+        model_in_db: Final = await database_rows.ProxyModelRowsRepository(prisma_client).record_by_model_id(
+            model_info.id
+        )
         if model_in_db is None:
             raise HTTPException(
                 status_code=400,
@@ -3470,7 +3475,7 @@ async def delete_team_model_alias(
     Returns:
     - List of team id + model alias pairs that were removed
     """
-    team_model_aliases: Final = await ModelRowsRepository().records_with_team()
+    team_model_aliases: Final = await database_rows.ModelRowsRepository(prisma_client).records_with_team()
     tasks: Final = []
     removed_model_aliases: Final[list[tuple[str, str]]] = []
     for team_model_alias in team_model_aliases:

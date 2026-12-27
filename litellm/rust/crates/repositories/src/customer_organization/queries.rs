@@ -33,17 +33,3 @@ pub(super) async fn records_by_budget_id(
     .fetch_all(executor)
     .await?)
 }
-
-pub(super) async fn records_by_alias_take(
-    executor: impl sqlx::PgExecutor<'_>,
-    alias: &str,
-    take: i64,
-) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-    Ok(sqlx::query_file_scalar!(
-        "src/customer_organization/queries/records_by_alias_take.sql",
-        alias,
-        take
-    )
-    .fetch_all(executor)
-    .await?)
-}

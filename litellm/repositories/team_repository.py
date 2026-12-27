@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member, TeamRoster
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import (
     BaseRepository,
@@ -19,7 +20,6 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
@@ -176,7 +176,9 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def find_by_alias(self, team_alias: str) -> LiteLLM_TeamTable | None:
         """Find a team by alias."""
-        records: Final = await TeamRowsRepository().records_by_team_alias(team_alias, use_writer=self._use_writer)
+        records: Final = await database_rows.TeamRowsRepository(self._prisma_client).records_by_team_alias(
+            team_alias, use_writer=self._use_writer
+        )
         if records:
             return self._to_model(records[0])
         return None

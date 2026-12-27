@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.repositories.rows.managed_vector_stores import ManagedVectorStoresRowsRepository
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedVectorStoresTable as _VectorStoreRow
@@ -169,7 +169,9 @@ async def _fetch_and_authorize_vector_store(
     Raises HTTPException(404) on miss and HTTPException(403) on access
     denial.
     """
-    row: Final = await ManagedVectorStoresRowsRepository().record_by_vector_store_id(vector_store_id)
+    row: Final = await database_rows.ManagedVectorStoresRowsRepository(prisma_client).record_by_vector_store_id(
+        vector_store_id
+    )
     if row is None:
         raise HTTPException(
             status_code=404,
@@ -235,7 +237,9 @@ async def create_vector_store_in_db(
         raise HTTPException(status_code=500, detail="Database not connected")
 
     # Check if vector store already exists
-    existing_vector_store: Final = await ManagedVectorStoresRowsRepository().record_by_vector_store_id(vector_store_id)
+    existing_vector_store: Final = await database_rows.ManagedVectorStoresRowsRepository(
+        prisma_client
+    ).record_by_vector_store_id(vector_store_id)
     if existing_vector_store is not None:
         raise HTTPException(
             status_code=400,
@@ -505,9 +509,9 @@ async def delete_vector_store(
         memory_vector_store_exists = False
         vector_store_to_check = None
 
-        existing_vector_store: Final = await ManagedVectorStoresRowsRepository().record_by_vector_store_id(
-            data.vector_store_id
-        )
+        existing_vector_store: Final = await database_rows.ManagedVectorStoresRowsRepository(
+            prisma_client
+        ).record_by_vector_store_id(data.vector_store_id)
         if existing_vector_store is not None:
             db_vector_store_exists = True
             vector_store_to_check = _row_to_vector_store(existing_vector_store)

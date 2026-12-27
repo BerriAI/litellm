@@ -47,7 +47,7 @@ from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.redis.stores.spend_counters import (
     shadow_eval_counter,
 )
-from litellm.repositories.rows.shadow_eval_job import ShadowEvalJobRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.auto_router_endpoints import SHADOW_EVAL_RUBRIC_VERSION, ShadowEvalDirection
@@ -1020,10 +1020,6 @@ class _AttemptGroup(TypedDict):
     _sum: ReadOnly[Mapping[str, object] | None]
 
 
-class _ShadowEvalJobTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_ShadowEvalJobRow]: ...
-
-
 class _ShadowEvalAttemptTable(Protocol):
     async def group_by(
         self,
@@ -1035,10 +1031,6 @@ class _ShadowEvalAttemptTable(Protocol):
     ) -> Sequence[_AttemptGroup]: ...
 
     async def create(self, *, data: Mapping[str, object]) -> object: ...
-
-
-def _shadow_eval_job_table(prisma: "PrismaClient") -> _ShadowEvalJobTable:
-    return prisma.db.litellm_shadowevaljob
 
 
 def _shadow_eval_attempt_table(prisma: "PrismaClient") -> _ShadowEvalAttemptTable:
@@ -1108,9 +1100,9 @@ class ShadowEvalLogger(CustomLogger):
         if prisma is None:
             return _EMPTY_JOBS
         try:
-            records: Final = await ShadowEvalJobRowsRepository().records_by_stopped_at_null_and_ends_at_gt(
-                datetime.now(timezone.utc)
-            )
+            records: Final = await database_rows.ShadowEvalJobRowsRepository(
+                prisma
+            ).records_by_stopped_at_null_and_ends_at_gt(datetime.now(timezone.utc))
             grouped: Final = (
                 await _shadow_eval_attempt_table(prisma).group_by(
                     by=["job_id"],

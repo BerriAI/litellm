@@ -53,12 +53,9 @@ from litellm.proxy.mcp_server.oauth_utils import (
     validate_mcp_oauth_endpoint,
 )
 from litellm.proxy.utils import PrismaClient, query_raw_rows
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.config import ConfigRowsRepository
-from litellm.repositories.rows.mcp_server import McpServerRowsRepository
-from litellm.repositories.rows.mcp_server_oauth_client import McpServerOauthClientRowsRepository
-from litellm.repositories.rows.mcp_user_credentials import McpUserCredentialsRowsRepository
 from litellm.repositories.table_repositories import (
     MCPServerOAuthClientRepository,
     MCPServerRepository,
@@ -857,7 +854,9 @@ async def _db_find_mcp_server_rows(
 async def _db_find_mcp_server_row(
     prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-    return await McpServerRowsRepository().record_by_server_id(server_id, use_writer=use_writer)
+    return await database_rows.McpServerRowsRepository(prisma_client).record_by_server_id(
+        server_id, use_writer=use_writer
+    )
 
 
 MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
@@ -866,7 +865,9 @@ MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
 async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:
     """The ``LiteLLM_Config`` revision the MCP server table trigger last published, or None when
     no write has ever bumped it (or the trigger is not installed), meaning always reload."""
-    row: Final = await ConfigRowsRepository().record_by_param_name(MCP_CATALOG_REVISION_PARAM_NAME, use_writer=True)
+    row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
+        MCP_CATALOG_REVISION_PARAM_NAME, use_writer=True
+    )
     if row is None:
         return None
     return int(row.reload_revision or 0)
@@ -1037,7 +1038,9 @@ async def get_mcp_server(
     """
     Returns the matching mcp server from the db iff exists
     """
-    mcp_server: Final = await McpServerRowsRepository().record_by_server_id(server_id, use_writer=use_writer)
+    mcp_server: Final = await database_rows.McpServerRowsRepository(prisma_client).record_by_server_id(
+        server_id, use_writer=use_writer
+    )
     if mcp_server is None:
         return None
     table: Final = LiteLLM_MCPServerTable.model_validate(mcp_server.model_dump())
@@ -1051,7 +1054,7 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
     """
     _mcp_servers: Final[
         Sequence[prisma_db_models.LiteLLM_MCPServerTable]
-    ] = await McpServerRowsRepository().records_by_server_id_in(server_ids)
+    ] = await database_rows.McpServerRowsRepository(prisma_client).records_by_server_id_in(server_ids)
     return list(_readable_mcp_servers(_mcp_servers))
 
 
@@ -1118,7 +1121,7 @@ async def delete_mcp_server(
         try:
             credential_rows: Sequence[
                 prisma_db_models.LiteLLM_MCPUserCredentials
-            ] = await McpUserCredentialsRowsRepository().records_by_server_id(server_id)
+            ] = await database_rows.McpUserCredentialsRowsRepository(prisma_client).records_by_server_id(server_id)
             credential_user_ids = [row.user_id for row in credential_rows]
         except Exception as e:  # noqa: BLE001 - enumeration is best-effort; cached tokens expire by TTL
             verbose_proxy_logger.warning(
@@ -1728,7 +1731,9 @@ async def get_mcp_server_oauth_client_credentials(
     ``_get_persisted_dcr_credentials`` to parse."""
     row: Final[
         prisma_db_models.LiteLLM_MCPServerOAuthClient | None
-    ] = await McpServerOauthClientRowsRepository().record_by_server_id(server_id, use_writer=use_writer)
+    ] = await database_rows.McpServerOauthClientRowsRepository(prisma_client).record_by_server_id(
+        server_id, use_writer=use_writer
+    )
     if row is None:
         return None
     return row.credentials
@@ -1837,7 +1842,7 @@ async def rotate_mcp_server_credentials_master_key(prisma_client: PrismaClient, 
 
     oauth_clients: Final[
         Sequence[prisma_db_models.LiteLLM_MCPServerOAuthClient]
-    ] = await McpServerOauthClientRowsRepository().records()
+    ] = await database_rows.McpServerOauthClientRowsRepository(prisma_client).records()
     oauth_updated = 0
     for oauth_client in oauth_clients:
         rotated_credentials = _reencrypt_mcp_credentials_blob(oauth_client.credentials, new_master_key)
@@ -2942,9 +2947,9 @@ async def get_mcp_submissions(
     along with a summary count breakdown by approval_status.
     Mirrors get_guardrail_submissions() from guardrail_endpoints.py.
     """
-    rows: Final[
-        Sequence[prisma_db_models.LiteLLM_MCPServerTable]
-    ] = await McpServerRowsRepository().records_by_submitted_at_set_by_submitted_at_desc_take(500)
+    rows: Final[Sequence[prisma_db_models.LiteLLM_MCPServerTable]] = await database_rows.McpServerRowsRepository(
+        prisma_client
+    ).records_by_submitted_at_set_by_submitted_at_desc_take(500)
     items: Final = list(_readable_mcp_servers(rows))
 
     pending: Final = sum(1 for i in items if i.approval_status == MCPApprovalStatus.pending_review)

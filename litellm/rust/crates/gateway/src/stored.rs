@@ -154,7 +154,9 @@ impl StoredRows for Database {
     }
 
     async fn find_ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
-        UiSettingsRepository::new(self.clone()).find().await
+        UiSettingsRepository::new(self.clone())
+            .find(litellm_repositories::Side::Read)
+            .await
     }
 
     async fn find_objects(&self) -> Result<StoredObjects, litellm_db::Error> {

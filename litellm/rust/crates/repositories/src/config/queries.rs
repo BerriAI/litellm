@@ -60,18 +60,6 @@ pub(super) async fn first_record_by_param_name(
     .await?)
 }
 
-pub(super) async fn records_by_param_name_in(
-    executor: impl sqlx::PgExecutor<'_>,
-    param_name_in: &[String],
-) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-    Ok(sqlx::query_file_scalar!(
-        "src/config/queries/records_by_param_name_in.sql",
-        param_name_in
-    )
-    .fetch_all(executor)
-    .await?)
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

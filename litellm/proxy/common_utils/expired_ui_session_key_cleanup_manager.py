@@ -23,7 +23,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     delete_verification_tokens,
 )
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -154,6 +154,6 @@ class ExpiredUISessionKeyCleanupManager:
         Find expired LiteLLM dashboard session keys.
         """
         now: Final = datetime.now(timezone.utc)
-        return await KeyLookupRowsRepository().records_by_team_id_and_expires_lt_take(
+        return await database_rows.KeyLookupRowsRepository(self.prisma_client).records_by_team_id_and_expires_lt_take(
             UI_SESSION_TOKEN_TEAM_ID, now, LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_BATCH_SIZE
         )

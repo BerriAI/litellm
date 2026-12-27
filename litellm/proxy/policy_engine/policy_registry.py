@@ -23,8 +23,7 @@ from typing_extensions import ReadOnly
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_get
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.policy import PolicyRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PolicyRepository
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
@@ -77,35 +76,6 @@ class _PolicyRow(Protocol):
     updated_by: str | None
 
 
-class _PolicyVersionSourceRow(Protocol):
-    @property
-    def policy_id(self) -> str: ...
-
-    @property
-    def policy_name(self) -> str: ...
-
-    @property
-    def version_number(self) -> int: ...
-
-    @property
-    def inherit(self) -> str | None: ...
-
-    @property
-    def description(self) -> str | None: ...
-
-    @property
-    def guardrails_add(self) -> Sequence[str] | None: ...
-
-    @property
-    def guardrails_remove(self) -> Sequence[str] | None: ...
-
-    @property
-    def condition(self) -> Mapping[str, object] | str | None: ...
-
-    @property
-    def pipeline(self) -> Mapping[str, object] | str | None: ...
-
-
 class _PolicyTableClient(Protocol):
     async def create(self, data: Mapping[str, object]) -> _PolicyRow: ...
 
@@ -131,11 +101,6 @@ def _policy_table(prisma_client: "PrismaClient") -> _PolicyTableClient:
     return cast(  # cast-ok: prisma types Json columns as str; the client hands back the decoded condition/pipeline
         "_PolicyTableClient", table
     )
-
-
-def _policy_version_source_table(prisma_client: "PrismaClient") -> "TableActions[_PolicyVersionSourceRow]":
-    table: Final[TableActions[_PolicyVersionSourceRow]] = PolicyRepository(prisma_client).table
-    return table
 
 
 def _row_to_policy_db_response(row: _PolicyRow) -> PolicyDBResponse:
@@ -482,7 +447,7 @@ class PolicyRegistry:
             Exception: If policy is not in draft status (only drafts are editable).
         """
         try:
-            existing: Final = await PolicyRowsRepository().record_by_policy_id(policy_id)
+            existing: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id)
             if existing is None:
                 raise Exception(f"Policy with ID {policy_id} not found")
             version_status: Final = getattr(existing, "version_status", "production")
@@ -542,7 +507,7 @@ class PolicyRegistry:
             Dict with "message" and optional "warning" if production was deleted.
         """
         try:
-            policy: Final = await PolicyRowsRepository().record_by_policy_id(policy_id)
+            policy: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id)
 
             if policy is None:
                 raise Exception(f"Policy with ID {policy_id} not found")
@@ -589,7 +554,7 @@ class PolicyRegistry:
             PolicyDBResponse if found, None otherwise
         """
         try:
-            policy: Final = await PolicyRowsRepository().record_by_policy_id(policy_id)
+            policy: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id)
 
             if policy is None:
                 return None
@@ -686,9 +651,9 @@ class PolicyRegistry:
             self._sources = {**config_sources, **db_sources}
 
             self._policies_by_id = {}
-            non_production: Final = await PolicyRowsRepository().records_by_version_status_in_by_created_at_desc(
-                ["draft", "published"]
-            )
+            non_production: Final = await database_rows.PolicyRowsRepository(
+                prisma_client
+            ).records_by_version_status_in_by_created_at_desc(["draft", "published"])
             for row in non_production:
                 policy = self.parse_policy(
                     row.policy_name,
@@ -785,7 +750,9 @@ class PolicyRegistry:
             PolicyVersionListResponse with policy_name and list of versions
         """
         try:
-            rows: Final = await PolicyRowsRepository().records_by_policy_name_by_version_number_desc(policy_name)
+            rows: Final = await database_rows.PolicyRowsRepository(
+                prisma_client
+            ).records_by_policy_name_by_version_number_desc(policy_name)
             versions: Final = [_row_to_policy_db_response(r) for r in rows]
             return PolicyVersionListResponse(
                 policy_name=policy_name,
@@ -818,22 +785,24 @@ class PolicyRegistry:
         """
         try:
             if source_policy_id is not None:
-                source = await PolicyRowsRepository().record_by_policy_id(source_policy_id)
+                source = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(source_policy_id)
                 if source is None:
                     raise Exception(f"Source policy {source_policy_id} not found")
                 if source.policy_name != policy_name:
                     raise Exception(f"Source policy name '{source.policy_name}' does not match '{policy_name}'")
             else:
                 # Find current production version for this policy_name
-                prod: Final = await PolicyRowsRepository().first_record_by_policy_name_and_version_status(
-                    policy_name, "production"
-                )
+                prod: Final = await database_rows.PolicyRowsRepository(
+                    prisma_client
+                ).first_record_by_policy_name_and_version_status(policy_name, "production")
                 if prod is None:
                     raise Exception(f"No production version found for policy '{policy_name}'")
                 source = prod
 
             # Next version number
-            latest: Final = await PolicyRowsRepository().first_record_by_policy_name_by_version_number_desc(policy_name)
+            latest: Final = await database_rows.PolicyRowsRepository(
+                prisma_client
+            ).first_record_by_policy_name_by_version_number_desc(policy_name)
             next_num: Final = (latest.version_number + 1) if latest else 1
 
             now: Final = datetime.now(timezone.utc)
@@ -902,7 +871,7 @@ class PolicyRegistry:
             if new_status not in ("published", "production"):
                 raise Exception(f"Invalid status '{new_status}'. Use 'published' or 'production'.")
 
-            row: Final = await PolicyRowsRepository().record_by_policy_id(policy_id)
+            row: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id)
             if row is None:
                 raise Exception(f"Policy with ID {policy_id} not found")
 
@@ -997,8 +966,8 @@ class PolicyRegistry:
             PolicyVersionCompareResponse with both versions and field_diffs
         """
         try:
-            a: Final = await PolicyRowsRepository().record_by_policy_id(policy_id_a)
-            b: Final = await PolicyRowsRepository().record_by_policy_id(policy_id_b)
+            a: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id_a)
+            b: Final = await database_rows.PolicyRowsRepository(prisma_client).record_by_policy_id(policy_id_b)
             if a is None:
                 raise Exception(f"Policy {policy_id_a} not found")
             if b is None:

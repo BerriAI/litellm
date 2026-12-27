@@ -33,16 +33,9 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
+from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 from litellm.repositories.end_user_repository import EndUserRepository
-from litellm.repositories.rows.app import AppRowsRepository
-from litellm.repositories.rows.app_group import AppGroupRowsRepository
-from litellm.repositories.rows.customer_organization import CustomerOrganizationRowsRepository
-from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
-from litellm.repositories.rows.organization import OrganizationRowsRepository
-from litellm.repositories.rows.project import ProjectRowsRepository
-from litellm.repositories.rows.team import TeamRowsRepository
-from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
     CustomerMemberRepository,
@@ -212,7 +205,7 @@ class SpendCounterReseed:
         from litellm.proxy.management_helpers.apps import app_scope_identity
 
         if family == "app_group":
-            return await AppGroupRowsRepository().record_by_app_group_id(entity_id)
+            return await database_rows.AppGroupRowsRepository(prisma_client).record_by_app_group_id(entity_id)
         group_id, customer_id = app_scope_identity(entity_id)
         return await AppGroupOrganizationRepository(prisma_client).table.find_unique(
             where={"app_group_id_customer_org_id": {"app_group_id": group_id, "customer_org_id": customer_id}}
@@ -234,7 +227,7 @@ class SpendCounterReseed:
                     )
 
                     if family == "app":
-                        return await AppRowsRepository().record_by_app_id(entity_id)
+                        return await database_rows.AppRowsRepository(prisma_client).record_by_app_id(entity_id)
                     app_id, customer_id = app_scope_identity(entity_id)
                     if family == "app_customer_org":
                         return await AppCustomerOrganizationRepository(prisma_client).table.find_unique(
@@ -254,7 +247,9 @@ class SpendCounterReseed:
                         }
                     )
                 if family == "customer_org":
-                    return await CustomerOrganizationRowsRepository().record_by_customer_org_id_with_budget(entity_id)
+                    return await database_rows.CustomerOrganizationRowsRepository(
+                        prisma_client
+                    ).record_by_customer_org_id_with_budget(entity_id)
                 if family == "customer_team":
                     return await CustomerTeamRepository(prisma_client).table.find_unique(
                         where={"customer_team_id": entity_id},
@@ -265,7 +260,7 @@ class SpendCounterReseed:
                 )
             if counter_key.startswith("spend:key:"):
                 token: Final = counter_key[len("spend:key:") :]
-                return await KeyLookupRowsRepository().record_by_token(token)
+                return await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(token)
             if counter_key.startswith("spend:team_member:"):
                 member: Final = parse_team_member_counter(counter_key)
                 if member is None:
@@ -275,13 +270,21 @@ class SpendCounterReseed:
                     where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
                 )
             if counter_key.startswith("spend:team:"):
-                return await TeamRowsRepository().record_by_team_id(counter_key[len("spend:team:") :])
+                return await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(
+                    counter_key[len("spend:team:") :]
+                )
             if counter_key.startswith("spend:user:"):
-                return await UserRowsRepository().record_by_user_id(counter_key[len("spend:user:") :])
+                return await database_rows.UserRowsRepository(prisma_client).record_by_user_id(
+                    counter_key[len("spend:user:") :]
+                )
             if counter_key.startswith("spend:org:"):
-                return await OrganizationRowsRepository().record_by_organization_id(counter_key[len("spend:org:") :])
+                return await database_rows.OrganizationRowsRepository(prisma_client).record_by_organization_id(
+                    counter_key[len("spend:org:") :]
+                )
             if counter_key.startswith("spend:project:"):
-                return await ProjectRowsRepository().record_by_project_id(counter_key[len("spend:project:") :])
+                return await database_rows.ProjectRowsRepository(prisma_client).record_by_project_id(
+                    counter_key[len("spend:project:") :]
+                )
             return None
 
     @staticmethod

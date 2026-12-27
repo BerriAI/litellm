@@ -42,10 +42,10 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
-from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
 from litellm.repositories.table_repositories import (
     DailyTagSpendRepository,
 )
@@ -261,7 +261,9 @@ async def get_tag_daily_activity_api_key_filter(
 async def _get_model_names(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> dict[str, str]:
     """Helper function to get model names from model IDs"""
     try:
-        models: Final = await ProxyModelRowsRepository().records_by_model_id_in(model_ids, use_writer=True)
+        models: Final = await database_rows.ProxyModelRowsRepository(prisma_client).records_by_model_id_in(
+            model_ids, use_writer=True
+        )
         return {model.model_id: model.model_name for model in models}
     except Exception as e:
         verbose_proxy_logger.error("Error getting model names: %s", e)

@@ -42,8 +42,8 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 )
 from litellm.proxy.management_helpers.utils import reject_budget_windows
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
-from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.types.proxy.management_endpoints.ui_sso import DefaultTeamSSOParams
 
 if TYPE_CHECKING:
@@ -187,7 +187,7 @@ def _changes_nothing(plan: RosterPlan) -> bool:
 
 
 async def _unchanged_roster(prisma_client: PrismaClient, team_id: str) -> RosterSync | TeamGone:
-    team_row: Final = await TeamRowsRepository().record_by_team_id(team_id, use_writer=True)
+    team_row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id, use_writer=True)
     if team_row is None:
         return TeamGone(team_id=team_id)
     team: Final = LiteLLM_TeamTable.model_validate(team_row.model_dump())

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,12 +9,13 @@ if TYPE_CHECKING:
 
 
 class AdaptiveRouterStateRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustAdaptiveRouterStateRepository, client)
+
     async def records_by_router_name(
         self, router_name: str, *, use_writer: bool = False
-    ) -> list["LiteLLM_AdaptiveRouterState"]:
+    ) -> Sequence["LiteLLM_AdaptiveRouterState"]:
         from prisma.models import LiteLLM_AdaptiveRouterState
 
-        rows: Final = await rust_database.required_repository(RustAdaptiveRouterStateRepository).records_by_router_name(
-            router_name, use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_router_name(router_name, use_writer=use_writer)
         return [LiteLLM_AdaptiveRouterState.model_validate_json(row) for row in rows]

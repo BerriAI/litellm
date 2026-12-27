@@ -9,12 +9,15 @@ if TYPE_CHECKING:
 
 
 class ShadowEvalAttemptRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustShadowEvalAttemptRepository, client)
+
     async def first_record_by_job_id_in_and_outcome_by_created_at_desc(
         self, job_id_in: Sequence[str], outcome: str, *, use_writer: bool = False
     ) -> "LiteLLM_ShadowEvalAttempt | None":
         from prisma.models import LiteLLM_ShadowEvalAttempt
 
-        row: Final = await rust_database.required_repository(
-            RustShadowEvalAttemptRepository
-        ).first_record_by_job_id_in_and_outcome_by_created_at_desc(list(job_id_in), outcome, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_job_id_in_and_outcome_by_created_at_desc(
+            list(job_id_in), outcome, use_writer=use_writer
+        )
         return rust_database.decode(LiteLLM_ShadowEvalAttempt, row)

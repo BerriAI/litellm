@@ -33,9 +33,9 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.agent import AgentRowsRepository
 from litellm.repositories.table_repositories import (
     AgentsRepository,
     ObjectPermissionRepository,
@@ -871,7 +871,9 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        existing_record: Final = await AgentRowsRepository().record_by_agent_id_with_identity(agent_id)
+        existing_record: Final = await database_rows.AgentRowsRepository(
+            prisma_client
+        ).record_by_agent_id_with_identity(agent_id)
         if existing_record is None:
             raise Exception(f"Agent with ID {agent_id} not found")
         try:
@@ -960,7 +962,9 @@ class AgentRegistry:
         # existing row is read up front to restore any sensitive key the
         # caller echoed back redacted (or omitted) rather than persisting
         # the marker -- or nothing -- over the real stored credential.
-        existing_row: Final = await AgentRowsRepository().record_by_agent_id_with_identity(agent_id)
+        existing_row: Final = await database_rows.AgentRowsRepository(prisma_client).record_by_agent_id_with_identity(
+            agent_id
+        )
         try:
             agent_name: Final = agent.get("agent_name")
             existing_litellm_params: Final = parse_agent_litellm_params(
@@ -1055,19 +1059,16 @@ class AgentRegistry:
         Get all agents from the database
         """
         try:
-            agents_from_db: Final = (
-                await AgentRowsRepository().records_with_object_permission_and_identity_by_created_at_desc()
-            )
+            agents_from_db: Final = await database_rows.AgentRowsRepository(
+                prisma_client
+            ).records_with_object_permission_and_identity_by_created_at_desc()
 
             agents: Final[list[dict[str, object]]] = []
             for agent in agents_from_db:
                 agent_dict = agent.model_dump()
                 # object_permission is eagerly loaded via include above
                 if agent.object_permission is not None:
-                    try:
-                        agent_dict["object_permission"] = agent.object_permission.model_dump()
-                    except Exception:
-                        agent_dict["object_permission"] = agent.object_permission.dict()
+                    agent_dict["object_permission"] = agent.object_permission.model_dump()
                 agents.append(agent_dict)
 
             return agents

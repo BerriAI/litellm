@@ -31,8 +31,8 @@ from litellm.models.alert import (
     AlertSummaryGroup,
     AlertView,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
-from litellm.repositories.rows.alert import AlertRowsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -170,6 +170,7 @@ def _alert(row: PrismaRecord) -> Alert:
 
 class AlertRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
+        self._prisma_client: Final = prisma_client
         self._database: Final = cast(  # cast-ok: Prisma transaction exposes bounded raw query methods
             _HistoryDatabase, prisma_client.writer_db
         )
@@ -234,7 +235,9 @@ class AlertRepository:
             )
             return _alert(row)
         except UniqueViolationError:
-            existing: Final = await AlertRowsRepository().record_by_detection_key(key, use_writer=True)
+            existing: Final = await database_rows.AlertRowsRepository(self._prisma_client).record_by_detection_key(
+                key, use_writer=True
+            )
             if existing is None:
                 raise
             return _alert(existing)
@@ -260,7 +263,9 @@ class AlertRepository:
         )
 
     async def get(self, alert_id: int) -> Alert | None:
-        row: Final = await AlertRowsRepository().record_by_id(alert_id, use_writer=True)
+        row: Final = await database_rows.AlertRowsRepository(self._prisma_client).record_by_id(
+            alert_id, use_writer=True
+        )
         return None if row is None else _alert(row)
 
     async def set_status(self, alert_id: int, status: AlertStatus, actor: str) -> Alert | None:

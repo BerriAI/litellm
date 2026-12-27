@@ -77,6 +77,12 @@ def required_repository(kind: Callable[[RustDatabase], RepositoryT]) -> Reposito
     return found
 
 
+def connected_repository(kind: Callable[[RustDatabase], RepositoryT], client: object) -> RepositoryT:
+    if client is None:
+        raise RuntimeError("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
+    return required_repository(kind)
+
+
 def decode(model_class: type[ModelT], payload: str | None) -> ModelT | None:
     """The domain model a Rust repository's JSON answer describes, or None when it found no row."""
     return None if payload is None else model_class.model_validate_json(payload)

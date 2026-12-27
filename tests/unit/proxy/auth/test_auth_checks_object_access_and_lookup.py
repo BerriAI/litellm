@@ -1488,7 +1488,6 @@ async def test_team_lookup_fails_at_the_db_lookup_deadline_while_writes_stay_unb
     """Team, user, budget, and membership reads share the key lookup's deadline through
     the typed table wrappers; writes do not, since a slow write must land rather than
     fail the request that already passed auth."""
-    from litellm.proxy.auth.auth_checks import _DeadlineBoundedTable
     from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
     from litellm.repositories.table_repositories import TeamRepository
 
@@ -1506,7 +1505,7 @@ async def test_team_lookup_fails_at_the_db_lookup_deadline_while_writes_stay_unb
             await _get_team_db_check(team_id="stalled-team", prisma_client=prisma)  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
         assert time.monotonic() - started < 2
 
-        written: Final = await _DeadlineBoundedTable(TeamRepository(prisma).table, "team").update(
+        written: Final = await TeamRepository(prisma).table.update(
             where={"team_id": "slow-write"}, data={"spend": 1.0}
         )
 

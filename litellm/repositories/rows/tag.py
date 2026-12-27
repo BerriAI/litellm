@@ -9,12 +9,15 @@ if TYPE_CHECKING:
 
 
 class TagRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustTagRepository, client)
+
     async def records_by_tag_name_in_with_budget(
         self, tag_name_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_TagTable"]:
+    ) -> Sequence["LiteLLM_TagTable"]:
         from prisma.models import LiteLLM_TagTable
 
-        rows: Final = await rust_database.required_repository(RustTagRepository).records_by_tag_name_in_with_budget(
+        rows: Final = await self._repository.records_by_tag_name_in_with_budget(
             list(tag_name_in), use_writer=use_writer
         )
         return [LiteLLM_TagTable.model_validate_json(row) for row in rows]

@@ -8,10 +8,11 @@ if TYPE_CHECKING:
 
 
 class AppRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustAppRepository, client)
+
     async def record_by_app_id(self, app_id: str, *, use_writer: bool = False) -> "LiteLLM_AppTable | None":
         from prisma.models import LiteLLM_AppTable
 
-        row: Final = await rust_database.required_repository(RustAppRepository).record_by_app_id(
-            app_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_app_id(app_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_AppTable, row)

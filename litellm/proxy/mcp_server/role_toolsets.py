@@ -11,7 +11,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.db import readable_mcp_server, servers_with_accounts
 from litellm.proxy.mcp_server.role_write_rules import gateway_only, in_service
 from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
-from litellm.repositories.rows.mcp_server import McpServerRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.types.mcp import DEFAULT_SUBJECT_TOKEN_TYPE
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
@@ -101,7 +101,7 @@ async def servers_open_to_roles(prisma_client: "PrismaClient", server_ids: Seque
     configured: Final = global_mcp_server_manager.config_mcp_servers
     named: Final = tuple(dict.fromkeys(server_ids))
     asked: Final = frozenset(named)
-    rows: Final = await McpServerRowsRepository().records(use_writer=True)
+    rows: Final = await database_rows.McpServerRowsRepository(prisma_client).records(use_writer=True)
     saved: Final = {row.server_id: readable_mcp_server(row) for row in rows if row.server_id in asked}
     with_accounts: Final = await servers_with_accounts(prisma_client.writer_db, named)
     return tuple(each for each in named if each not in with_accounts and _may_be_added(each, saved, configured))
@@ -133,7 +133,7 @@ async def check_role_toolset(
 
         configured: Final = global_mcp_server_manager.config_mcp_servers
         # Every row, as the request decides how many servers it names and one query binds only so many.
-        rows: Final = await McpServerRowsRepository().records(use_writer=True)
+        rows: Final = await database_rows.McpServerRowsRepository(prisma_client).records(use_writer=True)
         if new_name:
             _refuse_group_name(new_name, rows, configured)
         named: Final = tuple(tool["server_id"] for tool in added)

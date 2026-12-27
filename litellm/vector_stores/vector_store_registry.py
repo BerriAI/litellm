@@ -15,8 +15,7 @@ from typing_extensions import TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, remove_items_at_indices
-from litellm.repositories.rows.managed_vector_store_index import ManagedVectorStoreIndexRowsRepository
-from litellm.repositories.rows.managed_vector_stores import ManagedVectorStoresRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )
@@ -125,7 +124,9 @@ class VectorStoreIndexRegistry:
         """
         vector_stores_from_db: Final[list[LiteLLM_ManagedVectorStoreIndex]] = []
         if prisma_client is not None:
-            _vector_stores_from_db: Final = await ManagedVectorStoreIndexRowsRepository().records_by_created_at_desc()
+            _vector_stores_from_db: Final = await database_rows.ManagedVectorStoreIndexRowsRepository(
+                prisma_client
+            ).records_by_created_at_desc()
             for vector_store in _vector_stores_from_db:
                 _dict_vector_store = dict(vector_store)
                 _litellm_managed_vector_store = LiteLLM_ManagedVectorStoreIndex.model_validate(
@@ -140,7 +141,7 @@ class VectorStoreIndexRegistry:
     async def get_vector_store_indexes_from_db_writer(
         client: "WriterPinnedClient",
     ) -> tuple[LiteLLM_ManagedVectorStoreIndex, ...]:
-        rows: Final = await ManagedVectorStoreIndexRowsRepository().records(prefer_writer=True)
+        rows: Final = await database_rows.ManagedVectorStoreIndexRowsRepository(client).records(prefer_writer=True)
         indexes: Final = tuple(VectorStoreIndexRegistry._valid_index_from_db_row(row) for row in rows)
         return tuple(index for index in indexes if index is not None)
 
@@ -466,7 +467,9 @@ class VectorStoreRegistry:
         """
         vector_stores_from_db: Final[list[LiteLLM_ManagedVectorStore]] = []
         if prisma_client is not None:
-            _vector_stores_from_db: Final = await ManagedVectorStoresRowsRepository().records_by_created_at_desc()
+            _vector_stores_from_db: Final = await database_rows.ManagedVectorStoresRowsRepository(
+                prisma_client
+            ).records_by_created_at_desc()
             for vector_store in _vector_stores_from_db:
                 _dict_vector_store = _row_fields(vector_store)
                 _litellm_managed_vector_store = LiteLLM_ManagedVectorStore(
@@ -481,9 +484,9 @@ class VectorStoreRegistry:
     async def get_vector_stores_by_name_from_db(
         client: "WriterPinnedClient", vector_store_name: str
     ) -> tuple[LiteLLM_ManagedVectorStore, ...]:
-        rows: Final = await ManagedVectorStoresRowsRepository().records_by_vector_store_name_by_created_at_desc(
-            vector_store_name, prefer_writer=True
-        )
+        rows: Final = await database_rows.ManagedVectorStoresRowsRepository(
+            client
+        ).records_by_vector_store_name_by_created_at_desc(vector_store_name, prefer_writer=True)
         return _VECTOR_STORE_ROWS.validate_python(tuple(dict(row) for row in rows))
 
     def get_credentials_for_vector_store(self, vector_store_id: str) -> dict[str, object]:

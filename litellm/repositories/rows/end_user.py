@@ -9,22 +9,21 @@ if TYPE_CHECKING:
 
 
 class EndUserRowsRepository:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustEndUserRepository, client)
+
     async def record_by_user_id(self, user_id: str, *, use_writer: bool = False) -> "LiteLLM_EndUserTable | None":
         from prisma.models import LiteLLM_EndUserTable
 
-        row: Final = await rust_database.required_repository(RustEndUserRepository).record_by_user_id(
-            user_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.record_by_user_id(user_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_EndUserTable, row)
 
     async def records_by_user_id_in(
         self, user_id_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_EndUserTable"]:
+    ) -> Sequence["LiteLLM_EndUserTable"]:
         from prisma.models import LiteLLM_EndUserTable
 
-        rows: Final = await rust_database.required_repository(RustEndUserRepository).records_by_user_id_in(
-            list(user_id_in), use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_user_id_in(list(user_id_in), use_writer=use_writer)
         return [LiteLLM_EndUserTable.model_validate_json(row) for row in rows]
 
     async def first_record_by_user_id_with_budget_and_object_permission(
@@ -32,15 +31,15 @@ class EndUserRowsRepository:
     ) -> "LiteLLM_EndUserTable | None":
         from prisma.models import LiteLLM_EndUserTable
 
-        row: Final = await rust_database.required_repository(
-            RustEndUserRepository
-        ).first_record_by_user_id_with_budget_and_object_permission(user_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_user_id_with_budget_and_object_permission(
+            user_id, use_writer=use_writer
+        )
         return rust_database.decode(LiteLLM_EndUserTable, row)
 
-    async def records(self, *, use_writer: bool = False) -> list["LiteLLM_EndUserTable"]:
+    async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_EndUserTable"]:
         from prisma.models import LiteLLM_EndUserTable
 
-        rows: Final = await rust_database.required_repository(RustEndUserRepository).records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_EndUserTable.model_validate_json(row) for row in rows]
 
     async def first_record_by_user_id_with_budget(
@@ -48,17 +47,13 @@ class EndUserRowsRepository:
     ) -> "LiteLLM_EndUserTable | None":
         from prisma.models import LiteLLM_EndUserTable
 
-        row: Final = await rust_database.required_repository(RustEndUserRepository).first_record_by_user_id_with_budget(
-            user_id, use_writer=use_writer
-        )
+        row: Final = await self._repository.first_record_by_user_id_with_budget(user_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_EndUserTable, row)
 
     async def records_by_budget_id_in(
         self, budget_id_in: Sequence[str], *, use_writer: bool = False
-    ) -> list["LiteLLM_EndUserTable"]:
+    ) -> Sequence["LiteLLM_EndUserTable"]:
         from prisma.models import LiteLLM_EndUserTable
 
-        rows: Final = await rust_database.required_repository(RustEndUserRepository).records_by_budget_id_in(
-            list(budget_id_in), use_writer=use_writer
-        )
+        rows: Final = await self._repository.records_by_budget_id_in(list(budget_id_in), use_writer=use_writer)
         return [LiteLLM_EndUserTable.model_validate_json(row) for row in rows]

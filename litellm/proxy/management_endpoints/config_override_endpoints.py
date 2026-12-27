@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.repositories.rows.config_overrides import ConfigOverridesRowsRepository
+from litellm.repositories import rows as database_rows
 
 try:
     from prisma.errors import RecordNotFoundError
@@ -389,7 +389,9 @@ async def update_hashicorp_vault_config(
 
     # Merge ALL fields the user didn't send: try DB first, fall back to env vars.
     # Omitted field = keep existing; empty string = clear/remove the field.
-    existing_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("hashicorp_vault")
+    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "hashicorp_vault"
+    )
     existing_decrypted: dict[str, object] | None = None
     env_values: dict[str, str | None] = {}
     if existing_record is not None and existing_record.config_value is not None:
@@ -523,7 +525,9 @@ async def get_hashicorp_vault_config(
     field_schema: Final = _build_field_schema(HashicorpVaultConfig)
 
     # Try to load from DB
-    db_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("hashicorp_vault")
+    db_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "hashicorp_vault"
+    )
 
     if db_record is not None and db_record.config_value is not None:
         config_data: Final = parse_config_value(db_record.config_value)
@@ -578,7 +582,9 @@ async def delete_hashicorp_vault_config(
 
     # Capture the prior config before delete so the audit-log row can
     # show *what* was removed (keys only — values get redacted).
-    existing_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("hashicorp_vault")
+    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "hashicorp_vault"
+    )
     before_config: dict[str, object] | None = None
     if existing_record is not None and existing_record.config_value is not None:
         try:
@@ -713,7 +719,9 @@ async def update_cyberark_config(
 
     # Merge ALL fields the user didn't send: try DB first, fall back to env vars.
     # Omitted field = keep existing; empty string = clear/remove the field.
-    existing_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("cyberark")
+    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "cyberark"
+    )
     existing_decrypted: dict[str, object] | None = None  # mutable-ok: DB payload  # rebind-ok: set when record exists
     env_values: dict[str, str | None] = {}  # mutable-ok: env snapshot  # rebind-ok: populated when no DB record exists
     if existing_record is not None and existing_record.config_value is not None:
@@ -823,7 +831,9 @@ async def get_cyberark_config(
 
     field_schema: Final = _build_field_schema(CyberArkConfig)
 
-    db_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("cyberark")
+    db_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "cyberark"
+    )
 
     if db_record is not None and db_record.config_value is not None:
         config_data: Final = parse_config_value(db_record.config_value)
@@ -873,7 +883,9 @@ async def delete_cyberark_config(
             detail=CommonProxyErrors.db_not_connected_error.value,
         )
 
-    existing_record: Final = await ConfigOverridesRowsRepository().record_by_config_type("cyberark")
+    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+        "cyberark"
+    )
     before_config: dict[str, object] | None = None  # mutable-ok: audit snapshot  # rebind-ok: set when decrypts
     if existing_record is not None and existing_record.config_value is not None:
         try:

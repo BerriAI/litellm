@@ -118,6 +118,8 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
 from litellm.rust_bridge._rust import RedisStoreError
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.parametrize("value", ("false", 0, 1, [], {}))
 def test_key_lens_policy_rejects_non_boolean_values(value: object) -> None:
@@ -17105,8 +17107,7 @@ async def test_regenerate_applies_normalized_mcp_object_permission():
     )
     existing_key = _make_regenerate_existing_key()
     mock_prisma_client = AsyncMock()
-    mock_repo = MagicMock()
-    mock_repo.table.find_unique = AsyncMock(return_value=existing_key)
+    mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key)
     execute_mock = AsyncMock(return_value=MagicMock())
 
     with (
@@ -17116,10 +17117,6 @@ async def test_regenerate_applies_normalized_mcp_object_permission():
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
         patch("litellm.proxy.proxy_server.hash_token", lambda token: "hashed-old"),
-        patch(
-            "litellm.proxy.management_endpoints.key_management_endpoints.VerificationTokenRepository",
-            return_value=mock_repo,
-        ),
         patch(
             "litellm.proxy.management_endpoints.key_management_endpoints.TeamMemberPermissionChecks.can_team_member_execute_key_management_endpoint",
             new_callable=AsyncMock,

@@ -114,10 +114,9 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_metadata,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
-from litellm.repositories.rows.managed_file import ManagedFileRowsRepository
-from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (  # pyright: ignore[reportAttributeAccessIssue]
@@ -1552,7 +1551,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return LiteLLM_ManagedFileTable.model_validate(result)
 
         ## CHECK DB
-        db_object = await ManagedFileRowsRepository().first_record_by_unified_file_id(file_id)
+        db_object = await database_rows.ManagedFileRowsRepository(self.prisma_client).first_record_by_unified_file_id(
+            file_id
+        )
 
         if db_object:
             return LiteLLM_ManagedFileTable.model_validate(db_object.model_dump())
@@ -1564,7 +1565,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     ) -> OpenAIFileObject:
         file_table: Final = _managed_file_table(self.prisma_client)
         ## get old value
-        initial_value = await ManagedFileRowsRepository().first_record_by_unified_file_id(file_id)
+        initial_value = await database_rows.ManagedFileRowsRepository(
+            self.prisma_client
+        ).first_record_by_unified_file_id(file_id)
         if initial_value is None:
             raise Exception(f"LiteLLM Managed File object with id={file_id} not found")
         ## delete old value
@@ -1599,7 +1602,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
 
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_file = await ManagedFileRowsRepository().first_record_by_unified_file_id(unified_file_id)
+        managed_file = await database_rows.ManagedFileRowsRepository(
+            self.prisma_client
+        ).first_record_by_unified_file_id(unified_file_id)
 
         if managed_file:
             return can_access_resource(
@@ -1613,7 +1618,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
 
     async def can_user_call_unified_object_id(self, unified_object_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_object = await ManagedObjectRowsRepository().first_record_by_unified_object_id(unified_object_id)
+        managed_object = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).first_record_by_unified_object_id(unified_object_id)
 
         if managed_object:
             return can_access_resource(
@@ -1725,7 +1732,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return
         if self.prisma_client is None:
             return
-        batch_row = await ManagedObjectRowsRepository().first_record_by_unified_object_id(response.id)
+        batch_row = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).first_record_by_unified_object_id(response.id)
         if batch_row is None or (batch_row.created_by is None and batch_row.team_id is None):
             return
         owner_identity = UserAPIKeyAuth(user_id=batch_row.created_by, team_id=batch_row.team_id)
@@ -1898,9 +1907,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
             if saved is not None or not size_bytes:
                 return
-            latest_row = await ManagedFileRowsRepository().first_record_by_unified_file_id(
-                stored.unified_file_id, use_writer=True
-            )
+            latest_row = await database_rows.ManagedFileRowsRepository(
+                self.prisma_client
+            ).first_record_by_unified_file_id(stored.unified_file_id, use_writer=True)
             current_row = (
                 None if latest_row is None else LiteLLM_ManagedFileTable.model_validate(latest_row.model_dump())
             )
@@ -3407,7 +3416,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         MAX_MATCHES_TO_RETURN = 10
 
-        batches = await ManagedObjectRowsRepository().records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take(
+        batches = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take(
             "batch", False, ["failed", "expired", "cancelled", "stale_expired"], MAX_MATCHES_TO_RETURN
         )
 
@@ -3645,7 +3656,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             # Check database for storage backend info
             # IMPORTANT: The database stores the base64 encoded unified_file_id (not the decoded version)
             # So we query with the original file_id (which is base64 encoded)
-            db_file = await ManagedFileRowsRepository().first_record_by_unified_file_id(file_id)
+            db_file = await database_rows.ManagedFileRowsRepository(self.prisma_client).first_record_by_unified_file_id(
+                file_id
+            )
 
             if not db_file or not db_file.storage_backend or not db_file.storage_url:
                 continue

@@ -28,7 +28,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     _hash_token_if_needed,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     hash_token_if_needed,
 )
-from litellm.repositories.rows.deleted_verification_token import DeletedVerificationTokenRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.secret_managers.base_secret_manager import BaseSecretManager
 
 if TYPE_CHECKING:
@@ -439,11 +439,9 @@ class KeyManagementEventHooks:
             from litellm.proxy.proxy_server import prisma_client
 
             if prisma_client is not None:
-                initial: Final = (
-                    await DeletedVerificationTokenRowsRepository().first_record_by_key_id_by_deleted_at_asc(
-                        key_id, use_writer=True
-                    )
-                )
+                initial: Final = await database_rows.DeletedVerificationTokenRowsRepository(
+                    prisma_client
+                ).first_record_by_key_id_by_deleted_at_asc(key_id, use_writer=True)
                 if initial is not None:
                     return f"virtual-key-{initial.token}"
         return f"virtual-key-{key.token}"

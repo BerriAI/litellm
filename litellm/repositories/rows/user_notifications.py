@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -8,10 +9,11 @@ if TYPE_CHECKING:
 
 
 class UserNotificationsRowsRepository:
-    async def records(self, *, use_writer: bool = False) -> list["LiteLLM_UserNotifications"]:
+    def __init__(self, client: object) -> None:
+        self._repository: Final = rust_database.connected_repository(RustUserNotificationsRepository, client)
+
+    async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_UserNotifications"]:
         from prisma.models import LiteLLM_UserNotifications
 
-        rows: Final = await rust_database.required_repository(RustUserNotificationsRepository).records(
-            use_writer=use_writer
-        )
+        rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_UserNotifications.model_validate_json(row) for row in rows]

@@ -54,14 +54,12 @@ from litellm.proxy.management_helpers.utils import (
     validate_scalar_budget_attachment,
 )
 from litellm.proxy.utils import PrismaClient, handle_exception_on_proxy
+from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.project_repository import ProjectRepository, project_model_spend
-from litellm.repositories.rows.project import ProjectRowsRepository
-from litellm.repositories.rows.team import TeamRowsRepository
-from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -178,7 +176,11 @@ async def _check_user_permission_for_project(
     if not team_id or not user_api_key_dict.user_id or not team_admin_may_manage_projects(general_settings):
         return False
 
-    team_row: Final = team_object if team_object is not None else await TeamRowsRepository().record_by_team_id(team_id)
+    team_row: Final = (
+        team_object
+        if team_object is not None
+        else await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
+    )
     if team_row is None:
         return False
 
@@ -196,7 +198,7 @@ async def _can_view_team_projects(
         return True
     if not team_id or not user_api_key_dict.user_id:
         return False
-    team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
+    team_row: Final = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
     if team_row is None:
         return False
     team: Final = LiteLLM_TeamTable.model_validate(team_row.model_dump())
@@ -222,7 +224,7 @@ async def _validate_team_exists(
     prisma_client: PrismaClient,
 ) -> "prisma_models.LiteLLM_TeamTable":
     """Validate that a team exists. Returns the team row."""
-    team = await TeamRowsRepository().record_by_team_id(team_id)
+    team = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(team_id)
 
     if team is None:
         raise ProxyException(
@@ -791,7 +793,9 @@ async def new_project(
             data.project_id = str(uuid.uuid4())
         else:
             # Check if project_id already exists
-            existing_project = await ProjectRowsRepository().record_by_project_id(data.project_id)
+            existing_project = await database_rows.ProjectRowsRepository(prisma_client).record_by_project_id(
+                data.project_id
+            )
             if existing_project is not None:
                 raise ProxyException(
                     message=f"Project id = {data.project_id} already exists. Please use a different project id.",
@@ -958,9 +962,9 @@ async def update_project(
             )
 
         # Fetch existing project
-        existing_project: (
-            prisma_models.LiteLLM_ProjectTable | None
-        ) = await ProjectRowsRepository().record_by_project_id(data.project_id)
+        existing_project: prisma_models.LiteLLM_ProjectTable | None = await database_rows.ProjectRowsRepository(
+            prisma_client
+        ).record_by_project_id(data.project_id)
 
         if existing_project is None:
             raise ProxyException(
@@ -1081,9 +1085,9 @@ async def update_project(
         )
 
         if data.team_id is not None:
-            current_project_record: Final = await ProjectRowsRepository().record_by_project_id(
-                data.project_id, use_writer=True
-            )
+            current_project_record: Final = await database_rows.ProjectRowsRepository(
+                prisma_client
+            ).record_by_project_id(data.project_id, use_writer=True)
             current_project: Final = (
                 LiteLLM_ProjectTable.model_validate(record_to_dict(current_project_record))
                 if current_project_record is not None
@@ -1243,7 +1247,7 @@ async def delete_project(
 
         for project_id in data.project_ids:
             # Check if project exists
-            existing_project = await ProjectRowsRepository().record_by_project_id(project_id)
+            existing_project = await database_rows.ProjectRowsRepository(prisma_client).record_by_project_id(project_id)
 
             if existing_project is None:
                 raise ProxyException(
@@ -1338,9 +1342,9 @@ async def project_info(
             )
 
         # Fetch project
-        project: (
-            prisma_models.LiteLLM_ProjectTable | None
-        ) = await ProjectRowsRepository().record_by_project_id_with_budget_and_object_permission(project_id)
+        project: prisma_models.LiteLLM_ProjectTable | None = await database_rows.ProjectRowsRepository(
+            prisma_client
+        ).record_by_project_id_with_budget_and_object_permission(project_id)
 
         if project is None:
             raise ProxyException(
@@ -1395,13 +1399,13 @@ async def list_projects(
 
         # If proxy admin, get all projects
         if user_api_key_has_admin_view(user_api_key_dict):
-            projects: Sequence[
-                prisma_models.LiteLLM_ProjectTable
-            ] = await ProjectRowsRepository().records_with_budget_and_object_permission()
+            projects: Sequence[prisma_models.LiteLLM_ProjectTable] = await database_rows.ProjectRowsRepository(
+                prisma_client
+            ).records_with_budget_and_object_permission()
         else:
-            user_record: Final = await UserRowsRepository().record_by_user_id_with_organization_memberships(
-                user_api_key_dict.user_id
-            )
+            user_record: Final = await database_rows.UserRowsRepository(
+                prisma_client
+            ).record_by_user_id_with_organization_memberships(user_api_key_dict.user_id)
             user: Final = None if user_record is None else LiteLLM_UserTable.model_validate(user_record.model_dump())
             projects = await _project_table(prisma_client).find_many(
                 where=_visible_projects_where(user.teams if user is not None else [], org_admin_org_ids(user)),

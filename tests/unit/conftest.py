@@ -758,3 +758,10 @@ def in_operator_error(value: Container[object]) -> str:
     with pytest.raises(TypeError) as native:
         _ = "key" in value
     return str(native.value)
+
+
+@pytest.fixture
+def row_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.row_stores import install_row_stores
+
+    install_row_stores(monkeypatch)

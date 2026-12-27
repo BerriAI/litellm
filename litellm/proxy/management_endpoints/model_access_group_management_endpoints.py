@@ -45,11 +45,11 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
     AccessGroupBudgetRequest,
@@ -638,7 +638,9 @@ async def update_deployments_with_access_group(
         The (model_id, updated model_info) pair of every deployment actually written,
         so callers can verify each one survived the post-write reload
     """
-    deployments: Final = await ProxyModelRowsRepository().records_by_model_name_in(model_names)
+    deployments: Final = await database_rows.ProxyModelRowsRepository(prisma_client).records_by_model_name_in(
+        model_names
+    )
     verbose_proxy_logger.debug("Found %s deployments for model_names: %s", len(deployments), model_names)
 
     found_names: Final = {deployment.model_name for deployment in deployments}
@@ -721,7 +723,7 @@ def _model_names_of(deployments: Sequence[_DeploymentRow]) -> tuple[str, ...]:
 
 
 async def _find_deployment_or_400(model_id: str, prisma_client: PrismaClient) -> object:
-    deployment: Final = await ProxyModelRowsRepository().record_by_model_id(model_id)
+    deployment: Final = await database_rows.ProxyModelRowsRepository(prisma_client).record_by_model_id(model_id)
     if deployment is None:
         raise HTTPException(
             status_code=400,

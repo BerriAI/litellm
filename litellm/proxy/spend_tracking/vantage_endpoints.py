@@ -1,10 +1,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from typing import (
-    TYPE_CHECKING,
-    Final,
-    Protocol,
-    cast,  # noqa: TID251  # the config repository's table protocol omits find_first
+    Final,  # noqa: TID251  # the config repository's table protocol omits find_first
 )
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -22,9 +19,8 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.rows.config import ConfigRowsRepository
 from litellm.types.proxy.vantage_endpoints import (
     VantageDryRunRequest,
     VantageExportRequest,
@@ -35,26 +31,11 @@ from litellm.types.proxy.vantage_endpoints import (
     VantageSettingsView,
 )
 
-if TYPE_CHECKING:
-    from litellm.proxy.proxy_server import PrismaClient
-
 router: Final = APIRouter()
 
 _sensitive_masker: Final = SensitiveDataMasker()
 
 VANTAGE_SETTINGS_PARAM_NAME: Final = "vantage_settings"
-
-
-class _VantageConfigRow(Protocol):
-    """The ``LiteLLM_Config`` row holding ``vantage_settings``, as this module reads it."""
-
-    @property
-    def param_value(self) -> str | Mapping[str, str] | None: ...
-
-
-def _config_table(prisma_client: "PrismaClient") -> TableActions[_VantageConfigRow]:
-    repository_table: Final = ConfigRepository(prisma_client).table
-    return cast(TableActions[_VantageConfigRow], repository_table)  # cast-ok: repo protocol omits find_first
 
 
 def _get_registered_vantage_logger():
@@ -108,7 +89,9 @@ async def _get_vantage_settings():
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
+    vantage_config: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+        VANTAGE_SETTINGS_PARAM_NAME
+    )
     if vantage_config is None or vantage_config.param_value is None:
         return {}
 
@@ -277,7 +260,9 @@ async def is_vantage_setup_in_db() -> bool:
         if prisma_client is None:
             return False
 
-        vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
+        vantage_config: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+            VANTAGE_SETTINGS_PARAM_NAME
+        )
 
         return vantage_config is not None and vantage_config.param_value is not None
 
@@ -549,7 +534,9 @@ async def delete_vantage_settings(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
 
-        vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
+        vantage_config: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+            VANTAGE_SETTINGS_PARAM_NAME
+        )
 
         if vantage_config is None:
             raise HTTPException(

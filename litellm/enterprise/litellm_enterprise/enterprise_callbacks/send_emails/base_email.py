@@ -67,8 +67,7 @@ from litellm.proxy.common_utils.budget_alerts import (
 from litellm.proxy.common_utils.budget_alerts import (
     parse_budget_alert_recipients as _parse_email_list,
 )
-from litellm.repositories.rows.invitation_link import InvitationLinkRowsRepository
-from litellm.repositories.rows.user import UserRowsRepository
+from litellm.repositories import rows as database_rows
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import LITELLM_LOGO_URL
 
@@ -986,7 +985,7 @@ class BaseEmailLogger(CustomLogger):
             verbose_proxy_logger.debug(f"Prisma client not found. Unable to lookup user email for user_id: {user_id}")
             return None
 
-        user_row = await UserRowsRepository().record_by_user_id(user_id)
+        user_row = await database_rows.UserRowsRepository(prisma_client).record_by_user_id(user_id)
 
         if user_row is not None:
             return user_row.user_email
@@ -1064,7 +1063,9 @@ class BaseEmailLogger(CustomLogger):
 
         try:
             # Try to get existing invitation
-            existing_invitations = await InvitationLinkRowsRepository().records_by_user_id_by_created_at_desc(user_id)
+            existing_invitations = await database_rows.InvitationLinkRowsRepository(
+                prisma_client
+            ).records_by_user_id_by_created_at_desc(user_id)
 
             return await welcome_mail_invitation(
                 invitee=user_id,
