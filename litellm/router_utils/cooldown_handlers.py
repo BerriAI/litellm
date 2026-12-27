@@ -134,7 +134,7 @@ _ACCOUNT_REJECTION_CODES_BY_HEADER: Final[Mapping[str, frozenset[str]]] = Mappin
 )
 _OWN_AUTHORIZATION_HANDLER_FLAG: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
 _KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
-_ENV_REFERENCE_PREFIX: Final = "os.environ/"
+_SECRET_REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
 _OPENAI_PROVIDERS: Final = frozenset({"openai", "text-completion-openai"})
 _KEY_REJECTION_CODE: Final = "invalid_api_key"
 _KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
@@ -1230,7 +1230,8 @@ def _sends_its_own_credential(
         any(source.get("oauth_client_credentials") is True for source in sources)
         or any(not WIF_SECRET_BEARING_KEYS.isdisjoint(source) for source in sources)
         or any(source.get("anthropic_auth_type") == "claude_subscription" for source in sources)
-        or (provider == "anthropic" and any(_is_claude_oauth_token(source.get("api_key")) for source in sources))
+        or (provider == "anthropic" and any(map(_is_claude_oauth_token, _call_api_keys(deployment, router_defaults))))
+        or (provider in _OPENAI_PROVIDERS and _uses_openai_workload_identity(sources))
         or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
         or (
             provider in _OPENAI_PROVIDERS
@@ -1240,15 +1241,50 @@ def _sends_its_own_credential(
     )
 
 
+def _call_api_keys(deployment: Deployment, router_defaults: Mapping[str, object]) -> tuple[object, ...]:
+    """The api_key values a call can send. The deployment's own api_key beats a credential the router defaults name."""
+    own_key: Final = deployment.litellm_params.api_key
+    default_credential_name: Final = router_defaults.get("litellm_credential_name")
+    return (
+        router_defaults.get("api_key"),
+        own_key,
+        _named_credential_values(deployment.litellm_params.litellm_credential_name).get("api_key"),
+        _named_credential_values(
+            default_credential_name if isinstance(default_credential_name, str) and own_key is None else None
+        ).get("api_key"),
+    )
+
+
 def _is_claude_oauth_token(api_key: object) -> bool:
+    """A key reference that cannot be read counts as a token, keeping the old cooldown rather than excusing it."""
     from litellm.secret_managers.main import get_secret_str
 
-    own_key: Final = (
-        get_secret_str(api_key, default_value="")
-        if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX)
-        else api_key
-    )
+    if not isinstance(api_key, str) or not api_key.startswith(_SECRET_REFERENCE_PREFIXES):
+        return isinstance(api_key, str) and api_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+    try:
+        own_key: Final = get_secret_str(api_key)
+    except Exception:  # noqa: BLE001  # any secret manager or OIDC failure keeps the old cooldown
+        return True
     return isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+
+
+def _uses_openai_workload_identity(sources: tuple[Mapping[str, object], ...]) -> bool:
+    """The OpenAI handler's own check for a workload identity token, which reads the identity env vars too."""
+    from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
+
+    api_key: Final = _first_configured(sources, "api_key")
+    api_base: Final = _first_configured(sources, "api_base")
+    try:
+        config: Final = resolve_openai_workload_identity_config(
+            api_key=api_key if isinstance(api_key, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+            litellm_params=MappingProxyType(
+                dict(itertools.chain.from_iterable(source.items() for source in reversed(sources)))
+            ),
+        )
+    except Exception:  # noqa: BLE001  # an incomplete identity raises in the handler too, so keep the old cooldown
+        return True
+    return config is not None
 
 
 def _call_extra_header_names(call_params: Mapping[str, object], deployment: Deployment) -> frozenset[str]:

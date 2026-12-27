@@ -3788,6 +3788,69 @@ def test_a_deployment_own_credential_set_outside_its_params_still_drops_the_call
     assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
 
 
+@pytest.mark.parametrize(
+    ("openai_api_key", "caller_failure"),
+    [pytest.param(None, False, id="identity_token_replaces_the_caller_key"), pytest.param("env-key", True, id="env_key")],
+)
+def test_a_caller_authorization_does_not_count_when_env_workload_identity_sends_its_own_token(
+    openai_api_key: str | None, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "provider")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "service-account")
+    monkeypatch.setenv("OPENAI_IDENTITY_TOKEN_FILE", "/var/run/token")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    if openai_api_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", openai_api_key)
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol"})
+    details: Final = {"litellm_params": {"extra_headers": {"Authorization": "caller-token"}}, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    "api_key",
+    [
+        pytest.param("oidc/env/QA_CLAUDE_OAUTH_TOKEN", id="oidc_reference_to_a_claude_token"),
+        pytest.param("os.environ/oidc/env/QA_UNSET_REFERENCE", id="unreadable_reference"),
+    ],
+)
+def test_a_caller_x_api_key_does_not_count_when_the_deployment_key_reference_is_a_claude_token_or_unreadable(
+    api_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QA_CLAUDE_OAUTH_TOKEN", _CLAUDE_OAUTH_TOKEN)
+    monkeypatch.delenv("QA_UNSET_REFERENCE", raising=False)
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": api_key}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {"x-api-key": "caller-key"}}, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
+def test_a_caller_x_api_key_counts_when_the_deployment_own_key_beats_a_router_default_claude_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="claude-oauth", credential_info={}, credential_values={"api_key": _CLAUDE_OAUTH_TOKEN}
+            )
+        ],
+    )
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"}
+    )
+    router_defaults: Final = {"litellm_credential_name": "claude-oauth"}
+    details: Final = {"litellm_params": {"extra_headers": {"x-api-key": "caller-key"}}, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is True
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )
