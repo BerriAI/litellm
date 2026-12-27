@@ -1897,3 +1897,20 @@ def test_a_span_opened_after_a_cached_first_round_reports_the_first_chunk_of_its
         "the first chunk predates the provider call the span starts at"
     )
     assert event.time_to_first_chunk_seconds is None
+
+
+def test_a_request_every_round_of_which_the_cache_answered_reports_its_first_chunk() -> None:
+    cached_first_chunk_at: Final = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    cached_follow_up_first_chunk_at: Final = datetime(2026, 1, 1, 0, 0, 4, tzinfo=timezone.utc)
+
+    event: Final = LLMCallEvent.from_dict(
+        {
+            "completion_start_time": cached_first_chunk_at,
+            "first_token_api_call_start_time": None,
+            "last_provider_call_completion_start_time": cached_follow_up_first_chunk_at,
+        }
+    )
+
+    assert event.completion_start_seconds == cached_first_chunk_at.timestamp(), (
+        "the first chunk was reported after the tool round although no provider call delayed the span"
+    )

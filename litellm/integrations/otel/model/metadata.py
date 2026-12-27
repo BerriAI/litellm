@@ -458,16 +458,16 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
 
 
 def _completion_start_seconds(kwargs: Mapping[str, object]) -> float | None:
-    """The first chunk a provider streamed, since a span never starts before its provider call.
-
-    An earlier round answered from the cache stamps a first chunk that predates the span.
-    """
+    """The request's first chunk, or the first one a provider streamed when a cached round answered before the
+    provider call the span starts at."""
+    first_chunk: Final = _epoch_seconds(kwargs.get("completion_start_time"))
+    provider_call_start: Final = _epoch_seconds(kwargs.get("api_call_start_time"))
+    if first_chunk is None or provider_call_start is None:
+        return first_chunk
     first_chunk_came_from_cache: Final = kwargs.get("first_token_api_call_start_time", ...) is None
-    return _epoch_seconds(
-        core_helpers.completion_start_time_of_last_provider_call(kwargs)
-        if first_chunk_came_from_cache
-        else kwargs.get("completion_start_time")
-    )
+    if first_chunk_came_from_cache and first_chunk < provider_call_start:
+        return _epoch_seconds(core_helpers.completion_start_time_of_last_provider_call(kwargs))
+    return first_chunk
 
 
 def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:
