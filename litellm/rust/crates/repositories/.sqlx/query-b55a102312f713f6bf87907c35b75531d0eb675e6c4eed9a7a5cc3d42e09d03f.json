@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DeletedTeamTable\" AS r (\"id\", \"team_id\", \"team_alias\", \"organization_id\", \"object_permission_id\", \"admins\", \"members\", \"members_with_roles\", \"metadata\", \"max_budget\", \"soft_budget\", \"spend\", \"models\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"tpd_limit\", \"budget_duration\", \"budget_reset_at\", \"blocked\", \"model_spend\", \"model_max_budget\", \"router_settings\", \"team_member_permissions\", \"access_group_ids\", \"policies\", \"model_id\", \"allow_team_guardrail_config\", \"created_at\", \"updated_at\", \"deleted_at\", \"deleted_by\", \"deleted_by_api_key\", \"litellm_changed_by\")\nSELECT CASE WHEN $1::jsonb ? 'id' THEN v.\"id\" ELSE gen_random_uuid()::text END,\n        v.\"team_id\",\n        v.\"team_alias\",\n        v.\"organization_id\",\n        v.\"object_permission_id\",\n        v.\"admins\",\n        v.\"members\",\n        CASE WHEN $1::jsonb ? 'members_with_roles' THEN ($1::jsonb ->> 'members_with_roles')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'metadata' THEN ($1::jsonb ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"max_budget\",\n        v.\"soft_budget\",\n        CASE WHEN $1::jsonb ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        v.\"models\",\n        v.\"max_parallel_requests\",\n        v.\"tpm_limit\",\n        v.\"rpm_limit\",\n        v.\"tpd_limit\",\n        v.\"budget_duration\",\n        v.\"budget_reset_at\",\n        CASE WHEN $1::jsonb ? 'blocked' THEN v.\"blocked\" ELSE false END,\n        CASE WHEN $1::jsonb ? 'model_spend' THEN ($1::jsonb ->> 'model_spend')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'model_max_budget' THEN ($1::jsonb ->> 'model_max_budget')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'router_settings' THEN ($1::jsonb ->> 'router_settings')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'team_member_permissions' THEN v.\"team_member_permissions\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'access_group_ids' THEN v.\"access_group_ids\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'policies' THEN v.\"policies\" ELSE '{}' END,\n        v.\"model_id\",\n        CASE WHEN $1::jsonb ? 'allow_team_guardrail_config' THEN v.\"allow_team_guardrail_config\" ELSE false END,\n        v.\"created_at\",\n        v.\"updated_at\",\n        CASE WHEN $1::jsonb ? 'deleted_at' THEN v.\"deleted_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"deleted_by\",\n        v.\"deleted_by_api_key\",\n        v.\"litellm_changed_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_DeletedTeamTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'admins', COALESCE(to_jsonb(r.\"admins\"), '[]'::jsonb),\n    'members', COALESCE(to_jsonb(r.\"members\"), '[]'::jsonb),\n    'members_with_roles', r.\"members_with_roles\"::text,\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'team_member_permissions', COALESCE(to_jsonb(r.\"team_member_permissions\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'deleted_at', to_char(r.\"deleted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b55a102312f713f6bf87907c35b75531d0eb675e6c4eed9a7a5cc3d42e09d03f"
+}

@@ -30,6 +30,18 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn create_vector_index(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_store_index/queries/create_vector_index.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

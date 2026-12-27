@@ -18,6 +18,7 @@ def _raw_query_error(message: str, code: str = "") -> Exception:
 
     error: Final = QueryFailure(message)
     error.sqlstate = code or None
+    error.statement_timed_out = False
     return error
 
 

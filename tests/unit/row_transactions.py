@@ -719,6 +719,69 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return len(await client.writer_db.query_raw(statement + " RETURNING param_name", *args))
     if name == "insert_with_budget" and table == "litellm_verificationtoken":
         return await client.db.litellm_verificationtoken.create(data=args[0], include={"litellm_budget_table": True})
+    if name in ("create_vector_index", "insert_vector_store", "insert_deployment", "insert_account", "archive_team"):
+        return await getattr(client.db, table).create(data=args[0])
+    if name in ("change_vector_store", "change_deployment", "change_fee"):
+        key_field: Final = {
+            "change_vector_store": "vector_store_id",
+            "change_deployment": "model_id",
+            "change_fee": "subscription_account_id",
+        }[name]
+        return await getattr(client.db, table).update(where={key_field: args[0]}, data=args[1])
+    if name == "remove_account":
+        return await client.db.litellm_subscriptionaccounttable.delete(where={"subscription_account_id": args[0]})
+    if name == "append_member":
+        return await client.db.litellm_teamtable.update(where={"team_id": args[0]}, data={"members": {"push": args[1]}})
+    if name == "advance_batch_if_unchanged":
+        batch_id, expected_status, before, contents, status, editor = args
+        return await client.db.litellm_managedobjecttable.update_many(
+            where={
+                "unified_object_id": batch_id,
+                "status": expected_status,
+                **({"updated_at": {"lt": before}} if before else {}),
+            },
+            data={"file_object": contents, "status": status, "updated_by": editor},
+        )
+    if name == "replace_contents_if_unchanged":
+        file_id, expected, replacement = args
+        return await client.db.litellm_managedfiletable.update_many(
+            where={
+                "unified_file_id": file_id,
+                **({"file_object": {"equals": expected}} if expected is not None else {}),
+            },
+            data={"file_object": replacement},
+        )
+    if name == "claim_onboarding_link":
+        return await client.db.litellm_invitationlink.update_many(
+            where={"id": args[0], "is_accepted": False, "expires_at": args[1]},
+            data={"is_accepted": True, "updated_at": args[2], "updated_by": args[3]},
+        )
+    if name == "release_onboarding_claim":
+        return await client.db.litellm_invitationlink.update_many(
+            where={"id": args[0], "is_accepted": True},
+            data={"is_accepted": False, "accepted_at": None, "updated_at": args[1], "updated_by": args[2]},
+        )
+    if name == "set_onboarding_password":
+        return await client.db.litellm_usertable.update(
+            where={"user_id": args[0]},
+            data={"password": args[1], "password_reset_required": False, "last_breach_check_at": None},
+        )
+    if name == "complete_onboarding":
+        return await client.db.litellm_invitationlink.update(
+            where={"id": args[0]},
+            data={"accepted_at": args[1], "updated_at": args[1], "updated_by": args[2]},
+        )
+    if name == "set_invitation_acceptance":
+        return await client.db.litellm_invitationlink.update(
+            where={"id": args[0]},
+            data={
+                "id": args[0],
+                "is_accepted": args[1],
+                "accepted_at": args[2],
+                "updated_at": args[2],
+                "updated_by": args[3],
+            },
+        )
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":

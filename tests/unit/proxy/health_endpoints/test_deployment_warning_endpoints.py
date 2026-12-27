@@ -34,6 +34,8 @@ from litellm.repositories.database import Database
 from litellm.repositories.deployment_warning_ignore_repository import DEPLOYMENT_WARNING_IGNORES_ROW_ID
 from tests._support.native_database import connect_native_database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 T0: Final = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
 THIRTY_DAYS: Final = 30 * 24 * 60 * 60
 

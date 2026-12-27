@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\"\nSET file_object = $4, status = $5, updated_by = $6, updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE unified_object_id = $1 AND status IS NOT DISTINCT FROM $2::text\n  AND ($3::timestamptz IS NULL OR updated_at < ($3 AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Jsonb",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84c078481375d0c09d1d2ab373f261dee1e8d6588a1f5550ae16f4822fbc00f2"
+}

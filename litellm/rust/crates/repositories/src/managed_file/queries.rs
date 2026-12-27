@@ -182,6 +182,23 @@ pub(super) async fn store_file(
     .await?)
 }
 
+pub(super) async fn replace_contents_if_unchanged(
+    executor: impl sqlx::PgExecutor<'_>,
+    file_id: &str,
+    expected: Option<&serde_json::value::RawValue>,
+    replacement: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_file/queries/replace_contents_if_unchanged.sql",
+        file_id,
+        expected.map(sqlx::types::Json) as _,
+        sqlx::types::Json(replacement) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

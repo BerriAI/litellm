@@ -86,6 +86,32 @@ pub(super) async fn delete_by_vector_store_id(
     .await?)
 }
 
+pub(super) async fn insert_vector_store(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_stores/queries/insert_vector_store.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_vector_store(
+    executor: impl sqlx::PgExecutor<'_>,
+    vector_store_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_stores/queries/change_vector_store.sql",
+        vector_store_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

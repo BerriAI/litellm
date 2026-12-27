@@ -181,6 +181,7 @@ _STORES: Final = MappingProxyType(
             "litellm_subscriptionaccounttable",
             MappingProxyType(
                 {
+                    "record_by_subscription_account_id": _Read("find_unique", ("subscription_account_id",)),
                     "records_by_created_at_asc": _Read("find_many", (), order=(("created_at", "asc"),)),
                 }
             ),
@@ -1065,6 +1066,7 @@ _STORES: Final = MappingProxyType(
             "litellm_teamtable",
             MappingProxyType(
                 {
+                    "record_by_linked_model": _Read("find_unique", ("model_id",)),
                     "count_scim_teams": _Read("count", ("team_alias?",)),
                     "scim_teams": _Read(
                         "find_many",

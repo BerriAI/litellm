@@ -39,7 +39,7 @@ from collections.abc import (
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -1218,7 +1218,6 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
 from litellm.proxy.video_endpoints.endpoints import router as video_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.prisma_protocols import TableActions
 from litellm.responses.main import provider_stores_the_conversation
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router import (
@@ -2935,26 +2934,6 @@ class _UserTableRow(Protocol):
 class _UserTeamsRow(Protocol):
     @property
     def teams(self) -> Sequence[str]: ...
-
-
-class _InvitationAcceptTx(Protocol):
-    @property
-    def litellm_invitationlink(self) -> TableActions[_InvitationLinkRow]: ...
-
-    @property
-    def litellm_usertable(self) -> TableActions[_UserTableRow]: ...
-
-
-class _InvitationAcceptTxManager(Protocol):
-    async def __aenter__(self) -> _InvitationAcceptTx: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
 
 
 _ProxyModelRow: TypeAlias = "prisma_models.LiteLLM_ProxyModelTable"
@@ -16353,9 +16332,6 @@ from litellm.llms.openai.responses.count_tokens.token_counter import OpenAIToken
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.table_repositories import (
-    InvitationLinkRepository,
-)
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.responses.litellm_completion_transformation.count_request import (
@@ -22383,14 +22359,8 @@ async def _rollback_onboarding_invite_claim(
         return
 
     try:
-        await InvitationLinkRepository(prisma_client).table.update_many(
-            where={"id": invitation_link, "is_accepted": True},
-            data={
-                "accepted_at": None,
-                "is_accepted": False,
-                "updated_at": litellm.utils.get_utc_datetime(),
-                "updated_by": user_id,
-            },
+        await database_rows.InvitationLinkRowsRepository(prisma_client).release_onboarding_claim(
+            invitation_link, litellm.utils.get_utc_datetime(), user_id
         )
     except Exception:
         verbose_proxy_logger.exception("Failed to roll back onboarding invitation after session key mint failed.")
@@ -22501,16 +22471,10 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     validate_password_policy(data.password, general_settings)
     await validate_password_not_breached(data.password, general_settings)
     hashed_pw: Final = await run_off_loop_if_fips(hash_password, data.password)
-    current_time = litellm.utils.get_utc_datetime()
-    tx_manager: Final[_InvitationAcceptTxManager] = prisma_client.db.tx()
-    async with tx_manager as tx:
-        updated_count: Final = await tx.litellm_invitationlink.update_many(
-            where={"id": data.invitation_link, "is_accepted": False, "expires_at": invite_obj.expires_at},
-            data={
-                "is_accepted": True,
-                "updated_at": current_time,
-                "updated_by": invite_obj.user_id,
-            },
+    current_time: Final = litellm.utils.get_utc_datetime()
+    async with database_transactions.transaction(prisma_client) as tx:
+        updated_count: Final = await database_rows.InvitationLinkRowsRepository(tx).claim_onboarding_link(
+            data.invitation_link, invite_obj.expires_at, current_time, invite_obj.user_id
         )
         if updated_count == 0:
             raise HTTPException(
@@ -22518,28 +22482,16 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
                 detail={"error": "Invitation link has already been used."},
             )
 
-        ### UPDATE USER OBJECT ###
-        user_obj: Final[_UserTableRow | None] = await tx.litellm_usertable.update(
-            where={"user_id": invite_obj.user_id},
-            data={
-                "password": hashed_pw,
-                "password_reset_required": False,
-                "last_breach_check_at": None,
-            },
+        user_obj: Final[_UserTableRow | None] = await database_rows.UserRowsRepository(tx).set_onboarding_password(
+            invite_obj.user_id, hashed_pw
         )
 
         if user_obj is None:
             raise HTTPException(status_code=401, detail={"error": "User does not exist in db."})
 
-        #### MARK LINK AS USED
-        current_time = litellm.utils.get_utc_datetime()
-        await tx.litellm_invitationlink.update(
-            where={"id": data.invitation_link},
-            data={
-                "accepted_at": current_time,
-                "updated_at": current_time,
-                "updated_by": invite_obj.user_id,
-            },
+        accepted_at: Final = litellm.utils.get_utc_datetime()
+        await database_rows.InvitationLinkRowsRepository(tx).complete_onboarding(
+            data.invitation_link, accepted_at, invite_obj.user_id
         )
 
     if user_obj and hasattr(user_obj, "__dict__"):
@@ -22906,15 +22858,8 @@ async def invitation_update(
         )
 
     current_time: Final = litellm.utils.get_utc_datetime()
-    response: Final[object] = await InvitationLinkRepository(prisma_client).table.update(
-        where={"id": data.invitation_id},
-        data={
-            "id": data.invitation_id,
-            "is_accepted": data.is_accepted,
-            "accepted_at": current_time,
-            "updated_at": current_time,
-            "updated_by": user_api_key_dict.user_id,
-        },
+    response: Final[object] = await database_rows.InvitationLinkRowsRepository(prisma_client).set_invitation_acceptance(
+        data.invitation_id, data.is_accepted, current_time, user_api_key_dict.user_id
     )
 
     if response is None:

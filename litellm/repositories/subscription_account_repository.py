@@ -104,13 +104,19 @@ class SubscriptionAccountRepository(BaseRepository[LiteLLM_SubscriptionAccountTa
     async def find_by_id(
         self, id_value: str, id_field: str = "subscription_account_id"
     ) -> LiteLLM_SubscriptionAccountTable | None:
-        return await super().find_by_id(id_value, id_field)
+        if id_field != "subscription_account_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(
+            await database_rows.SubscriptionAccountRowsRepository(self.prisma_client).record_by_subscription_account_id(
+                id_value
+            )
+        )
 
     async def create_account(
         self, custom_llm_provider: str, account_id: str, fee: SubscriptionAccountFeeFields, created_by: str
     ) -> LiteLLM_SubscriptionAccountTable | DuplicateSubscriptionAccount:
         try:
-            return await self.create(
+            record: Final = await database_rows.SubscriptionAccountRowsRepository(self.prisma_client).insert_account(
                 {
                     "custom_llm_provider": custom_llm_provider,
                     "account_id": account_id,
@@ -126,13 +132,22 @@ class SubscriptionAccountRepository(BaseRepository[LiteLLM_SubscriptionAccountTa
             if is_unique_violation(exc):
                 return DuplicateSubscriptionAccount(custom_llm_provider=custom_llm_provider, account_id=account_id)
             raise
+        account: Final = self._to_model(record)
+        assert account is not None
+        return account
 
     async def update_fee(
         self, subscription_account_id: str, changes: SubscriptionAccountFeeChanges, updated_by: str
     ) -> LiteLLM_SubscriptionAccountTable | None:
-        return await self.update(
-            subscription_account_id, {**changes.columns(), "updated_by": updated_by}, id_field="subscription_account_id"
+        return self._to_model(
+            await database_rows.SubscriptionAccountRowsRepository(self.prisma_client).change_fee(
+                subscription_account_id, {**changes.columns(), "updated_by": updated_by}
+            )
         )
 
     async def delete_account(self, subscription_account_id: str) -> LiteLLM_SubscriptionAccountTable | None:
-        return await self.delete(subscription_account_id, id_field="subscription_account_id")
+        return self._to_model(
+            await database_rows.SubscriptionAccountRowsRepository(self.prisma_client).remove_account(
+                subscription_account_id
+            )
+        )

@@ -40,8 +40,6 @@ from litellm.proxy.vector_store_endpoints.utils import (
     can_user_access_vector_store,
     filter_listable_vector_stores,
 )
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import ManagedVectorStoresRepository
 from litellm.types.vector_stores import (
     LiteLLM_ManagedVectorStore,
     LiteLLM_ManagedVectorStoreListResponse,
@@ -52,10 +50,6 @@ from litellm.types.vector_stores import (
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 router: Final = APIRouter()
-
-
-def _vector_store_table(prisma_client: "PrismaClient") -> "TableActions[_VectorStoreRow]":
-    return ManagedVectorStoresRepository(prisma_client).table
 
 
 class _VectorStoreRowFields(TypedDict, total=False, extra_items=object):
@@ -282,7 +276,9 @@ async def create_vector_store_in_db(
         data_to_create["litellm_params"] = safe_dumps({})
 
     # Create in database
-    _new_vector_store: Final = await _vector_store_table(prisma_client).create(data=data_to_create)
+    _new_vector_store: Final = await database_rows.ManagedVectorStoresRowsRepository(prisma_client).insert_vector_store(
+        data_to_create
+    )
 
     new_vector_store: Final[LiteLLM_ManagedVectorStore] = _row_to_vector_store(_new_vector_store)
 
@@ -690,9 +686,8 @@ async def update_vector_store(
             update_data["litellm_params"] = safe_dumps(litellm_params_dict)
 
         # Update in database
-        updated: Final = await _vector_store_table(prisma_client).update(
-            where={"vector_store_id": vector_store_id},
-            data=update_data,
+        updated: Final = await database_rows.ManagedVectorStoresRowsRepository(prisma_client).change_vector_store(
+            vector_store_id, update_data
         )
 
         if updated is None:

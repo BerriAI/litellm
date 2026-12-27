@@ -814,4 +814,36 @@ impl RustManagedObjectRepository {
             })?,
         )
     }
+    #[pyo3(signature = (batch_id, guard, changes))]
+    fn advance_batch_if_unchanged<'py>(
+        &self,
+        py: Python<'py>,
+        batch_id: String,
+        guard: (Option<String>, Option<chrono::DateTime<chrono::Utc>>),
+        changes: (String, String, Option<String>),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (expected_status, before) = guard;
+        let (file_object, status, updated_by) = changes;
+        let file_object = super::json_document("file_object", file_object)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .advance_batch_if_unchanged(
+                        litellm_repositories::AdvanceBatchIfUnchangedParams {
+                            batch_id: &batch_id,
+                            expected_status: expected_status.as_deref(),
+                            before,
+                            file_object: &file_object,
+                            status: &status,
+                            updated_by: updated_by.as_deref(),
+                        },
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

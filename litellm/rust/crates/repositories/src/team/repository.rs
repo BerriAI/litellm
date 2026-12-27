@@ -1004,6 +1004,46 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn record_by_linked_model(
+        &self,
+        model_id: i32,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_linked_model(db, model_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn append_member(
+        &self,
+        team_id: &str,
+        user_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::append_member(db, team_id, user_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

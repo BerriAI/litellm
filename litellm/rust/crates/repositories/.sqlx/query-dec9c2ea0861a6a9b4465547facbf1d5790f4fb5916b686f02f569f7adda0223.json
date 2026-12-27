@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ProxyModelTable\" AS r (\"model_name\", \"litellm_params\", \"created_by\", \"updated_by\", \"blocked\", \"model_id\", \"model_info\", \"updated_at\")\nSELECT v.\"model_name\",\n        ($1::jsonb ->> 'litellm_params')::jsonb,\n        v.\"created_by\",\n        v.\"updated_by\",\n        CASE WHEN $1::jsonb ? 'blocked' THEN v.\"blocked\" ELSE false END,\n        CASE WHEN $1::jsonb ? 'model_id' THEN v.\"model_id\" ELSE gen_random_uuid()::text END,\n        ($1::jsonb ->> 'model_info')::jsonb,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_ProxyModelTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'model_info', r.\"model_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dec9c2ea0861a6a9b4465547facbf1d5790f4fb5916b686f02f569f7adda0223"
+}

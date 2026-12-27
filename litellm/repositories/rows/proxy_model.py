@@ -118,3 +118,36 @@ class ProxyModelRowsRepository:
 
     async def apply_access_group_changes(self, changes: str) -> int:
         return await self._repository.apply_access_group_changes(changes)
+
+    async def insert_deployment(self, values: Mapping[str, object]) -> "LiteLLM_ProxyModelTable":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.insert_deployment(
+            encode_fields(
+                values,
+                ("model_name", "litellm_params", "created_by", "updated_by", "blocked", "model_id", "model_info"),
+                ("litellm_params", "model_info"),
+            )
+        )
+        result: Final = LiteLLM_ProxyModelTable.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_proxymodeltable")
+        return result
+
+    async def change_deployment(self, model_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProxyModelTable | None":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.change_deployment(
+            model_id,
+            encode_fields(
+                changes,
+                ("model_name", "litellm_params", "updated_by", "blocked", "model_info"),
+                ("litellm_params", "model_info"),
+            ),
+        )
+        result: Final = rust_database.decode(LiteLLM_ProxyModelTable, stored)
+        await publish_config_change_for_object_type("litellm_proxymodeltable")
+        return result

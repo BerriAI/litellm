@@ -337,3 +337,18 @@ class ManagedObjectRowsRepository:
 
     async def retire_batch(self, record_id: str) -> int:
         return await self._repository.retire_batch(record_id)
+
+    async def advance_batch_if_unchanged(
+        self,
+        batch_id: str,
+        expected_status: str | None,
+        before: datetime | None,
+        file_object: str,
+        status: str,
+        updated_by: str | None,
+    ) -> int:
+        return await self._repository.advance_batch_if_unchanged(
+            batch_id,
+            (expected_status, rust_database.utc(before) if before is not None else None),
+            (file_object, status, updated_by),
+        )

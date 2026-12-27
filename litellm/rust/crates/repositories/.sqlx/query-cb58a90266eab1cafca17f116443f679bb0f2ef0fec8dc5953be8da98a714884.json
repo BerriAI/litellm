@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SubscriptionAccountTable\" AS r\nSET (\"monthly_fee\", \"currency\", \"billing_period_start\", \"label\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'monthly_fee' THEN v.\"monthly_fee\" ELSE r.\"monthly_fee\" END,\n        CASE WHEN $2::jsonb ? 'currency' THEN v.\"currency\" ELSE r.\"currency\" END,\n        CASE WHEN $2::jsonb ? 'billing_period_start' THEN v.\"billing_period_start\" ELSE r.\"billing_period_start\" END,\n        CASE WHEN $2::jsonb ? 'label' THEN v.\"label\" ELSE r.\"label\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_SubscriptionAccountTable\", $2::jsonb) AS v\n)\nWHERE r.\"subscription_account_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cb58a90266eab1cafca17f116443f679bb0f2ef0fec8dc5953be8da98a714884"
+}

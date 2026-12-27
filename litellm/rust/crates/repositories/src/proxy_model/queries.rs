@@ -274,6 +274,32 @@ pub(super) async fn apply_access_group_changes(
     .rows_affected())
 }
 
+pub(super) async fn insert_deployment(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/insert_deployment.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_deployment(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/change_deployment.sql",
+        model_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

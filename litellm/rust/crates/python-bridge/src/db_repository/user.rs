@@ -964,6 +964,26 @@ impl RustUserRepository {
             })?,
         )
     }
+
+    fn set_onboarding_password<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        hashed: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_onboarding_password(&user_id, &hashed)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

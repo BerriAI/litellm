@@ -10,6 +10,18 @@ pub(super) async fn first_record_by_team_id_by_deleted_at_desc(
     .await?)
 }
 
+pub(super) async fn archive_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_team/queries/archive_team.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

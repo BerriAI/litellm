@@ -1,5 +1,8 @@
 from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
+
+from pydantic import BaseModel
 
 from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -7,6 +10,15 @@ from litellm.types.utils import LiteLLMBatch
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
+
+
+class _LastUpdate(BaseModel, frozen=True, extra="forbid"):
+    lt: datetime
+
+
+class _BatchGuard(BaseModel, frozen=True, extra="forbid"):
+    status: str | None
+    updated_at: _LastUpdate | None = None
 
 
 def _batch_of(blob: object) -> LiteLLMBatch:
@@ -27,13 +39,16 @@ class ManagedBatchRepository(PrismaTableRepository["prisma_models.LiteLLM_Manage
     async def compare_and_set(
         self, batch: LiteLLMBatch, unchanged: Mapping[str, object], updated_by: str | None
     ) -> bool:
-        updated_rows: Final = await self.table.update_many(
-            where={"unified_object_id": batch.id, **unchanged},
-            data={
-                "file_object": batch.model_dump_json(),
-                "status": batch.status,
-                "updated_by": updated_by,
-            },
+        guard: Final = _BatchGuard.model_validate(unchanged)
+        updated_rows: Final = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).advance_batch_if_unchanged(
+            batch.id,
+            guard.status,
+            guard.updated_at.lt if guard.updated_at else None,
+            batch.model_dump_json(),
+            batch.status,
+            updated_by,
         )
         return updated_rows > 0
 

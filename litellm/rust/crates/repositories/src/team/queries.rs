@@ -726,6 +726,29 @@ pub(super) async fn reset_all_team_spend(
     )
 }
 
+pub(super) async fn record_by_linked_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: i32,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/record_by_linked_model.sql", model_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn append_member(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/append_member.sql", team_id, user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

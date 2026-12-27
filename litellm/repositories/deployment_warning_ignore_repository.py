@@ -39,8 +39,6 @@ class DeploymentWarningIgnoreRepository(PrismaTableRepository["prisma_models.Lit
 
     async def save_ignores(self, ignores: Mapping[str, AdminIgnore]) -> None:
         payload: Final = _IGNORES_ADAPTER.dump_json(dict(ignores)).decode()
-        row: Final = {"id": DEPLOYMENT_WARNING_IGNORES_ROW_ID, "ui_settings": payload}
-        await self.table.upsert(
-            where={"id": DEPLOYMENT_WARNING_IGNORES_ROW_ID},
-            data={"create": row, "update": {"ui_settings": payload}},
+        await database_rows.UiSettingsRowsRepository(self.prisma_client).upsert_id_and_ui_settings_with_replacement(
+            DEPLOYMENT_WARNING_IGNORES_ROW_ID, payload, payload
         )

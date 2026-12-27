@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedVectorStoreIndexTable\" AS r (\"id\", \"index_name\", \"litellm_params\", \"index_info\", \"created_at\", \"created_by\", \"updated_at\", \"updated_by\")\nSELECT CASE WHEN $1::jsonb ? 'id' THEN v.\"id\" ELSE gen_random_uuid()::text END,\n        v.\"index_name\",\n        ($1::jsonb ->> 'litellm_params')::jsonb,\n        ($1::jsonb ->> 'index_info')::jsonb,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"updated_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedVectorStoreIndexTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'index_info', r.\"index_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2992a57b9859d55ee8247519486f46c38872ba2f172e745712950e53d745ee71"
+}

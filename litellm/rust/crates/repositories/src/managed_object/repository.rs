@@ -783,6 +783,25 @@ impl ManagedObjectRepository {
             })
             .await
     }
+    pub async fn advance_batch_if_unchanged(
+        &self,
+        input: AdvanceBatchIfUnchangedParams<'_>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::advance_batch_if_unchanged(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -814,4 +833,14 @@ pub struct PollingBatchesParams<'a> {
     pub after_time: Option<chrono::DateTime<chrono::Utc>>,
     pub after_id: Option<&'a str>,
     pub take: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct AdvanceBatchIfUnchangedParams<'a> {
+    pub batch_id: &'a str,
+    pub expected_status: Option<&'a str>,
+    pub before: Option<chrono::DateTime<chrono::Utc>>,
+    pub file_object: &'a serde_json::value::RawValue,
+    pub status: &'a str,
+    pub updated_by: Option<&'a str>,
 }

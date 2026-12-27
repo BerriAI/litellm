@@ -753,6 +753,20 @@ pub(super) async fn member_addresses(
     )
 }
 
+pub(super) async fn set_onboarding_password(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    hashed: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/set_onboarding_password.sql",
+        user_id,
+        hashed
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

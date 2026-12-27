@@ -91,7 +91,11 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         return LiteLLM_ProxyModelTable.model_validate(data)
 
     async def find_by_id(self, model_id: str, id_field: str = "model_id") -> LiteLLM_ProxyModelTable | None:
-        return await super().find_by_id(model_id, id_field)
+        if id_field != "model_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(
+            await database_rows.ProxyModelRowsRepository(self.prisma_client).record_by_model_id(model_id)
+        )
 
     async def find_by_name(self, model_name: str) -> list[LiteLLM_ProxyModelTable]:
         """Find models by name."""
@@ -146,7 +150,7 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         if model_info is not None:
             data["model_info"] = json.dumps(model_info)
 
-        record: Final = await self.table.create(data=data)
+        record: Final = await database_rows.ProxyModelRowsRepository(self.prisma_client).insert_deployment(data)
         model: Final = self._to_model(record)
         assert model is not None
         return model
@@ -172,12 +176,16 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         if blocked is not None:
             data["blocked"] = blocked
 
-        record: Final = await self.table.update(where={"model_id": model_id}, data=data)
+        record: Final = await database_rows.ProxyModelRowsRepository(self.prisma_client).change_deployment(
+            model_id, data
+        )
         return self._to_model(record)
 
     async def delete_model(self, model_id: str) -> LiteLLM_ProxyModelTable | None:
         """Delete a model."""
-        return await self.delete(model_id, id_field="model_id")
+        return self._to_model(
+            await database_rows.ProxyModelRowsRepository(self.prisma_client).delete_by_model_id(model_id)
+        )
 
     async def block_model(self, model_id: str, updated_by: str) -> LiteLLM_ProxyModelTable | None:
         """Block a model."""

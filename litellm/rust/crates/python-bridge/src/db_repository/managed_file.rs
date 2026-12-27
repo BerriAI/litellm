@@ -326,4 +326,28 @@ impl RustManagedFileRepository {
             })?,
         )
     }
+    #[pyo3(signature = (file_id, expected, replacement))]
+    fn replace_contents_if_unchanged<'py>(
+        &self,
+        py: Python<'py>,
+        file_id: String,
+        expected: Option<String>,
+        replacement: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let expected = expected
+            .map(|s| super::json_document("expected", s))
+            .transpose()?;
+        let replacement = super::json_document("replacement", replacement)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .replace_contents_if_unchanged(&file_id, expected.as_deref(), &replacement)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

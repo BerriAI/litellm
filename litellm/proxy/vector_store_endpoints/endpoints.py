@@ -40,7 +40,6 @@ from litellm.proxy.vector_store_endpoints.utils import (
     with_managed_search_file_ids,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import ManagedVectorStoreIndexRepository
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
 from litellm.vector_stores.fallbacks import vector_store_fallback_context
@@ -726,10 +725,8 @@ async def index_create(
     index_data: Final = index_create_request.model_dump(exclude_none=True)
     index_data["created_by"] = user_api_key_dict.user_id
     index_data["updated_by"] = user_api_key_dict.user_id
-    new_index = await ManagedVectorStoreIndexRepository(prisma_client).table.create(
-        data=cast(  # cast-ok: jsonify_object deep-copies a model_dump, so keys are str and values plain objects
-            "dict[str, object]", jsonify_object(index_data)
-        )
+    new_index = await database_rows.ManagedVectorStoreIndexRowsRepository(prisma_client).create_vector_index(
+        cast("dict[str, object]", jsonify_object(index_data))
     )
     register_created_vector_store_index(new_index)
 

@@ -29,4 +29,23 @@ impl DeletedTeamRepository {
             })
             .await
     }
+    pub async fn archive_team(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_DeletedTeamTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::archive_team(db, values).await,
+                )
+            })
+            .await
+    }
 }

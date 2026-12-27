@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SubscriptionAccountTable\" AS r (\"custom_llm_provider\", \"account_id\", \"monthly_fee\", \"currency\", \"billing_period_start\", \"label\", \"created_by\", \"updated_by\", \"subscription_account_id\", \"updated_at\")\nSELECT v.\"custom_llm_provider\",\n        v.\"account_id\",\n        v.\"monthly_fee\",\n        v.\"currency\",\n        v.\"billing_period_start\",\n        v.\"label\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_SubscriptionAccountTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "93f2855d537a2427be9616e8ac3d993bfb049538c9614226102d348c03369571"
+}

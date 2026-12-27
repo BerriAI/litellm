@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedVectorStoresTable\" AS r (\"vector_store_id\", \"custom_llm_provider\", \"vector_store_name\", \"vector_store_description\", \"vector_store_metadata\", \"created_at\", \"updated_at\", \"litellm_credential_name\", \"litellm_params\", \"team_id\", \"user_id\")\nSELECT v.\"vector_store_id\",\n        v.\"custom_llm_provider\",\n        v.\"vector_store_name\",\n        v.\"vector_store_description\",\n        ($1::jsonb ->> 'vector_store_metadata')::jsonb,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"litellm_credential_name\",\n        ($1::jsonb ->> 'litellm_params')::jsonb,\n        v.\"team_id\",\n        v.\"user_id\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedVectorStoresTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'vector_store_metadata', r.\"vector_store_metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_params', r.\"litellm_params\"::text\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3fa09471114446adf7e10e171e8878c8598341b8cb3d7894c66bd0de05850f09"
+}

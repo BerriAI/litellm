@@ -64,7 +64,11 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
         )
 
     async def find_by_id(self, project_id: str, id_field: str = "project_id") -> LiteLLM_ProjectTable | None:
-        return await super().find_by_id(project_id, id_field)
+        if id_field != "project_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(
+            await database_rows.ProjectRowsRepository(self.prisma_client).record_by_project_id(project_id)
+        )
 
     async def find_by_alias(self, project_alias: str) -> LiteLLM_ProjectTable | None:
         """Find a project by alias."""

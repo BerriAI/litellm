@@ -4,8 +4,7 @@ Team repository for database operations on LiteLLM_TeamTable.
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
-from types import TracebackType
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
@@ -14,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member, TeamRoster
 from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import (
     BaseRepository,
     DbRecord,
@@ -56,29 +56,14 @@ class _TeamTables(Protocol):
     def litellm_deletedteamtable(self) -> TableActions["prisma_models.LiteLLM_DeletedTeamTable"]: ...
 
 
-class _TeamTransactionManager(Protocol):
-    async def __aenter__(self) -> _TeamTables: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> bool | None: ...
-
-
-class _PrismaTeamDb(_TeamTables, Protocol):
-    def tx(self) -> _TeamTransactionManager: ...
-
-
 class _PrismaReaderClientView(Protocol):
     @property
-    def db(self) -> _PrismaTeamDb: ...
+    def db(self) -> _TeamTables: ...
 
 
 class _PrismaWriterClientView(Protocol):
     @property
-    def writer_db(self) -> _PrismaTeamDb: ...
+    def writer_db(self) -> _TeamTables: ...
 
 
 _MEMBERS_WITH_ROLES_ADAPTER: Final = TypeAdapter(list[Member])
@@ -101,7 +86,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         self._use_writer = use_writer
 
     @property
-    def _db(self) -> _PrismaTeamDb:
+    def _db(self) -> _TeamTables:
         client: Final = self._connected_client()
         if self._use_writer:
             return require_attributes(client, _PrismaWriterClientView, "writer_db").writer_db
@@ -165,7 +150,12 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         return _MEMBERS_WITH_ROLES_ADAPTER.validate_python(parsed)
 
     async def find_by_id(self, team_id: str, id_field: str = "team_id") -> LiteLLM_TeamTable | None:
-        return await super().find_by_id(team_id, id_field)
+        repository: Final = database_rows.TeamRowsRepository(self.prisma_client)
+        if id_field == "model_id":
+            return self._to_model(await repository.record_by_linked_model(int(team_id), use_writer=self._use_writer))
+        if id_field != "team_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(await repository.record_by_team_id(team_id, use_writer=self._use_writer))
 
     async def find_with_model_aliases(
         self, team_id: str, *, use_writer: bool = False
@@ -309,24 +299,19 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         deleted_by_api_key: str | None = None,
         litellm_changed_by: str | None = None,
     ) -> LiteLLM_TeamTable | None:
-        """Delete a team and archive it to the deleted teams table.
-
-        Uses a transaction to ensure atomicity of the archive-then-delete operation.
-        """
-        team: Final = await self.find_by_id(team_id)
-        if team is None:
-            return None
-
-        archive_data: Final = self._build_archive_data(team)
-        archive_data["deleted_by"] = deleted_by
-        archive_data["deleted_by_api_key"] = deleted_by_api_key
-        archive_data["litellm_changed_by"] = litellm_changed_by
-        archive_data["deleted_at"] = datetime.utcnow()
-
-        async with self._db.tx() as tx:
-            await tx.litellm_deletedteamtable.create(data=archive_data)
-            await tx.litellm_teamtable.delete(where={"team_id": team_id})
-
+        """Archive the deleted version and roll the deletion back if the archive fails."""
+        async with database_transactions.transaction(self.prisma_client) as tx:
+            team: Final = self._to_model(await database_rows.TeamRowsRepository(tx).delete_by_team_id(team_id))
+            if team is None:
+                return None
+            archive_data: Final = {
+                **self._build_archive_data(team),
+                "deleted_by": deleted_by,
+                "deleted_by_api_key": deleted_by_api_key,
+                "litellm_changed_by": litellm_changed_by,
+                "deleted_at": datetime.now(timezone.utc),
+            }
+            await database_rows.DeletedTeamRowsRepository(tx).archive_team(archive_data)
         return team
 
     def _build_archive_data(self, team: LiteLLM_TeamTable) -> dict[str, object]:
@@ -381,14 +366,9 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def add_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
         """Add a member to a team using atomic array push operation."""
-        if not await self.exists(team_id, id_field="team_id"):
-            return None
-
-        record: Final = await self.table.update(
-            where={"team_id": team_id},
-            data={"members": {"push": user_id}},
+        return self._to_model(
+            await database_rows.TeamRowsRepository(self.prisma_client).append_member(team_id, user_id)
         )
-        return self._to_model(record)
 
     async def remove_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
         """Remove a member from a team.

@@ -228,3 +228,9 @@ class UserRowsRepository:
             list(user_ids), use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def set_onboarding_password(self, user_id: str, hashed: str) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.set_onboarding_password(user_id, hashed)
+        return rust_database.decode(LiteLLM_UserTable, stored)

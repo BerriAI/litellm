@@ -56,6 +56,76 @@ pub(super) async fn insert_invitation(
     .await?)
 }
 
+pub(super) async fn release_onboarding_claim(
+    executor: impl sqlx::PgExecutor<'_>,
+    invite: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/invitation_link/queries/release_onboarding_claim.sql",
+        invite,
+        updated_at,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn claim_onboarding_link(
+    executor: impl sqlx::PgExecutor<'_>,
+    invite: &str,
+    expires: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/invitation_link/queries/claim_onboarding_link.sql",
+        invite,
+        expires,
+        updated_at,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn complete_onboarding(
+    executor: impl sqlx::PgExecutor<'_>,
+    invite: &str,
+    accepted_at: chrono::DateTime<chrono::Utc>,
+    updated_by: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/invitation_link/queries/complete_onboarding.sql",
+        invite,
+        accepted_at,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn set_invitation_acceptance(
+    executor: impl sqlx::PgExecutor<'_>,
+    invite: &str,
+    accepted: bool,
+    accepted_at: chrono::DateTime<chrono::Utc>,
+    updated_by: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/invitation_link/queries/set_invitation_acceptance.sql",
+        invite,
+        accepted,
+        accepted_at,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

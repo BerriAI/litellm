@@ -36,7 +36,13 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
     async def find_by_id(
         self, organization_id: str, id_field: str = "organization_id"
     ) -> LiteLLM_OrganizationTable | None:
-        return await super().find_by_id(organization_id, id_field)
+        if id_field != "organization_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(
+            await database_rows.OrganizationRowsRepository(self.prisma_client).record_by_organization_id(
+                organization_id
+            )
+        )
 
     async def find_with_optional_budget(
         self, organization_id: str, *, include_budget_table: bool = False

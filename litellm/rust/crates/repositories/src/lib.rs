@@ -219,6 +219,7 @@ pub use key_owners::{KeyOwnerIds, KeyOwners, KeyOwnersRepository};
 pub use managed_file::ManagedFileRepository;
 pub use managed_file::VisibleFilePageParams;
 pub use managed_file_content::ManagedFileContentRepository;
+pub use managed_object::AdvanceBatchIfUnchangedParams;
 pub use managed_object::LegacyPollingBatchesParams;
 pub use managed_object::ManagedObjectRepository;
 pub use managed_object::PollingBatchesParams;

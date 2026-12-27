@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -54,3 +55,29 @@ class InvitationLinkRowsRepository:
             encode_fields(values, ("user_id", "created_at", "expires_at", "created_by", "updated_at", "updated_by"))
         )
         return LiteLLM_InvitationLink.model_validate_json(stored)
+
+    async def release_onboarding_claim(self, invite: str, updated_at: datetime, updated_by: str) -> int:
+        return await self._repository.release_onboarding_claim(invite, rust_database.utc(updated_at), updated_by)
+
+    async def claim_onboarding_link(self, invite: str, expires: datetime, updated_at: datetime, updated_by: str) -> int:
+        return await self._repository.claim_onboarding_link(
+            invite, rust_database.utc(expires), rust_database.utc(updated_at), updated_by
+        )
+
+    async def complete_onboarding(
+        self, invite: str, accepted_at: datetime, updated_by: str
+    ) -> "LiteLLM_InvitationLink | None":
+        from prisma.models import LiteLLM_InvitationLink
+
+        stored: Final = await self._repository.complete_onboarding(invite, rust_database.utc(accepted_at), updated_by)
+        return rust_database.decode(LiteLLM_InvitationLink, stored)
+
+    async def set_invitation_acceptance(
+        self, invite: str, accepted: bool, accepted_at: datetime, updated_by: str
+    ) -> "LiteLLM_InvitationLink | None":
+        from prisma.models import LiteLLM_InvitationLink
+
+        stored: Final = await self._repository.set_invitation_acceptance(
+            invite, accepted, rust_database.utc(accepted_at), updated_by
+        )
+        return rust_database.decode(LiteLLM_InvitationLink, stored)

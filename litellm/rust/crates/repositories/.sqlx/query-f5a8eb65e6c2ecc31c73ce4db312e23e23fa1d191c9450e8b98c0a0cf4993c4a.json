@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_InvitationLink\" AS r\nSET is_accepted = $2, accepted_at = $3::timestamptz AT TIME ZONE 'UTC',\n    updated_at = $3::timestamptz AT TIME ZONE 'UTC', updated_by = $4\nWHERE r.id = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'accepted_at', to_char(r.\"accepted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'expires_at', to_char(r.\"expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f5a8eb65e6c2ecc31c73ce4db312e23e23fa1d191c9450e8b98c0a0cf4993c4a"
+}

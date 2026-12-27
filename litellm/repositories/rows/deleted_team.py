@@ -1,6 +1,8 @@
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustDeletedTeamRepository
 
 if TYPE_CHECKING:
@@ -20,3 +22,50 @@ class DeletedTeamRowsRepository:
             team_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_DeletedTeamTable, row)
+
+    async def archive_team(self, values: Mapping[str, object]) -> "LiteLLM_DeletedTeamTable":
+        from prisma.models import LiteLLM_DeletedTeamTable
+
+        stored: Final = await self._repository.archive_team(
+            encode_fields(
+                values,
+                (
+                    "id",
+                    "team_id",
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                    "created_at",
+                    "updated_at",
+                    "deleted_at",
+                    "deleted_by",
+                    "deleted_by_api_key",
+                    "litellm_changed_by",
+                ),
+                ("members_with_roles", "metadata", "model_spend", "model_max_budget", "router_settings"),
+            )
+        )
+        return LiteLLM_DeletedTeamTable.model_validate_json(stored)

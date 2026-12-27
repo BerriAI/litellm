@@ -517,6 +517,32 @@ pub(super) async fn retire_batch(
     )
 }
 
+pub(super) async fn advance_batch_if_unchanged(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::AdvanceBatchIfUnchangedParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::AdvanceBatchIfUnchangedParams {
+        batch_id,
+        expected_status,
+        before,
+        file_object,
+        status,
+        updated_by,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/advance_batch_if_unchanged.sql",
+        batch_id,
+        expected_status,
+        before,
+        sqlx::types::Json(file_object) as _,
+        status,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

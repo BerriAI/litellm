@@ -69,7 +69,7 @@ class _Transaction:
 
 
 def _repository(transaction: _Transaction) -> tuple[AlertRepository, MagicMock]:
-    client: Final = MagicMock()
+    client: Final = MagicMock(writer_db=MagicMock())
 
     @asynccontextmanager
     async def tx(*, timeout: timedelta) -> AsyncIterator[_Transaction]:

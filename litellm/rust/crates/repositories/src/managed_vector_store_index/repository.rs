@@ -67,4 +67,23 @@ impl ManagedVectorStoreIndexRepository {
             })
             .await
     }
+    pub async fn create_vector_index(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ManagedVectorStoreIndexTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_vector_index(db, values).await,
+                )
+            })
+            .await
+    }
 }

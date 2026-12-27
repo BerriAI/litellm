@@ -175,3 +175,6 @@ class ManagedFileRowsRepository:
             ),
         )
         return LiteLLM_ManagedFileTable.model_validate_json(stored)
+
+    async def replace_contents_if_unchanged(self, file_id: str, expected: str | None, replacement: str) -> int:
+        return await self._repository.replace_contents_if_unchanged(file_id, expected, replacement)

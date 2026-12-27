@@ -162,4 +162,44 @@ impl ManagedVectorStoresRepository {
             })
             .await
     }
+    pub async fn insert_vector_store(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ManagedVectorStoresTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_vector_store(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_vector_store(
+        &self,
+        vector_store_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedVectorStoresTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_vector_store(db, vector_store_id, changes).await,
+                )
+            })
+            .await
+    }
 }

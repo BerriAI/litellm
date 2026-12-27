@@ -289,3 +289,17 @@ class TeamRowsRepository:
 
     async def reset_all_team_spend(self) -> int:
         return await self._repository.reset_all_team_spend()
+
+    async def record_by_linked_model(self, model_id: int, *, use_writer: bool = False) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.record_by_linked_model(
+            model_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def append_member(self, team_id: str, user_id: str) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.append_member(team_id, user_id)
+        return rust_database.decode(LiteLLM_TeamTable, stored)

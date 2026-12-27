@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedFileTable\"\nSET file_object = $3, updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE unified_file_id = $1 AND ($2::jsonb IS NULL OR file_object = $2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe4a1655aa0caab6116ccca208f01106de3b4e28d701a56ad28aa22dee739786"
+}

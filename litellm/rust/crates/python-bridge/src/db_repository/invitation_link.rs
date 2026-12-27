@@ -112,4 +112,90 @@ impl RustInvitationLinkRepository {
             })?,
         )
     }
+
+    fn release_onboarding_claim<'py>(
+        &self,
+        py: Python<'py>,
+        invite: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .release_onboarding_claim(&invite, updated_at, &updated_by)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn claim_onboarding_link<'py>(
+        &self,
+        py: Python<'py>,
+        invite: String,
+        expires: chrono::DateTime<chrono::Utc>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .claim_onboarding_link(&invite, expires, updated_at, &updated_by)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn complete_onboarding<'py>(
+        &self,
+        py: Python<'py>,
+        invite: String,
+        accepted_at: chrono::DateTime<chrono::Utc>,
+        updated_by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .complete_onboarding(&invite, accepted_at, &updated_by)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn set_invitation_acceptance<'py>(
+        &self,
+        py: Python<'py>,
+        invite: String,
+        accepted: bool,
+        accepted_at: chrono::DateTime<chrono::Utc>,
+        updated_by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_invitation_acceptance(&invite, accepted, accepted_at, &updated_by)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

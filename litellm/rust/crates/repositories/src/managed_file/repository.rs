@@ -287,6 +287,30 @@ impl ManagedFileRepository {
             })
             .await
     }
+    pub async fn replace_contents_if_unchanged(
+        &self,
+        file_id: &str,
+        expected: Option<&serde_json::value::RawValue>,
+        replacement: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedFileTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::replace_contents_if_unchanged(db, file_id, expected, replacement)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

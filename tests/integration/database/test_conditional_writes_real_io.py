@@ -775,3 +775,206 @@ async def test_competing_lens_model_keys_keep_the_original_budget_and_reject_a_r
         with pytest.raises(KeyPersistenceError) as conflict:
             await _persist_model_key(client, {**data, "token": uuid.uuid4().hex})
         assert conflict.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_onboarding_claim_rejects_stale_expiry_and_a_failed_password_change_releases_the_link(
+    writer: str,
+) -> None:
+    from litellm.repositories.rows import InvitationLinkRowsRepository, UserRowsRepository
+
+    user: Final = uuid.uuid4().hex
+    when: Final = datetime.now(timezone.utc)
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, password_reset_required) VALUES (%s, true)',
+        (user,),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        links: Final = InvitationLinkRowsRepository(client)
+        invitation: Final = await links.insert_invitation(
+            {
+                "user_id": user,
+                "created_by": user,
+                "updated_by": user,
+                "created_at": when,
+                "updated_at": when,
+                "expires_at": when + timedelta(hours=1),
+            }
+        )
+        assert not await links.claim_onboarding_link(
+            invitation.id, invitation.expires_at - timedelta(milliseconds=1), when, user
+        )
+
+        async def interrupted_claim() -> None:
+            async with transactions.transaction(client) as tx:
+                assert await InvitationLinkRowsRepository(tx).claim_onboarding_link(
+                    invitation.id, invitation.expires_at, when, user
+                )
+                assert await UserRowsRepository(tx).set_onboarding_password(user, uuid.uuid4().hex)
+                raise HTTPException(401)
+
+        with pytest.raises(HTTPException):
+            await interrupted_claim()
+        original: Final = await UserRowsRepository(client).record_by_user_id(user, use_writer=True)
+        assert original is not None and original.password is None and original.password_reset_required
+        attempts: Final = await asyncio.gather(
+            *(links.claim_onboarding_link(invitation.id, invitation.expires_at, when, user) for _ in range(2))
+        )
+        assert sorted(attempts) == [0, 1]
+        claimed: Final = await links.complete_onboarding(invitation.id, when, user)
+        assert claimed is not None and claimed.is_accepted and claimed.accepted_at is not None
+        assert await links.release_onboarding_claim(invitation.id, when, user)
+        assert not await links.release_onboarding_claim(invitation.id, when, user)
+        released: Final = await links.record_by_id(invitation.id, use_writer=True)
+        assert released is not None and not released.is_accepted and released.accepted_at is None
+
+
+@pytest.mark.asyncio
+async def test_competing_subscription_creates_keep_the_winning_fee_and_distinguish_a_cleared_label(writer: str) -> None:
+    from litellm.repositories.subscription_account_repository import (
+        DuplicateSubscriptionAccount,
+        SetLabel,
+        SubscriptionAccountFeeChanges,
+        SubscriptionAccountFeeFields,
+        SubscriptionAccountRepository,
+    )
+
+    account, editor = uuid.uuid4().hex, uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        accounts: Final = SubscriptionAccountRepository(client)
+        results: Final = await asyncio.gather(
+            *(
+                accounts.create_account(
+                    "provider", account, SubscriptionAccountFeeFields(fee, "USD", "2025-02-01", "first"), editor
+                )
+                for fee in (10.0, 20.0)
+            )
+        )
+        assert results.count(DuplicateSubscriptionAccount("provider", account)) == 1
+        (winner,) = (r for r in results if not isinstance(r, DuplicateSubscriptionAccount))
+        saved: Final = await accounts.find_by_id(winner.subscription_account_id)
+        assert saved is not None and saved.monthly_fee == winner.monthly_fee
+        changed: Final = await accounts.update_fee(
+            winner.subscription_account_id, SubscriptionAccountFeeChanges(monthly_fee=0), editor
+        )
+        assert changed is not None and changed.monthly_fee == 0 and changed.label == "first"
+        cleared: Final = await accounts.update_fee(
+            winner.subscription_account_id, SubscriptionAccountFeeChanges(label=SetLabel(None)), editor
+        )
+        assert cleared is not None and cleared.monthly_fee == 0 and cleared.label is None
+        assert await accounts.delete_account(winner.subscription_account_id) == cleared
+        assert await accounts.delete_account(winner.subscription_account_id) is None
+        assert (
+            await accounts.update_fee(
+                winner.subscription_account_id, SubscriptionAccountFeeChanges(monthly_fee=3), editor
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_team_archives_the_members_that_were_actually_deleted_once(writer: str) -> None:
+    from litellm.repositories.team_repository import TeamRepository
+
+    team, member, editor = (uuid.uuid4().hex for _ in range(3))
+    write_rows(
+        'INSERT INTO "LiteLLM_TeamTable" (team_id, members) VALUES (%s, ARRAY[]::text[])', (team,), database_url=writer
+    )
+    async with connected_proxy_database(writer) as client:
+        teams: Final = TeamRepository(client, use_writer=True)
+        added: Final = await teams.add_member(team, member)
+        assert added is not None and added.members == [member]
+        write_rows(
+            """ALTER TABLE "LiteLLM_DeletedTeamTable" ADD CONSTRAINT reject_archive
+               CHECK (deleted_by <> 'reject') NOT VALID""",
+            (),
+            database_url=writer,
+        )
+        try:
+            with pytest.raises(transactions.QueryFailure) as failed:
+                await teams.delete_team(team, deleted_by="reject")
+            assert failed.value.sqlstate == "23514"
+            assert await teams.find_by_id(team) == added
+        finally:
+            write_rows('ALTER TABLE "LiteLLM_DeletedTeamTable" DROP CONSTRAINT reject_archive', (), database_url=writer)
+        removed: Final = await asyncio.gather(*(teams.delete_team(team, deleted_by=editor) for _ in range(2)))
+        assert removed.count(None) == 1
+        assert await teams.add_member(team, member) is None
+        assert await teams.find_by_id(team) is None
+    assert read_rows(
+        'SELECT members, deleted_by FROM "LiteLLM_DeletedTeamTable" WHERE team_id=%s', (team,), database_url=writer
+    ) == [{"members": [member], "deleted_by": editor}]
+
+
+@pytest.mark.asyncio
+async def test_deployment_edits_preserve_encrypted_params_and_model_metadata(
+    writer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.repositories.model_repository import ModelRepository
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid.uuid4().hex)
+    alias, editor, value = (uuid.uuid4().hex for _ in range(3))
+    async with connected_proxy_database(writer) as client:
+        models: Final = ModelRepository(client)
+        params: Final = {"api_base": value, "timeout": 4}
+        created: Final = await models.create_model(alias, params, editor, model_info={"access_groups": ["first"]})
+        assert created.litellm_params == params
+        updated: Final = await models.update_model(created.model_id, editor, blocked=True)
+        assert updated is not None and updated.blocked and updated.litellm_params == params
+        assert updated.model_info == created.model_info
+        assert value not in json.dumps(
+            read_rows(
+                'SELECT litellm_params FROM "LiteLLM_ProxyModelTable" WHERE model_id=%s',
+                (created.model_id,),
+                database_url=writer,
+            )
+        )
+        assert await models.find_by_id(created.model_id) == updated
+        assert await models.delete_model(created.model_id) == updated
+        assert await models.update_model(created.model_id, editor, blocked=False) is None
+
+
+@pytest.mark.asyncio
+async def test_file_replacements_and_batch_state_changes_reject_stale_snapshots(writer: str) -> None:
+    from litellm.repositories.rows import ManagedFileRowsRepository, ManagedObjectRowsRepository
+
+    file_id, batch_id = uuid.uuid4().hex, uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        files: Final = ManagedFileRowsRepository(client)
+        original: Final = {"bytes": 1, "name": "first"}
+        await files.store_file({"unified_file_id": file_id, "model_mappings": {}, "file_object": original}, {})
+        winners: Final = await asyncio.gather(
+            *(
+                files.replace_contents_if_unchanged(
+                    file_id, json.dumps(original, sort_keys=True), json.dumps({"bytes": size})
+                )
+                for size in (2, 3)
+            )
+        )
+        assert sorted(winners) == [0, 1]
+        stored: Final = await files.first_record_by_unified_file_id(file_id, use_writer=True)
+        assert stored is not None and stored.file_object == {"bytes": 2 + winners.index(1)}
+        batches: Final = ManagedObjectRowsRepository(client)
+        first: Final = await batches.store_object(
+            {
+                "file_purpose": "batch",
+                "unified_object_id": batch_id,
+                "model_object_id": uuid.uuid4().hex,
+                "file_object": {},
+                "status": "running",
+            },
+            {},
+        )
+        assert not await batches.advance_batch_if_unchanged(batch_id, "running", first.updated_at, "{}", "failed", None)
+        assert await batches.advance_batch_if_unchanged(
+            batch_id, "running", first.updated_at + timedelta(seconds=1), '{"done":true}', "completed", file_id
+        )
+        assert not await batches.advance_batch_if_unchanged(batch_id, "running", None, "{}", "failed", None)
+        final: Final = await batches.first_record_by_unified_object_id(batch_id, use_writer=True)
+        assert (
+            final is not None
+            and final.status == "completed"
+            and final.updated_by == file_id
+            and final.file_object == {"done": True}
+        )

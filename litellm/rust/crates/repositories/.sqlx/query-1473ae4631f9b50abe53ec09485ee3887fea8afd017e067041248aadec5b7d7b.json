@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_InvitationLink\"\nSET is_accepted = true, updated_at = $3::timestamptz AT TIME ZONE 'UTC', updated_by = $4\nWHERE id = $1 AND NOT is_accepted AND expires_at = ($2::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1473ae4631f9b50abe53ec09485ee3887fea8afd017e067041248aadec5b7d7b"
+}

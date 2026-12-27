@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedVectorStoresTable\" AS r\nSET (\"custom_llm_provider\", \"vector_store_name\", \"vector_store_description\", \"vector_store_metadata\", \"updated_at\", \"litellm_credential_name\", \"litellm_params\", \"team_id\", \"user_id\") = (\n    SELECT CASE WHEN $2::jsonb ? 'custom_llm_provider' THEN v.\"custom_llm_provider\" ELSE r.\"custom_llm_provider\" END,\n        CASE WHEN $2::jsonb ? 'vector_store_name' THEN v.\"vector_store_name\" ELSE r.\"vector_store_name\" END,\n        CASE WHEN $2::jsonb ? 'vector_store_description' THEN v.\"vector_store_description\" ELSE r.\"vector_store_description\" END,\n        CASE WHEN $2::jsonb ? 'vector_store_metadata' THEN ($2::jsonb ->> 'vector_store_metadata')::jsonb ELSE r.\"vector_store_metadata\" END,\n        CASE WHEN $2::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $2::jsonb ? 'litellm_credential_name' THEN v.\"litellm_credential_name\" ELSE r.\"litellm_credential_name\" END,\n        CASE WHEN $2::jsonb ? 'litellm_params' THEN ($2::jsonb ->> 'litellm_params')::jsonb ELSE r.\"litellm_params\" END,\n        CASE WHEN $2::jsonb ? 'team_id' THEN v.\"team_id\" ELSE r.\"team_id\" END,\n        CASE WHEN $2::jsonb ? 'user_id' THEN v.\"user_id\" ELSE r.\"user_id\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ManagedVectorStoresTable\", $2::jsonb) AS v\n)\nWHERE r.\"vector_store_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'vector_store_metadata', r.\"vector_store_metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_params', r.\"litellm_params\"::text\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "49aba19320ee48422ac1f66e3afc9a6ddeb73c2b56705cb5fad260b5b2554893"
+}

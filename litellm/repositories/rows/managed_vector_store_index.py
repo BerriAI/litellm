@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustManagedVectorStoreIndexRepository
 
 if TYPE_CHECKING:
@@ -41,3 +42,28 @@ class ManagedVectorStoreIndexRowsRepository:
             prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedVectorStoreIndexTable.model_validate_json(row) for row in rows]
+
+    async def create_vector_index(self, values: Mapping[str, object]) -> "LiteLLM_ManagedVectorStoreIndexTable":
+        from prisma.models import LiteLLM_ManagedVectorStoreIndexTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.create_vector_index(
+            encode_fields(
+                values,
+                (
+                    "id",
+                    "index_name",
+                    "litellm_params",
+                    "index_info",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("litellm_params", "index_info"),
+            )
+        )
+        result: Final = LiteLLM_ManagedVectorStoreIndexTable.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_managedvectorstoreindextable")
+        return result

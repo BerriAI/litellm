@@ -141,6 +141,7 @@ class MockPrismaClient:
 
     def __init__(self):
         self.db = MagicMock()
+        self.db.tx.return_value.__aenter__.return_value = self.db
         self.db.litellm_budgettable = MockTable()
         self.db.litellm_proxymodeltable = MockTable(pk_field="model_id")
         self.db.litellm_teamtable = MockTable()
@@ -1290,6 +1291,7 @@ class TestDeploymentWarningIgnoreRepository:
         client = MockPrismaClient()
         writer_table = MockTable()
         client.writer_db = SimpleNamespace(litellm_uisettings=writer_table)
+        client.db.litellm_uisettings.upsert = writer_table.upsert
         other_rows = {
             "ui_settings": {"id": "ui_settings", "ui_settings": '{"disable_model_add_for_internal_users": true}'},
             "user_banner": {"id": "user_banner", "ui_settings": '{"enabled": false}'},
