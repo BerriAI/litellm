@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -18,18 +19,10 @@ from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_
 def _setup_model_block_mocks(monkeypatch, *, stored_blocked: bool) -> tuple[str, RustAuthStores, AsyncMock, AsyncMock]:
     model_id = "model-123"
 
-    existing_row = MagicMock()
-    existing_row.model_dump.return_value = {
-        "model_name": "gpt-4o",
-        "litellm_params": {"model": "openai/gpt-4o"},
-        "model_info": {"id": model_id},
-    }
-
-    stores = install_rust_auth_stores(monkeypatch)
-    stores.proxy_model.rows.append({**proxy_model_row(model_id), "blocked": stored_blocked})
-
-    mock_prisma_client = MagicMock()
-    mock_prisma_client.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    row: Final = proxy_model_row(model_id, model_info={"id": model_id})
+    stores.proxy_model.rows.append({**row, "blocked": stored_blocked})
+    mock_prisma_client: Final = MagicMock()
 
     mock_router = route_entry_points_to_stubs(MagicMock())
     mock_router.get_model_ids.return_value = [model_id]
@@ -37,9 +30,7 @@ def _setup_model_block_mocks(monkeypatch, *, stored_blocked: bool) -> tuple[str,
     # No reconcile ran in these tests, so both fields are None and the verdict falls
     # back to reading the router live -- which is what the get_model_ids side_effects
     # below drive.
-    mock_clear_cache = AsyncMock(
-        return_value=ReconcileOutcome(still_desired=None, live_after=None)
-    )
+    mock_clear_cache = AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None))
     mock_audit_log = AsyncMock(return_value=None)
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -72,9 +63,7 @@ async def test_model_block_endpoint_sets_blocked_true(monkeypatch):
         block_model,
     )
 
-    model_id, stores, mock_clear_cache, mock_audit_log = (
-        _setup_model_block_mocks(monkeypatch, stored_blocked=False)
-    )
+    model_id, stores, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(monkeypatch, stored_blocked=False)
 
     result = await block_model(
         data=BlockModelRequest(model_id=model_id),
@@ -91,9 +80,7 @@ async def test_model_block_endpoint_sets_blocked_true(monkeypatch):
     assert stores.proxy_model.rows[0]["blocked"] is True
     mock_clear_cache.assert_awaited_once_with()
     assert mock_audit_log.call_args.kwargs["action"] == "blocked"
-    assert (
-        mock_audit_log.call_args.kwargs["litellm_changed_by"] == "operator@example.com"
-    )
+    assert mock_audit_log.call_args.kwargs["litellm_changed_by"] == "operator@example.com"
 
 
 @pytest.mark.asyncio
@@ -102,9 +89,7 @@ async def test_model_unblock_endpoint_sets_blocked_false(monkeypatch):
         unblock_model,
     )
 
-    model_id, stores, mock_clear_cache, mock_audit_log = (
-        _setup_model_block_mocks(monkeypatch, stored_blocked=True)
-    )
+    model_id, stores, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(monkeypatch, stored_blocked=True)
 
     result = await unblock_model(
         data=BlockModelRequest(model_id=model_id),
@@ -125,9 +110,7 @@ async def test_model_block_endpoint_requires_proxy_admin(monkeypatch):
         block_model,
     )
 
-    model_id, stores, _, _ = _setup_model_block_mocks(
-        monkeypatch, stored_blocked=False
-    )
+    model_id, stores, _, _ = _setup_model_block_mocks(monkeypatch, stored_blocked=False)
     non_admin = UserAPIKeyAuth(
         user_id="internal-user",
         user_role=LitellmUserRoles.INTERNAL_USER,
@@ -242,9 +225,7 @@ async def test_model_block_surfaces_wholesale_reload_failure(monkeypatch):
     from litellm.proxy._types import ProxyException
     from litellm.proxy.management_endpoints.model_management_endpoints import block_model
 
-    model_id, stores, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(
-        monkeypatch, stored_blocked=False
-    )
+    model_id, stores, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(monkeypatch, stored_blocked=False)
     wiped_router = MagicMock()
     wiped_router.get_model_ids.side_effect = [[model_id], []]
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", wiped_router)
@@ -267,9 +248,7 @@ async def test_model_block_surfaces_model_dropped_by_reload(monkeypatch):
     from litellm.proxy._types import ProxyException
     from litellm.proxy.management_endpoints.model_management_endpoints import block_model
 
-    model_id, _, _, _ = _setup_model_block_mocks(
-        monkeypatch, stored_blocked=False
-    )
+    model_id, _, _, _ = _setup_model_block_mocks(monkeypatch, stored_blocked=False)
     dropped_router = MagicMock()
     dropped_router.get_model_ids.return_value = []
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", dropped_router)

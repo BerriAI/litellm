@@ -761,3 +761,95 @@ async def test_model_search_filters_before_paging_and_limits_byok_decryption_to_
         assert await search(name=prefix + "Mine") == ([prefix + "Mine"], 1)
         assert await search(name=prefix + "mine") == ([], 0)
         assert await search(name=prefix + "Theirs") == ([], 1)
+
+
+@pytest.mark.asyncio
+async def test_apply_search_filter_scopes_byok_to_caller_teams(writer: str) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.proxy_server import ProxyConfig, _apply_search_filter_to_models
+
+    prefix: Final = uuid.uuid4().hex
+    write_rows(
+        """INSERT INTO "LiteLLM_UserTable" (user_id,teams) VALUES (%s,ARRAY['member'])""",
+        (prefix,),
+        database_url=writer,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,model_info,created_by,updated_by)
+           SELECT prefix || team, prefix || team, jsonb_build_object('model','openai/search-fixture'),
+                  jsonb_build_object('team_id', team), prefix, prefix
+             FROM (SELECT %s::text AS prefix) AS seed CROSS JOIN (VALUES ('member'), ('outside')) AS v(team)""",
+        (prefix,),
+        database_url=writer,
+    )
+    routed: Final[list[dict[str, object]]] = [
+        {"model_name": prefix + "public", "model_info": {}},
+        *(
+            {
+                "model_name": prefix + "router-" + team,
+                "model_info": {"id": prefix + "loaded-" + team, "team_id": team, "db_model": True},
+            }
+            for team in ("member", "outside")
+        ),
+    ]
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+
+        async def visible(role: LitellmUserRoles) -> tuple[set[str], int | None]:
+            found, total = await _apply_search_filter_to_models(
+                routed, prefix, client, ProxyConfig(), UserAPIKeyAuth(user_id=prefix, user_role=role)
+            )
+            return {str(row["model_name"]).removeprefix(prefix) for row in found}, total
+
+        public: Final = {"public", "router-member", "member"}
+        assert await visible(LitellmUserRoles.INTERNAL_USER) == (public, 4)
+        assert await visible(LitellmUserRoles.PROXY_ADMIN) == (public | {"router-outside", "outside"}, 5)
+
+
+@pytest.mark.asyncio
+async def test_apply_search_filter_bounds_db_fetch_by_page_and_cap(writer: str) -> None:
+    from litellm.proxy.proxy_server import _SORTED_SEARCH_DB_FETCH_CAP, ProxyConfig, _apply_search_filter_to_models
+
+    prefix: Final = uuid.uuid4().hex
+    count: Final = _SORTED_SEARCH_DB_FETCH_CAP + 1
+    write_rows(
+        """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,model_info,created_by,updated_by)
+           SELECT prefix || n, prefix || n, jsonb_build_object('model','openai/search-fixture'), '{}', prefix, prefix
+             FROM (SELECT %s::text AS prefix) AS seed CROSS JOIN generate_series(1, %s) AS n""",
+        (prefix, count),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+
+        async def size(page: int, sort: str | None) -> tuple[int, int | None]:
+            found, total = await _apply_search_filter_to_models(
+                [{"model_name": prefix}], prefix, client, ProxyConfig(), page=page, size=3, sort_by=sort
+            )
+            return len(found), total
+
+        assert await size(1, None) == (3, count + 1)
+        assert await size(2, None) == (6, count + 1)
+        assert await size(1, "model_name") == (_SORTED_SEARCH_DB_FETCH_CAP + 1, count + 1)
+
+
+@pytest.mark.asyncio
+async def test_apply_search_filter_honours_exact_model_name_in_db_query(writer: str) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig, _apply_search_filter_to_models
+
+    prefix: Final = uuid.uuid4().hex
+    write_rows(
+        """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,model_info,created_by,updated_by)
+           SELECT prefix || suffix, prefix || suffix, jsonb_build_object('model','openai/search-fixture'), '{}', prefix, prefix
+             FROM (SELECT %s::text AS prefix) AS seed CROSS JOIN (VALUES ('One'), ('OneMore')) AS v(suffix)""",
+        (prefix,),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+
+        async def search(term: str, name: str | None) -> tuple[list[str], int | None]:
+            found, total = await _apply_search_filter_to_models([], term, client, ProxyConfig(), model_name=name)
+            return [str(row["model_name"]) for row in found], total
+
+        name: Final = prefix + "One"
+        assert await search(name.lower(), name) == ([name], 1)
+        assert await search(prefix + "other", name) == ([], 0)
+        assert await search(name.lower(), None) == ([name, name + "More"], 2)

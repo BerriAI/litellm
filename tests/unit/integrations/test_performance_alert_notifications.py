@@ -16,6 +16,8 @@ from litellm.repositories.alert_repository import AlertRepository
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.integrations.slack_alerting import AlertType
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 BASE_URL: Final = "https://gateway.example"
 WEBHOOK: Final = "https://hooks.slack.example/alerts"
 _TEXT: Final = TypeAdapter(dict[str, str])

@@ -7,8 +7,6 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, JsonValue, TypeAdapter
 
-from litellm.proxy.db.db_span import proxy_service_logging
-from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure, RustDiscoveryRepository
 from litellm.rust_bridge.database import NativeClientIdentity
@@ -39,6 +37,9 @@ def _row(raw: str) -> Row:
 async def discovery_transaction(
     url: str, identity: NativeClientIdentity | None, *, read: bool, limit: float
 ) -> AsyncIterator["DiscoveryRowsRepository"]:
+    from litellm.proxy.db.db_span import proxy_service_logging
+    from litellm.proxy.db.native_database import ServiceLoggingEvents
+
     endpoint: Final = await DatabaseEndpoint.resolve(url, 1, client_identity=identity)
     connection: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=proxy_service_logging), endpoint

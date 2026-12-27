@@ -1,12 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
-from litellm.repositories.daily_activity_sql import EXPORT_METADATA_DROPPED_KEYS, ActivityFilters, ExportCursor
 from litellm.rust_bridge._rust import RustDailyActivityRepository
 from litellm.types.repositories.daily_activity import DailyActivityTable, ExportType
 
 if TYPE_CHECKING:
+    from litellm.repositories.daily_activity_sql import ActivityFilters, ExportCursor
     from litellm.types.repositories.daily_activity import DailyActivityRow
 
 
@@ -108,6 +110,8 @@ class DailyActivityRowsRepository:
     async def export_daily(
         self, filters: ActivityFilters, kind: ExportType, after: ExportCursor | None, limit: int, include_metadata: bool
     ) -> Sequence[Mapping[str, object]]:
+        from litellm.repositories.daily_activity_sql import EXPORT_METADATA_DROPPED_KEYS
+
         result: Final = await self._repository.export_daily(
             filters.arguments(),
             kind.value,

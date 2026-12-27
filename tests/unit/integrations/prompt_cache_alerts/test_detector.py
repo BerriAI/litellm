@@ -26,6 +26,8 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.models.alert import Alert, AlertDetection, PromptCacheEvidence
 from litellm.responses.streaming_iterator import drain_logging_tasks
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _KEY: Final = fingerprint_key("detector-test-salt")
 _START: Final = 1_700_000_000.0
 _CLOCK_MS: Final = int(_START * 1000) + 60_000

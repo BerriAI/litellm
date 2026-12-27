@@ -16,8 +16,12 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_base64_encoded_unified_file_id,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
 
-DECODED_UNIFIED_INPUT_FILE_ID = "litellm_proxy:application/octet-stream;unified_id,test-uuid;target_model_names,azure-gpt-4"
+
+DECODED_UNIFIED_INPUT_FILE_ID = (
+    "litellm_proxy:application/octet-stream;unified_id,test-uuid;target_model_names,azure-gpt-4"
+)
 B64_UNIFIED_INPUT_FILE_ID = base64.urlsafe_b64encode(DECODED_UNIFIED_INPUT_FILE_ID.encode()).decode().rstrip("=")
 RAW_INPUT_FILE_ID = "file-raw-provider-abc123"
 
@@ -70,6 +74,5 @@ async def test_should_resolve_raw_input_file_id_to_unified():
 
     assert response is not None, "Batch should be found in DB"
     assert response.input_file_id == B64_UNIFIED_INPUT_FILE_ID, (
-        f"input_file_id should be unified '{B64_UNIFIED_INPUT_FILE_ID}', "
-        f"got raw '{response.input_file_id}'"
+        f"input_file_id should be unified '{B64_UNIFIED_INPUT_FILE_ID}', got raw '{response.input_file_id}'"
     )

@@ -15,6 +15,8 @@ from fastapi import HTTPException
 
 from litellm.proxy._types import UserAPIKeyAuth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_user_api_key_dict(user_id: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(
@@ -73,9 +75,7 @@ async def test_should_allow_owner_access_when_record_exists():
     mock_db_record.created_by = "user-A"
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_managedfiletable.find_first = AsyncMock(
-        return_value=mock_db_record
-    )
+    mock_prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=mock_db_record)
 
     managed_files = PROXY_LiteLLMManagedFiles(
         internal_usage_cache=MagicMock(),
@@ -102,9 +102,7 @@ async def test_should_block_different_user_when_record_exists():
     mock_db_record.created_by = "user-A"
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_managedfiletable.find_first = AsyncMock(
-        return_value=mock_db_record
-    )
+    mock_prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=mock_db_record)
 
     managed_files = PROXY_LiteLLMManagedFiles(
         internal_usage_cache=MagicMock(),

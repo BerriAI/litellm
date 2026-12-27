@@ -382,14 +382,29 @@ class FakeProxyModelStore:
     replica: list[Mapping[str, object]] | None = None
     error: Exception | None = None
 
-    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+    def _read(self, prefer_writer: bool) -> Sequence[Mapping[str, object]]:
         error, self.error = self.error, None
         if error is not None:
             raise error
-        return [
-            to_json(row).decode()
-            for row in (self.replica if self.replica is not None and not prefer_writer else self.rows)
-        ]
+        return self.replica if self.replica is not None and not prefer_writer else self.rows
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        return [to_json(row).decode() for row in self._read(prefer_writer)]
+
+    async def record_by_model_id(
+        self, model_id: str, *, prefer_writer: bool = False, use_writer: bool = False
+    ) -> str | None:
+        source: Final = self._read(prefer_writer or use_writer)
+        row: Final = next((item for item in source if item["model_id"] == model_id), None)
+        if row is None:
+            return None
+        return _json(
+            {
+                **row,
+                "litellm_params": json.dumps(row["litellm_params"]),
+                "model_info": json.dumps(row["model_info"]) if row.get("model_info") is not None else None,
+            }
+        )
 
     @staticmethod
     async def _write_to_prisma_double(action: str, **arguments: object) -> None:

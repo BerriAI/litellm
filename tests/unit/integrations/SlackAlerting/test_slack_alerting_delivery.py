@@ -34,6 +34,8 @@ from litellm.types.integrations.slack_alerting import AgentChangeAlertType, Agen
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _WEBHOOK: Final = "https://hooks.slack.example/services/delivery"
 _LANGFUSE_HOST: Final = "https://langfuse.alerts.example"
 _AZURE_BASE: Final = "https://openai-gpt-4-test-v-1.openai.azure.com/"

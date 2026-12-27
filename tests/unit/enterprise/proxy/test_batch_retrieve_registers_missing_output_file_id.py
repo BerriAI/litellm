@@ -15,10 +15,10 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 )
 from litellm.types.utils import LiteLLMBatch
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 UNIFIED_BATCH_ID = "litellm_proxy;model_id:my-model;llm_batch_id:batch-raw-123"
-ENCODED_UNIFIED_BATCH_ID = (
-    base64.urlsafe_b64encode(UNIFIED_BATCH_ID.encode()).decode().rstrip("=")
-)
+ENCODED_UNIFIED_BATCH_ID = base64.urlsafe_b64encode(UNIFIED_BATCH_ID.encode()).decode().rstrip("=")
 
 
 def _build_batch_response(
@@ -59,9 +59,7 @@ async def test_ensure_batch_response_derives_model_id_from_unified_batch_id():
     response = _build_batch_response(output_file_id=raw_output_file_id)
 
     mock_managed_files = _build_managed_files_mock(unified_id=unified_output_file_id)
-    db_batch_object = SimpleNamespace(
-        created_by="batch-owner", team_id="team-owner", status="completed"
-    )
+    db_batch_object = SimpleNamespace(created_by="batch-owner", team_id="team-owner", status="completed")
 
     await ensure_batch_response_managed_file_ids(
         response=response,
@@ -130,9 +128,7 @@ async def test_get_batch_from_database_registers_missing_output_file_id():
         status="complete",
     )
     prisma = MagicMock()
-    prisma.db.litellm_managedobjecttable.find_first = AsyncMock(
-        return_value=batch_db_record
-    )
+    prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=batch_db_record)
     prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
 
     mock_managed_files = _build_managed_files_mock(unified_id=unified_output_file_id)
@@ -165,9 +161,7 @@ async def test_ensure_batch_response_uses_batch_owner_when_db_batch_object_prese
         prisma_client=_build_prisma_mock(),
         verbose_proxy_logger=MagicMock(),
         user_api_key_dict=UserAPIKeyAuth(user_id="other-user", team_id="other-team"),
-        db_batch_object=SimpleNamespace(
-            created_by="batch-owner", team_id="team-owner", status="completed"
-        ),
+        db_batch_object=SimpleNamespace(created_by="batch-owner", team_id="team-owner", status="completed"),
         unified_batch_id=UNIFIED_BATCH_ID,
     )
 
@@ -202,24 +196,18 @@ async def test_registered_output_file_row_denies_cross_user_access():
         prisma_client=prisma,
         verbose_proxy_logger=MagicMock(),
         user_api_key_dict=UserAPIKeyAuth(user_id="other-user", team_id="other-team"),
-        db_batch_object=SimpleNamespace(
-            created_by="batch-owner", team_id="team-owner", status="completed"
-        ),
+        db_batch_object=SimpleNamespace(created_by="batch-owner", team_id="team-owner", status="completed"),
         unified_batch_id=UNIFIED_BATCH_ID,
     )
 
     unified_output_file_id = response.output_file_id
     assert unified_output_file_id != raw_output_file_id
-    registered_row = prisma.db.litellm_managedfiletable.upsert.call_args.kwargs[
-        "data"
-    ]["create"]
+    registered_row = prisma.db.litellm_managedfiletable.upsert.call_args.kwargs["data"]["create"]
     assert registered_row["unified_file_id"] == unified_output_file_id
     assert registered_row["created_by"] == "batch-owner"
     assert registered_row["team_id"] == "team-owner"
 
-    prisma.db.litellm_managedfiletable.find_first = AsyncMock(
-        return_value=SimpleNamespace(**registered_row)
-    )
+    prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=SimpleNamespace(**registered_row))
 
     assert (
         await managed_files.can_user_call_unified_file_id(
@@ -231,9 +219,7 @@ async def test_registered_output_file_row_denies_cross_user_access():
     assert (
         await managed_files.can_user_call_unified_file_id(
             unified_file_id=unified_output_file_id,
-            user_api_key_dict=UserAPIKeyAuth(
-                user_id="intruder-user", team_id="intruder-team"
-            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="intruder-user", team_id="intruder-team"),
         )
         is False
     )
@@ -256,7 +242,4 @@ async def test_ensure_batch_response_derives_model_id_from_encoded_response_id()
     )
 
     assert response.output_file_id == unified_id
-    assert (
-        mock_managed_files.get_unified_output_file_id.call_args.kwargs["model_id"]
-        == "my-model"
-    )
+    assert mock_managed_files.get_unified_output_file_id.call_args.kwargs["model_id"] == "my-model"

@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 from litellm.proxy.openai_files_endpoints.common_utils import get_batch_from_database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _mock_prisma(batch_json: str, managed_file_record=None):
     """Create a mock prisma client with canned responses."""
@@ -23,13 +25,9 @@ def _mock_prisma(batch_json: str, managed_file_record=None):
     batch_db_record = MagicMock()
     batch_db_record.file_object = batch_json
 
-    prisma.db.litellm_managedobjecttable.find_first = AsyncMock(
-        return_value=batch_db_record
-    )
+    prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=batch_db_record)
 
-    prisma.db.litellm_managedfiletable.find_first = AsyncMock(
-        return_value=managed_file_record
-    )
+    prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=managed_file_record)
 
     return prisma
 
@@ -74,8 +72,7 @@ async def test_should_resolve_raw_input_file_id_to_unified_id():
 
     assert response is not None
     assert response.input_file_id == unified_input_file_id, (
-        f"input_file_id should be resolved to '{unified_input_file_id}', "
-        f"got raw: '{response.input_file_id}'"
+        f"input_file_id should be resolved to '{unified_input_file_id}', got raw: '{response.input_file_id}'"
     )
 
     prisma.db.litellm_managedfiletable.find_first.assert_any_call(
