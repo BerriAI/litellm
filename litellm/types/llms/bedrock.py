@@ -1121,6 +1121,8 @@ class BedrockInvokeAnthropicMessagesRequest(TypedDict, total=False):
     metadata: dict
     output_config: dict
     safeguards: list
+    resumption: ReadOnly[Mapping[str, object]]
+    server_timeout_minutes: ReadOnly[int]
 
     # `context_management` is allowed for Bedrock InvokeModel only when it
     # carries `compact_20260112` edits paired with the `compact-2026-01-12`

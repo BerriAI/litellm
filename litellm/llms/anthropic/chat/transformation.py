@@ -173,6 +173,7 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
+    resumption_betas,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -2934,6 +2935,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
+        for beta in resumption_betas(self._resolved_provider, optional_params):
+            self._ensure_beta_header(headers, beta)
         for raw_tool in iter_items(_tools):
             if require_get(raw_tool).get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE:
                 self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)

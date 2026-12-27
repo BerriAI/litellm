@@ -1209,6 +1209,77 @@ def test_anthropic_chat_headers_add_context_management_beta():
     assert headers["anthropic-beta"] == "context-management-2025-06-27"
 
 
+RESUMPTION_BETA: Final = "resumption-2026-10-08"
+RESUMPTION_FIELDS: Final = (
+    {"resumption": {"type": "enabled"}},
+    {"server_timeout_minutes": 30},
+    {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30},
+)
+RESUMPTION_FIELD_IDS: Final = ("resumption", "server_timeout_minutes", "both")
+
+
+def _chat_request_with(
+    config: AnthropicConfig, model: str, fields: Mapping[str, object]
+) -> tuple[dict[str, object], dict[str, object]]:
+    headers: Final[dict[str, object]] = {}
+    body: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        optional_params={"max_tokens": 64, **fields},
+        litellm_params={},
+        headers=headers,
+    )
+    return body, headers
+
+
+@pytest.mark.parametrize("config", (AnthropicConfig(), AzureAnthropicConfig()), ids=("anthropic", "azure_ai"))
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_chat_resumption_fields_send_the_resumption_beta_header(
+    local_beta_headers_config: None, config: AnthropicConfig, fields: dict[str, object]
+) -> None:
+    body, headers = _chat_request_with(config, "claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+    assert "anthropic_beta" not in body
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_vertex_chat_resumption_fields_send_the_resumption_beta_in_the_header_only(
+    local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    body, headers = _chat_request_with(VertexAIAnthropicConfig(), "claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+    assert "anthropic_beta" not in body
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_bedrock_invoke_chat_resumption_fields_send_the_resumption_beta_in_the_body(
+    local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    body, _ = _chat_request_with(AmazonAnthropicClaudeConfig(), "anthropic.claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert body["anthropic_beta"] == [RESUMPTION_BETA]
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (AnthropicConfig(), "claude-opus-4-8"),
+        (AzureAnthropicConfig(), "claude-opus-4-8"),
+        (VertexAIAnthropicConfig(), "claude-opus-4-8"),
+        (AmazonAnthropicClaudeConfig(), "anthropic.claude-opus-4-8"),
+    ),
+    ids=("anthropic", "azure_ai", "vertex_ai", "bedrock_invoke"),
+)
+def test_chat_request_without_resumption_fields_sends_no_resumption_beta(
+    local_beta_headers_config: None, config: AnthropicConfig, model: str
+) -> None:
+    body, headers = _chat_request_with(config, model, {})
+    assert RESUMPTION_BETA not in str(headers.get("anthropic-beta", ""))
+    assert RESUMPTION_BETA not in cast(list[str], body.get("anthropic_beta", []))  # cast-ok: untyped request body
+
+
 def test_anthropic_beta_header_merging_with_output_format():
     """
     Test that anthropic-beta headers from extra_headers are merged with

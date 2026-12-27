@@ -40,7 +40,7 @@ pub(super) type Body = Map<String, Value>;
 pub const DEFAULT_BEDROCK_ANTHROPIC_API_VERSION: &str = "bedrock-2023-05-31";
 
 /// Port of Python's `BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS`.
-const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
+const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 19] = [
     "anthropic_version",
     "max_tokens",
     "messages",
@@ -56,6 +56,8 @@ const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
     "metadata",
     "output_config",
     "safeguards",
+    "resumption",
+    "server_timeout_minutes",
     "context_management",
     "compaction",
 ];

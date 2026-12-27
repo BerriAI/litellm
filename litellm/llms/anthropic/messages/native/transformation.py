@@ -63,6 +63,7 @@ from ...common_utils import (
     optionally_handle_anthropic_oauth,
     requests_thinking,
     requires_native_compaction_beta,
+    resumption_betas,
     strip_advisor_blocks_from_messages,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
     strip_unsignable_thinking_blocks_for_claude,
@@ -1153,13 +1154,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
 
-        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
-            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
-            beta_map_provider or custom_llm_provider,
-        ):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
+        beta_values.update(resumption_betas(beta_map_provider or custom_llm_provider, optional_params))  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
 
         if messages_carry_output_config(scanned_messages):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value)
