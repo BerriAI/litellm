@@ -1137,14 +1137,6 @@ class _MessageCountParams:
         return (self._model,) if self._model else ()
 
     @cached_property
-    def text_only_block_counters(self) -> "_BlockCounters":
-        return (
-            _DATABRICKS_TEXT_ONLY_BLOCK_COUNTERS
-            if _is_databricks_model(self._model or "")
-            else _TEXT_ONLY_BLOCK_COUNTERS
-        )
-
-    @cached_property
     def text_field_by_block_type(self) -> Mapping[str, str]:
         if is_openai_model(self._model or ""):
             return _TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL
@@ -1447,7 +1439,6 @@ def _count_messages(
                     params.pdf_pricing,
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
-                    text_only_block_counters=params.text_only_block_counters,
                 )
             elif key == "thinking_blocks":
                 num_tokens += max(
@@ -2674,33 +2665,16 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
 
 
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """A reasoning item in chat message content counts only its ``text``, which Mistral and the Responses bridge are
-    sent. No chat provider but Databricks is sent anything else of it, and its ``encrypted_content`` alone is
-    thousands of tokens, so counting the whole item refused, trimmed, rate limited and billed chats for a prompt
-    the provider never got."""
-    text: Final = item.get("text")
-    return count_function(str(text)) if text else 0
+    """A reasoning item in chat message content counts its ``text`` and its ``summary``, the fields a chat provider
+    is sent: Mistral and the Responses bridge the text, Databricks the summary. No chat provider is sent the item's
+    id, status or ``encrypted_content``, which alone is thousands of tokens, so counting them refused, trimmed, rate
+    limited and billed chats for a prompt the provider never got. The summary counts whole, as an upper bound."""
+    return sum(count_function(str(sent)) for sent in (item.get("text"), item.get("summary")) if sent)
 
 
-def _count_databricks_reasoning_block(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """Databricks is sent a reasoning block's ``summary``, signatures included, so it counts whole as an upper bound."""
-    summary: Final = item.get("summary")
-    return _count_reasoning_item(item, count_function) + (count_function(str(summary)) if summary else 0)
-
-
-_BlockCounters: TypeAlias = Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]
-
-_TEXT_ONLY_BLOCK_COUNTERS: Final[_BlockCounters] = MappingProxyType(
-    {"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item}
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
 )
-_DATABRICKS_TEXT_ONLY_BLOCK_COUNTERS: Final[_BlockCounters] = MappingProxyType(
-    {**_TEXT_ONLY_BLOCK_COUNTERS, "reasoning": _count_databricks_reasoning_block}
-)
-
-
-def _is_databricks_model(model: str) -> bool:
-    resolved: Final = _embedding_provider(model) if model else None
-    return resolved is not None and resolved[1] == "databricks"
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
@@ -2755,7 +2729,6 @@ def _count_content_list(
     *,
     media_models: Sequence[str] = (),
     text_field_by_block_type: Mapping[str, str] = _TEXT_FIELD_BY_BLOCK_TYPE,
-    text_only_block_counters: _BlockCounters = _TEXT_ONLY_BLOCK_COUNTERS,
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2805,7 +2778,7 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif (count_block := text_only_block_counters.get(c["type"])) is not None:
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
                 num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))

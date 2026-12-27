@@ -2653,46 +2653,28 @@ _REASONING_SUMMARY: Final = "Compare both prices first."
 _REASONING_CONTENT: Final = "The second option costs less per unit."
 
 
-_DATABRICKS_MODEL: Final = "databricks/databricks-claude-sonnet-4"
-_MODELS_SENT_NO_REASONING_SUMMARY: Final = (
+_REASONING_MODELS: Final = (
     "mistral/mistral-small-latest",
     "gemini/gemini-2.5-flash",
     "anthropic/claude-sonnet-4-5",
+    "databricks/databricks-claude-sonnet-4",
     "gpt-4o",
     "",
 )
 _REASONING_ENCRYPTED_CONTENT: Final = "gAAAA" + "Q9xZ7bK2" * 2_000
-_UNSENT_REASONING_FIELDS: Final = (
-    {"summary": [], "encrypted_content": _REASONING_ENCRYPTED_CONTENT},
-    {"content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}], "status": "completed"},
-    {"text": "", "summary": None, "encrypted_content": _REASONING_CONTENT},
-    {},
-)
-_REASONING_SUMMARIES: Final = (
-    ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
-    ({"summary": _REASONING_SUMMARY}, [_REASONING_SUMMARY]),
-    ({"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]}, [_REASONING_CONTENT]),
-    (
-        {"text": _REASONING_CONTENT, "summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
-        [_REASONING_CONTENT, _REASONING_SUMMARY],
-    ),
-)
 
 
+@pytest.mark.parametrize("model", _REASONING_MODELS)
 @pytest.mark.parametrize(
-    ("model", "unsent_fields"),
+    "unsent_fields",
     [
-        *((model, fields) for model in (*_MODELS_SENT_NO_REASONING_SUMMARY, _DATABRICKS_MODEL) for fields in _UNSENT_REASONING_FIELDS),
-        *(
-            (model, {**fields, "encrypted_content": _REASONING_ENCRYPTED_CONTENT})
-            for model in _MODELS_SENT_NO_REASONING_SUMMARY
-            for fields, _ in _REASONING_SUMMARIES[:3]
-        ),
+        {"summary": [], "encrypted_content": _REASONING_ENCRYPTED_CONTENT},
+        {"content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}], "status": "completed"},
+        {"text": "", "summary": None, "encrypted_content": _REASONING_CONTENT},
+        {},
     ],
 )
-def test_reasoning_item_fields_the_provider_is_never_sent_add_no_tokens(
-    model: str, unsent_fields: Mapping[str, object]
-) -> None:
+def test_reasoning_item_without_text_or_summary_adds_no_tokens(unsent_fields: Mapping[str, object], model: str) -> None:
     with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **unsent_fields})
     without: Final = token_counter_new(model=model, messages=_history_with_assistant_parts())
 
@@ -2701,9 +2683,24 @@ def test_reasoning_item_fields_the_provider_is_never_sent_add_no_tokens(
     assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=without + 1)
 
 
-@pytest.mark.parametrize(("sent_fields", "carried_texts"), _REASONING_SUMMARIES)
-def test_databricks_reasoning_block_counts_its_text_and_summary_and_nothing_else(
-    sent_fields: Mapping[str, object], carried_texts: Sequence[str]
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+@pytest.mark.parametrize(
+    ("sent_fields", "carried_texts"),
+    [
+        ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
+        ({"summary": _REASONING_SUMMARY}, [_REASONING_SUMMARY]),
+        (
+            {"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]},
+            [_REASONING_CONTENT],
+        ),
+        (
+            {"text": _REASONING_CONTENT, "summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
+            [_REASONING_CONTENT, _REASONING_SUMMARY],
+        ),
+    ],
+)
+def test_reasoning_item_counts_its_text_and_summary_and_nothing_else(
+    sent_fields: Mapping[str, object], carried_texts: Sequence[str], model: str
 ) -> None:
     replayed: Final = _history_with_assistant_parts(
         {
@@ -2715,20 +2712,20 @@ def test_databricks_reasoning_block_counts_its_text_and_summary_and_nothing_else
         }
     )
     sent_only: Final = token_counter_new(
-        model=_DATABRICKS_MODEL, messages=_history_with_assistant_parts({"type": "reasoning", **sent_fields})
+        model=model, messages=_history_with_assistant_parts({"type": "reasoning", **sent_fields})
     )
     carried: Final = token_counter_new(
-        model=_DATABRICKS_MODEL,
+        model=model,
         messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in carried_texts)),
     )
 
-    assert token_counter_new(model=_DATABRICKS_MODEL, messages=replayed) == sent_only
+    assert token_counter_new(model=model, messages=replayed) == sent_only
     assert sent_only >= carried
-    assert messages_reach_token_count(model=_DATABRICKS_MODEL, messages=replayed, threshold=sent_only)
-    assert not messages_reach_token_count(model=_DATABRICKS_MODEL, messages=replayed, threshold=sent_only + 1)
+    assert messages_reach_token_count(model=model, messages=replayed, threshold=sent_only)
+    assert not messages_reach_token_count(model=model, messages=replayed, threshold=sent_only + 1)
 
 
-@pytest.mark.parametrize("model", [*_MODELS_SENT_NO_REASONING_SUMMARY, _DATABRICKS_MODEL])
+@pytest.mark.parametrize("model", _REASONING_MODELS)
 def test_reasoning_item_with_only_a_text_counts_as_that_text(model: str) -> None:
     with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", "text": _REASONING_SUMMARY})
     as_text: Final = _history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
@@ -2736,12 +2733,10 @@ def test_reasoning_item_with_only_a_text_counts_as_that_text(model: str) -> None
     assert token_counter_new(model=model, messages=with_reasoning) == token_counter_new(model=model, messages=as_text)
 
 
-def test_databricks_reasoning_summary_padding_is_never_counted_as_free() -> None:
-    plain: Final = token_counter_new(
-        model=_DATABRICKS_MODEL, messages=_history_with_assistant_parts({"type": "reasoning"})
-    )
+def test_reasoning_item_summary_padding_is_never_counted_as_free() -> None:
+    plain: Final = token_counter_new(model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning"}))
     padded: Final = token_counter_new(
-        model=_DATABRICKS_MODEL,
+        model="gpt-4o",
         messages=_history_with_assistant_parts(
             {"type": "reasoning", "summary": [{"type": "summary_text", "text": "x"}] * 2_000}
         ),
