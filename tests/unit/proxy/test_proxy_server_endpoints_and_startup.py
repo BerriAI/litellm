@@ -1507,32 +1507,63 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("config_entry", "requested_path", "expected"),
+    ("config_entry", "saved_entry", "request_line", "expected"),
     [
         (
-            {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a-copied.example/decide"},
-            "/team-a/decide",
+            {"id": "team-a", "path": "/team-a/decide", "target": "https://config.example/decide"},
+            {"id": "team-a", "path": "/team-a/decide", "target": "https://saved.example/decide"},
+            ("POST", "/team-a/decide"),
             {"from": "saved"},
         ),
         (
-            {"id": "team-a", "path": "/team-a/config", "target": "https://team-a-copied.example/decide"},
-            "/team-a/config",
+            {"id": "config-route", "path": "/team-a/decide", "target": "https://config.example/decide"},
+            {"id": "team-a", "path": "/team-a/decide", "target": "https://saved.example/decide"},
+            ("POST", "/team-a/decide"),
+            {"from": "saved"},
+        ),
+        (
+            {"id": "team-a", "path": "/team-a/config", "target": "https://config.example/decide"},
+            {"id": "team-a", "path": "/team-a/decide", "target": "https://saved.example/decide"},
+            ("POST", "/team-a/config"),
             {"from": "config"},
         ),
         (
-            {"id": "config-route", "path": "/team-a/decide", "target": "https://team-a-copied.example/decide"},
-            "/team-a/decide",
-            {"from": "saved"},
+            {
+                "id": "config-route",
+                "path": "/team-a/decide",
+                "methods": ["GET"],
+                "target": "https://config.example/decide",
+            },
+            {"id": "team-a", "path": "/team-a/decide", "methods": ["POST"], "target": "https://saved.example/decide"},
+            ("GET", "/team-a/decide"),
+            {"from": "config"},
+        ),
+        (
+            {
+                "id": "config-route",
+                "path": "/team-a/tree",
+                "include_subpath": True,
+                "target": "https://config.example/tree",
+            },
+            {"id": "team-a", "path": "/team-a/tree", "target": "https://saved.example/tree"},
+            ("GET", "/team-a/tree/leaf"),
+            {"from": "config"},
         ),
     ],
     ids=[
         "an old copy of the saved route",
+        "a config route with the saved route's path and methods",
         "a config route that only shares its id",
-        "a config route at the saved route's path",
+        "a config route for other methods on the saved route's path",
+        "a config route's subpaths under a saved exact route",
     ],
 )
-async def test_a_saved_pass_through_overrides_the_config_file_entry_at_its_path(
-    monkeypatch: pytest.MonkeyPatch, config_entry: dict[str, str], requested_path: str, expected: dict[str, str]
+async def test_a_saved_pass_through_overrides_only_the_config_file_entry_serving_the_same_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    config_entry: dict[str, object],
+    saved_entry: dict[str, object],
+    request_line: tuple[str, str],
+    expected: dict[str, str],
 ) -> None:
     import respx
 
@@ -1543,11 +1574,10 @@ async def test_a_saved_pass_through_overrides_the_config_file_entry_at_its_path(
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    saved: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a-edited.example/decide"}
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_first = AsyncMock(
         return_value=types.SimpleNamespace(
-            param_name="general_settings", param_value={"pass_through_endpoints": [saved]}
+            param_name="general_settings", param_value={"pass_through_endpoints": [saved_entry]}
         )
     )
     worker_config: Final = proxy_server_module.ProxyConfig()
@@ -1561,11 +1591,11 @@ async def test_a_saved_pass_through_overrides_the_config_file_entry_at_its_path(
 
     try:
         with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
-            upstream.post(config_entry["target"]).respond(200, json={"from": "config"})
-            upstream.post(saved["target"]).respond(200, json={"from": "saved"})
+            upstream.route(host="config.example").respond(200, json={"from": "config"})
+            upstream.route(host="saved.example").respond(200, json={"from": "saved"})
             await initialize_pass_through_endpoints(pass_through_endpoints=[config_entry])
             await worker_config.reload_pass_through_endpoints_from_db()
-            answer: Final = client.post(requested_path, json={}).json()
+            answer: Final = client.request(*request_line).json()
     finally:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
