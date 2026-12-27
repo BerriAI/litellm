@@ -68,7 +68,12 @@ def _read(settings_path: Path) -> TOMLDocument:
         document: Final = (
             tomlkit.parse(settings_path.read_bytes().decode("utf-8")) if settings_path.exists() else tomlkit.document()
         )
-    except (OSError, UnicodeError, TOMLKitError) as error:
+    except UnicodeError as error:
+        raise CodexSettingsError(
+            f"Codex settings at {settings_path} are not valid UTF-8; no settings were changed. "
+            "Save the file as UTF-8, then retry."
+        ) from error
+    except (OSError, TOMLKitError) as error:
         raise CodexSettingsError(
             f"Could not read Codex settings at {settings_path}; no settings were changed"
         ) from error

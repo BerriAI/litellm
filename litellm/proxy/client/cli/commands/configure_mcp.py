@@ -66,6 +66,7 @@ _MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
 _MISROUTED_CHARACTERS: Final = frozenset(",?#")
 _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
     (
+        "a2a",
         "anthropic",
         "assemblyai",
         "azure",
@@ -75,10 +76,12 @@ _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
         "cohere",
         "comprehendmedical",
         "cursor",
+        "cursor-cli",
         "eu.assemblyai",
         "fal_ai",
         "gemini",
         "gigachat",
+        "langfuse",
         "lens",
         "milvus",
         "mistral",
@@ -92,6 +95,7 @@ _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
         "swagger",
         "tinyfish",
         "transcribe",
+        "vector_stores",
         "vertex-ai",
         "vertex_ai",
         "vllm",

@@ -13,7 +13,7 @@ import requests
 import responses
 import tomlkit
 from click.testing import CliRunner
-from starlette.routing import BaseRoute, Match
+from starlette.routing import compile_path
 
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
 from litellm.proxy.client.cli.commands.claude_settings import (
@@ -25,7 +25,7 @@ from litellm.proxy.client.cli.commands.codex_settings import CodexSettingsError
 from litellm.proxy.client.cli.commands.configure_mcp import codex_login_refusal, configure_mcp_servers
 from litellm.proxy.client.cli.commands.configure_profiles import setup_locks
 from litellm.proxy.client.cli.main import cli
-from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.proxy.control_plane.proxy.allowlist import DataplaneRoute, load_route_table
 from tests.unit.litellm_core_utils.fake_secret_vault import FakeSecretVault
 
 GATEWAY: Final = "https://gateway.example.com"
@@ -1566,7 +1566,7 @@ def test_a_refresh_keeps_every_other_codex_table_and_a_rerun_writes_the_same_byt
     assert tools.codex.read_bytes() == first
 
 
-@pytest.mark.parametrize("name", ["openai", "anthropic", "gemini", "cursor", "search", "vertex_ai", "eu.assemblyai"])
+@pytest.mark.parametrize("name", ["openai", "anthropic", "gemini", "cursor", "search", "langfuse", "eu.assemblyai"])
 def test_a_server_named_after_another_gateway_api_is_skipped_since_its_url_never_reaches_it(
     tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
@@ -1577,29 +1577,27 @@ def test_a_server_named_after_another_gateway_api_is_skipped_since_its_url_never
     assert f"Skipped {name}, since the gateway serves another of its APIs at that URL." in capsys.readouterr().out
 
 
-def _first_segments_answered_by(routes: Sequence[BaseRoute]) -> frozenset[str]:
-    """The names `<gateway>/<name>/mcp` could carry that one of `routes` answers for a POST, the request every MCP
-    call makes."""
+def _names_another_route_answers(routes: Sequence[DataplaneRoute]) -> tuple[str, ...]:
+    """The names whose `<gateway>/<name>/mcp` a route other than the MCP one answers for a POST, the request every
+    MCP call makes."""
+    others: Final = tuple(
+        compile_path(route.path)[0]
+        for route in routes
+        if route.path != "/{mcp_server_name}/mcp" and "POST" in route.methods
+    )
     firsts: Final = frozenset(
         matched.group(1)
-        for matched in (re.match(r"/([^/{}]+)/", getattr(route, "path", "")) for route in routes)
+        for matched in (re.match(r"/([^/{}]+)/", route.path) for route in routes)
         if matched is not None
     )
-    return frozenset(
-        first
-        for first in firsts
-        if any(
-            route.matches({"type": "http", "method": "POST", "path": f"/{first}/mcp"})[0] is Match.FULL
-            for route in routes
-        )
-    )
+    return tuple(sorted(first for first in firsts if any(other.match(f"/{first}/mcp") for other in others)))
 
 
-def test_no_entry_is_written_for_a_name_a_provider_pass_through_route_would_answer(
+def test_no_entry_is_written_for_a_name_the_gateway_route_table_gives_to_another_api(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    answered_elsewhere: Final = sorted(_first_segments_answered_by(llm_passthrough_router.routes))
-    assert {"openai", "anthropic"} <= set(answered_elsewhere)
+    answered_elsewhere: Final = _names_another_route_answers(load_route_table())
+    assert {"openai", "anthropic", "langfuse", "search"} <= set(answered_elsewhere)
 
     _refresh_docs_with_a_key((*answered_elsewhere, "docs"))
 
@@ -1747,7 +1745,7 @@ def test_a_codex_file_that_is_not_utf8_is_refused_instead_of_being_rewritten_in_
     tools.codex.parent.mkdir()
     tools.codex.write_bytes(before)
 
-    with pytest.raises(CodexSettingsError, match="Could not read Codex settings"):
+    with pytest.raises(CodexSettingsError, match="not valid UTF-8"):
         _refresh_docs_with_a_key()
 
     assert tools.codex.read_bytes() == before
