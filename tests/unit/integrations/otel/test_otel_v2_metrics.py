@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
+from itertools import accumulate
 from typing import Final
 
 import pytest
@@ -245,12 +246,11 @@ def test_typical_values_each_land_in_their_own_bucket(boundaries: tuple[float, .
 def _interpolated_quantile(quantile: float, bounds: tuple[float, ...], bucket_counts: tuple[int, ...]) -> float:
     """The quantile a backend reads from bucket counts, assuming values spread evenly inside a bucket."""
     rank: Final = quantile * sum(bucket_counts)
-    seen = 0
+    seen_before: Final = (0, *accumulate(bucket_counts))
     for index, count in enumerate(bucket_counts):
-        if count and seen + count >= rank:
+        if count and seen_before[index] + count >= rank:
             lower: Final = bounds[index - 1] if index else 0.0
-            return lower + (bounds[index] - lower) * (rank - seen) / count
-        seen += count
+            return lower + (bounds[index] - lower) * (rank - seen_before[index]) / count
     return bounds[-1]
 
 
