@@ -2226,12 +2226,17 @@ async def get_existing_user_info_from_db(
     return user_info
 
 
-def sso_lookup_user_ids(alternate_user_id: str | None, provider_id: str | None) -> tuple[str, ...]:
-    """The nonblank ids an SSO sign-in can match an existing account by, the alternate id first"""
+def sso_lookup_user_ids(
+    alternate_user_id: str | None, provider_id: str | None, mapped_user_id: str | None = None
+) -> tuple[str, ...]:
+    """The nonblank ids an SSO sign-in can match an existing account by, the alternate id first and the id a
+    custom SSO handler mapped it to last"""
     return tuple(
-        user_id
-        for user_id in (alternate_user_id, provider_id)
-        if user_id is not None and not _is_blank_sso_user_id(user_id)
+        dict.fromkeys(
+            user_id
+            for user_id in (alternate_user_id, provider_id, mapped_user_id)
+            if user_id is not None and not _is_blank_sso_user_id(user_id)
+        )
     )
 
 
@@ -2263,7 +2268,9 @@ async def get_user_info_from_db(
     try:
         provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
         potential_user_ids: Final = sso_lookup_user_ids(
-            alternate_user_id, provider_id if isinstance(provider_id, str) else None
+            alternate_user_id,
+            provider_id if isinstance(provider_id, str) else None,
+            mapped_user_id if isinstance(mapped_user_id, str) else None,
         )
 
         user_email = normalize_email(

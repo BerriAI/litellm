@@ -2036,6 +2036,58 @@ def test_sso_lookup_user_ids_never_offers_a_blank_id(
     assert sso_lookup_user_ids(alternate_user_id, provider_id) == expected
 
 
+@pytest.mark.parametrize(
+    ("mapped_user_id", "expected"),
+    [
+        pytest.param("emp-1", ("alt", "provider-id", "emp-1"), id="mapped-id-is-tried-last"),
+        pytest.param("alt", ("alt", "provider-id"), id="repeated-id-is-tried-once"),
+        pytest.param(" ", ("alt", "provider-id"), id="blank-mapped-id"),
+    ],
+)
+def test_sso_lookup_user_ids_offers_the_id_a_custom_handler_mapped(
+    mapped_user_id: str, expected: tuple[str, ...]
+) -> None:
+    assert sso_lookup_user_ids("alt", "provider-id", mapped_user_id) == expected
+
+
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_handler_id() -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, get_user_info_from_db
+
+    stored: Final = LiteLLM_UserTable(
+        user_id="emp-idp-1", sso_user_id="emp-idp-1", user_email="old@example.com", user_role="proxy_admin"
+    )
+
+    async def lookup(user_id: str, **_: object) -> LiteLLM_UserTable | None:
+        return stored if user_id == "emp-idp-1" else None
+
+    with (
+        patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
+        patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
+        patch.object(SSOAuthenticationHandler, "upsert_sso_user", new=AsyncMock(return_value=stored)) as upsert,
+        patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
+    ):
+        await get_user_info_from_db(
+            result=CustomOpenID(id="idp-1", email="new@example.com", provider="generic", team_ids=[]),
+            prisma_client=MagicMock(),
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            user_email="new@example.com",
+            user_defined_values={
+                "models": [],
+                "user_id": "emp-idp-1",
+                "user_email": "new@example.com",
+                "max_budget": None,
+                "user_role": "internal_user",
+                "budget_duration": None,
+            },
+            alternate_user_id="idp-1",
+        )
+
+    assert upsert.await_args.kwargs["user_info"] is stored
+
+
 @pytest.mark.asyncio
 async def test_get_user_info_from_db_user_not_exists_creates_user(rust_auth_stores: RustAuthStores) -> None:
     """
