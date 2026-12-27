@@ -4578,6 +4578,47 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
 
 
+class _VectorCountingTextRenders(list[float]):
+    text_renders = 0
+
+    def __repr__(self) -> str:
+        type(self).text_renders += 1
+        return super().__repr__()
+
+
+class _StoreHoldingOneEmbeddingEntry(InMemoryCache):
+    def __init__(self, entry: dict[str, object]) -> None:
+        super().__init__()
+        self._entry: Final = entry
+
+    def get_cache(self, key: str, **kwargs: object) -> object:
+        return self._entry
+
+
+def test_sync_embedding_cache_hit_renders_each_cached_vector_to_text_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    vector: Final = _VectorCountingTextRenders([0.25, 0.5])
+    monkeypatch.setattr(_VectorCountingTextRenders, "text_renders", 0)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(
+        {
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{"object": "embedding", "index": 0, "embedding": vector}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    hit: Final = embedding(model="text-embedding-3-small", input=["hello"], caching=True)
+
+    assert hit._hidden_params["cache_hit"] is True
+    assert hit.data[0]["embedding"] is vector
+    assert _VectorCountingTextRenders.text_renders == 1, (
+        f"a sync cache hit turned the cached vector into text {_VectorCountingTextRenders.text_renders} times"
+    )
+
+
 @pytest.mark.asyncio
 async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))

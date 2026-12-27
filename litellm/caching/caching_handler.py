@@ -780,6 +780,7 @@ class LLMCachingHandler:
                         model=f"{custom_llm_provider}/{provider_model}",
                         kwargs=kwargs,
                         cached_result=stored_response,
+                        original_response="",
                         is_async=False,
                         custom_llm_provider=custom_llm_provider,
                         entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
@@ -1727,6 +1728,7 @@ class LLMCachingHandler:
         custom_llm_provider: str | None = None,
         cache_duration_ms: float | None = None,
         entry_prompt_follows_key: bool = False,
+        original_response: str | None = None,
     ):
         """
         Helper function to update the LiteLLMLoggingObj environment variables.
@@ -1776,7 +1778,7 @@ class LLMCachingHandler:
             litellm_params=litellm_params,
             input=(request_kwargs.get("messages", "") if not is_embedding else request_kwargs.get("input", "")),
             api_key=request_kwargs.get("api_key", None),
-            original_response=str(cached_result),
+            original_response=str(cached_result) if original_response is None else original_response,
             additional_args=None,
             stream=request_kwargs.get("stream", False),
             custom_llm_provider=custom_llm_provider,
