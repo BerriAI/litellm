@@ -231,6 +231,8 @@ async def test_team_and_user_updates_keep_other_members_and_exact_directory_filt
         team: Final = await teams.create_team("directory-team", members=["other", "member", "member"], models=["one"])
         changed: Final = await teams.update_team(team.team_id, team_alias="changed", max_budget=12.0)
         assert changed is not None and changed.team_alias == "changed" and changed.models == ["one"]
+        assert await teams.find_by_alias("changed") == changed
+        assert await teams.find_by_alias("directory-team") is None
         smaller: Final = await teams.remove_member(team.team_id, "member")
         assert smaller is not None and smaller.members == ["other"]
         cost: Final = await teams.update_spend(team.team_id, 1.5)
@@ -259,8 +261,8 @@ async def test_key_lookups_distinguish_both_unique_fields_and_keep_object_permis
         database_url=writer,
     )
     write_rows(
-        """INSERT INTO "LiteLLM_VerificationToken" (token, key_id, object_permission_id, spend)
-           VALUES ('first', 'second', 'directory-grant', 1.5), ('second', 'third', NULL, 4)""",
+        """INSERT INTO "LiteLLM_VerificationToken" (token, key_id, key_alias, object_permission_id, spend)
+           VALUES ('first', 'second', 'third', 'directory-grant', 1.5), ('second', 'third', 'first', NULL, 4)""",
         (),
         database_url=writer,
     )
@@ -273,8 +275,11 @@ async def test_key_lookups_distinguish_both_unique_fields_and_keep_object_permis
         key: Final = await keys.find_by_id("second", id_field="key_id")
         assert key is not None and key.object_permission_id == grant.object_permission_id
         assert await keys.find_by_id("first") == key
+        assert await keys.find_by_alias("third") == key
+        assert await keys.find_by_alias("second") is None
         charged: Final = await keys.update_spend("first", 7.25)
         assert charged is not None and charged.spend == 7.25
         other: Final = await keys.find_by_id("second")
         assert other is not None and other.spend == 4
+        assert await keys.find_by_alias("first") == other
         assert await keys.update_spend("missing-key", 0) is None

@@ -862,6 +862,7 @@ async def test_registry_loads_an_exact_name_before_trying_the_requested_deployme
     from litellm import Router
     from litellm.proxy import proxy_server
     from litellm.proxy.common_utils.registry_read_through import _resync_model_deployments
+    from litellm.repositories.model_repository import ModelRepository
 
     prefix: Final = uuid.uuid4().hex
     write_rows(
@@ -875,6 +876,10 @@ async def test_registry_loads_an_exact_name_before_trying_the_requested_deployme
     )
     router: Final = Router(model_list=[])
     async with connected_proxy_database(writer) as client:
+        models: Final = ModelRepository(client)
+        matching: Final = await models.find_by_name(prefix + "shared")
+        assert sorted(row.model_id for row in matching) == [prefix + "a", prefix + "b"]
+        assert await models.find_by_name(prefix + "c") == []
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         monkeypatch.setattr(proxy_server, "store_model_in_db", True)
         monkeypatch.setattr(proxy_server, "llm_router", router)
