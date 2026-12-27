@@ -4184,6 +4184,33 @@ async def test_saving_the_model_info_page_does_not_pin_the_limits_discovered_fro
     }
 
 
+@pytest.mark.asyncio
+async def test_model_info_never_shows_a_discovered_window_as_max_tokens_and_a_box_save_stores_none():
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    await _discover_from_upstream(router, {"id": "local-model", "max_input_tokens": 3000})
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == 3000
+    edited_box: Final = {k: v for k, v in shown.items() if v is not None and k != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**edited_box, "tpm": 5})),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (shown.get("max_tokens"), stored.get("max_tokens"), stored.get("tpm")) == (None, None, 5)
+
+
 _CONTEXT_LENGTH_BY_HOST: Final = MappingProxyType({"own.test": 32768, "default.test": 2048, "huggingface.co": 4096})
 
 

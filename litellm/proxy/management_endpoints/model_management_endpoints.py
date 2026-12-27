@@ -1546,26 +1546,12 @@ def _displayed_entry(
 
 
 def _derived_max_tokens_entries(
-    stored_model_info: Mapping[str, object],
-    displayed_entry: Mapping[str, object],
-    discovered_limits: tuple[Mapping[str, object], ...],
-    shows_own_output_limit: bool,
+    stored_model_info: Mapping[str, object], shows_own_output_limit: bool
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``max_tokens`` ``/model/info`` derives when the deployment sets none: its own output limit where it shows
-    that, else, for a deployment with no token limit of its own, discovered limits when neither the cost map nor
-    discovery sets ``max_tokens``."""
-    if stored_model_info.get("max_tokens") is not None:
+    """The ``max_tokens`` ``/model/info`` derives from the deployment's own output limit where it shows that."""
+    if stored_model_info.get("max_tokens") is not None or not shows_own_output_limit:
         return ()
-    if shows_own_output_limit:
-        return ({"max_tokens": derived_max_tokens(stored_model_info)},)
-    if any(stored_model_info.get(field) is not None for field in ("max_input_tokens", "max_output_tokens")) or any(
-        source.get("max_tokens") is not None for source in (displayed_entry, *discovered_limits)
-    ):
-        return ()
-    return tuple(
-        {"max_tokens": derived_max_tokens(shown)}
-        for shown in (stored_model_info, *({**limits, **stored_model_info} for limits in discovered_limits))
-    )
+    return ({"max_tokens": derived_max_tokens(stored_model_info)},)
 
 
 def _echoed_derived_max_tokens(
@@ -1714,12 +1700,7 @@ def update_db_model(
         shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
             stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
         )
-        derived_max_tokens_entries: Final = _derived_max_tokens_entries(
-            stored_model_info,
-            displayed_entry,
-            discovered_limits,
-            shows_own_output_limit,
-        )
+        derived_max_tokens_entries: Final = _derived_max_tokens_entries(stored_model_info, shows_own_output_limit)
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),

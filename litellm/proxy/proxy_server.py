@@ -19029,12 +19029,9 @@ def _enrich_model_info_with_litellm_data(
     shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
         model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
     )
-    derives_from_looked_up_limits: Final = filled_model_info.get("max_tokens") is None and not any(
-        model_info.get(field) is not None for field in ("max_input_tokens", "max_output_tokens")
-    )
     merged_model_info: Final = (
         {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
-        if shows_own_output_limit or derives_from_looked_up_limits
+        if shows_own_output_limit
         else filled_model_info
     )
     native_output_info: Final = {
