@@ -1,6 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
-from datetime import datetime, timedelta, timezone
+from collections.abc import AsyncIterator, Iterator, Mapping
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
@@ -15,6 +15,7 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     Failure,
     delete_unattached_customer_budget,
 )
+from litellm.repositories import rows, transactions
 from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     Budget,
     MemberCreate,
@@ -23,35 +24,46 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     TeamCreate,
     TeamPatch,
 )
+from tests.integration._support.agent_database import migrated_database
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 if TYPE_CHECKING:
-    from prisma import Prisma
+    from litellm.proxy.utils import PrismaClient
 
-_WAITERS: Final = "SELECT count(*)::int AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))"
+_WAITERS: Final = """
+    SELECT count(*)::int AS count
+    FROM pg_stat_activity AS waiting
+    WHERE waiting.datname = current_database()
+      AND EXISTS (
+        SELECT 1 FROM pg_locks AS held
+        WHERE held.pid = ANY(pg_blocking_pids(waiting.pid))
+          AND held.relation = '"LiteLLM_CustomerMemberTable"'::regclass
+          AND held.mode = 'RowShareLock' AND held.granted
+      )
+"""
 _ROWS: Final = TypeAdapter(tuple[Mapping[str, int], ...])
 _NOW: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-async def _wait_for_contention(db: "Prisma", pid: int) -> None:
-    while not _ROWS.validate_python(await db.query_raw(_WAITERS, pid))[0]["count"]:
+async def _wait_for_contention(client: "PrismaClient") -> None:
+    while not _ROWS.validate_python(await client.db.query_raw(_WAITERS))[0]["count"]:
         await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
 async def test_member_creation_and_team_move_both_commit_under_contention(
-    deletion_family: tuple["Prisma", CustomerHierarchy, str, str, str],
+    deletion_family: tuple["PrismaClient", CustomerHierarchy, str, str, str],
 ) -> None:
-    db, hierarchy, org, source, member = deletion_family
-    free_members: Final = CustomerHierarchy(db, premium_user=False, clock=lambda: _NOW)
+    client, hierarchy, org, source, member = deletion_family
+    free_members: Final = CustomerHierarchy(client, premium_user=False, clock=lambda: _NOW)
     target: Final = f"target-{org}"
     assert not isinstance(
         await hierarchy.create_team(TeamCreate(customer_team_id=target, parent_org_id=org), org), Failure
     )
-    async with db.tx(timeout=timedelta(seconds=30)) as transaction:
+    async with transactions.transaction(client, timeout_ms=30000) as transaction:
         store: Final = CustomerHierarchyStore(transaction, _NOW, premium_user=False)
         await store.lock_customer_identities()
         await store.lock_member(member)
-        pid: Final = _ROWS.validate_python(await transaction.query_raw("SELECT pg_backend_pid() AS pid"))[0]["pid"]
         creating: Final = asyncio.create_task(
             free_members.create_member(
                 MemberCreate(customer_member_id=f"new-{org}", parent_team_ids=(target,), budget=Budget(max_budget=100)),
@@ -59,7 +71,7 @@ async def test_member_creation_and_team_move_both_commit_under_contention(
             )
         )
         try:
-            await asyncio.wait_for(_wait_for_contention(db, pid), timeout=10)
+            await asyncio.wait_for(_wait_for_contention(client), timeout=10)
             moved: Final = await store.update_member(member, MemberPatch(parent_team_ids=(target,)), "admin")
             assert not isinstance(moved, Failure), moved
             assert moved.parent_team_ids == (target,)
@@ -75,13 +87,25 @@ async def test_member_creation_and_team_move_both_commit_under_contention(
     assert stored.parent_team_ids == (target,)
 
 
-@pytest_asyncio.fixture(loop_scope="function")
-async def deletion_family() -> AsyncIterator[tuple["Prisma", CustomerHierarchy, str, str, str]]:
-    from prisma import Prisma
+@pytest.fixture(scope="module")
+def hierarchy_database() -> Iterator[str]:
+    with migrated_database() as database:
+        yield database
 
-    db: Final = Prisma()
-    await db.connect()
-    hierarchy: Final = CustomerHierarchy(db, premium_user=True, clock=lambda: _NOW)
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def customer_client(hierarchy_database: str) -> AsyncIterator["PrismaClient"]:
+    async with connected_proxy_database(hierarchy_database) as client:
+        yield client
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def deletion_family(
+    customer_client: "PrismaClient",
+) -> AsyncIterator[tuple["PrismaClient", CustomerHierarchy, str, str, str]]:
+    client: Final = customer_client
+    db: Final = client.db
+    hierarchy: Final = CustomerHierarchy(client, premium_user=True, clock=lambda: _NOW)
     suffix: Final = uuid4().hex
     org, team, member = (f"{name}-{suffix}" for name in ("org", "team", "member"))
     try:
@@ -95,13 +119,12 @@ async def deletion_family() -> AsyncIterator[tuple["Prisma", CustomerHierarchy, 
             ),
         )
         assert all(not isinstance(row, Failure) for row in created), created
-        yield db, hierarchy, org, team, member
+        yield client, hierarchy, org, team, member
     finally:
         await db.litellm_apptable.delete_many(where={"created_by": org})
         await db.litellm_customermembertable.delete_many(where={"parent_org_id": org})
         await hierarchy.delete_organization(org, cascade=True)
         await db.litellm_budgettable.delete_many(where={"created_by": org})
-        await db.disconnect()
 
 
 async def _delete_family(hierarchy: CustomerHierarchy, resource: str, org: str, team: str, member: str) -> None:
@@ -121,13 +144,14 @@ async def _delete_family(hierarchy: CustomerHierarchy, resource: str, org: str, 
     (("member", False), ("team", False), ("organization", False), ("organization_no_team", False), ("team", True)),
 )
 async def test_deletion_reclaims_existing_and_inflight_budgets_but_preserves_shared_profiles(
-    deletion_family: tuple["Prisma", CustomerHierarchy, str, str, str], resource: str, edit_team: bool
+    deletion_family: tuple["PrismaClient", CustomerHierarchy, str, str, str], resource: str, edit_team: bool
 ) -> None:
-    db, hierarchy, org, team, member = deletion_family
+    client, hierarchy, org, team, member = deletion_family
+    db: Final = client.db
     if resource == "organization_no_team":
         await db.litellm_customermembertable.update(where={"customer_member_id": member}, data={"parent_team_ids": []})
         await db.litellm_customerteamtable.delete(where={"customer_team_id": team})
-    store: Final = CustomerHierarchyStore(db, _NOW, premium_user=True)
+    store: Final = CustomerHierarchyStore(client, _NOW, premium_user=True)
     shared, member_base, member_override, org_base, org_override, org_member = tuple(
         [await store.create_budget(Budget(max_budget=maximum), org) for maximum in range(10, 16)]
     )
@@ -162,17 +186,14 @@ async def test_deletion_reclaims_existing_and_inflight_budgets_but_preserves_sha
         if not resource.startswith("organization")
         else frozenset()
     )
-    async with db.tx(timeout=timedelta(seconds=30)) as transaction:
+    async with transactions.transaction(client, timeout_ms=30000) as transaction:
         editing: Final = CustomerHierarchyStore(transaction, _NOW, premium_user=True)
         await editing.lock_member(member)
         if edit_team:
-            await transaction.query_raw(
-                'SELECT 1 FROM "LiteLLM_CustomerTeamTable" WHERE customer_team_id = $1 FOR UPDATE', team
-            )
-        pid: Final = _ROWS.validate_python(await transaction.query_raw("SELECT pg_backend_pid() AS pid"))[0]["pid"]
+            await editing.lock_team(team)
         deleting: Final = asyncio.create_task(_delete_family(hierarchy, resource, org, team, member))
         try:
-            await asyncio.wait_for(_wait_for_contention(db, pid), timeout=10)
+            await asyncio.wait_for(_wait_for_contention(client), timeout=10)
             edited: Final = (
                 await editing.update_team(team, TeamPatch(budget=Budget(max_budget=300)), org)
                 if edit_team
@@ -195,10 +216,11 @@ async def test_deletion_reclaims_existing_and_inflight_budgets_but_preserves_sha
 
 @pytest.mark.asyncio
 async def test_budget_delete_rejects_locked_app_budget_without_blocking_edit(
-    deletion_family: tuple["Prisma", CustomerHierarchy, str, str, str],
+    deletion_family: tuple["PrismaClient", CustomerHierarchy, str, str, str],
 ) -> None:
-    db, _, org, _, member = deletion_family
-    store: Final = CustomerHierarchyStore(db, _NOW, premium_user=True)
+    client, _, org, _, member = deletion_family
+    db: Final = client.db
+    store: Final = CustomerHierarchyStore(client, _NOW, premium_user=True)
     budget_id: Final = await store.create_budget(Budget(max_budget=10), org)
     application: Final = await db.litellm_apptable.create(data={"alias": org, "created_by": org, "updated_by": org})
     await db.litellm_appcustomermembertable.create(
@@ -208,14 +230,10 @@ async def test_budget_delete_rejects_locked_app_budget_without_blocking_edit(
             "budget_id": budget_id,
         }
     )
-    async with db.tx(timeout=timedelta(seconds=30)) as transaction:
+    async with transactions.transaction(client, timeout_ms=30000) as transaction:
         editing: Final = CustomerHierarchyStore(transaction, _NOW, premium_user=True)
         await editing.lock_organization(org)
-        await transaction.query_raw(
-            'SELECT 1 FROM "LiteLLM_AppCustomerMemberTable" WHERE app_id = $1 AND customer_member_id = $2 FOR UPDATE',
-            application.app_id,
-            member,
-        )
+        await rows.AppCustomerMemberRowsRepository(transaction).lock_association(application.app_id, member)
         rejected: Final = await asyncio.wait_for(delete_unattached_customer_budget(store.budgets, budget_id), timeout=5)
         assert rejected == Failure(ErrorCode.HAS_CHILDREN)
         await editing.update_budget(budget_id, Budget(max_budget=20), org)

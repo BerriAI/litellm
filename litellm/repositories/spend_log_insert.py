@@ -48,6 +48,7 @@ _COLUMNS: Final[tuple[str, ...]] = (
     "created_at",
     "updated_at",
 )
+_INT_COLUMNS: Final = frozenset({"total_tokens", "prompt_tokens", "completion_tokens", "request_duration_ms"})
 _JSON_COLUMNS: Final = frozenset({"metadata", "request_tags", "messages", "response", "proxy_server_request"})
 
 
@@ -55,9 +56,11 @@ class RejectedSpendLogRow(ValueError):
     """A row the raw insert cannot encode, so it is isolated like a row Postgres refuses."""
 
 
-def _json_value(column: str, value: object) -> object:
+def _json_value(column: str, value: object, *, prisma_scalars: bool) -> object:
+    if prisma_scalars and isinstance(value, float) and column in _INT_COLUMNS and -(1 << 31) <= value < (1 << 31):
+        return int(value)
     if isinstance(value, datetime):
-        return value.isoformat()
+        return (utc(value) if prisma_scalars else value).isoformat()
     if column not in _JSON_COLUMNS or not isinstance(value, str):
         return value
     try:
@@ -90,19 +93,16 @@ _DEFAULTS: Final[Mapping[str, object]] = MappingProxyType(
 )
 
 
-def _fields(row: Mapping[str, object], *, prisma_timestamps: bool) -> Mapping[str, object]:
+def _fields(row: Mapping[str, object], *, prisma_scalars: bool) -> Mapping[str, object]:
     if not frozenset(row).issubset(_COLUMNS):
         raise RejectedSpendLogRow("Spend log insert requires matching known columns")
-    return {
-        key: _json_value(key, utc(value) if prisma_timestamps and isinstance(value, datetime) else value)
-        for key, value in row.items()
-    }
+    return {key: _json_value(key, value, prisma_scalars=prisma_scalars) for key, value in row.items()}
 
 
 def encode_cost_update(row: Mapping[str, object]) -> str:
     fields: Final = {field: value for field, value in row.items() if field != "request_id"}
     return safe_dumps(
-        {"updated_at": datetime.now(timezone.utc).isoformat(), **_fields(fields, prisma_timestamps=True)},
+        {"updated_at": datetime.now(timezone.utc).isoformat(), **_fields(fields, prisma_scalars=True)},
         non_finite_as_null=True,
     )
 
@@ -116,7 +116,7 @@ def encode_spend_logs(rows: Sequence[Mapping[str, object]], *, legacy: bool = Fa
     now: Final = datetime.now(timezone.utc).isoformat()
     return safe_dumps(
         tuple(
-            {"created_at": now, "updated_at": now, **_fields({**_DEFAULTS, **row}, prisma_timestamps=legacy)}
+            {"created_at": now, "updated_at": now, **_fields({**_DEFAULTS, **row}, prisma_scalars=legacy)}
             for row in rows
         ),
         non_finite_as_null=True,

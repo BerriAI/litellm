@@ -652,6 +652,10 @@ async def test_sparse_legacy_spend_batch_matches_prisma_on_insert_and_replay(db:
         "request_id": uuid.uuid4().hex,
         "model_id": None,
         "spend": 1.25,
+        "prompt_tokens": 3.9,
+        "completion_tokens": -1.5,
+        "total_tokens": 2.0,
+        "request_duration_ms": 0.5,
         "metadata": json.dumps({"count": 0}),
         "request_tags": json.dumps(["priority"]),
     }

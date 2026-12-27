@@ -12,6 +12,7 @@ import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.redis_process import owned_redis
 from pydantic import JsonValue, TypeAdapter
@@ -189,6 +190,9 @@ def test_proxy_persists_parked_rows_with_mixed_agent_ids(gateway: Gateway, tmp_p
         pytest.param(12.0, None, 12, 12, 12.0, id="integral-float"),
         pytest.param(float("nan"), None, 0, None, 0, id="nan"),
         pytest.param(2.5, None, 2, 2, 2.5, id="float"),
+        pytest.param(-2.9, None, -2, -2, -2.9, id="negative-float"),
+        pytest.param(2147483647.5, None, 2147483647, 2147483647, 2147483647.5, id="int32-ceiling"),
+        pytest.param(-2147483648.0, None, -2147483648, -2147483648, -2147483648.0, id="int32-floor"),
         pytest.param(True, None, 0, None, 0, id="bool"),
         pytest.param(["text"], None, 0, None, 0, id="list"),
         pytest.param({"text": "value"}, None, 0, None, 0, id="dict"),
@@ -203,7 +207,7 @@ async def test_spend_writer_persists_rows_with_mixed_scalar_types(
     duration: int | None,
     spend: float,
 ) -> None:
-    from litellm.proxy.utils import PrismaClient, ProxyLogging, ProxyUpdateSpend, UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging, ProxyUpdateSpend, UserApiKeyCache
 
     monkeypatch.setenv("LITELLM_RUST", "false")
     request_id: Final = f"spend-scalars-{uuid.uuid4()}"
@@ -220,10 +224,9 @@ async def test_spend_writer_persists_rows_with_mixed_scalar_types(
         "spend": value,
     }
     proxy_logging: Final = ProxyLogging(UserApiKeyCache())
-    client: Final = PrismaClient(os.environ["DATABASE_URL"], proxy_logging)
-    await client.connect()
     try:
-        await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, [row])
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, [row])
         assert read_rows(
             "SELECT agent_id, model_group, total_tokens, request_duration_ms, spend, "
             'extract(epoch from "startTime")::float8 AS start_epoch, '
@@ -244,13 +247,12 @@ async def test_spend_writer_persists_rows_with_mixed_scalar_types(
             }
         ]
     finally:
-        await client.disconnect()
         write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (request_id,))
 
 
 @pytest.mark.asyncio
 async def test_spend_writer_keeps_distinct_rows_with_wrong_typed_request_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.utils import PrismaClient, ProxyLogging, ProxyUpdateSpend, UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging, ProxyUpdateSpend, UserApiKeyCache
 
     monkeypatch.setenv("LITELLM_RUST", "false")
     call_id: Final = f"spend-request-ids-{uuid.uuid4()}"
@@ -266,11 +268,10 @@ async def test_spend_writer_keeps_distinct_rows_with_wrong_typed_request_ids(mon
         for number in (7, 8)
     ]
     proxy_logging: Final = ProxyLogging(UserApiKeyCache())
-    client: Final = PrismaClient(os.environ["DATABASE_URL"], proxy_logging)
-    await client.connect()
     try:
-        await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, rows)
-        await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, rows)
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, rows)
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_logging, rows)
         stored: Final = read_rows(
             'SELECT request_id, total_tokens FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s ORDER BY total_tokens',
             (call_id,),
@@ -278,7 +279,6 @@ async def test_spend_writer_keeps_distinct_rows_with_wrong_typed_request_ids(mon
         assert [row["total_tokens"] for row in stored] == [7, 8]
         assert len({string_value(row["request_id"]) for row in stored}) == 2
     finally:
-        await client.disconnect()
         write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s', (call_id,))
 
 

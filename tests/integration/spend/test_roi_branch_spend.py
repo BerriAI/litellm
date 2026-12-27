@@ -8,12 +8,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
-from prisma import Prisma
 from psycopg import sql
 
 from litellm.proxy.roi_calculator.branch_spend import read_branch_spend
 from litellm.types.roi_calculator import ROIBranchSpend
 from tests.integration._support.client import Gateway, JsonValue, object_value
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 
 @pytest.mark.asyncio
@@ -70,12 +70,8 @@ async def test_branch_spend_uses_request_tags_once_and_respects_utc_window() -> 
                         json.dumps({"litellm_roi_estimator": marker}),
                     ),
                 )
-            database: Final = Prisma(datasource={"url": scoped})
-            await database.connect()
-            try:
+            async with connected_proxy_database(scoped) as database:
                 result: Final = await read_branch_spend(database, date(2026, 9, 1), date(2026, 9, 30), (repo,))
-            finally:
-                await database.disconnect()
             costs: Final = {row.branch: (row.spend, row.requests) for row in result}
             assert costs == {"feature/one": (18, 3), "Feature/one": (7, 1), "free": (0, 1)}
         finally:
@@ -147,13 +143,9 @@ def test_documented_header_and_body_tags_reach_recorded_branch_and_pr_cost(gatew
         assert sum(float(row["spend"]) for row in rows) == pytest.approx(expected)
 
         async def recorded() -> tuple[ROIBranchSpend, ...]:
-            database: Final = Prisma()
-            await database.connect()
-            try:
+            async with connected_proxy_database(os.environ["DATABASE_URL"]) as database:
                 today: Final = datetime.now(timezone.utc).date()
                 return await read_branch_spend(database, today, today, (repo,), casefold_repo=True)
-            finally:
-                await database.disconnect()
 
         spending: Final = asyncio.run(recorded())
         costs: Final = attribute_branch_keys(((repo, 1, repo, branch),), spending)

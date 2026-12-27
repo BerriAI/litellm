@@ -15,7 +15,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, NewTeamRequest, ProxyException, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.team_endpoints import new_team
 from tests.integration._support.database import scratch_database
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 _REQUEST: Final = Request({"type": "http", "method": "POST", "path": "/team/new", "headers": []})
@@ -82,8 +82,7 @@ async def _one_connection_proxy(database: str, monkeypatch: pytest.MonkeyPatch) 
     connection: Final = urlunsplit(
         parts._replace(query="&".join(filter(None, (parts.query, "connection_limit=1&pool_timeout=2"))))
     )
-    monkeypatch.setenv("DATABASE_URL", connection)
-    async with connected_proxy_prisma(connection) as client:
+    async with connected_proxy_database(connection, writer_connections=1) as client:
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         yield
 
