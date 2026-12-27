@@ -5838,19 +5838,27 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             )
         return None
 
+    def _get_configured_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
+        if issuer is None or self.issuers is None:
+            return None
+        exact: Final = next((config for config in self.issuers if config.issuer == issuer), None)
+        if exact is not None:
+            return exact
+        return self.get_issuer_config(issuer)
+
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:
             return True
         return any(config.own_virtual_key_claim_field is not None for config in self.issuers or ())
 
     def get_virtual_key_claim_field(self, issuer: str | None) -> str | None:
-        issuer_config: Final = self.get_issuer_config(issuer)
+        issuer_config: Final = self._get_configured_issuer_config(issuer)
         if issuer_config is not None and issuer_config.own_virtual_key_claim_field is not None:
             return issuer_config.own_virtual_key_claim_field
         return self.virtual_key_claim_field
 
     def is_user_identity_claim(self, claim_field: str, issuer: str | None) -> bool:
-        issuer_config: Final = self.get_issuer_config(issuer)
+        issuer_config: Final = self._get_configured_issuer_config(issuer)
         if issuer_config is None:
             return claim_field in (self.user_id_jwt_field, self.user_email_jwt_field)
         return claim_field in (
@@ -5859,7 +5867,7 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
         )
 
     def get_unregistered_jwt_client_behavior(self, issuer: str | None) -> UnregisteredJWTClientBehavior:
-        issuer_config: Final = self.get_issuer_config(issuer)
+        issuer_config: Final = self._get_configured_issuer_config(issuer)
         if issuer_config is not None and issuer_config.own_unregistered_jwt_client_behavior is not None:
             return issuer_config.own_unregistered_jwt_client_behavior
         return self.unregistered_jwt_client_behavior

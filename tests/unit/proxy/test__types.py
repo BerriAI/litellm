@@ -644,6 +644,32 @@ def test_aws_sts_wildcard_issuer_loads_and_matches_single_label_accounts() -> No
 
 
 @pytest.mark.parametrize(
+    "issuer",
+    (
+        "https://*.tokens.sts.global.api.aws",
+        "https://dev-2.tokens.sts.global.api.aws",
+    ),
+)
+def test_aws_sts_wildcard_policy_helpers_resolve_configured_and_concrete_issuers(issuer: str) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth, UnregisteredJWTClientBehavior
+
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        issuers=[
+            {
+                **_AWS_WILDCARD_ISSUER,
+                "user_id_jwt_field": "sub",
+                "virtual_key_claim_field": "sub",
+                "unregistered_jwt_client_behavior": "reject",
+            }
+        ]
+    )
+
+    assert jwt_auth.get_virtual_key_claim_field(issuer) == "sub"
+    assert jwt_auth.is_user_identity_claim("sub", issuer) is True
+    assert jwt_auth.get_unregistered_jwt_client_behavior(issuer) == UnregisteredJWTClientBehavior.REJECT
+
+
+@pytest.mark.parametrize(
     ("entry", "match"),
     (
         pytest.param(

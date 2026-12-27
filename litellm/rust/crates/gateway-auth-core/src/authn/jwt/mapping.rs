@@ -783,6 +783,58 @@ mod tests {
         assert_eq!(resolve(&host, &claims, &settings).await, expected);
     }
 
+    #[rstest]
+    #[case::unmapped_role_rejected(
+        "arn:aws:iam::111111111111:role/Unregistered",
+        Err(JwtDenial::NoMapping {
+            claim_field: "sub".to_owned(),
+            claim_value: "arn:aws:iam::111111111111:role/Unregistered".to_owned(),
+        }.into())
+    )]
+    #[case::mapped_role_admitted(
+        "arn:aws:iam::111111111111:role/Allowed",
+        Ok(Resolved::Key(mapped("h1")))
+    )]
+    #[tokio::test]
+    async fn aws_sts_wildcard_issuer_enforces_virtual_key_mapping_policy(
+        #[case] role_arn: &str,
+        #[case] expected: Result<Resolved<String>, Error>,
+    ) {
+        let wildcard = "https://*.tokens.sts.global.api.aws";
+        let host = ScriptedHost {
+            mappings: HashMap::from([(
+                format!("sub=arn:aws:iam::111111111111:role/Allowed {wildcard}"),
+                "h1".to_owned(),
+            )]),
+            keys: HashMap::from([("h1", mapped("h1"))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                issuers: Some(Box::new([JwtIssuerConfig {
+                    issuer: wildcard.to_owned(),
+                    audience: Some(litellm_config::OneOrMany::One(
+                        "https://litellm.example.com".to_owned(),
+                    )),
+                    aws_org_id: Some("o-abc1234567".to_owned()),
+                    virtual_key_claim_field: Some("sub".into()),
+                    unregistered_jwt_client_behavior: Some(Behavior::Reject),
+                    ..JwtIssuerConfig::default()
+                }])),
+                ..JwtAuthSettings::default()
+            },
+            has_db: true,
+            ..JwtSettings::default()
+        };
+        let claims = claims(json!({
+            "iss": "https://acct-1.tokens.sts.global.api.aws",
+            "sub": role_arn,
+            "_litellm_jwt_issuer": wildcard,
+        }));
+
+        assert_eq!(resolve(&host, &claims, &settings).await, expected);
+    }
+
     fn registering(behavior: Behavior) -> Pending {
         let Resolved::Pending(pending) = pending(behavior) else {
             unreachable!()

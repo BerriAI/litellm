@@ -554,6 +554,15 @@ impl JwtAuthSettings {
             })
     }
 
+    pub fn configured_issuer(&self, issuer: Option<&str>) -> Option<&JwtIssuerConfig> {
+        let issuer = issuer?;
+        let issuers = self.issuers.as_deref()?;
+        issuers
+            .iter()
+            .find(|config| config.issuer == issuer)
+            .or_else(|| self.issuer(Some(issuer)))
+    }
+
     pub fn is_virtual_key_mapping_configured(&self) -> bool {
         self.virtual_key_claim_field.is_some()
             || self
@@ -565,13 +574,13 @@ impl JwtAuthSettings {
     }
 
     pub fn virtual_key_claim_field(&self, issuer: Option<&str>) -> Option<&ClaimPath> {
-        self.issuer(issuer)
+        self.configured_issuer(issuer)
             .and_then(JwtIssuerConfig::own_virtual_key_claim_field)
             .or(self.virtual_key_claim_field.as_ref())
     }
 
     pub fn is_user_identity_claim(&self, claim_field: &str, issuer: Option<&str>) -> bool {
-        let (user_id, user_email) = match self.issuer(issuer) {
+        let (user_id, user_email) = match self.configured_issuer(issuer) {
             None => (
                 self.user_id_jwt_field.as_ref(),
                 self.user_email_jwt_field.as_ref(),
@@ -596,7 +605,7 @@ impl JwtAuthSettings {
         &self,
         issuer: Option<&str>,
     ) -> UnregisteredJwtClientBehavior {
-        self.issuer(issuer)
+        self.configured_issuer(issuer)
             .and_then(JwtIssuerConfig::own_unregistered_jwt_client_behavior)
             .unwrap_or(self.unregistered_jwt_client_behavior)
     }
@@ -843,6 +852,38 @@ mod tests {
             Some("https://*.tokens.sts.global.api.aws")
         );
         assert!(settings.issuer(Some(AWS_STS_WILDCARD_ISSUER)).is_none());
+    }
+
+    #[rstest]
+    #[case::configured_wildcard(AWS_STS_WILDCARD_ISSUER)]
+    #[case::concrete_account("https://dev-2.tokens.sts.global.api.aws")]
+    fn aws_sts_wildcard_policy_helpers_resolve_configured_and_concrete_issuers(
+        #[case] issuer: &str,
+    ) {
+        let settings: JwtAuthSettings = serde_json::from_value(json!({
+            "issuers": [
+                {
+                    "issuer": AWS_STS_WILDCARD_ISSUER,
+                    "audience": "litellm-org",
+                    "aws_org_id": "o-abc1234567",
+                    "user_id_jwt_field": "sub",
+                    "virtual_key_claim_field": "sub",
+                    "unregistered_jwt_client_behavior": "reject"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            settings
+                .virtual_key_claim_field(Some(issuer))
+                .map(|field| field.as_str()),
+            Some("sub")
+        );
+        assert!(settings.is_user_identity_claim("sub", Some(issuer)));
+        assert_eq!(
+            settings.unregistered_jwt_client_behavior(Some(issuer)),
+            UnregisteredJwtClientBehavior::Reject
+        );
     }
 
     #[rstest]
