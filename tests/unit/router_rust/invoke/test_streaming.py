@@ -1643,6 +1643,10 @@ def _provider_lines(provider_client: httpx.Client, reads_first_line: bool) -> It
     return (_chat_chunk(content=line) for line in itertools.chain(first, lines))
 
 
+def _build_stream_models_once() -> None:
+    _ = _cached_chat_stream(iter(()))
+
+
 @pytest.mark.parametrize(
     "opened_by, reads_first_line",
     (("call", False), ("fetch", False), ("call", True), ("fetch", True)),
@@ -1654,6 +1658,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
+        _build_stream_models_once()
         deadline: Final = _deadline_in(stream_attempt, 1)
 
         def call() -> CustomStreamWrapper:

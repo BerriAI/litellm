@@ -36,17 +36,26 @@ from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import LlmProviders
 from litellm.utils import get_optional_params
 
-THINKING_SWITCHES: Final = ("reasoning_effort", "thinking", "reasoning", "chat_template_kwargs", "extra_body")
+THINKING_SWITCHES: Final = (
+    "reasoning_effort",
+    "thinking",
+    "reasoning",
+    "chat_template_kwargs",
+    "chat_template_args",
+    "extra_body",
+)
 _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
 _NATIVE_MESSAGES_MAX_TOKENS: Final = DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET + 1
-_OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
+_OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "chat_template_args", "extra_body")
 _NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning", "extra_body")
 _FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
 _OBJECT_SWITCHES: Final = (
     ("reasoning", ("effort", "enabled")),
     ("chat_template_kwargs", ("thinking", "enable_thinking")),
+    ("chat_template_args", ("thinking", "enable_thinking")),
 )
+_HOSTS_READING_MINIMAL_EFFORT_AS_OFF: Final = frozenset({LlmProviders.SAIL.value})
 _ANTHROPIC_REQUEST: Final = TypeAdapter(AnthropicMessagesRequest)
 _CHAT_THINKING: Final[TypeAdapter[AnthropicThinkingParam | None]] = TypeAdapter(AnthropicThinkingParam | None)
 _SENT_PARAMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -55,6 +64,7 @@ _SENT_PARAMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str
 class _OptionalParamSwitches(TypedDict, total=False):
     reasoning: ReadOnly[object]
     chat_template_kwargs: ReadOnly[object]
+    chat_template_args: ReadOnly[object]
     extra_body: ReadOnly[object]
 
 
@@ -115,7 +125,7 @@ class CountedDeployment:
 def _well_formed(name: str, value: object) -> bool:
     match name:
         case "reasoning_effort":
-            return reasoning_effort_level(value) is not None
+            return isinstance(value, bool) or reasoning_effort_level(value) is not None
         case _:
             return as_str_mapping(value) is not None
 
@@ -154,8 +164,9 @@ def _sent_chat_params(
     bridges_to_responses: Final = bridge_model_info.get("mode") == "responses" and (
         may_bridge_to_responses or serves_only_responses(model, provider)
     )
+    requested_effort: Final = switches.get("reasoning_effort")
     reasoning: Final = resolve_chat_reasoning(
-        _requested_effort(switches.get("reasoning_effort")),
+        _requested_effort(requested_effort),
         _chat_thinking(switches.get("thinking")),
         None,
         model=model,
@@ -179,7 +190,7 @@ def _sent_chat_params(
         sent: Final = get_optional_params(
             model=model,
             custom_llm_provider=provider,
-            reasoning_effort=reasoning.effort.value,
+            reasoning_effort=requested_effort if isinstance(requested_effort, bool) else reasoning.effort.value,
             thinking=_chat_thinking(reasoning.thinking),
             drop_params=True,
             additional_drop_params=flat_drops or None,
@@ -219,6 +230,14 @@ def _read_by_host(
         name: _object_read_by_host(body.get(name), name, keys, host_switches) for name, keys in _OBJECT_SWITCHES
     }
     return {**fields, **objects}
+
+
+def _thinking_read_by_host(read: Mapping[str, object]) -> bool | None:
+    states: Final = (
+        requested_thinking(read),
+        requested_thinking({"chat_template_kwargs": read.get("chat_template_args")}),
+    )
+    return False if False in states else (True if True in states else None)
 
 
 def _anthropic_request(options: Mapping[str, JsonValue], model: str) -> AnthropicMessagesRequest | None:
@@ -356,7 +375,7 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
 
 
 def _native_responses_thinking(request: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
-    return requested_thinking(
+    return _thinking_read_by_host(
         _read_by_host(_native_responses_sent(request, deployment), deployment.responses_host_switches)
     )
 
@@ -364,12 +383,15 @@ def _native_responses_thinking(request: Mapping[str, object], deployment: Counte
 def _host_thinking(
     switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
 ) -> bool | None:
-    return requested_thinking(
-        _read_by_host(
-            _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses),
-            deployment.host_switches,
-        )
+    read: Final = _read_by_host(
+        _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses),
+        deployment.host_switches,
     )
+    reads_effort_as_off: Final = (
+        deployment.custom_llm_provider in _HOSTS_READING_MINIMAL_EFFORT_AS_OFF
+        and read.get("reasoning_effort") == "minimal"
+    )
+    return _thinking_read_by_host({**read, "reasoning_effort": "none"} if reads_effort_as_off else read)
 
 
 def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) -> bool | None:

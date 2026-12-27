@@ -496,6 +496,10 @@ pub enum TokenCountThinkingSwitch {
     ChatTemplateThinking,
     #[serde(rename = "chat_template_kwargs.enable_thinking")]
     ChatTemplateEnableThinking,
+    #[serde(rename = "chat_template_args.thinking")]
+    ChatTemplateArgsThinking,
+    #[serde(rename = "chat_template_args.enable_thinking")]
+    ChatTemplateArgsEnableThinking,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -963,6 +967,14 @@ mod tests {
     #[case::chat_template_enable_thinking(
         "chat_template_kwargs.enable_thinking",
         TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    #[case::chat_template_args_thinking(
+        "chat_template_args.thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsThinking
+    )]
+    #[case::chat_template_args_enable_thinking(
+        "chat_template_args.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsEnableThinking
     )]
     fn each_thinking_switch_reads_and_writes_its_field_name(
         #[case] name: &str,

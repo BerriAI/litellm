@@ -7,9 +7,12 @@ API Reference: https://docs.datadoghq.com/llm_observability/setup/api/?tab=examp
 """
 
 import asyncio
+import contextlib
 import json
 import math
 import os
+import threading
+import weakref
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
@@ -559,6 +562,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
             self._periodic_flush_task: asyncio.Task[None] | None = None
+            self._periodic_flush_guard: Final = threading.Lock()
+            self._logging_loops: Final = weakref.WeakSet[asyncio.AbstractEventLoop]()
             self._async_queued_sync_calls: Final = _RememberedCalls()
             self._sync_sent_calls: Final = _RememberedCalls()
 
@@ -621,9 +626,40 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             loop: Final = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task: Final = self._periodic_flush_task
-        if task is None or task.done() or task.get_loop() is not loop:
-            self._periodic_flush_task = loop.create_task(self.periodic_flush())
+        with self._periodic_flush_guard:
+            with contextlib.suppress(TypeError):
+                self._logging_loops.add(loop)
+            task: Final = self._periodic_flush_task
+            if task is not None and not task.done():
+                task_loop: Final = task.get_loop()
+                if task_loop is loop or task_loop.is_running():
+                    return
+                with contextlib.suppress(RuntimeError):
+                    _ = task_loop.call_soon_threadsafe(task.cancel)
+            self._periodic_flush_task = loop.create_task(self._periodic_flush_until_this_loop_ends())
+
+    async def _periodic_flush_until_this_loop_ends(self) -> None:
+        try:
+            await self.periodic_flush()
+        finally:
+            self._hand_periodic_flush_to_another_loop()
+
+    def _hand_periodic_flush_to_another_loop(self) -> None:
+        try:
+            ending_task: Final = asyncio.current_task()
+            ending_loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._periodic_flush_guard:
+            if self._periodic_flush_task is not ending_task:
+                return
+            self._periodic_flush_task = None
+            for other in tuple(self._logging_loops):
+                if other is ending_loop or not other.is_running():
+                    continue
+                with contextlib.suppress(RuntimeError):
+                    _ = other.call_soon_threadsafe(self._ensure_periodic_flush)
+                    return
 
     def _intake_request(self, spans: Sequence[LLMObsPayload]) -> tuple[str, Mapping[str, str]]:
         body: Final = safe_dumps(

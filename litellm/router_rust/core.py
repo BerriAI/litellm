@@ -4461,6 +4461,8 @@ def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
 def _fallback_target_deployments(
     registry: RouterRegistry, target: str, team_id: str | None
 ) -> tuple[Mapping[str, object], ...]:
+    if registry.has_deployment(target) and registry.deployments(target, source="named") is None:
+        return ()
     resolved: Final = registry.resolve(target, kind="alias") or target
     routing_group: Final = registry.routing_group(resolved)
     names: Final = (resolved,) if routing_group is None else tuple(routing_group.models)

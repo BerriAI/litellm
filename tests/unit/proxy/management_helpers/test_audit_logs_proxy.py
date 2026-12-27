@@ -24,6 +24,8 @@ load_dotenv()
 
 import pytest
 import litellm
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Span, StatusCode
 
 from litellm.proxy.proxy_server import (
     LitellmUserRoles,
@@ -52,10 +54,15 @@ from litellm.proxy.management_helpers.audit_logs import (
     track_audit_task,
 )
 from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
-from litellm._internal_context import current_request_parent_otel_span, set_request_parent_otel_span
+from litellm._internal_context import set_request_parent_otel_span
 from litellm._logging import verbose_proxy_logger
+from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel import OpenTelemetryV2Config
+from litellm.integrations.otel.logger import OpenTelemetryV2
+from litellm.integrations.otel.plumbing.providers import build_tracer_provider
+from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1221,29 +1228,49 @@ async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_
 
 
 @pytest.mark.asyncio
-async def test_audit_writes_of_simultaneous_requests_are_each_stored_inside_their_own_request_trace(
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_simultaneous_requests_share_an_audit_insert_that_shows_in_the_trace_of_each_of_them(
     audit_log_store: FakeAuditLogStore,
     audit_failure_metric: _RecordedFailureMetric,
+    rejected: bool,
 ) -> None:
-    spans_during_inserts: Final[list[object]] = []
+    config: Final = OpenTelemetryV2Config(exporter="in_memory")
+    exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = build_tracer_provider(config, exporter=exporter)
+    otel_logger: Final = OpenTelemetryV2(config=config, tracer_provider=tracer_provider)
+    service_logging: Final = ServiceLogging()
+    database_events: Final = ServiceLoggingEvents(
+        loop=asyncio.get_running_loop(), service_logging=lambda: service_logging
+    )
 
-    async def record_the_request_span() -> None:
-        spans_during_inserts.append(current_request_parent_otel_span())
+    async def report_the_insert_as_the_rust_pool_does() -> None:
+        failure: Final = "value rejected" if rejected and audit_log_store.attempts == 2 else None
+        database_events.record("insert_audit_log", "LiteLLM_AuditLog", "insert", 1_767_225_600.0, 0.02, failure)
         await asyncio.sleep(0)
+        if failure is not None:
+            raise _database_failure(failure)
 
-    async def change_made_by_a_request(n: int, span: MagicMock) -> None:
+    async def change_made_by_a_request(n: int, span: Span) -> None:
         set_request_parent_otel_span(span)
         await create_audit_log_for_update(
             _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
         )
 
-    audit_log_store.during_attempt = record_the_request_span
-    request_spans: Final = [MagicMock(name=f"span of request {n}") for n in range(4)]
+    audit_log_store.during_attempt = report_the_insert_as_the_rust_pool_does
+    request_spans: Final = tuple(tracer_provider.get_tracer("requests").start_span(f"request {n}") for n in range(4))
 
-    await asyncio.gather(*(change_made_by_a_request(n, span) for n, span in enumerate(request_spans)))
+    with patch("litellm.service_callback", [otel_logger]):
+        await asyncio.gather(*(change_made_by_a_request(n, span) for n, span in enumerate(request_spans)))
+        await asyncio.sleep(0)
 
+    requests: Final = [span.get_span_context().trace_id for span in request_spans]
+    inserts: Final = tuple(
+        (span.context.trace_id, span.status.status_code is StatusCode.ERROR) for span in exporter.get_finished_spans()
+    )
     assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(4)]
-    assert spans_during_inserts == request_spans
+    assert audit_log_store.attempts == (5 if rejected else 2), "the three writes that waited share one insert"
+    assert [trace_id for trace_id, failed in inserts if not failed] == requests
+    assert [trace_id for trace_id, failed in inserts if failed] == (requests[1:] if rejected else [])
     assert audit_failure_metric.callback_names == []
 
 

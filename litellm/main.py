@@ -5307,6 +5307,10 @@ def completion(
             deployment_model_info=routing_kwargs.get("model_info"),
             model_group=reasoning_model_group,
             drop_params=drop_unsupported_reasoning,
+            call_sets_provider_reasoning=any(
+                bool(params.get("reasoning"))
+                for params in (chat_params, as_str_mapping(chat_params.get("extra_body")) or {})
+            ),
         )
         resolved_reasoning_effort: Final = chat_reasoning.effort.value
         resolved_output_config: Final = chat_reasoning.output_config
