@@ -226,9 +226,12 @@ class ServiceLogging(CustomLogger):
         end_time: datetime | float | None = None,
         event_metadata: dict | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ):
         """
         - For counting if the redis, postgres call is successful
+        - traces_only: another request's share of a call that is already counted
         """
         if self.mock_testing:
             self.mock_testing_async_success_hook += 1
@@ -252,6 +255,8 @@ class ServiceLogging(CustomLogger):
         # span, so a single DB call shows up as duplicate ``postgres ...`` spans.
         emitted_otel_logger_ids: Final[set[int]] = set()
         for callback in litellm.service_callback:
+            if traces_only and self._resolve_otel_service_logger(callback) is None:
+                continue
             if callback == "prometheus_system":
                 await self.init_prometheus_services_logger_if_none()
                 await self.prometheusServicesLogger.async_service_success_hook(payload=payload)
@@ -312,9 +317,12 @@ class ServiceLogging(CustomLogger):
         end_time: float | datetime | None = None,
         event_metadata: dict | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ):
         """
         - For counting if the redis, postgres call is unsuccessful
+        - traces_only: another request's share of a call that is already counted
         """
         if self.mock_testing:
             self.mock_testing_async_failure_hook += 1
@@ -340,6 +348,8 @@ class ServiceLogging(CustomLogger):
         # the same logger can be referenced twice in ``service_callback``.
         emitted_otel_logger_ids: Final[set[int]] = set()
         for callback in litellm.service_callback:
+            if traces_only and self._resolve_otel_service_logger(callback) is None:
+                continue
             if callback == "prometheus_system":
                 await self.init_prometheus_services_logger_if_none()
                 await self.prometheusServicesLogger.async_service_failure_hook(
