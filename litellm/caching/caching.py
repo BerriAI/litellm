@@ -1132,8 +1132,7 @@ class Cache:
         alternate: Final = "s-max-age" if sync else "s-maxage"
         alternate_age: Final = controls.get(alternate, fallback)
         preferred_age: Final = controls.get(preferred, alternate_age)
-        max_age: Final = preferred_age or alternate_age or fallback if sync and ttl is None else preferred_age
-        effective_age: Final = alternate_age if ttl is not None and max_age is None else max_age
+        effective_age: Final = alternate_age if ttl is not None and preferred_age is None else preferred_age
         request_age: Final = float(effective_age) if isinstance(effective_age, str) else effective_age
         if not isinstance(request_age, (int, float)):
             return ttl
