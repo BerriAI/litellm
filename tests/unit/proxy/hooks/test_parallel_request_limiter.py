@@ -1022,3 +1022,49 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     await proxy_logging_obj.arelease_responses_websocket_slot(auth)
     after_socket_close = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_socket_close["current_requests"] == 0, after_socket_close
+
+
+@pytest.mark.parametrize(
+    "metadata_key",
+    ["model_rpm_limit", "model_tpm_limit"],
+)
+@pytest.mark.asyncio
+async def test_a_zero_model_per_key_limit_rejects_pre_call_requests(metadata_key: str):
+    api_key: Final = hash_token(f"sk-zero-{metadata_key}")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key=api_key,
+        metadata={metadata_key: {SOCKET_MODEL: 0}},
+    )
+
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=DualCache(),
+            data={"model": SOCKET_MODEL},
+            call_type="completion",
+        )
+
+    assert exc_info.value.descriptor_key == "model_per_key"
+
+
+@pytest.mark.asyncio
+async def test_a_zero_model_per_key_tpm_limit_rejects_websocket_frames():
+    api_key: Final = hash_token("sk-zero-model-tpm-ws")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key=api_key,
+        metadata={"model_tpm_limit": {SOCKET_MODEL: 0}},
+    )
+
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await handler.enforce_token_limits_for_frame(
+            user_api_key_dict=auth,
+            requested_model=SOCKET_MODEL,
+        )
+
+    assert exc_info.value.descriptor_key == "model_per_key"
