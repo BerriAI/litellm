@@ -256,8 +256,8 @@ def test_convert_missing_choices_raises_api_error() -> None:
 
 
 @pytest.mark.parametrize("finish_reasons", [("abort",), ("stop", "abort"), ("abort", "stop")])
-def test_convert_aborted_choice_raises_api_error(finish_reasons: tuple[str, ...]) -> None:
-    from litellm.exceptions import APIError
+def test_convert_aborted_choice_raises_internal_server_error(finish_reasons: tuple[str, ...]) -> None:
+    from litellm.exceptions import InternalServerError
 
     resp: Final = {
         "id": "x",
@@ -269,7 +269,7 @@ def test_convert_aborted_choice_raises_api_error(finish_reasons: tuple[str, ...]
             for index, reason in enumerate(finish_reasons)
         ],
     }
-    with pytest.raises(APIError, match="finish_reason=abort") as exc_info:
+    with pytest.raises(InternalServerError, match="finish_reason=abort") as exc_info:
         convert_to_model_response_object(
             response_object=resp,
             model_response_object=ModelResponse(),

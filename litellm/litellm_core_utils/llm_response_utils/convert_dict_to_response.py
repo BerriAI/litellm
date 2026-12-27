@@ -953,10 +953,9 @@ def convert_to_model_response_object(
                 choice.get("finish_reason") == "abort"
                 for choice in _CHOICE_FIELD_MAPS.validate_python(response_fields["choices"])
             ):
-                from litellm.exceptions import APIError
+                from litellm.exceptions import InternalServerError
 
-                raise APIError(
-                    status_code=500,
+                raise InternalServerError(
                     message="Upstream generation aborted (finish_reason=abort)",
                     llm_provider="",
                     model=str(response_fields.get("model") or ""),
@@ -1234,9 +1233,9 @@ def convert_to_model_response_object(
                 )
             return model_response_object
     except Exception as e:
-        from litellm.exceptions import APIError
+        from litellm.exceptions import APIError, InternalServerError
 
-        if isinstance(e, APIError):
+        if isinstance(e, (APIError, InternalServerError)):
             raise
 
         hide_reply: Final = response_type == "audio_transcription"
