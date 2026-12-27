@@ -1,11 +1,8 @@
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustScheduledJobRunRepository
-
-if TYPE_CHECKING:
-    pass
 
 
 class ScheduledJobRunRowsRepository:

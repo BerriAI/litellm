@@ -3,10 +3,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import (
-    TYPE_CHECKING,
-    Final,  # noqa: TID251  # Prisma dynamically exposes its typed table actions
-)
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -70,7 +67,6 @@ class PluginUploadRepository:
     async def publish(
         self, publication: PluginPublication, expected: PluginPublicationBase | None = None
     ) -> PublishedPlugin | PluginPublicationError:
-
         try:
             async with transactions.transaction(self._prisma_client) as tx:
                 return await publish_plugin(tx, publication, expected)

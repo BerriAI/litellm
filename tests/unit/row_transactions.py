@@ -382,9 +382,9 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
                 missing.sqlstate = "42P01"
                 raise missing from exc
         case "usage_logs" | "usage_log_count":
-            time_range: Final = {**({"gte": args[2]} if args[2] else {}), **({"lt": args[3]} if args[3] else {})}
+            time_range: Final = {**({"gte": args[2]} if args[2] else {}), **({"lte": args[3]} if args[3] else {})}
             criteria: Final = {
-                **({"guardrail_id": {"in": args[0]}} if args[0] else {}),
+                **({"guardrail_id": {"in": args[0]} if len(args[0]) > 1 else args[0][0]} if args[0] else {}),
                 **({"policy_id": args[1]} if args[1] else {}),
                 **({"start_time": time_range} if time_range else {}),
             }
