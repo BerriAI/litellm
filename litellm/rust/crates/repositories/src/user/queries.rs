@@ -89,17 +89,20 @@ pub(super) async fn find_user(
 }
 
 /// A user whose email matches `user_email` ignoring case, the lowest id first; with `unlinked_only`, only one no
-/// sign-in has linked yet, or else one SCIM provisioned, whose SSO id is the directory's `externalId`
+/// sign-in has linked yet, or else, with `scim_linked`, one SCIM provisioned, whose SSO id is the directory's
+/// `externalId`
 pub(super) async fn find_user_by_email(
     executor: impl PgExecutor<'_>,
     user_email: &str,
     unlinked_only: bool,
+    scim_linked: bool,
 ) -> Result<Option<User>, Error> {
     Ok(sqlx::query_file_as!(
         User,
         "src/user/queries/find_user_by_email.sql",
         user_email,
-        unlinked_only
+        unlinked_only,
+        scim_linked
     )
     .fetch_optional(executor)
     .await?)
@@ -494,7 +497,7 @@ mod tests {
         )
         .await?;
 
-        let found = super::find_user_by_email(&mut *tx, lookup, unlinked_only).await?;
+        let found = super::find_user_by_email(&mut *tx, lookup, unlinked_only, false).await?;
 
         assert_eq!(user_ids(found).as_deref(), expected);
         Ok(())
@@ -523,7 +526,7 @@ mod tests {
         )
         .await?;
 
-        let found = super::find_user_by_email(&mut *tx, "SHARED@example.com", false).await?;
+        let found = super::find_user_by_email(&mut *tx, "SHARED@example.com", false, false).await?;
 
         assert_eq!(user_ids(found).as_deref(), Some("user-repository-shared-a"));
         Ok(())
@@ -828,13 +831,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::scim_row_matches(false, "SCIM@example.com", Some("scim"))]
-    #[case::unlinked_row_is_preferred(true, "scim@example.com", Some("unlinked"))]
-    #[case::linked_row_without_scim_is_skipped(false, "taken@example.com", None)]
+    #[case::scim_row_matches(false, true, "SCIM@example.com", Some("scim"))]
+    #[case::scim_row_is_skipped_unless_asked_for(false, false, "scim@example.com", None)]
+    #[case::unlinked_row_is_preferred(true, true, "scim@example.com", Some("unlinked"))]
+    #[case::linked_row_without_scim_is_skipped(false, true, "taken@example.com", None)]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn unlinked_only_email_match_reaches_a_scim_row(
         #[case] with_unlinked_row: bool,
+        #[case] scim_linked: bool,
         #[case] lookup: &str,
         #[case] expected: Option<&str>,
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
@@ -854,21 +859,26 @@ mod tests {
             insert_user(&mut tx, "unlinked", Some("scim@example.com"), None).await?;
         }
 
-        let found = super::find_user_by_email(&mut *tx, lookup, true).await?;
+        let found = super::find_user_by_email(&mut *tx, lookup, true, scim_linked).await?;
 
         assert_eq!(user_ids(found).as_deref(), expected);
         Ok(())
     }
 
     /// A sign-in under an id the directory no longer stores still reaches its SCIM provisioned account, deactivated
-    /// or not, and the directory's `externalId` stays in place
+    /// or not, and the directory's `externalId` stays in place. Only an email the identity provider states is
+    /// verified reaches it, so a profile email someone typed cannot claim the account
     #[rstest]
-    #[case::resolve(false)]
-    #[case::read_only(true)]
+    #[case::resolve(false, Some(true), true)]
+    #[case::read_only(true, Some(true), true)]
+    #[case::resolve_without_a_verified_claim(false, None, false)]
+    #[case::read_only_without_a_verified_claim(true, None, false)]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn sign_in_under_another_sso_id_reaches_its_scim_account(
         #[case] read_only: bool,
+        #[case] email_verified: Option<bool>,
+        #[case] reaches: bool,
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;
@@ -878,7 +888,7 @@ mod tests {
             "oid-1",
             Some("oid-1"),
             Some("scim@example.com"),
-            Some(true),
+            email_verified,
             false,
         );
 
@@ -895,7 +905,7 @@ mod tests {
 
         assert_eq!(
             user.map(|user| (user.user_id, user.sso_user_id, linked)),
-            Some((
+            reaches.then(|| (
                 "scim".to_owned(),
                 Some("directory-nickname".to_owned()),
                 false

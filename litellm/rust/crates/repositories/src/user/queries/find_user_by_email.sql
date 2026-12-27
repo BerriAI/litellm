@@ -35,6 +35,6 @@ SELECT u.user_id,
        ) AS "organization_memberships!: Json<Vec<OrganizationMembership>>"
 FROM "LiteLLM_UserTable" AS u
 WHERE lower(u.user_email) = lower($1)
-  AND (NOT $2::bool OR u.sso_user_id IS NULL OR u.metadata ? 'scim_metadata')
+  AND (NOT $2::bool OR u.sso_user_id IS NULL OR ($3::bool AND u.metadata ? 'scim_metadata'))
 ORDER BY ($2::bool AND u.sso_user_id IS NOT NULL), u.user_id
 LIMIT 1

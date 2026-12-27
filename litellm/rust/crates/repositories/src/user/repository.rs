@@ -397,9 +397,10 @@ pub(super) async fn find_once(
     let (None, Some((user_email, unlinked_only))) = (&found, email_match(sign_in)) else {
         return Ok(found);
     };
+    let scim_linked = matches_scim_linked(sign_in);
     connections
         .with(side, async |db| {
-            queries::find_user_by_email(db, user_email, unlinked_only).await
+            queries::find_user_by_email(db, user_email, unlinked_only, scim_linked).await
         })
         .await
 }
@@ -414,9 +415,15 @@ fn email_match(sign_in: &SignIn) -> Option<(&str, bool)> {
     ))
 }
 
+/// Whether the email match may reach a SCIM provisioned row that already has an SSO id: only when the identity
+/// provider states the email is verified, since that row was never linked by a sign-in.
+fn matches_scim_linked(sign_in: &SignIn) -> bool {
+    sign_in.email_verified == Some(true)
+}
+
 /// A user with no row for the requested id or SSO id, found by email unless the email is unverified. With an SSO
 /// id, an unlinked row matches, and it is linked only if no other sign-in linked that SSO id first. Failing that,
-/// a SCIM provisioned row matches and keeps the SSO id its directory wrote.
+/// a SCIM provisioned row matches a sign-in whose email is stated verified, and keeps the SSO id its directory wrote.
 async fn resolve_by_email(
     connections: &mut impl Connections,
     sign_in: &SignIn,
@@ -424,9 +431,10 @@ async fn resolve_by_email(
     let Some((user_email, unlinked_only)) = email_match(sign_in) else {
         return Ok(None.into());
     };
+    let scim_linked = matches_scim_linked(sign_in);
     let by_email = connections
         .with(Side::Read, async |db| {
-            queries::find_user_by_email(db, user_email, unlinked_only).await
+            queries::find_user_by_email(db, user_email, unlinked_only, scim_linked).await
         })
         .await?;
     let Some(sso_user_id) = &sign_in.sso_user_id else {

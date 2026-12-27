@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.user_id,\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       u.max_budget,\n       u.rollover_max_budget,\n       u.rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend,\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata: RawJson\",\n       u.max_parallel_requests,\n       u.tpm_limit,\n       u.rpm_limit,\n       u.budget_duration,\n       u.budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend: RawJson\",\n       u.model_max_budget AS \"model_max_budget: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM \"LiteLLM_UserTable\" AS u\nWHERE lower(u.user_email) = lower($1)\n  AND (NOT $2::bool OR u.sso_user_id IS NULL OR u.metadata ? 'scim_metadata')\nORDER BY ($2::bool AND u.sso_user_id IS NOT NULL), u.user_id\nLIMIT 1\n",
+  "query": "SELECT u.user_id,\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       u.max_budget,\n       u.rollover_max_budget,\n       u.rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend,\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata: RawJson\",\n       u.max_parallel_requests,\n       u.tpm_limit,\n       u.rpm_limit,\n       u.budget_duration,\n       u.budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend: RawJson\",\n       u.model_max_budget AS \"model_max_budget: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM \"LiteLLM_UserTable\" AS u\nWHERE lower(u.user_email) = lower($1)\n  AND (NOT $2::bool OR u.sso_user_id IS NULL OR ($3::bool AND u.metadata ? 'scim_metadata'))\nORDER BY ($2::bool AND u.sso_user_id IS NOT NULL), u.user_id\nLIMIT 1\n",
   "describe": {
     "columns": [
       {
@@ -312,6 +312,7 @@
     "parameters": {
       "Left": [
         "Text",
+        "Bool",
         "Bool"
       ]
     },
@@ -348,5 +349,5 @@
       null
     ]
   },
-  "hash": "a52a4e7d73fc5ef2aee130ab51f993bd2bd96c2f0d3936a7047a3b8c22f93af3"
+  "hash": "c404c066987f306e1e8bf88f0c190b1915fc737ea2e6ae7c748b2af3a05eb171"
 }
