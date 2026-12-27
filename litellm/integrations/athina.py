@@ -1,7 +1,9 @@
 import datetime
+from collections.abc import Callable
 from typing import Final
 
 import litellm
+from litellm.litellm_core_utils.logging_utils import logged_call_details
 
 
 class AthinaLogger:
@@ -30,7 +32,9 @@ class AthinaLogger:
             "custom_attributes",
         ]
 
-    def log_event(self, kwargs, response_obj, start_time, end_time, print_verbose):
+    def log_event(
+        self, kwargs, response_obj, start_time: object, end_time: object, print_verbose: Callable[[str], object]
+    ):
         import json
         import traceback
 
@@ -47,9 +51,10 @@ class AthinaLogger:
             else:
                 # Log the completion response in non streaming mode
                 response_json = response_obj.model_dump() if response_obj else {}
+            request: Final = logged_call_details(kwargs)
             data: Final = {
                 "language_model_id": kwargs.get("model"),
-                "request": kwargs,
+                "request": request,
                 "response": response_json,
                 "prompt_tokens": response_json.get("usage", {}).get("prompt_tokens"),
                 "completion_tokens": response_json.get("usage", {}).get("completion_tokens"),
@@ -60,7 +65,7 @@ class AthinaLogger:
                 data["response_time"] = int((end_time - start_time).total_seconds() * 1000)
 
             if "messages" in kwargs:
-                data["prompt"] = kwargs.get("messages", None)
+                data["prompt"] = request.get("messages", None)
 
             # Directly add tools or functions if present
             optional_params: Final = kwargs.get("optional_params", {})

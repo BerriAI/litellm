@@ -12,13 +12,13 @@ from typing import Final
 import httpx
 import pytest
 
-
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, get_async_httpx_client
 from litellm.llms.vertex_ai.agent_engine.sse_iterator import (
     VertexAgentEngineResponseIterator,
 )
 from litellm.llms.vertex_ai.agent_engine.transformation import VertexAgentEngineConfig
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import LlmProviders
 from litellm.utils import CustomStreamWrapper
 
@@ -170,3 +170,88 @@ async def test_async_stream_wrapper_without_a_client_posts_through_the_cached_ve
     assert type(wrapper) is CustomStreamWrapper
     assert [str(request.url) for request in sent_requests] == [api_base]
     assert json.loads(sent_requests[0].content) == {"class_method": "stream_query"}
+
+
+_LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
+
+
+def _separated_text_reply(request: httpx.Request) -> httpx.Response:
+    chunk: Final = {"content": {"parts": [{"text": _LINE_SEPARATED_TEXT}], "role": "model"}, "finish_reason": "STOP"}
+    return httpx.Response(200, stream=httpx.ByteStream(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()))
+
+
+async def _streamed_text(sync_stream: bool) -> str:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    call_args: Final = {
+        "model": "agent_engine/123",
+        "custom_llm_provider": "vertex_ai",
+        "logging_obj": Logging(
+            model="agent_engine/123",
+            messages=messages,
+            stream=True,
+            call_type="completion" if sync_stream else "acompletion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-separators",
+            function_id="fn-separators",
+        ),
+        "api_base": "https://us-central1-aiplatform.googleapis.com/v1/reasoningEngines/123:streamQuery",
+        "headers": {},
+        "data": {"class_method": "stream_query"},
+        "messages": messages,
+        "litellm_params": {},
+    }
+    transport: Final = httpx.MockTransport(_separated_text_reply)
+    if sync_stream:
+        sync_wrapper: Final = VertexAgentEngineConfig().get_sync_custom_stream_wrapper(
+            client=HTTPHandler(client=httpx.Client(transport=transport)), **call_args
+        )
+        return "".join(chunk.choices[0].delta.content or "" for chunk in sync_wrapper)
+    async_wrapper: Final = await VertexAgentEngineConfig().get_async_custom_stream_wrapper(
+        client=AsyncHTTPHandler(transport=transport), **call_args
+    )
+    return "".join([chunk.choices[0].delta.content or "" async for chunk in async_wrapper])
+
+
+@pytest.mark.parametrize("sync_stream", [True, False])
+async def test_stream_keeps_unicode_line_separators_inside_the_text(sync_stream: bool) -> None:
+    assert await _streamed_text(sync_stream) == _LINE_SEPARATED_TEXT
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_leaves_out_the_audio_agent_engine_never_sends():
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            VertexAgentEngineConfig()
+            .transform_response(
+                model="vertex_ai/agent_engine/123",
+                raw_response=httpx.Response(
+                    200, text=json.dumps({"content": {"parts": [{"text": "It asks for Friday."}], "role": "model"}})
+                ),
+                model_response=ModelResponse(),
+                logging_obj=None,
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

@@ -4,11 +4,16 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
+from queue import SimpleQueue
 from typing import Final
 
 import pytest
+import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, scratch_database
+from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
 from integration._support.upstream import delete_scenario, register_scenario
 from integration.cost_calculation.cost_tracking_case import JsonResponse, RoutedResponse, TextResponse
 from pydantic import JsonValue
@@ -230,6 +235,18 @@ OUTPUT_COST_PER_TOKEN: Final = 0.002
 BATCH_PROMPT_TOKENS: Final = FIRST_LINE["prompt_tokens"] + SECOND_LINE["prompt_tokens"]
 BATCH_COMPLETION_TOKENS: Final = FIRST_LINE["completion_tokens"] + SECOND_LINE["completion_tokens"]
 BATCH_SPEND: Final = (BATCH_PROMPT_TOKENS * INPUT_COST_PER_TOKEN + BATCH_COMPLETION_TOKENS * OUTPUT_COST_PER_TOKEN) / 2
+CHAT_USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+CHAT_SPEND: Final = (
+    CHAT_USAGE["prompt_tokens"] * INPUT_COST_PER_TOKEN + CHAT_USAGE["completion_tokens"] * OUTPUT_COST_PER_TOKEN
+)
+CHAT_COMPLETION: Final[dict[str, JsonValue]] = {
+    "id": "chatcmpl-$REQUEST_ID",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+    "usage": CHAT_USAGE,
+}
 
 
 def test_completed_batch_spend_lands_under_batches_in_team_endpoint_activity(gateway: Gateway) -> None:
@@ -299,3 +316,262 @@ def test_completed_batch_spend_lands_under_batches_in_team_endpoint_activity(gat
         endpoint_metrics: Final = object_value(object_value(endpoints["/batches"])["metrics"])
         assert float(endpoint_metrics["spend"]) == pytest.approx(BATCH_SPEND), endpoints
         assert endpoint_metrics["total_tokens"] == BATCH_PROMPT_TOKENS + BATCH_COMPLETION_TOKENS, endpoints
+
+
+def test_a_key_retrieving_a_batch_its_teammate_already_paid_for_keeps_its_model_budget(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        scenario_id: Final = f"batch-teammate-{uuid.uuid4().hex[:12]}"
+        routes: Final = batch_routes("gpt-4o-mini").routes
+        chat_reply: Final = JsonResponse(content_type="application/json", body=CHAT_COMPLETION)
+        handle: Final = register_scenario(
+            scenario_id,
+            RoutedResponse(
+                content_type="application/x-routed", routes={**routes, "POST /chat/completions": chat_reply}
+            ),
+        )
+        scenario.cleanups.callback(delete_scenario, handle)
+        model: Final = scenario.model(
+            api_base=handle.api_base(),
+            input_cost_per_token=INPUT_COST_PER_TOKEN,
+            output_cost_per_token=OUTPUT_COST_PER_TOKEN,
+        )
+        chat: Final[dict[str, JsonValue]] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "after the batch"}],
+        }
+        team: Final = scenario.team(models=[model])
+        payer: Final = scenario.key(team_id=team, models=[model])
+        teammate_budget: Final[JsonValue] = {
+            model: {"max_budget": CHAT_SPEND + BATCH_SPEND / 2, "budget_duration": "1d"}
+        }
+        teammate: Final = scenario.key(team_id=team, models=[model], model_max_budget=teammate_budget)
+        file_response: Final = gateway.request_multipart(
+            "/v1/files",
+            {"purpose": "batch", "model": model},
+            {"file": ("in.jsonl", batch_input_file(model), "application/jsonl")},
+            key=payer,
+        )
+        assert file_response.status_code == 200, file_response.text
+        batch_response: Final = gateway.request(
+            "POST",
+            "/v1/batches",
+            {
+                "input_file_id": string_value(JSON_OBJECT.validate_json(file_response.content)["id"]),
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+                "model": model,
+            },
+            key=payer,
+        )
+        assert batch_response.status_code == 200, batch_response.text
+        batch_id: Final = string_value(JSON_OBJECT.validate_json(batch_response.content)["id"])
+        paid_retrieval: Final = gateway.request("GET", f"/v1/batches/{batch_id}", key=payer)
+        assert paid_retrieval.status_code == 200, paid_retrieval.text
+        paid_rows: Final = eventually(
+            lambda: read_rows(
+                "SELECT spend FROM \"LiteLLM_SpendLogs\" WHERE api_key=%s AND call_type='aretrieve_batch'",
+                (sha256(payer.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert float(paid_rows[0]["spend"]) == pytest.approx(BATCH_SPEND), dict(paid_rows[0])
+        teammate_retrieval: Final = gateway.request("GET", f"/v1/batches/{batch_id}", key=teammate)
+        assert teammate_retrieval.status_code == 200, teammate_retrieval.text
+        assert JSON_OBJECT.validate_json(teammate_retrieval.content)["status"] == "completed", teammate_retrieval.text
+        first_chat: Final = gateway.request("POST", "/v1/chat/completions", chat, key=teammate)
+        assert first_chat.status_code == 200, first_chat.text
+        eventually(
+            lambda: read_rows(
+                "SELECT spend FROM \"LiteLLM_SpendLogs\" WHERE api_key=%s AND call_type='acompletion'",
+                (sha256(teammate.encode()).hexdigest(),),
+            ),
+            lambda values: [float(value["spend"]) for value in values] == [pytest.approx(CHAT_SPEND)],
+            seconds=70,
+        )
+        second_chat: Final = gateway.request("POST", "/v1/chat/completions", chat, key=teammate)
+        assert second_chat.status_code == 200, second_chat.text
+
+
+def test_batch_reconciliation_delivers_each_configured_logger_once(gateway: Gateway, tmp_path: Path) -> None:
+    events: Final[SimpleQueue[dict[str, JsonValue]]] = SimpleQueue()
+
+    def receive(request: Request) -> Reply:
+        payload: Final = JSON_OBJECT.validate_json(request.body)
+        standard: Final = object_value(payload.get("standard"))
+        if standard.get("call_type") == "aretrieve_batch" and standard.get("response_cost"):
+            events.put(payload)
+        return Reply()
+
+    config: Final = tmp_path / "batch-callbacks.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [
+                    {
+                        "model_name": "batch-bootstrap",
+                        "litellm_params": {
+                            "model": "openai/gpt-6.1-sol",
+                            "api_base": gateway.upstream_url + "/v1",
+                            "api_key": "integration-provider-key",
+                        },
+                    }
+                ],
+                "litellm_settings": {
+                    "callbacks": [
+                        "integration._support.redaction_probe.sync_probe",
+                        "integration._support.redaction_probe.probe",
+                        "integration._support.redaction_probe.dual_probe",
+                    ],
+                },
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "database_url": "os.environ/DATABASE_URL",
+                    "disable_model_info_refresh": True,
+                    "proxy_batch_polling_interval": 1,
+                },
+            }
+        )
+    )
+    with scratch_database() as database, wire_server(receive) as sink:
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                {"DATABASE_URL": database, "REDACTION_PROBE_URL": sink.url, "PROXY_BATCH_POLLING_ENABLED": "true"},
+                config=config,
+            ) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            scenario_id: Final = f"batch-callbacks-{uuid.uuid4().hex}"
+            routes: Final = batch_routes("gpt-6.1-sol")
+            handle: Final = register_scenario(scenario_id, routes)
+            scenario.cleanups.callback(delete_scenario, handle)
+            model: Final = scenario.model(
+                model="openai/gpt-6.1-sol",
+                api_base=handle.api_base(),
+                input_cost_per_token=INPUT_COST_PER_TOKEN,
+                output_cost_per_token=OUTPUT_COST_PER_TOKEN,
+            )
+            register_scenario(
+                scenario_id,
+                routes.model_copy(
+                    update={
+                        "routes": {
+                            **routes.routes,
+                            "GET /files/file-in-$REQUEST_ID/content": TextResponse(
+                                content_type="application/jsonl", body=batch_input_file(model).decode()
+                            ),
+                        }
+                    }
+                ),
+            )
+            key: Final = scenario.key(models=[model])
+            uploaded: Final = proxy.request_multipart(
+                "/v1/files",
+                {"purpose": "batch", "target_model_names": model},
+                {"file": ("in.jsonl", batch_input_file(model), "application/jsonl")},
+                key=key,
+            )
+            assert uploaded.status_code == 200, uploaded.text
+            created: Final = proxy.request(
+                "POST",
+                "/v1/batches",
+                {
+                    "input_file_id": string_value(JSON_OBJECT.validate_json(uploaded.content)["id"]),
+                    "endpoint": "/v1/chat/completions",
+                    "completion_window": "24h",
+                    "model": model,
+                },
+                key=key,
+            )
+            assert created.status_code == 200, created.text
+            assert eventually(events.qsize, lambda count: count >= 3, seconds=90) == 3
+            rows: Final = eventually(
+                lambda: read_rows(
+                    'SELECT spend, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" '
+                    "WHERE api_key=%s AND call_type='aretrieve_batch'",
+                    (sha256(key.encode()).hexdigest(),),
+                    database_url=database,
+                ),
+                lambda values: len(values) == 1,
+                seconds=70,
+            )
+            assert float(rows[0]["spend"]) == pytest.approx(BATCH_SPEND)
+            assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (
+                BATCH_PROMPT_TOKENS,
+                BATCH_COMPLETION_TOKENS,
+            )
+        assert events.qsize() == 3
+        received: Final = tuple(events.get_nowait() for _ in range(3))
+        assert {(event["logger"], event["hook"]) for event in received} == {
+            ("SyncRedactionProbe", "sync"),
+            ("RedactionProbe", "async"),
+            ("DualRedactionProbe", "async"),
+        }
+        for event in received:
+            standard: Final = object_value(event["standard"])
+            assert standard["response_cost"] == pytest.approx(BATCH_SPEND)
+            usage: Final = object_value(object_value(event["response"])["usage"])
+            assert (usage["prompt_tokens"], usage["completion_tokens"]) == (
+                BATCH_PROMPT_TOKENS,
+                BATCH_COMPLETION_TOKENS,
+            )
+
+
+def _end_user_spend(end_user_id: str) -> float:
+    rows: Final = read_rows('SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = %s', (end_user_id,))
+    return float(str(rows[0]["spend"])) if rows else 0.0
+
+
+@pytest.mark.timeout(300)
+def test_batch_billed_by_the_cost_poller_counts_against_the_end_user_budget(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        scenario_id: Final = f"batch-end-user-{uuid.uuid4().hex[:12]}"
+        handle: Final = register_scenario(scenario_id, batch_routes("gpt-4o-mini"))
+        scenario.cleanups.callback(delete_scenario, handle)
+        model: Final = scenario.model(
+            api_base=handle.api_base(),
+            input_cost_per_token=INPUT_COST_PER_TOKEN,
+            output_cost_per_token=OUTPUT_COST_PER_TOKEN,
+        )
+        key: Final = scenario.key(models=[model])
+        end_user_id: Final = f"end-user-{uuid.uuid4().hex}"
+        gateway.post("/customer/new", {"user_id": end_user_id, "max_budget": BATCH_SPEND / 2})
+        scenario.cleanups.callback(gateway.request, "POST", "/customer/delete", {"user_ids": [end_user_id]})
+        end_user_headers: Final = {"x-litellm-end-user-id": end_user_id}
+        file_response: Final = gateway.request_multipart(
+            "/v1/files",
+            {"purpose": "batch", "target_model_names": model},
+            {"file": ("in.jsonl", batch_input_file(model), "application/jsonl")},
+            key=key,
+        )
+        assert file_response.status_code == 200, file_response.text
+        batch_body: Final[dict[str, JsonValue]] = {
+            "input_file_id": string_value(JSON_OBJECT.validate_json(file_response.content)["id"]),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "model": model,
+        }
+        batch_response: Final = gateway.request("POST", "/v1/batches", batch_body, key=key, headers=end_user_headers)
+        assert batch_response.status_code == 200, batch_response.text
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT spend, end_user FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=\'aretrieve_batch\'',
+                (sha256(key.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=120,
+        )
+        assert float(rows[0]["spend"]) == pytest.approx(BATCH_SPEND), dict(rows[0])
+        assert rows[0]["end_user"] == end_user_id, dict(rows[0])
+        end_user_spend: Final = eventually(
+            lambda: _end_user_spend(end_user_id),
+            lambda spend: spend > 0,
+            seconds=120,
+            return_last_on_timeout=True,
+        )
+        assert end_user_spend == pytest.approx(BATCH_SPEND), f"end user {end_user_id} was charged {end_user_spend}"
+        refused: Final = gateway.request("POST", "/v1/batches", batch_body, key=key, headers=end_user_headers)
+        assert refused.status_code == 422, refused.text
+        assert object_value(refused.json()["error"])["type"] == "budget_exceeded", refused.text

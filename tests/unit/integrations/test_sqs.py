@@ -1,38 +1,69 @@
 import asyncio
 import base64
+import copy
 import json
 import os
-from unittest.mock import AsyncMock, MagicMock
+from collections.abc import Iterator
+from datetime import datetime, timezone
+from typing import Final, cast
+from urllib.parse import parse_qs
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.integrations.sqs import SQSLogger
+from litellm.types.utils import StandardLoggingPayload
+
+
+@pytest.fixture(autouse=True)
+def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+def _fixed_signing_time() -> datetime:
+    return datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
-async def test_async_send_batch_does_not_await_send_directly(monkeypatch):
+async def test_async_send_batch_dispatches_queued_payload(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
     monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
-    spawned = []
-    real_create_task = asyncio.create_task
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    sent: Final = asyncio.Event()
+    payload: Final = cast(
+        StandardLoggingPayload,
+        {
+            "model": "openai/gpt-5.5",
+            "messages": [{"role": "user", "content": "queued request"}],
+        },
+    )
 
-    def spy_create_task(coro, *args, **kwargs):
-        task = real_create_task(coro, *args, **kwargs)
-        spawned.append(task)
-        return task
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        return httpx.Response(200)
 
-    monkeypatch.setattr(asyncio, "create_task", spy_create_task)
+    route: Final = respx_mock.post(queue_url).mock(side_effect=respond)
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+    logger.log_queue = [payload]
 
-    logger = SQSLogger(sqs_queue_url="https://example.com", sqs_region_name="us-west-2")
-    logger.async_send_message = AsyncMock()
-    logger.log_queue = [{"log": 1}, {"log": 2}]
+    await logger.async_send_batch()
+    await sent.wait()
 
-    try:
-        await logger.async_send_batch()
-        assert logger.async_send_message.await_count == 0
-    finally:
-        for task in spawned:
-            task.cancel()
-        await asyncio.gather(*spawned, return_exceptions=True)
+    assert route.call_count == 1
+    assert json.loads(parse_qs(route.calls.last.request.content.decode())["MessageBody"][0]) == payload
 
 
 def test_sqs_logger_init_without_encryption(monkeypatch):
@@ -92,6 +123,78 @@ async def test_async_log_failure_event_adds_to_queue(monkeypatch):
     assert fake_payload in logger.log_queue
 
 
+@pytest.mark.parametrize("hook", ["async_log_success_event", "async_log_failure_event"])
+@pytest.mark.asyncio
+async def test_strip_base64_queues_a_stripped_copy_and_leaves_the_shared_payload(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    logger: Final = SQSLogger(
+        sqs_queue_url="https://example.com", sqs_region_name="us-west-2", sqs_strip_base64_files=True
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    pdf: Final = {"type": "file", "file": {"file_data": "data:application/pdf;base64,BBBB"}}
+    shared: Final = {
+        "id": "shared-payload",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "second"}, image],
+                "name": "data:image/png;base64,CC",
+            },
+            {"role": "user", "content": [pdf, {"type": "text", "text": "third"}]},
+        ],
+    }
+    untouched: Final = copy.deepcopy(shared)
+    held_messages: Final = shared["messages"]
+
+    await getattr(logger, hook)({"standard_logging_object": shared}, None, None, None)
+
+    assert shared == untouched
+    assert shared["messages"] is held_messages
+    assert logger.log_queue == [
+        {
+            "id": "shared-payload",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "first"}]},
+                {"role": "user", "content": [{"type": "text", "text": "second"}], "name": "[BASE64_REDACTED]"},
+                {"role": "user", "content": [{"type": "text", "text": "third"}]},
+            ],
+        }
+    ]
+
+
+class _RefusesCopy:
+    def __copy__(self) -> "_RefusesCopy":
+        raise TypeError("this message object cannot be copied")
+
+
+@pytest.mark.parametrize("hook", ["async_log_success_event", "async_log_failure_event"])
+@pytest.mark.asyncio
+async def test_strip_base64_still_queues_when_a_message_entry_cannot_be_copied(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    logger: Final = SQSLogger(
+        sqs_queue_url="https://example.com", sqs_region_name="us-west-2", sqs_strip_base64_files=True
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    shared: Final = {
+        "id": "uncopyable-entry",
+        "messages": [_RefusesCopy(), {"role": "user", "content": [{"type": "text", "text": "kept"}, image]}],
+    }
+
+    await getattr(logger, hook)({"standard_logging_object": shared}, None, None, None)
+
+    assert shared["messages"][1]["content"] == [{"type": "text", "text": "kept"}, image]
+    assert logger.log_queue == [
+        {"id": "uncopyable-entry", "messages": [{"role": "user", "content": [{"type": "text", "text": "kept"}]}]}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_strip_base64_removes_file_and_nontext_entries():
     logger = SQSLogger(sqs_strip_base64_files=True)
@@ -137,6 +240,89 @@ async def test_strip_base64_removes_file_and_nontext_entries():
         for content in msg["content"]:
             assert "file" not in content
             assert content.get("type") == "text"
+
+
+@pytest.mark.asyncio
+async def test_async_send_message_posts_the_queue_url_and_encoded_payload(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    payload: Final = cast(
+        StandardLoggingPayload,
+        {
+            "model": "openai/gpt-5.5",
+            "messages": [{"role": "user", "content": "log this request"}],
+            "response": {"choices": [{"message": {"content": "logged"}}]},
+        },
+    )
+    route: Final = respx_mock.post(queue_url).mock(return_value=httpx.Response(200))
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+
+    await logger.async_send_message(payload)
+
+    body: Final = parse_qs(route.calls.last.request.content.decode())
+    assert route.call_count == 1
+    assert body["Action"] == ["SendMessage"]
+    assert body["Version"] == ["2012-11-05"]
+    assert json.loads(body["MessageBody"][0]) == payload
+
+
+@pytest.mark.asyncio
+async def test_async_send_message_handles_a_rejected_queue_request(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    payload: Final = cast(
+        StandardLoggingPayload,
+        {
+            "model": "openai/gpt-5.5",
+            "messages": [{"role": "user", "content": "log this request"}],
+            "response": {"choices": [{"message": {"content": "logged"}}]},
+        },
+    )
+    route: Final = respx_mock.post(queue_url).mock(return_value=httpx.Response(403, text="rejected"))
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+
+    await logger.async_send_message(payload)
+
+    body: Final = parse_qs(route.calls.last.request.content.decode())
+    assert route.call_count == 1
+    assert json.loads(body["MessageBody"][0]) == payload
+
+
+@pytest.mark.asyncio
+async def test_strip_base64_returns_text_only_messages_unchanged() -> None:
+    logger: Final = SQSLogger(sqs_strip_base64_files=True)
+    payload: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello world"},
+                    {"type": "text", "text": "Keep this sentence"},
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "Response"}]},
+        ]
+    }
+
+    assert await logger._strip_base64_from_messages(payload) == payload
 
 
 @pytest.mark.asyncio
@@ -214,24 +400,89 @@ async def test_strip_base64_recursive_redaction():
 
 
 @pytest.mark.asyncio
-async def test_async_health_check_healthy(monkeypatch):
-    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
-    monkeypatch.setattr(asyncio, "create_task", MagicMock())
-    logger = SQSLogger(sqs_queue_url="https://example.com", sqs_region_name="us-west-2")
-    logger.async_send_message = AsyncMock(return_value=None)
+async def test_strip_base64_preserves_responses_api_input_and_output_text() -> None:
+    logger: Final = SQSLogger(sqs_strip_base64_files=True)
+    payload: Final = cast(
+        StandardLoggingPayload,
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Summarize the attached contract"},
+                        {"type": "input_text", "text": "Inline preview: data:image/png;base64,iVBORw0KGgo="},
+                        {
+                            "type": "input_file",
+                            "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                            "filename": "c.pdf",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;base64,AAAA",
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Here is the summary."},
+                    ],
+                },
+            ]
+        },
+    )
 
-    result = await logger.async_health_check()
-    assert result["status"] == "healthy"
-    assert result.get("error_message") is None
+    stripped: Final = await logger._strip_base64_from_messages(payload)
+
+    assert stripped["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Summarize the attached contract"},
+                {"type": "input_text", "text": "Inline preview: [BASE64_REDACTED]"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Here is the summary."},
+            ],
+        },
+    ]
 
 
 @pytest.mark.asyncio
-async def test_async_health_check_unhealthy(monkeypatch):
+@pytest.mark.parametrize(
+    ("queue_status", "queue_url", "expected_status", "expected_error"),
+    [
+        (200, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "healthy", None),
+        (403, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "unhealthy", "status 403"),
+        (200, None, "unhealthy", "not sent (ValueError)"),
+    ],
+    ids=["accepted", "rejected by the queue", "no queue configured"],
+)
+async def test_async_health_check_reports_whether_the_test_message_was_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    queue_status: int,
+    queue_url: str | None,
+    expected_status: str,
+    expected_error: str | None,
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
     monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
     monkeypatch.setattr(asyncio, "create_task", MagicMock())
-    logger = SQSLogger(sqs_queue_url="https://example.com", sqs_region_name="us-west-2")
-    logger.async_send_message = AsyncMock(side_effect=Exception("boom"))
+    if queue_url is not None:
+        respx_mock.post(queue_url).mock(return_value=httpx.Response(queue_status))
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
 
-    result = await logger.async_health_check()
-    assert result["status"] == "unhealthy"
-    assert "boom" in (result.get("error_message") or "")
+    health: Final = await logger.async_health_check()
+
+    assert health["status"] == expected_status
+    assert (health["error_message"] is None) if expected_error is None else (expected_error in health["error_message"])
+    assert "123456789012" not in str(health["error_message"])

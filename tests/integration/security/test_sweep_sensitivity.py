@@ -19,15 +19,10 @@ from typing import Final
 
 import httpx
 import pytest
-from redis import Redis
 from integration._support.client import Gateway, eventually, string_value
+from integration._support.wire import Reply, Request, wire_server
 from integration.security._canary import DECODE_BUDGET_BYTES, MARKER, SLOTS, DecodeBudgetExceeded, canary, find_canary
 from integration.security._sinks import CONFIG_MODEL, GENERIC_SINK, Rig, canary_rig, chat_upstream, settle, team_caller
-from integration._support.wire import Reply, Request, wire_server
-from tests.integration._support.database import read_rows, write_rows
-from tests.integration._support.redis_process import owned_redis
-from tests.integration._support.tls import server_context, write_self_signed_cert
-from tests.integration._support.workers import worker_services
 from integration.security._sweeps import (
     ADMIN_ONLY_ALLOWANCES,
     ALLOWANCE_SLOT_FAMILIES,
@@ -43,6 +38,12 @@ from integration.security._sweeps import (
     sweep_routes,
     sweep_sink,
 )
+from redis import Redis
+
+from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.redis_process import owned_redis
+from tests.integration._support.tls import server_context, write_self_signed_cert
+from tests.integration._support.workers import worker_services
 
 
 @pytest.fixture(scope="module")
@@ -84,6 +85,8 @@ def test_rig_with_an_overridden_master_key_resolves_the_config_deployment(tmp_pa
         assert overridden.proxy.key == master_key
         assert overridden.model_id
         assert overridden.proxy.request("GET", "/model/info").status_code == 200
+        assert overridden.proxy.request("GET", "/public/litellm_blog_posts").status_code == 200
+        assert overridden.egress() == ()
 
 
 def _skills_upstream(request: Request) -> Reply:
@@ -253,6 +256,31 @@ def test_security_worker_services_isolate_identical_database_and_cache_keys(tmp_
                 host=environment["REDIS_HOST"], port=int(environment["REDIS_PORT"]), decode_responses=True
             ) as cache:
                 assert cache.get("same-key") == marker
+
+
+@pytest.mark.parametrize("expect_tools_404", [False, True])
+def test_sweep_still_scans_expected_404s_and_reports_other_missing_routes(expect_tools_404: bool) -> None:
+    marker: Final = canary(MARKER)
+    server: Final = "/v1/mcp/server/registered"
+    tools: Final = f"{server}/tools"
+
+    def respond(request: Request) -> Reply:
+        if request.target == tools:
+            return Reply(status=404, body=marker.value.encode())
+        return Reply(status=404 if request.target == server else 200)
+
+    with wire_server(respond) as peer, httpx.Client(base_url=peer.url, trust_env=False) as client:
+        report: Final = sweep_routes(
+            Gateway(client, "admin", peer.url),
+            (marker,),
+            {"server_id": "registered"},
+            expected_404s=frozenset({"/v1/mcp/server/{server_id}/tools"}) if expect_tools_404 else frozenset(),
+        )
+
+    tools_404: Final = f"GET {tools} as admin -> 404"
+    server_404: Final = f"GET {server} as admin -> 404"
+    assert set(report.not_found) == ({server_404} if expect_tools_404 else {server_404, tools_404})
+    assert [(hit.slot, hit.location) for hit in report.hits] == [(MARKER, tools_404)]
 
 
 def test_route_sweep_keeps_connections_auth_and_response_cookies_isolated() -> None:

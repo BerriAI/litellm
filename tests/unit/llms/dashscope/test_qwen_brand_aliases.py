@@ -2,16 +2,18 @@ import json
 import math
 import re
 from pathlib import Path
+from typing import Final, Literal
 
 import pytest
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import completion, get_llm_provider
-from litellm.llms.dashscope.chat.transformation import DashScopeChatConfig
-from litellm.llms.dashscope.common_utils import missing_dashscope_family_key_message
-from litellm.llms.dashscope.cost_calculator import (
+from litellm.cost.chat.providers.dashscope import (
     cost_per_token as dashscope_cost_per_token,
 )
+from litellm.llms.dashscope.chat.transformation import DashScopeChatConfig
+from litellm.llms.dashscope.common_utils import missing_dashscope_family_key_message
 from litellm.llms.dashscope.embed.transformation import DashScopeEmbeddingConfig
 from litellm.llms.dashscope.image_generation.transformation import (
     DashScopeImageGenerationConfig,
@@ -52,6 +54,23 @@ DASHSCOPE_FAMILY_ENV_VARS = [
     "QWEN_AI_PLATFORM_API_BASE_RERANK",
     "QWEN_AI_PLATFORM_API_BASE_IMAGE",
 ]
+
+
+
+class BrandCase(TypedDict):
+    provider: ReadOnly[str]
+    display_name: ReadOnly[str]
+    enum: ReadOnly[LlmProviders]
+    key_env: ReadOnly[str]
+    base_env: ReadOnly[str]
+    default_base: ReadOnly[str]
+    default_rerank_base: ReadOnly[str]
+    default_image_base: ReadOnly[str]
+    chat_config: ReadOnly[type[DashScopeChatConfig]]
+    embedding_config: ReadOnly[type[DashScopeEmbeddingConfig]]
+    rerank_config: ReadOnly[type[DashScopeRerankConfig]]
+    image_config: ReadOnly[type[DashScopeImageGenerationConfig]]
+
 
 BRAND_CASES = [
     pytest.param(
@@ -212,6 +231,20 @@ class TestQwenBrandDefaultUrls:
         assert url == f"{brand['default_base']}/embeddings"
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
+    @pytest.mark.parametrize(("config_key", "route"), [("chat_config", "chat/completions"), ("embedding_config", "embeddings")])
+    def test_openai_routes_derive_from_a_domain_root(
+        self, brand: BrandCase, config_key: Literal["chat_config", "embedding_config"], route: str
+    ) -> None:
+        url: Final = brand[config_key]().get_complete_url(
+            api_base="https://dashscope-intl.aliyuncs.com",
+            api_key="sk-test",
+            model="qwen-max",
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == f"https://dashscope-intl.aliyuncs.com/compatible-mode/v1/{route}"
+
+    @pytest.mark.parametrize("brand", BRAND_CASES)
     def test_rerank_complete_url(self, brand):
         url = brand["rerank_config"]().get_complete_url(api_base=None, model="gte-rerank-v2")
         assert url == brand["default_rerank_base"]
@@ -248,6 +281,19 @@ class TestQwenBrandDefaultUrls:
             litellm_params={},
         )
         assert url == brand["default_image_base"]
+
+    @pytest.mark.parametrize("brand", BRAND_CASES)
+    def test_image_generation_uses_its_own_configured_base(self, monkeypatch: pytest.MonkeyPatch, brand: BrandCase) -> None:
+        monkeypatch.setenv("DASHSCOPE_API_BASE", "https://legacy.example.com/images")
+        monkeypatch.setenv(brand["base_env"], "https://gateway.example.com/qwen/images")
+        url: Final = brand["image_config"]().get_complete_url(
+            api_base=None,
+            api_key="sk-test",
+            model="qwen-image",
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == "https://gateway.example.com/qwen/images"
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
     def test_validate_environment_requires_key(self, brand):
@@ -315,28 +361,35 @@ class TestQwenBrandCostParity:
         monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_get_model_info(self, brand):
+    def test_get_model_info_reads_the_brand_row(self, brand):
         model_info = litellm.get_model_info(f"{brand['provider']}/qwen-max")
-        dashscope_info = litellm.get_model_info("dashscope/qwen-max")
+        row = litellm.model_cost[f"{brand['provider']}/qwen-max"]
         assert model_info["litellm_provider"] == brand["provider"]
-        assert model_info["input_cost_per_token"] == dashscope_info["input_cost_per_token"]
-        assert model_info["output_cost_per_token"] == dashscope_info["output_cost_per_token"]
+        assert model_info["input_cost_per_token"] == row["input_cost_per_token"]
+        assert model_info["output_cost_per_token"] == row["output_cost_per_token"]
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_flat_pricing_matches_dashscope(self, brand):
+    def test_flat_pricing_bills_the_brand_row(self, brand):
         usage = Usage(prompt_tokens=1000, completion_tokens=500)
-        brand_costs = dashscope_cost_per_token(model="qwen-max", usage=usage, custom_llm_provider=brand["provider"])
-        dashscope_costs = dashscope_cost_per_token(model="qwen-max", usage=usage)
-        assert brand_costs == dashscope_costs
+        prompt_cost, completion_cost = dashscope_cost_per_token(
+            model="qwen-max", usage=usage, custom_llm_provider=brand["provider"]
+        )
+        row = litellm.model_cost[f"{brand['provider']}/qwen-max"]
+        assert math.isclose(prompt_cost, 1000 * row["input_cost_per_token"], rel_tol=1e-10)
+        assert math.isclose(completion_cost, 500 * row["output_cost_per_token"], rel_tol=1e-10)
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_tiered_pricing_matches_dashscope(self, brand):
-        usage = Usage(prompt_tokens=300000, completion_tokens=300000)
-        brand_costs = dashscope_cost_per_token(model="qwen-flash", usage=usage, custom_llm_provider=brand["provider"])
-        dashscope_costs = dashscope_cost_per_token(model="qwen-flash", usage=usage)
-        assert brand_costs == dashscope_costs
-        tier_2 = litellm.get_model_info(f"{brand['provider']}/qwen-flash")["tiered_pricing"][1]
-        assert math.isclose(brand_costs[0], 300000 * tier_2["input_cost_per_token"], rel_tol=1e-10)
+    def test_tiered_pricing_bills_the_brand_tier(self, brand):
+        tokens = 300000
+        usage = Usage(prompt_tokens=tokens, completion_tokens=tokens)
+        prompt_cost, completion_cost = dashscope_cost_per_token(
+            model="qwen-flash", usage=usage, custom_llm_provider=brand["provider"]
+        )
+        tiers = litellm.get_model_info(f"{brand['provider']}/qwen-flash")["tiered_pricing"]
+        tier = next(t for t in tiers if t["range"][0] < tokens <= t["range"][1])
+        assert tier is not tiers[0]
+        assert math.isclose(prompt_cost, tokens * tier["input_cost_per_token"], rel_tol=1e-10)
+        assert math.isclose(completion_cost, tokens * tier["output_cost_per_token"], rel_tol=1e-10)
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
     def test_public_cost_per_token_routes_to_dashscope_calculator(self, brand):
@@ -346,13 +399,12 @@ class TestQwenBrandCostParity:
             completion_tokens=500,
             custom_llm_provider=brand["provider"],
         )
-        dashscope_costs = litellm.cost_per_token(
-            model="dashscope/qwen-max",
-            prompt_tokens=1000,
-            completion_tokens=500,
-            custom_llm_provider="dashscope",
+        calculator_costs = dashscope_cost_per_token(
+            model="qwen-max",
+            usage=Usage(prompt_tokens=1000, completion_tokens=500),
+            custom_llm_provider=brand["provider"],
         )
-        assert brand_costs == dashscope_costs
+        assert brand_costs == calculator_costs
 
 
 class TestQwenBrandCompletionMock:

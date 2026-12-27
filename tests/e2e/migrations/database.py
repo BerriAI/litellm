@@ -79,10 +79,20 @@ class Database:
             (key >> 32, key & 0xFFFFFFFF),
         )
 
+    @step("List the database sessions holding an advisory lock")
+    def holders(self, key: int = GATE_KEY) -> tuple[tuple[Scalar, ...], ...]:
+        return self.query(
+            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND classid = %s AND objid = %s ORDER BY pid",
+            (key >> 32, key & 0xFFFFFFFF),
+        )
+
     @step("Hold an advisory lock on the test database")
     @contextmanager
-    def lock(self, key: int = GATE_KEY) -> Generator[None]:
+    def lock(self, key: int = GATE_KEY, wait_seconds: int = 15) -> Generator[None]:
         with self.connection() as connection:
+            connection.execute("SELECT set_config('statement_timeout', %s, false)", (f"{wait_seconds}s",))
             connection.execute("SELECT pg_advisory_lock(%s)", (key,))
             try:
                 yield

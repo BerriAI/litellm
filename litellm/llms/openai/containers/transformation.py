@@ -1,28 +1,26 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
+from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.containers.main import (
     ContainerCreateOptionalRequestParams,
     ContainerFileListResponse,
-    ContainerFileObject,
     ContainerListResponse,
     ContainerObject,
     DeleteContainerResult,
-    ExpiresAfter,
 )
 from litellm.types.router import GenericLiteLLMParams
 
 from ...base_llm.containers.transformation import BaseContainerConfig
+from ..workload_identity import resolve_openai_bearer_token
 from .utils import join_container_api_base_path
 
 if TYPE_CHECKING:
@@ -37,53 +35,13 @@ else:
     BaseLLMException = Any
 
 
-class OpenAIContainerPayload(TypedDict):
-    """The JSON body OpenAI returns for a single container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container"]]
-    created_at: ReadOnly[int]
-    status: ReadOnly[str]
-    expires_after: ReadOnly[ExpiresAfter | None]
-    last_active_at: ReadOnly[int | None]
-    name: ReadOnly[str | None]
-
-
-class OpenAIContainerListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of containers."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
-
-
-class OpenAIContainerDeletedPayload(TypedDict):
-    """The JSON body OpenAI returns for a deleted container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container.deleted"]]
-    deleted: ReadOnly[bool]
-
-
-class OpenAIContainerFileListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of container files."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerFileObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
-
-
 class OpenAIContainerConfig(BaseContainerConfig):
     """Configuration class for OpenAI container API."""
 
     def __init__(self):
         super().__init__()
 
-    def get_supported_openai_params(self) -> list:
+    def get_supported_openai_params(self) -> list[str]:
         """Get the list of supported OpenAI parameters for container API."""
         return [
             "name",
@@ -96,7 +54,7 @@ class OpenAIContainerConfig(BaseContainerConfig):
         self,
         container_create_optional_params: ContainerCreateOptionalRequestParams,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """No mapping applied since inputs are in OpenAI spec already"""
         return dict(container_create_optional_params)
 
@@ -104,19 +62,21 @@ class OpenAIContainerConfig(BaseContainerConfig):
         self,
         headers: dict,
         api_key: str | None = None,
+        litellm_params: GenericLiteLLMParams | None = None,
     ) -> dict:
-        api_key = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-        headers.update(
-            {
-                "Authorization": f"Bearer {api_key}",
-            },
+        params: Final = litellm_params or GenericLiteLLMParams()
+        bearer_token: Final = resolve_openai_bearer_token(
+            api_key=api_key or params.api_key,
+            api_base=params.api_base,
+            litellm_params=params.model_dump(exclude_none=True),
         )
+        headers.update({"Authorization": f"Bearer {bearer_token}"})
         return headers
 
     def get_complete_url(
         self,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
     ) -> str:
         """Get the complete URL for OpenAI container API."""
         api_base = (
@@ -127,15 +87,15 @@ class OpenAIContainerConfig(BaseContainerConfig):
             or "https://api.openai.com/v1"
         )
 
-        return f"{api_base.rstrip('/')}/containers"
+        return join_api_base(api_base, "containers")
 
     def transform_container_create_request(
         self,
         name: str,
         container_create_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> dict:
+        headers: object,
+    ) -> dict[str, object]:
         """Transform the container creation request for OpenAI API."""
         # Remove extra_headers from optional params as they're handled separately
         container_create_optional_request_params = {
@@ -179,12 +139,12 @@ class OpenAIContainerConfig(BaseContainerConfig):
         self,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: object,
         after: str | None = None,
         limit: int | None = None,
         order: str | None = None,
         extra_query: Mapping[str, object] | None = None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """Transform the container list request for OpenAI API.
 
         OpenAI API expects the following request:
@@ -223,8 +183,8 @@ class OpenAIContainerConfig(BaseContainerConfig):
         container_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: object,
+    ) -> tuple[str, dict[str, str]]:
         """Transform the OpenAI container retrieve request."""
         # For container retrieve, we just need to construct the URL
         encoded_container_id: Final = encode_url_path_segment(container_id, field_name="container_id")
@@ -250,8 +210,8 @@ class OpenAIContainerConfig(BaseContainerConfig):
         container_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: object,
+    ) -> tuple[str, dict[str, str]]:
         """Transform the container delete request for OpenAI API.
 
         OpenAI API expects the following request:
@@ -281,12 +241,12 @@ class OpenAIContainerConfig(BaseContainerConfig):
         container_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: object,
         after: str | None = None,
         limit: int | None = None,
         order: str | None = None,
         extra_query: Mapping[str, object] | None = None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """Transform the container file list request for OpenAI API.
 
         OpenAI API expects the following request:
@@ -327,8 +287,8 @@ class OpenAIContainerConfig(BaseContainerConfig):
         file_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: object,
+    ) -> tuple[str, dict[str, str]]:
         """Transform the container file content request for OpenAI API.
 
         OpenAI API expects the following request:
@@ -359,7 +319,7 @@ class OpenAIContainerConfig(BaseContainerConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,
+        headers: dict[str, object] | httpx.Headers,
     ) -> BaseLLMException:
         from ...base_llm.chat.transformation import BaseLLMException
 

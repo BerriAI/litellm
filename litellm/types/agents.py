@@ -3,14 +3,14 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import ConfigDict, Field, PrivateAttr, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
 from litellm.types.proxy.agent_identity import (
     AgentExecutionMode,
     AgentIdentityBinding,
-    EntraIdentityConfig,
+    AgentIdentityConfig,
 )
 
 if TYPE_CHECKING:
@@ -170,10 +170,6 @@ class AgentCard(TypedDict, total=False):
     signatures: list[AgentCardSignature] | None
 
 
-class AugmentedAgentCard(AgentCard):
-    is_public: bool
-
-
 # Object permission shape for agent MCP tool access (mirrors LiteLLM_ObjectPermissionBase)
 class AgentObjectPermission(TypedDict, total=False):
     mcp_servers: list[str] | None
@@ -253,7 +249,7 @@ class AgentKillSwitchResult(LiteLLMBaseModel):
 
 
 class AgentConfig(TypedDict, total=False):
-    identity: ReadOnly[EntraIdentityConfig | None]
+    identity: ReadOnly[AgentIdentityConfig | None]
     enabled: ReadOnly[bool]
     execution_mode: ReadOnly[AgentExecutionMode]
     agent_name: Required[str]
@@ -271,7 +267,7 @@ class AgentConfig(TypedDict, total=False):
 
 
 class PatchAgentRequest(TypedDict, total=False):
-    identity: ReadOnly[EntraIdentityConfig | None]
+    identity: ReadOnly[AgentIdentityConfig | None]
     enabled: ReadOnly[bool]
     execution_mode: ReadOnly[AgentExecutionMode]
     agent_name: str
@@ -339,8 +335,16 @@ class AgentResponse(LiteLLMBaseModel):
     updated_by: str | None = None
 
 
-class ListAgentsResponse(LiteLLMBaseModel):
-    agents: list[AgentResponse]
+class AgentCreateRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    base_agent: str | None = None
+    agent_config: Mapping[str, object] | None = None
+    system_instruction: str | None = None
+    base_environment: str | Mapping[str, object] | None = None
+    description: str | None = None
+    tools: Sequence[Mapping[str, object]] | None = None
 
 
 class AgentCreateResponse(LiteLLMPydanticObjectBase):

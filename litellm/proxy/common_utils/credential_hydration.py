@@ -6,20 +6,24 @@ in-memory list has not yet picked up a credential another pod just wrote or upda
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows untyped credential values at the decrypt boundary
 
 import litellm
+from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
+from litellm.models.credentials import ResolvedCredentialItem
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.router_utils.clientside_credential_handler import clientside_credential_keys
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import (
     GenericLiteLLMParams,
-    server_owned_wif_fields_named,
+    holds_secret_pointer,
     server_owned_wif_fields_present,
+    server_owned_wif_fields_written,
 )
 from litellm.types.utils import CredentialItem, LlmProviders, server_owned_wif_litellm_params
 
@@ -68,7 +72,7 @@ def decrypted_or_stored(key: str, value: str) -> str:
     return value if decrypted is None else decrypted
 
 
-def _decrypted(db_credential: CredentialItem) -> CredentialItem:
+def decrypted_credential(db_credential: CredentialItem) -> CredentialItem:
     """The stored credential with every value decrypted, leaving already-plaintext values alone."""
     decrypted_values: Final = MappingProxyType(
         {
@@ -81,6 +85,59 @@ def _decrypted(db_credential: CredentialItem) -> CredentialItem:
         credential_values=decrypted_values,  # pyright: ignore[reportArgumentType]  # declared dict[str, str], and pydantic copies this mapping into one on validation; LIT002 rules out building that dict here
         credential_info=db_credential.credential_info,
     )
+
+
+def environment_reference(key: str, value: object) -> str | None:
+    """``value`` when it is an ``os.environ/`` reference the proxy reads, as it reads one in a model's params."""
+    if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key):
+        return value
+    return None
+
+
+def _read_secret(credential_name: str, reference: str) -> str | None:
+    try:
+        secret: Final = get_secret_str(reference)
+    except Exception as e:  # noqa: BLE001  # one unreadable reference must not stop the other credentials loading
+        verbose_proxy_logger.warning(
+            "Credential '%s': reading %s failed with %s", credential_name, reference, type(e).__name__
+        )
+        return None
+    if not secret:
+        verbose_proxy_logger.warning("Credential '%s': %s has no value", credential_name, reference)
+        return None
+    return secret
+
+
+def resolved_credential(credential: CredentialItem) -> CredentialItem:
+    """``credential`` with each ``os.environ/`` reference in its values read through ``get_secret``.
+
+    A reference that cannot be read stays as written, so a secret removed from the manager stops being sent once the
+    manager's cache drops it.
+    """
+    written: Final = credential.written_values
+    references: Final = MappingProxyType(
+        {key: reference for key, value in written.items() if (reference := environment_reference(key, value))}
+    )
+    if not references:
+        return credential
+    name: Final = credential.credential_name
+    return ResolvedCredentialItem(
+        credential_name=name,
+        display_name=credential.display_name,
+        credential_info=credential.credential_info,  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
+        credential_values=MappingProxyType(  # pyright: ignore[reportArgumentType]  # pydantic copies it into a dict
+            {
+                **written,
+                **{key: _read_secret(name, reference) or reference for key, reference in references.items()},
+            }
+        ),
+        source=credential.source,
+        references=references,
+    )
+
+
+def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[CredentialItem, ...]:
+    return tuple(map(resolved_credential, credentials))
 
 
 async def hydrate_named_credential_authoritative(
@@ -99,7 +156,7 @@ async def hydrate_named_credential_authoritative(
     db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
     if db_credential is None:
         return await hydrate_named_credential(credential_name, prisma_client)
-    return _decrypted(db_credential)
+    return await asyncio.to_thread(resolved_credential, decrypted_credential(db_credential))
 
 
 async def hydrate_named_credential(
@@ -114,7 +171,7 @@ async def hydrate_named_credential(
     db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
     if db_credential is None:
         return None
-    return _decrypted(db_credential)
+    return await asyncio.to_thread(resolved_credential, decrypted_credential(db_credential))
 
 
 async def named_credential_wif_fields(
@@ -129,11 +186,17 @@ async def named_credential_wif_fields(
     refuses whenever either side says the credential is server-owned.
     """
     matching: Final = tuple(c for c in litellm.credential_list if c.credential_name == credential_name)
-    in_memory: Final = tuple(chain.from_iterable(server_owned_wif_fields_named(c.credential_values) for c in matching))
+    in_memory: Final = tuple(
+        chain.from_iterable(server_owned_wif_fields_written(c.credential_values) for c in matching)
+    )
     if prisma_client is None:
         return in_memory
     db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
-    stored: Final = () if db_credential is None else server_owned_wif_fields_named(db_credential.credential_values)
+    stored: Final = (
+        ()
+        if db_credential is None
+        else server_owned_wif_fields_written(decrypted_credential(db_credential).credential_values)
+    )
     return tuple(dict.fromkeys(in_memory + stored))
 
 
@@ -165,7 +228,7 @@ async def effective_server_owned_wif_fields(
     touching the field.
     """
     from_stored: Final = () if stored is None else server_owned_wif_fields_present(stored)
-    from_incoming: Final = () if incoming is None else server_owned_wif_fields_named(incoming.keys())
+    from_incoming: Final = () if incoming is None else server_owned_wif_fields_written(incoming)
     from_credential: Final = tuple(
         chain.from_iterable(
             await asyncio.gather(

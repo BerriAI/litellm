@@ -11,8 +11,12 @@ import pytest
 import yaml
 from integration._support.client import Gateway, JsonValue, eventually, object_value, string_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.wire import Reply, Request, wire_server
+
+from litellm.types.videos.utils import decode_video_id_with_provider
+
+pytestmark: Final = pytest.mark.shares_worker_state
 
 
 @pytest.mark.covers(
@@ -156,6 +160,87 @@ def test_concurrent_success_and_failure_join_callbacks_and_rows_without_credenti
                     assert event["prompt_tokens"] == event["completion_tokens"] == rows[0]["completion_tokens"] == 0
 
 
+def test_audio_part_reaches_the_provider_whole_and_the_callback_as_a_size_placeholder(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    marker: Final = "audio" + uuid.uuid4().hex
+    audio: Final = base64.b64encode(marker.encode() * 4096).decode()
+    question: Final = f"Transcribe this clip {marker}"
+
+    def upstream(request: Request) -> Reply:
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": marker,
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with wire_server(upstream) as provider, wire_server(lambda _request: Reply()) as endpoint:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["litellm_settings"].update({"callbacks": ["generic_api"], "DEFAULT_FLUSH_INTERVAL_SECONDS": 1})
+        path: Final = tmp_path / "callbacks.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with (
+            owned_proxy(gateway, tmp_path, {"GENERIC_LOGGER_ENDPOINT": endpoint.url}, config=path) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1")
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": question},
+                                {"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}},
+                            ],
+                        }
+                    ],
+                    "metadata": {"tags": [marker]},
+                    "cache": {"no-cache": True},
+                },
+            )
+            assert response.status_code == 200, response.text
+            sent: Final = tuple(json.loads(request.body)["messages"][0]["content"] for request in provider.drain())
+            assert sent == (
+                [
+                    {"type": "text", "text": question},
+                    {"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}},
+                ],
+            ), [json.dumps(content)[:300] for content in sent]
+            batches: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls must keep earlier batches
+
+            def delivered() -> tuple[dict, ...]:
+                batches.extend(endpoint.drain())
+                return tuple(
+                    event
+                    for batch in batches
+                    for event in json.loads(batch.body)
+                    if marker in event.get("request_tags", [])
+                )
+
+            events: Final = eventually(delivered, lambda values: len(values) == 1, seconds=30)
+            text_part, audio_part = events[0]["messages"][0]["content"]
+            assert text_part == {"type": "text", "text": question}
+            assert audio_part["type"] == "input_audio"
+            assert audio_part["input_audio"]["format"] == "wav"
+            logged_audio: Final = audio_part["input_audio"]["data"]
+            assert len(logged_audio) < 100, f"{len(logged_audio)} characters of audio logged"
+            assert "truncated" in logged_audio, logged_audio
+            assert audio.encode() not in b"".join(batch.body for batch in batches)
+
+
 def _responses_frames(identity: str, text: str) -> tuple[bytes, ...]:
     output: Final = [
         {
@@ -268,6 +353,89 @@ def test_streamed_responses_success_callback_carries_provider_apim_request_id(ga
             }, json.dumps(events[0]["hidden_params"])
 
 
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+def test_non_stream_openai_like_success_callback_carries_provider_headers(gateway: Gateway, tmp_path: Path) -> None:
+    marker: Final = uuid.uuid4().hex
+    request_id: Final = "req_" + marker
+    sink_secret: Final = "synthetic-sink-secret-" + marker
+
+    def upstream(request: Request) -> Reply:
+        assert request.target.endswith("/chat/completions"), request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "chatcmpl-" + marker,
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "google.gemma-4-31b",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": marker}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+                }
+            ).encode(),
+            headers={"x-amzn-requestid": request_id, "x-ratelimit-remaining-requests": "997"},
+        )
+
+    def sink(request: Request) -> Reply:
+        assert request.headers["authorization"] == f"Bearer {sink_secret}"
+        return Reply()
+
+    with wire_server(upstream) as provider, wire_server(sink) as endpoint:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["litellm_settings"].update({"callbacks": ["generic_api"], "DEFAULT_FLUSH_INTERVAL_SECONDS": 1})
+        path: Final = tmp_path / "callbacks.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                {
+                    "GENERIC_LOGGER_ENDPOINT": endpoint.url,
+                    "GENERIC_LOGGER_HEADERS": f"Authorization=Bearer {sink_secret}",
+                },
+                config=path,
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(
+                model="bedrock_mantle/google.gemma-4-31b",
+                api_base=provider.url,
+                api_key="synthetic-mantle-bearer",
+                aws_region_name="us-west-2",
+            )
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "header callback " + marker}],
+                    "cache": {"no-cache": True},
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["choices"][0]["message"]["content"] == marker, response.text
+            assert len(provider.drain()) == 1
+            batches: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls must keep earlier batches
+
+            def delivered() -> tuple[dict, ...]:
+                batches.extend(endpoint.drain())
+                return tuple(
+                    event for batch in batches for event in json.loads(batch.body) if event.get("model_group") == model
+                )
+
+            events: Final = eventually(delivered, lambda values: len(values) == 1, seconds=10)
+            assert (events[0]["status"], events[0]["call_type"]) == ("success", "acompletion")
+            assert events[0]["litellm_call_id"] == response.headers["x-litellm-call-id"]
+            additional_headers: Final = events[0]["hidden_params"]["additional_headers"] or {}
+            assert {
+                name: additional_headers.get(name)
+                for name in ("llm_provider-x-amzn-requestid", "x_ratelimit_remaining_requests")
+            } == {"llm_provider-x-amzn-requestid": request_id, "x_ratelimit_remaining_requests": 997}, json.dumps(
+                events[0]["hidden_params"]
+            )
+
+
 _RAISING_HOOK: Final = """
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -346,9 +514,8 @@ def _responses_text(body: dict[str, JsonValue]) -> str:
 
 
 def _video_job(body: dict[str, JsonValue]) -> tuple[str, str]:
-    encoded_id: Final = string_value(body["id"]).removeprefix("video_")
-    decoded: Final = base64.b64decode(encoded_id).decode()
-    return decoded.rsplit("video_id:", 1)[-1], string_value(body["status"])
+    decoded: Final = decode_video_id_with_provider(string_value(body["id"]))
+    return string_value(decoded.get("video_id")), string_value(body["status"])
 
 
 @dataclass(frozen=True, slots=True)

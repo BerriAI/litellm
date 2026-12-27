@@ -7,7 +7,6 @@ import httpx
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.vector_store_files import (
     VectorStoreFileAuthCredentials,
-    VectorStoreFileChunkingStrategy,
     VectorStoreFileContentResponse,
     VectorStoreFileCreateRequest,
     VectorStoreFileDeleteResponse,
@@ -53,7 +52,7 @@ class BaseVectorStoreFilesConfig(ABC):
         return optional_params
 
     @abstractmethod
-    def get_auth_credentials(self, litellm_params: dict[str, Any]) -> VectorStoreFileAuthCredentials: ...
+    def get_auth_credentials(self, litellm_params: Mapping[str, object]) -> VectorStoreFileAuthCredentials: ...
 
     @abstractmethod
     def get_vector_store_file_endpoints_by_type(
@@ -75,7 +74,7 @@ class BaseVectorStoreFilesConfig(ABC):
         *,
         api_base: str | None,
         vector_store_id: str,
-        litellm_params: dict[str, Any],
+        litellm_params: Mapping[str, object],
     ) -> str:
         if api_base is None:
             raise ValueError("api_base is required")
@@ -183,7 +182,7 @@ class BaseVectorStoreFilesConfig(ABC):
         *,
         error_message: str,
         status_code: int,
-        headers: dict[str, Any] | httpx.Headers,
+        headers: dict[str, str] | httpx.Headers,
     ) -> BaseLLMException:
         from ..chat.transformation import BaseLLMException
 
@@ -203,9 +202,3 @@ class BaseVectorStoreFilesConfig(ABC):
         api_key: str | None = None,
     ) -> tuple[dict[str, str], bytes | None]:
         return headers, None
-
-    def prepare_chunking_strategy(
-        self,
-        chunking_strategy: VectorStoreFileChunkingStrategy | None,
-    ) -> VectorStoreFileChunkingStrategy | None:
-        return chunking_strategy

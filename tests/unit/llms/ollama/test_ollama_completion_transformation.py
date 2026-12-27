@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import logging
 import sys
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ import pytest
 import respx
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.ollama.completion.transformation import (
@@ -859,14 +861,16 @@ def test_transform_request_sends_png_and_jpeg_images_without_pillow(
     assert data["images"] == [image_base64]
 
 
-def test_transform_request_without_pillow_says_how_to_convert_other_image_formats(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("image_format", ["GIF", "WEBP", "BMP"])
+def test_transform_request_sends_other_image_formats_as_received_without_pillow(
+    image_format: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gif_base64 = _image_base64("GIF")
+    image_base64: Final = _image_base64(image_format)
     monkeypatch.setitem(sys.modules, "PIL", None)
 
-    with pytest.raises(Exception, match="pip install Pillow"):
-        _transform_image_request(gif_base64, "gif")
+    data: Final = _transform_image_request(image_base64, image_format.lower())
+
+    assert data["images"] == [image_base64]
 
 
 def test_transform_request_reencodes_other_image_formats_as_jpeg() -> None:
@@ -887,6 +891,59 @@ def test_transform_request_leaves_unreadable_images_untouched(payload: str) -> N
     data = _transform_image_request(payload, "png")
 
     assert data["images"] == [payload]
+
+
+async def _complete_in_json_mode(response_text: str) -> ModelResponse:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"model": "llama3", "response": response_text, "done": True})
+
+    return await litellm.acompletion(
+        model="ollama/llama3",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="http://ollama.example:11434",
+        format="json",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("response_text", "expected_content"),
+    [
+        ('[{"name": "f", "arguments": {}}]', '[{"name": "f", "arguments": {}}]'),
+        ('["name", "arguments"]', '["name", "arguments"]'),
+        ('"name arguments"', '"name arguments"'),
+        ('{"name": "f"}', '{"name": "f"}'),
+        ('{"b": 1,"a": 2}', '{"b": 1, "a": 2}'),
+        ("1.50", "1.5"),
+        ("true", "true"),
+        ("null", "null"),
+    ],
+    ids=["list_of_calls", "list_of_key_names", "text_with_key_names", "name_only", "object", "number", "bool", "null"],
+)
+async def test_ollama_json_mode_completion_reserializes_json_that_is_not_a_function_call(
+    response_text: str, expected_content: str
+) -> None:
+    response = await _complete_in_json_mode(response_text)
+
+    assert response.choices[0].message.content == expected_content
+    assert response.choices[0].message.tool_calls is None
+    assert response.choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize(
+    ("arguments_json", "expected_arguments"),
+    [('{"city":"Paris"}', '{"city": "Paris"}'), ("[1,2]", "[1, 2]"), ('"{}"', '"{}"'), ("null", "null")],
+    ids=["object", "list", "text", "null"],
+)
+async def test_ollama_json_mode_completion_turns_a_name_and_arguments_object_into_a_tool_call(
+    arguments_json: str, expected_arguments: str
+) -> None:
+    response = await _complete_in_json_mode(f'{{"name": "get_weather", "arguments": {arguments_json}}}')
+
+    (tool_call,) = response.choices[0].message.tool_calls
+    assert (tool_call.function.name, tool_call.function.arguments) == ("get_weather", expected_arguments)
+    assert response.choices[0].message.content is None
+    assert response.choices[0].finish_reason == "tool_calls"
 
 
 def test_ollama_vision_model_sends_the_image_beside_the_user_prompt(respx_mock: respx.MockRouter) -> None:
@@ -920,3 +977,261 @@ def test_ollama_vision_model_sends_the_image_beside_the_user_prompt(respx_mock: 
     assert body["images"] == [image_base64]
     assert body["prompt"] == "### User:\nWhats in this image?\n\n"
     assert response.choices[0].message.content == "A white square"
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "http://gateway.example.com/ollama",
+        "http://gateway.example.com/ollama/",
+        "http://gateway.example.com/ollama/api/generate/",
+    ],
+)
+def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
+    assert (
+        OllamaConfig().get_complete_url(
+            api_base=api_base, api_key=None, model="llama3", optional_params={}, litellm_params={}
+        )
+        == "http://gateway.example.com/ollama/api/generate"
+    )
+
+
+@pytest.mark.parametrize(
+    "sampling_params",
+    [
+        {"frequency_penalty": 0},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+    ],
+)
+def test_penalties_reach_ollama_generate_under_their_own_names(sampling_params: dict[str, float]):
+    optional_params: Final = litellm.utils.get_optional_params(
+        model="test-model",
+        custom_llm_provider="ollama",
+        **sampling_params,
+    )
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["options"] == sampling_params
+
+
+_DEEPWIKI_MCP_TOOL: Final = {
+    "type": "mcp",
+    "server_label": "deepwiki",
+    "server_url": "https://mcp.deepwiki.com/mcp",
+    "require_approval": "never",
+}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
+}
+
+
+def _ollama_generate_route(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        json={"model": "llama3.2", "response": "Sunny", "done": True, "prompt_eval_count": 5, "eval_count": 3}
+    )
+
+
+def test_ollama_answers_400_for_a_hosted_mcp_tool_instead_of_pasting_it_into_the_prompt(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        litellm.completion(
+            model="ollama/llama3.2",
+            messages=[{"role": "user", "content": "weather in Paris?"}],
+            tools=[_DEEPWIKI_MCP_TOOL, _WEATHER_TOOL],
+            api_base="http://ollama.test:11434",
+        )
+
+    assert raised.value.status_code == 400
+    assert "cannot run the hosted MCP tool `deepwiki`" in str(raised.value)
+    assert not route.called
+
+
+@pytest.mark.parametrize(
+    ("tools", "prompt_names_weather"),
+    [([_DEEPWIKI_MCP_TOOL, _WEATHER_TOOL], True), ([_DEEPWIKI_MCP_TOOL], False)],
+    ids=["beside-a-function", "alone"],
+)
+def test_ollama_drop_params_keeps_a_hosted_mcp_tool_out_of_the_prompt(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tools: list[object], prompt_names_weather: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    litellm.completion(
+        model="ollama/llama3.2",
+        messages=[{"role": "user", "content": "weather in Paris?"}],
+        tools=tools,
+        api_base="http://ollama.test:11434",
+        drop_params=True,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    prompt: Final = body["prompt"]
+    assert (body.get("format") == "json") is prompt_names_weather
+    assert "deepwiki" not in prompt
+    assert ("get_weather" in prompt) is prompt_names_weather
+    assert prompt.startswith("### User:\nweather in Paris?")
+    assert prompt_names_weather or prompt == "### User:\nweather in Paris?\n\n"
+
+
+def _reasoning_effort_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "Dropping reasoning_effort=" in r.getMessage()
+    )
+
+
+@pytest.mark.parametrize("effort", ("minimal", "xhigh"))
+def test_reasoning_effort_mapped_to_think_off_warns_once(effort: str, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        result: Final = OllamaConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort}, optional_params={}, model="qwen3:0.6b", drop_params=False
+        )
+
+    warnings: Final = _reasoning_effort_warnings(caplog)
+    assert result["think"] is False
+    assert len(warnings) == 1
+    assert f"reasoning_effort={effort!r}" in warnings[0]
+    assert "qwen3:0.6b" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "model, effort, think",
+    (("qwen3:0.6b", "none", False), ("qwen3:0.6b", "high", True), ("gpt-oss:20b", "xhigh", "xhigh")),
+)
+def test_reasoning_effort_ollama_honors_does_not_warn(
+    model: str, effort: str, think: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        result: Final = OllamaConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort}, optional_params={}, model=model, drop_params=False
+        )
+
+    assert result["think"] == think
+    assert _reasoning_effort_warnings(caplog) == ()
+
+
+_VOICEMAIL: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+def test_ollama_answers_400_for_audio_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
+        litellm.completion(
+            model="ollama/llama3.2", messages=_VOICEMAIL, api_base="http://ollama.test:11434", stream=stream
+        )
+
+    assert not route.called
+
+
+def test_ollama_drop_params_sends_the_text_without_the_audio(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    response: Final = litellm.completion(
+        model="ollama/llama3.2", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
+    assert response.choices[0].message.content == "Sunny"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ollama_generate_prices_cached_prompt_tokens_at_the_cached_rate(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    done: Final = {
+        "model": "glm-5.4",
+        "response": "" if stream else "Driving nails.",
+        "done": True,
+        "prompt_eval_count": 5928,
+        "prompt_eval_cached_count": 5888,
+        "eval_count": 22,
+    }
+    respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        content=json.dumps(done) + "\n", headers={"Content-Type": "application/x-ndjson"}
+    )
+    response: Final = litellm.completion(
+        model="ollama/glm-5.4",
+        messages=[{"role": "user", "content": "What is a hammer for?"}],
+        api_base="http://ollama.test:11434",
+        stream=stream,
+    )
+    completed: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+    rates: Final = litellm.model_cost["ollama/glm-5.4"]
+
+    assert completed.usage.prompt_tokens == 5928
+    assert completed.usage.prompt_tokens_details.cached_tokens == 5888
+    assert litellm.completion_cost(completion_response=completed) == pytest.approx(
+        40 * rates["input_cost_per_token"]
+        + 5888 * rates["cache_read_input_token_cost"]
+        + 22 * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("prompt_eval_count", "reported", "expected"), [(100, 900, 100), (100, True, None), (0, 900, None)]
+)
+def test_ollama_generate_never_reports_more_cached_prompt_tokens_than_prompt_tokens(
+    respx_mock: respx.MockRouter, stream: bool, prompt_eval_count: int, reported: object, expected: int | None
+) -> None:
+    done: Final = {
+        "model": "glm-5.4",
+        "response": "" if stream else "Driving nails.",
+        "done": True,
+        "prompt_eval_count": prompt_eval_count,
+        "prompt_eval_cached_count": reported,
+        "eval_count": 10,
+    }
+    respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        content=json.dumps(done) + "\n", headers={"Content-Type": "application/x-ndjson"}
+    )
+    response: Final = litellm.completion(
+        model="ollama/glm-5.4",
+        messages=[{"role": "user", "content": "What is a hammer for?"}],
+        api_base="http://ollama.test:11434",
+        stream=stream,
+    )
+    completed: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+    details: Final = completed.usage.prompt_tokens_details
+
+    assert completed.usage.prompt_tokens == prompt_eval_count
+    assert (details.cached_tokens if details is not None else None) == expected

@@ -2,9 +2,8 @@ from collections.abc import Mapping, Sized
 from typing import Final
 
 from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.rerank import RerankBilledUnits
-from litellm.types.utils import ModelInfo
 
 
 class GreenPTRerankConfig(HostedVLLMRerankConfig):
@@ -19,7 +18,8 @@ class GreenPTRerankConfig(HostedVLLMRerankConfig):
         optional_params: dict[str, object] | None = None,  # mutable-ok: mirrors override contract
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict[str, str]:  # mutable-ok: mirrors override contract
-        resolved_api_key: Final = api_key or get_secret_str("GREENPT_API_KEY")
+        provider: Final = JSONProviderRegistry.get("greenpt")
+        resolved_api_key: Final = api_key or (provider.api_key_from(get_secret_str) if provider else None)
         if resolved_api_key is None:
             raise ValueError("GreenPT API key is required. Set GREENPT_API_KEY.")
         return {
@@ -45,20 +45,3 @@ class GreenPTRerankConfig(HostedVLLMRerankConfig):
         documents: Final = optional_rerank_params["documents"]
         top_n_default: Final = len(documents) if isinstance(documents, Sized) else None
         return {"top_n": top_n_default, **request} if top_n_default is not None else {**request}
-
-    def calculate_rerank_cost(
-        self,
-        model: str,
-        custom_llm_provider: str | None = None,
-        billed_units: RerankBilledUnits | None = None,
-        model_info: ModelInfo | None = None,
-    ) -> tuple[float, float]:
-        if model_info is None or billed_units is None:
-            return 0.0, 0.0
-        input_cost_per_token: Final = model_info.get("input_cost_per_token")
-        if input_cost_per_token is None:
-            return 0.0, 0.0
-        total_tokens: Final = billed_units.get("total_tokens")
-        if total_tokens is None:
-            return 0.0, 0.0
-        return input_cost_per_token * total_tokens, 0.0

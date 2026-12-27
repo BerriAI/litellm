@@ -12,17 +12,28 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from litellm._logging import verbose_logger
-from litellm.constants import HARNESS_STDERR_TAIL_LINES, HARNESS_STREAM_READ_CHUNK_BYTES
+from litellm.constants import (
+    HARNESS_RESUME_COMMAND_TIMEOUT_SECONDS,
+    HARNESS_STDERR_TAIL_LINES,
+    HARNESS_STREAM_READ_CHUNK_BYTES,
+    HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS,
+)
 from litellm.harness.context import SessionContext
-from litellm.harness.errors import HarnessInstallFailed, SandboxError
+from litellm.harness.errors import HarnessError, HarnessInstallFailed, SandboxError
 from litellm.harness.handlers.base import BaseHarnessHandler
-from litellm.harness.sandbox.base import Process, Sandbox
+from litellm.harness.sandbox.base import CompletedRun, Process, Sandbox
 from litellm.harness.types import Event
-from litellm.llms.base_llm.harness.transformation import BaseCLIHarnessConfig, HarnessSessionSetup
+from litellm.llms.base_llm.harness.transformation import (
+    BaseCLIHarnessConfig,
+    HarnessSessionCopy,
+    HarnessSessionSetup,
+    HarnessTurnError,
+)
 from litellm.llms.base_llm.harness.utils import decode_json_line, read_skill_files
 
 # Link <private_dir>/<dir> to a LiteLLM-owned cache dir so a later session can resume.
@@ -60,10 +71,10 @@ async def send_stdin(proc: Process, data: str) -> None:
 
 
 async def private_dir_for(sandbox: Sandbox) -> str:
-    tempdir = getattr(sandbox, "tempdir", None)
+    tempdir: Final = sandbox.tempdir if hasattr(sandbox, "tempdir") else None
     if tempdir is None:
         raise SandboxError(f"{type(sandbox).__name__} has no tempdir(); CLI harnesses need a private config dir")
-    path: str = await tempdir()
+    path: Final = await tempdir()
     return path
 
 
@@ -81,6 +92,77 @@ async def persist_dir(sandbox: Sandbox, link_path: str, cache_subpath: str) -> N
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ResumeFailed:
+    reason: str
+
+
+async def bounded_resume_run(
+    sandbox: Sandbox, cmd: Sequence[str], env: Mapping[str, str]
+) -> CompletedRun | ResumeFailed:
+    try:
+        run: Final = await sandbox.run(cmd, env=env, timeout=HARNESS_RESUME_COMMAND_TIMEOUT_SECONDS)
+    except SandboxError as exc:
+        return ResumeFailed(str(exc))
+    return run if run.exit_code == 0 else ResumeFailed(run.stderr.strip() or f"exit code {run.exit_code}")
+
+
+async def import_session_copy(sandbox: Sandbox, copy: HarnessSessionCopy, env: Mapping[str, str]) -> str | ResumeFailed:
+    try:
+        await sandbox.write(copy.path, copy.data)
+    except SandboxError as exc:
+        return ResumeFailed(str(exc))
+    imported: Final = await bounded_resume_run(sandbox, copy.import_command, env)
+    return imported if isinstance(imported, ResumeFailed) else copy.session_id
+
+
+async def resumable_session_id(
+    config: BaseCLIHarnessConfig[object, object],
+    sandbox: Sandbox,
+    setup_env: Mapping[str, str],
+    private_dir: str,
+    native_session_id: str,
+) -> str | ResumeFailed:
+    export_cmd: Final = config.transform_resume_export_command(native_session_id)
+    if export_cmd is None:
+        return native_session_id
+    exported: Final = await bounded_resume_run(sandbox, export_cmd, setup_env)
+    if isinstance(exported, ResumeFailed):
+        return exported
+    try:
+        copy: Final = config.transform_resume_copy(exported.stdout, private_dir, sandbox.workdir)
+    except HarnessError as exc:
+        return ResumeFailed(str(exc))
+    if copy is None:
+        return native_session_id
+    return await import_session_copy(sandbox, copy, setup_env)
+
+
+def warn_version_unknown(binary: str, reason: str) -> None:
+    verbose_logger.warning(
+        "harness: could not read the version of %s, so a newer release may reject its flags: %s", binary, reason
+    )
+
+
+async def config_for_installed_version(
+    config: BaseCLIHarnessConfig[object, object], ctx: SessionContext, private_dir: str
+) -> BaseCLIHarnessConfig[object, object]:
+    request: Final = config.get_version_request(ctx, private_dir)
+    if request is None:
+        return config
+    try:
+        run: Final = await ctx.sandbox.run(
+            request.argv, env=request.env, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS
+        )
+    except SandboxError as exc:
+        warn_version_unknown(config.get_binary(), str(exc))
+        return config
+    if run.exit_code != 0:
+        warn_version_unknown(config.get_binary(), run.stderr.strip() or f"exit code {run.exit_code}")
+        return config
+    return config.for_version(run.stdout)
+
+
 async def copy_skills(sandbox: Sandbox, skills: Sequence[str], skills_root: str) -> None:
     for skill in skills:
         name = os.path.basename(os.path.realpath(os.fspath(skill)))
@@ -89,13 +171,14 @@ async def copy_skills(sandbox: Sandbox, skills: Sequence[str], skills_root: str)
 
 
 class CLIHarnessHandler(BaseHarnessHandler):
-    config: BaseCLIHarnessConfig
+    config: BaseCLIHarnessConfig[object, object]
 
     def __init__(self, config: BaseCLIHarnessConfig) -> None:
         super().__init__(config)
         self._private_dir: str | None = None
         self._setup: HarnessSessionSetup | None = None
         self._native_id: str | None = None
+        self._pending_resume: str | None = None
         self._proc: Process | None = None
 
     async def start(self, ctx: SessionContext) -> None:
@@ -106,6 +189,7 @@ class CLIHarnessHandler(BaseHarnessHandler):
                 f"`{binary}` was not found on PATH in the sandbox. Install it with: {self.config.get_install_hint()}"
             )
         private_dir = await private_dir_for(ctx.sandbox)
+        self.config = await config_for_installed_version(self.config, ctx, private_dir)
         setup = self.config.transform_session_setup(ctx, private_dir)
         for link, cache_subpath in setup.persisted_dirs:
             await persist_dir(ctx.sandbox, sandbox_path(private_dir, link), cache_subpath)
@@ -119,6 +203,9 @@ class CLIHarnessHandler(BaseHarnessHandler):
     async def turn(self, ctx: SessionContext, prompt: str) -> AsyncIterator[Event]:
         if self._setup is None or self._private_dir is None:
             raise RuntimeError("CLIHarnessHandler.turn() called before start()")
+        if self._pending_resume is not None:
+            self._native_id = await self._prepared_session_id(ctx, self._setup, self._private_dir, self._pending_resume)
+            self._pending_resume = None
         request = self.config.transform_turn_request(ctx, self._setup, self._private_dir, prompt, self._native_id)
         argv: Final = list(request.argv)  # mutable-ok: Sandbox.exec takes list[str]
         proc = await ctx.sandbox.exec(argv, env=request.env, cwd=request.cwd)
@@ -158,4 +245,16 @@ class CLIHarnessHandler(BaseHarnessHandler):
         return self._native_id
 
     async def resume(self, ctx: SessionContext, native_session_id: str) -> None:
-        self._native_id = native_session_id
+        if native_session_id != self._native_id:
+            self._native_id = native_session_id
+            self._pending_resume = native_session_id
+
+    async def _prepared_session_id(
+        self, ctx: SessionContext, setup: HarnessSessionSetup, private_dir: str, saved_id: str
+    ) -> str:
+        target: Final = await resumable_session_id(self.config, ctx.sandbox, setup.env, private_dir, saved_id)
+        match target:
+            case ResumeFailed(reason=reason):
+                raise HarnessTurnError(f"could not prepare session {saved_id} for resume: {reason}")
+            case session_id:
+                return session_id

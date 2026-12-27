@@ -18,7 +18,7 @@ import pytest
 
 from litellm.llms.snowflake.chat.transformation import (
     SnowflakeConfig,
-    _is_claude_model,
+    is_snowflake_claude_model,
 )
 from litellm.types.utils import ModelResponse
 
@@ -68,6 +68,7 @@ def _make_anthropic_response(content: str = "Hello!") -> httpx.Response:
 
 
 # ─── SnowflakeConfig (OpenAI-compatible) ───────────────────────────────────
+
 
 class TestSnowflakeConfigURL:
     def setup_method(self):
@@ -125,6 +126,207 @@ class TestSnowflakeConfigURL:
             litellm_params={},
         )
         assert "/cortex/v1/chat/completions" in url
+
+    @pytest.mark.parametrize(
+        ("model", "api_base", "expected"),
+        [
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/messages/",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/messages?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/messages?foo=bar",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/messages/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/messages?foo=bar",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions?foo=bar",
+            ),
+        ],
+        ids=[
+            "claude-messages",
+            "claude-messages-trailing-slash",
+            "chat-completions",
+            "chat-completions-trailing-slash",
+            "claude-messages-query",
+            "claude-messages-trailing-slash-query",
+            "chat-completions-trailing-slash-query",
+        ],
+    )
+    def test_full_cortex_endpoint_api_base_is_preserved_without_duplicating_route(
+        self, model: str, api_base: str, expected: str
+    ) -> None:
+        url = self.cfg.get_complete_url(
+            api_base=api_base,
+            api_key=None,
+            model=model,
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == expected
+
+    @pytest.mark.parametrize(
+        ("model", "api_base", "expected"),
+        [
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/messages?foo=bar",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages/",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions?foo=bar",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://proxy.example.com/cortex/v1/chat/completions",
+                "https://proxy.example.com/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://proxy.example.com/cortex/v1/messages",
+                "https://proxy.example.com/cortex/v1/messages",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                "https://proxy.example.com/cortex/v1/messages/?foo=bar",
+                "https://proxy.example.com/cortex/v1/chat/completions?foo=bar",
+            ),
+        ],
+        ids=[
+            "claude-with-chat-completions-suffix",
+            "claude-with-chat-completions-trailing-slash",
+            "claude-with-chat-completions-trailing-slash-query",
+            "non-claude-with-messages-suffix",
+            "non-claude-with-messages-trailing-slash",
+            "non-claude-with-messages-trailing-slash-query",
+            "root-mounted-proxy-claude-rewrites",
+            "root-mounted-proxy-claude-preserves",
+            "root-mounted-proxy-non-claude-rewrites-with-query",
+        ],
+    )
+    def test_full_cortex_endpoint_api_base_rewrites_mismatched_route_for_model(
+        self, model: str, api_base: str, expected: str
+    ) -> None:
+        url = self.cfg.get_complete_url(
+            api_base=api_base,
+            api_key=None,
+            model=model,
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == expected
+
+    @pytest.mark.parametrize(
+        ("model", "api_base", "expected"),
+        [
+            (
+                "snowflake/claude-sonnet-5-5",
+                API_BASE,
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                API_BASE,
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/messages/extra",
+                f"{API_BASE}/api/v2/cortex/v1/messages/extra/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/mycortex/v1/messages",
+                f"{API_BASE}/mycortex/v1/messages/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://cortex/v1/messages",
+                "https://cortex/v1/messages/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://cortex/v1/messages.example.com",
+                "https://cortex/v1/messages.example.com/api/v2/cortex/v1/messages",
+            ),
+        ],
+        ids=[
+            "bare-host-claude",
+            "bare-host-non-claude",
+            "api-v2-base-claude",
+            "api-v2-trailing-slash-non-claude",
+            "trailing-extra-segment",
+            "lookalike-segment",
+            "host-named-cortex",
+            "host-with-suffix-in-path",
+        ],
+    )
+    def test_non_endpoint_api_base_appends_api_v2_and_cortex_route(
+        self, model: str, api_base: str, expected: str
+    ) -> None:
+        url = self.cfg.get_complete_url(
+            api_base=api_base,
+            api_key=None,
+            model=model,
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == expected
 
 
 class TestSnowflakeConfigAuth:
@@ -265,6 +467,7 @@ class TestSnowflakeConfigResponse:
 
 
 # ─── SnowflakeConfig ────────────────────────────────────────
+
 
 class TestAnthropicConfigURL:
     def setup_method(self):
@@ -533,20 +736,22 @@ class TestAnthropicConfigResponse:
 
 # ─── Model detection helper ────────────────────────────────────────────────
 
+
 class TestIsClaudeModel:
     def test_claude_model_detected(self):
-        assert _is_claude_model("snowflake/claude-sonnet-4-5") is True
-        assert _is_claude_model("claude-3-haiku") is True
-        assert _is_claude_model("snowflake/claude-opus-4") is True
+        assert is_snowflake_claude_model("snowflake/claude-sonnet-4-5") is True
+        assert is_snowflake_claude_model("claude-3-haiku") is True
+        assert is_snowflake_claude_model("snowflake/claude-opus-4") is True
 
     def test_non_claude_not_detected(self):
-        assert _is_claude_model("snowflake/llama3.1-70b") is False
-        assert _is_claude_model("snowflake/mistral-large") is False
-        assert _is_claude_model("snowflake/deepseek-r1") is False
-        assert _is_claude_model("snowflake/snowflake-arctic") is False
+        assert is_snowflake_claude_model("snowflake/llama3.1-70b") is False
+        assert is_snowflake_claude_model("snowflake/mistral-large") is False
+        assert is_snowflake_claude_model("snowflake/deepseek-r1") is False
+        assert is_snowflake_claude_model("snowflake/snowflake-arctic") is False
 
 
 # ─── Anthropic Tool Transformation Tests ──────────────────────────────────
+
 
 class TestAnthropicToolTransformation:
     def setup_method(self):

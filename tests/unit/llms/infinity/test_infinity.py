@@ -7,7 +7,6 @@ import pytest
 
 import litellm
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from tests.llm_translation.test_rerank import assert_response_shape
 
 
 @pytest.mark.asyncio()
@@ -66,7 +65,8 @@ async def test_infinity_rerank():
         assert response.meta["tokens"]["input_tokens"] == 100
         assert response.meta["tokens"]["output_tokens"] == 50  # total_tokens - prompt_tokens
 
-        assert_response_shape(response, custom_llm_provider="infinity")
+        assert response.id == "cmpl-mockid"
+        assert response.results == [{"index": 0, "relevance_score": 0.95}]
 
 
 @pytest.mark.asyncio()
@@ -99,7 +99,8 @@ async def test_infinity_rerank_with_return_documents():
             api_base="https://api.infinity.ai",
         )
         assert response.results[0]["document"] == {"text": "hello"}
-        assert_response_shape(response, custom_llm_provider="infinity")
+        assert response.id == "cmpl-mockid"
+        assert response.results == [{"index": 0, "relevance_score": 0.95, "document": {"text": "hello"}}]
 
 
 @pytest.mark.asyncio()
@@ -161,7 +162,8 @@ async def test_infinity_rerank_with_env(monkeypatch):
         assert response.meta["tokens"]["input_tokens"] == 100
         assert response.meta["tokens"]["output_tokens"] == 50  # total_tokens - prompt_tokens
 
-        assert_response_shape(response, custom_llm_provider="infinity")
+        assert response.id == "cmpl-mockid"
+        assert response.results == [{"index": 0, "relevance_score": 0.95}]
 
 
 #### Embedding Tests
@@ -185,7 +187,7 @@ async def test_infinity_embedding():
         "model": "custom-model/embedding-v1",
         "input": ["hello world"],
         "encoding_format": "float",
-        "output_dimension": 512,
+        "dimensions": 512,
     }
 
     with patch(
@@ -209,7 +211,7 @@ async def test_infinity_embedding():
 
         assert request_data["input"] == expected_payload["input"]
         assert request_data["model"] == expected_payload["model"]
-        assert request_data["output_dimension"] == expected_payload["output_dimension"]
+        assert request_data["dimensions"] == expected_payload["dimensions"]
         assert request_data["encoding_format"] == expected_payload["encoding_format"]
 
         assert response.data is not None
@@ -240,7 +242,7 @@ async def test_infinity_embedding_with_env(monkeypatch):
         "model": "custom-model/embedding-v1",
         "input": ["hello world"],
         "encoding_format": "float",
-        "output_dimension": 512,
+        "dimensions": 512,
     }
 
     with patch(
@@ -264,7 +266,7 @@ async def test_infinity_embedding_with_env(monkeypatch):
 
         assert request_data["input"] == expected_payload["input"]
         assert request_data["model"] == expected_payload["model"]
-        assert request_data["output_dimension"] == expected_payload["output_dimension"]
+        assert request_data["dimensions"] == expected_payload["dimensions"]
         assert request_data["encoding_format"] == expected_payload["encoding_format"]
 
         assert response.data is not None
@@ -306,12 +308,13 @@ async def test_infinity_embedding_extra_params():
         mock_post.assert_called_once()
         request_data = mock_post.call_args.kwargs["json"]
 
-        # Assert the request parameters
-        assert request_data["input"] == ["test input"]
-        assert request_data["model"] == "custom-model/embedding-v1"
-        assert request_data["output_dimension"] == 512
-        assert request_data["encoding_format"] == "float"
-        assert request_data["modality"] == "text"
+        assert request_data == {
+            "input": ["test input"],
+            "model": "custom-model/embedding-v1",
+            "dimensions": 512,
+            "encoding_format": "float",
+            "modality": "text",
+        }
 
 
 @pytest.mark.asyncio()

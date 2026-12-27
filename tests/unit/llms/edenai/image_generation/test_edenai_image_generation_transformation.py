@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.llms.edenai.image_generation.transformation import EdenAIImageGenerationConfig
 from litellm.types.utils import ImageResponse, LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -117,6 +117,12 @@ class TestImageGeneration:
 
 
 class TestErrors:
+    def test_a_non_object_body_fails_as_an_invalid_response_object(self, eden_key, respx_mock):
+        respx_mock.post(EDEN_IMAGES_URL).mock(return_value=httpx.Response(200, json=["unexpected"]))
+
+        with pytest.raises(litellm.APIConnectionError, match="Invalid response object"):
+            litellm.image_generation(model=MODEL, prompt="a red square")
+
     def test_middleware_401_maps_to_authentication_error(self, eden_key, respx_mock):
         respx_mock.post(EDEN_IMAGES_URL).mock(return_value=httpx.Response(401, json={"detail": "Invalid token."}))
 

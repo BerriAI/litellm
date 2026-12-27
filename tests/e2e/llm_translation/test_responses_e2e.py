@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-import threading
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Final, cast
 
@@ -24,6 +22,7 @@ from e2e_http import assert_client_error
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
 from models import ChatBody, ChatMessage, LiteLLMParamsBody
+from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.responses import (
     FunctionShellToolParam,
     FunctionToolParam,
@@ -39,10 +38,10 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 from provider_edge import LiveEdge, start_provider_edge
-from provider_edge_bedrock import bedrock_signer
+from provider_edge_bedrock import ConverseBodyCapture, bedrock_signer
 from proxy_client import ProxyClient
 from pydantic import BaseModel, TypeAdapter
-from responses_helpers import AZURE_OPENAI_BACKEND, azure_openai_params
+from responses_helpers import AZURE_OPENAI_API_VERSION, AZURE_OPENAI_BACKEND, azure_openai_params
 from sdk_clients import NO_PROXY_CACHE, SdkClients
 
 pytestmark = pytest.mark.e2e
@@ -54,12 +53,13 @@ class _OptionalResponsesBody(BaseModel):
     max_output_tokens: int | None = None
 
 
-OPENAI_MINI_BACKEND: Final = "openai/gpt-4o-mini"
-OPENAI_VISION_BACKEND: Final = "openai/gpt-4o"
+OPENAI_MINI_BACKEND: Final = "openai/gpt-6-luna"
+OPENAI_VISION_BACKEND: Final = "openai/gpt-6.1-sol"
 ANTHROPIC_BACKEND: Final = "anthropic/claude-haiku-4-5"
+ANTHROPIC_THINKING_BACKEND: Final = "anthropic/claude-opus-5-6"
 BEDROCK_CONVERSE_BACKEND: Final = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
-VERTEX_BACKEND: Final = "vertex_ai/gemini-2.5-flash"
-GEMINI_BACKEND: Final = "gemini/gemini-2.5-flash"
+VERTEX_BACKEND: Final = "vertex_ai/gemini-3.8-flash"
+GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
 OPENAI_RESPONSES_BACKEND: Final = "openai/gpt-5.5"
 INSTRUCTIONS = "You are a helpful assistant"
 CAT_IMAGE_URL = "https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg"
@@ -69,26 +69,6 @@ BEDROCK_EDGE_MOUNT: Final = f"bedrock/{BEDROCK_EDGE_REGION}"
 
 class ConverseRequestBody(BaseModel):
     additionalModelRequestFields: dict[str, str] | None = None
-
-
-@dataclass(slots=True)
-class ConverseRequestCapture:
-    """The Converse bodies the proxy actually sent upstream, as seen by a live
-    edge sitting between the proxy and Bedrock."""
-
-    _bodies: list[ConverseRequestBody] = field(default_factory=list)
-    _lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def observe(self, url: str, headers: Mapping[str, str], body: bytes | None) -> None:
-        if body is None or "/converse" not in url:
-            return
-        with self._lock:
-            self._bodies.append(ConverseRequestBody.model_validate_json(body))
-
-    @property
-    def bodies(self) -> tuple[ConverseRequestBody, ...]:
-        with self._lock:
-            return tuple(self._bodies)
 
 
 WEATHER_TOOL: FunctionToolParam = {
@@ -150,7 +130,7 @@ def _vertex_params() -> LiteLLMParamsBody:
     return LiteLLMParamsBody(
         model=VERTEX_BACKEND,
         vertex_project="os.environ/VERTEXAI_PROJECT",
-        vertex_location="us-central1",
+        vertex_location="global",
     )
 
 
@@ -183,6 +163,144 @@ class WeatherArguments(BaseModel):
     location: str
 
 
+INVENTORY_TOOL: Final[FunctionToolParam] = {
+    "type": "function",
+    "name": "get_inventory",
+    "description": "Look up the units in stock for one warehouse.",
+    "parameters": {
+        "type": "object",
+        "properties": {"warehouse": {"type": "string"}},
+        "required": ["warehouse"],
+    },
+    "strict": False,
+}
+THINK_TWICE_PROMPT: Final = (
+    "Before anything else, think about which warehouse to check first. Then write one sentence telling me your "
+    "plan. Then think again, carefully and at length, about whether Linz or Graz is the better first choice and "
+    "why. Only then call get_inventory for it."
+)
+THINK_TWICE_ATTEMPTS: Final = 8
+THINK_TWICE_ANSWER_PROMPT: Final = (
+    "You have tools available but must NOT call any of them in this turn. First think about whether Linz or Graz "
+    "is the better city for a warehouse. Then write one sentence with your first impression. Then think again, "
+    "carefully and at length, about transport links and labour cost. Then write your final answer in two sentences."
+)
+_THINKING_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _signed_thinking_block_count(response: Response) -> int:
+    return sum(
+        len(_THINKING_BLOCKS.validate_json(item.encrypted_content))
+        for item in response.output
+        if isinstance(item, ResponseReasoningItem) and item.encrypted_content
+    )
+
+
+def _reasoning_follows_a_message(response: Response) -> bool:
+    types: Final = tuple(item.type for item in response.output)
+    return "message" in types and "reasoning" in types[types.index("message") :]
+
+
+def _think_twice_response(
+    client: openai.OpenAI, model: str, request_input: str | ResponseInputParam, *, stream: bool
+) -> Response:
+    if not stream:
+        return client.responses.create(
+            model=model,
+            input=request_input,
+            tools=[INVENTORY_TOOL],
+            reasoning={"effort": "high", "summary": "auto"},
+            include=["reasoning.encrypted_content"],
+            store=False,
+            max_output_tokens=16000,
+            extra_body=NO_PROXY_CACHE,
+        )
+    events: Final = tuple(
+        client.responses.create(
+            model=model,
+            input=request_input,
+            tools=[INVENTORY_TOOL],
+            reasoning={"effort": "high", "summary": "auto"},
+            include=["reasoning.encrypted_content"],
+            store=False,
+            max_output_tokens=16000,
+            stream=True,
+            extra_body=NO_PROXY_CACHE,
+        )
+    )
+    completed: Final = events[-1] if events else None
+    assert isinstance(completed, ResponseCompletedEvent), f"responses stream did not complete: {events[-3:]!r}"
+    closed: Final = tuple(
+        event.item
+        for event in sorted(
+            (event for event in events if isinstance(event, ResponseOutputItemDoneEvent)),
+            key=lambda event: event.output_index,
+        )
+    )
+    assert [(item.id, item.type) for item in closed] == [(item.id, item.type) for item in completed.response.output], (
+        f"the items the stream closed differ from the completed response: {closed!r} vs {completed.response.output!r}"
+    )
+    return completed.response
+
+
+def _assert_tool_output_continues_after_two_thinking_blocks(client: openai.OpenAI, model: str, *, stream: bool) -> None:
+    block_counts: Final[list[int]] = []  # mutable-ok: one entry per attempt, shown when no attempt qualifies
+
+    for _ in range(THINK_TWICE_ATTEMPTS):
+        first = _think_twice_response(client, model, THINK_TWICE_PROMPT, stream=stream)
+        calls = _function_calls(first)
+        block_counts.append(_signed_thinking_block_count(first))
+        if block_counts[-1] < 2 or not calls or not _reasoning_follows_a_message(first):
+            continue
+        history: ResponseInputParam = [
+            {"role": "user", "content": THINK_TWICE_PROMPT},
+            *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in first.output),
+            *(
+                cast(
+                    ResponseInputItemParam,
+                    {"type": "function_call_output", "call_id": call.call_id, "output": '{"units": 4711}'},
+                )
+                for call in calls
+            ),
+        ]
+        second = _think_twice_response(client, model, history, stream=stream)
+        assert second.status == "completed", f"follow-up after a two-block turn did not complete: {second!r}"
+        return
+
+    pytest.fail(
+        f"Claude never wrote thinking after text before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+        f"(blocks per attempt: {block_counts}), so the replay was never tested"
+    )
+
+
+def _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+    client: openai.OpenAI, model: str, *, stream: bool
+) -> None:
+    block_counts: Final[list[int]] = []  # mutable-ok: one entry per attempt, shown when no attempt qualifies
+
+    for _ in range(THINK_TWICE_ATTEMPTS):
+        first = _think_twice_response(client, model, THINK_TWICE_ANSWER_PROMPT, stream=stream)
+        block_counts.append(_signed_thinking_block_count(first))
+        if block_counts[-1] < 2 or _function_calls(first) or not _reasoning_follows_a_message(first):
+            continue
+        if first.status != "completed" or first.output[-1].type != "message":
+            continue
+        history: ResponseInputParam = [
+            {"role": "user", "content": THINK_TWICE_ANSWER_PROMPT},
+            *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in first.output),
+            {"role": "user", "content": "Thanks. Now say which city you picked in one word."},
+        ]
+        second = _think_twice_response(client, model, history, stream=stream)
+        assert second.status == "completed", f"follow-up after a two-block text answer did not complete: {second!r}"
+        assert second.output_text.strip(), f"follow-up after a two-block text answer had no text: {second.output!r}"
+        return
+
+    pytest.fail(
+        f"Claude never wrote thinking after text in a text answer in {THINK_TWICE_ATTEMPTS} attempts "
+        f"(blocks per attempt: {block_counts}), so the replay was never tested"
+    )
+
+
 class TestResponses:
     @pytest.mark.covers("llm.responses.openai.basic.nonstream.works")
     @meta(
@@ -204,6 +322,46 @@ class TestResponses:
             model=model, input="reply with one word", instructions=INSTRUCTIONS, extra_body=NO_PROXY_CACHE
         )
         assert response.output_text.strip(), f"/responses returned no output text: {response.output!r}"
+
+    @pytest.mark.covers("llm.responses.openai.basic.nonstream.works")
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.OPENAI,),
+            models=(OPENAI_RESPONSES_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_forwards_moderation(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(proxy, resources, _openai_responses_params())
+        client: Final = sdk.openai(resources.key())
+
+        response: Final = client.responses.create(
+            model=model,
+            input="hi",
+            extra_body={**NO_PROXY_CACHE, "moderation": {"model": "omni-moderation-latest"}},
+        )
+        response_body: Final = TypeAdapter(dict[str, object]).validate_python(cast(object, response.model_dump()))
+        moderation_value: Final = response_body.get("moderation")
+        assert moderation_value is not None, f"response had no moderation results: {response_body!r}"
+        moderation: Final = TypeAdapter(dict[str, object]).validate_python(moderation_value)
+        moderation_input: Final = TypeAdapter(dict[str, object]).validate_python(moderation["input"])
+        moderation_output: Final = TypeAdapter(dict[str, object]).validate_python(moderation["output"])
+        assert moderation_input.get("type") == "moderation_result", f"unexpected input moderation: {moderation_input!r}"
+        assert moderation_output.get("type") == "moderation_result", (
+            f"unexpected output moderation: {moderation_output!r}"
+        )
+
+        with pytest.raises(openai.BadRequestError) as exc_info:
+            client.responses.create(
+                model=model,
+                input="hi",
+                extra_body={**NO_PROXY_CACHE, "moderation": {"model": "does-not-exist"}},
+            )
+        assert exc_info.value.status_code == 400
 
     @pytest.mark.covers("llm.responses.openai.basic.stream.works")
     @meta(
@@ -393,7 +551,9 @@ class TestResponses:
         )
         row = next((logged_row for logged_row in rows if (logged_row.spend or 0) > 0), None)
         assert row is not None, f"no costed spend row for response id {response.id}"
-        assert "gpt-4o-mini" in (row.model or ""), f"unexpected spend row model: {row.model}"
+        assert OPENAI_MINI_BACKEND.removeprefix("openai/") in (row.model or ""), (
+            f"unexpected spend row model: {row.model}"
+        )
 
     @pytest.mark.covers("llm.responses.openai.tool_use.nonstream.works")
     @meta(
@@ -592,6 +752,166 @@ class TestResponses:
         )
         assert "47" in second.output_text, f"follow-up omitted tool result: {second.output_text!r}"
 
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_anthropic_tool_output_continues_after_a_turn_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_tool_output_continues_after_two_thinking_blocks(sdk.openai(resources.key()), model, stream=False)
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING),
+            mode=Mode.STREAM,
+        )
+    )
+    def test_responses_anthropic_tool_output_continues_after_a_streamed_turn_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_tool_output_continues_after_two_thinking_blocks(sdk.openai(resources.key()), model, stream=True)
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.REASONING,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_anthropic_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+            sdk.openai(resources.key()), model, stream=False
+        )
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.REASONING,),
+            mode=Mode.STREAM,
+        )
+    )
+    def test_responses_anthropic_user_message_continues_after_a_streamed_text_answer_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+            sdk.openai(resources.key()), model, stream=True
+        )
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.CHAT_COMPLETIONS,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_chat_anthropic_tool_result_continues_after_a_turn_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        client: Final = sdk.openai(resources.key())
+        tools: Final[list[ChatCompletionToolParam]] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": INVENTORY_TOOL["name"],
+                    "description": INVENTORY_TOOL["description"] or "",
+                    "parameters": INVENTORY_TOOL["parameters"] or {},
+                },
+            }
+        ]
+        block_counts: Final[list[int]] = []  # mutable-ok: one entry per attempt, shown when no attempt qualifies
+
+        for _ in range(THINK_TWICE_ATTEMPTS):
+            first = (
+                client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": THINK_TWICE_PROMPT}],
+                    tools=tools,
+                    reasoning_effort="high",
+                    max_tokens=16000,
+                    extra_body=NO_PROXY_CACHE,
+                )
+                .choices[0]
+                .message
+            )
+            thinking_blocks = _THINKING_BLOCKS.validate_python((first.model_extra or {}).get("thinking_blocks") or [])
+            block_counts.append(len(thinking_blocks))
+            if not any(block.get("text_offset") for block in thinking_blocks) or not first.tool_calls:
+                continue
+            second = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "user", "content": THINK_TWICE_PROMPT},
+                    cast(ChatCompletionMessageParam, first.model_dump(exclude_none=True)),
+                    *(
+                        cast(
+                            ChatCompletionMessageParam,
+                            {"role": "tool", "tool_call_id": call.id, "content": '{"units": 4711}'},
+                        )
+                        for call in first.tool_calls
+                    ),
+                ],
+                tools=tools,
+                reasoning_effort="high",
+                max_tokens=16000,
+                extra_body=NO_PROXY_CACHE,
+            )
+            assert second.choices[0].finish_reason in ("stop", "tool_calls"), (
+                f"follow-up after a two-block turn did not complete: {second!r}"
+            )
+            return
+
+        pytest.fail(
+            f"Claude never wrote thinking after text before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+            f"(blocks per attempt: {block_counts}), so the replay was never tested"
+        )
+
     @pytest.mark.covers("llm.responses.bedrock_converse.basic.nonstream.works")
     @meta(
         Subject(
@@ -774,6 +1094,70 @@ class TestResponses:
         Subject(
             domain=Domain.LLM_TRANSLATION,
             route=Route.RESPONSES,
+            providers=(Provider.AZURE,),
+            models=(AZURE_OPENAI_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_azure_openai_dated_ga_chat_api_version_serves_responses(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            azure_openai_params(api_version="2024-10-21"),
+            prefix="e2e-responses-azure-dated-chat",
+        )
+        client: Final = sdk.openai(resources.key())
+
+        response: Final = client.responses.create(
+            model=model,
+            input="reply with one word",
+            instructions=INSTRUCTIONS,
+            extra_body=NO_PROXY_CACHE,
+        )
+        assert response.output_text.strip(), (
+            f"/responses over an azure deployment pinned to a dated GA chat api_version returned no output text: "
+            f"{response.output!r}"
+        )
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.AZURE,),
+            models=(AZURE_OPENAI_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_azure_openai_responses_api_version_overrides_a_pre_responses_api_version(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        # Azure rejects /openai/responses below api-version 2025-03-01-preview (probed live 2026-10-15),
+        # so this call only succeeds if the proxy sends responses_api_version instead of api_version.
+        model: Final = _register(
+            proxy,
+            resources,
+            azure_openai_params(api_version="2024-10-01-preview", responses_api_version=AZURE_OPENAI_API_VERSION),
+            prefix="e2e-responses-azure-override",
+        )
+        client: Final = sdk.openai(resources.key())
+
+        response: Final = client.responses.create(
+            model=model,
+            input="reply with one word",
+            instructions=INSTRUCTIONS,
+            extra_body=NO_PROXY_CACHE,
+        )
+        assert response.output_text.strip(), (
+            f"/responses over an azure deployment with responses_api_version set returned no output text: "
+            f"{response.output!r}"
+        )
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
             providers=(Provider.OPENAI,),
             models=(OPENAI_RESPONSES_BACKEND,),
             mode=Mode.NONSTREAM,
@@ -919,7 +1303,7 @@ class TestResponses:
         """Judges the Converse bodies the edge captured, not the reply: Claude on
         Bedrock rejects the forwarded field with a 400, which the chat leg's
         ``Result`` carries as a value and the OpenAI SDK raises."""
-        capture: Final = ConverseRequestCapture()
+        capture: Final = ConverseBodyCapture()
         edge: Final = start_provider_edge(
             LiveEdge(observe_request=capture.observe, sign=bedrock_signer(BEDROCK_EDGE_REGION)),
             mounts=MappingProxyType(
@@ -964,10 +1348,11 @@ class TestResponses:
                 ),
             )
 
-        forwarded: Final = tuple(body.additionalModelRequestFields for body in capture.bodies)
+        bodies: Final = tuple(ConverseRequestBody.model_validate_json(body) for body in capture.drain())
+        forwarded: Final = tuple(body.additionalModelRequestFields for body in bodies)
         assert forwarded, f"{endpoint} produced no Bedrock Converse request"
         assert forwarded == ({"safety_identifier": safety_identifier},) * len(forwarded), (
-            f"{endpoint} did not forward safety_identifier to Bedrock Converse on every attempt: {capture.bodies}"
+            f"{endpoint} did not forward safety_identifier to Bedrock Converse on every attempt: {bodies}"
         )
 
     @pytest.mark.skip(

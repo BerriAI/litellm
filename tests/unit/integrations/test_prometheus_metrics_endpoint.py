@@ -13,11 +13,17 @@ import pytest
 from prometheus_client import CollectorRegistry, Gauge
 from prometheus_client.metrics_core import GaugeMetricFamily
 from prometheus_client.registry import Collector
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
 
+import litellm
 from litellm.integrations.prometheus_metrics_endpoint import (
     RESPONSE_CHUNK_SIZE_BYTES,
     make_metrics_asgi_app,
+    mount_metrics_app,
 )
+from litellm.proxy.middleware import prometheus_auth_middleware
+from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
 
 _GATE_TIMEOUT_SECONDS: Final = 10.0
 _SECOND_SCRAPE_SETTLE_SECONDS: Final = 0.2
@@ -59,22 +65,18 @@ async def _scrape(client: httpx.AsyncClient, headers: Mapping[str, str] | None =
 
 @pytest.mark.asyncio
 async def test_render_does_not_block_the_event_loop():
-    ticks: Final[list[float]] = []  # mutable-ok: records loop wakeups while the scrape is in flight
-
-    async def ticker() -> None:
-        while True:
-            await asyncio.sleep(0.01)
-            ticks.append(time.monotonic())
-
-    ticker_task: Final = asyncio.create_task(ticker())
-    async with _client(_registry_with(_SlowCollector(block_seconds=0.5))) as client:
+    collector: Final = _GatedCollector()
+    async with _client(_registry_with(collector)) as client:
         try:
-            response: Final = await _scrape(client)
+            scrape: Final = asyncio.create_task(_scrape(client))
+            assert await asyncio.to_thread(collector.started.wait, _GATE_TIMEOUT_SECONDS), "render never started"
+            assert not collector.finished.is_set(), "event loop was blocked while the registry was rendered"
+            collector.release.set()
+            response: Final = await scrape
         finally:
-            ticker_task.cancel()
+            collector.release.set()
 
-    assert b"slow_metric" in response.content
-    assert len(ticks) > 5, "event loop was blocked while the registry was rendered"
+    assert b"gated_metric" in response.content
 
 
 @pytest.mark.asyncio
@@ -170,6 +172,7 @@ class _GatedCollector(Collector):
     def __init__(self) -> None:
         self.started = threading.Event()
         self.release = threading.Event()
+        self.finished = threading.Event()
         self._lock = threading.Lock()
         self.collect_calls = 0
 
@@ -178,6 +181,7 @@ class _GatedCollector(Collector):
             self.collect_calls += 1
         self.started.set()
         self.release.wait(timeout=_GATE_TIMEOUT_SECONDS)
+        self.finished.set()
         family: Final = GaugeMetricFamily("gated_metric", "gated")
         family.add_metric((), 1.0)
         yield family
@@ -274,3 +278,51 @@ async def test_a_finishing_render_does_not_evict_another_that_is_still_in_flight
     assert collector.collect_calls == 1, "an unrelated render finishing evicted the render still in flight"
     for response in responses:
         assert b"gated_metric" in response.content
+
+
+@pytest.mark.parametrize("path", ("/metrics", "/metrics/"))
+def test_a_mounted_metrics_app_answers_both_spellings_without_a_redirect(path: str):
+    registry: Final = CollectorRegistry()
+    Gauge("mounted_metric", "mounted", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+
+    response: Final = TestClient(app, follow_redirects=False).get(path)
+
+    assert response.status_code == 200, f"{path} answered {response.status_code} {dict(response.headers)}"
+    assert "mounted_metric 3.0\n" in response.text
+
+
+@pytest.mark.parametrize("method", ("HEAD", "POST", "PUT", "DELETE", "OPTIONS"))
+def test_the_bare_metrics_path_answers_each_method_as_the_mounted_path_does(method: str):
+    registry: Final = CollectorRegistry()
+    Gauge("mounted_metric", "mounted", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+    client: Final = TestClient(app, follow_redirects=False)
+
+    bare: Final = client.request(method, "/metrics")
+    mounted: Final = client.request(method, "/metrics/")
+
+    assert (bare.status_code, bare.text) == (mounted.status_code, mounted.text)
+
+
+@pytest.mark.parametrize("path", ("/metrics", "/metrics/", "/metrics%0A", "/metrics/%0A"))
+def test_no_spelling_of_the_metrics_path_serves_metrics_past_the_auth_middleware(
+    path: str, monkeypatch: pytest.MonkeyPatch
+):
+    async def reject(**_: object) -> None:
+        raise PermissionError("no key")
+
+    monkeypatch.setattr(litellm, "require_auth_for_metrics_endpoint", True)
+    monkeypatch.setattr(prometheus_auth_middleware, "user_api_key_auth", reject)
+    registry: Final = CollectorRegistry()
+    Gauge("guarded_metric", "guarded", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+    app.add_middleware(PrometheusAuthMiddleware)
+
+    response: Final = TestClient(app, follow_redirects=False).get(path)
+
+    assert response.status_code in (401, 404), f"{path} answered {response.status_code}"
+    assert "guarded_metric" not in response.text

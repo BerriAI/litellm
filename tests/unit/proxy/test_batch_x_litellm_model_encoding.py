@@ -10,6 +10,7 @@ from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from starlette.datastructures import Headers, QueryParams
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -23,8 +24,8 @@ from litellm.types.utils import LiteLLMBatch
 def _make_mock_request(headers: dict) -> MagicMock:
     """Create a mock FastAPI Request with the given headers."""
     mock_request = MagicMock()
-    mock_request.headers = headers
-    mock_request.query_params = {}
+    mock_request.headers = Headers(headers=headers)
+    mock_request.query_params = QueryParams({})
     mock_request.url = MagicMock()
     mock_request.url.port = 4000
     mock_request.method = "POST"
@@ -78,10 +79,7 @@ async def test_create_batch_with_x_litellm_model_encodes_batch_id():
     mock_response = _make_batch_response(batch_id=raw_batch_id)
     mock_request = _make_mock_request(headers={"x-litellm-model": model_name})
     mock_fastapi_response = MagicMock()
-    mock_user_api_key_dict = MagicMock()
-    mock_user_api_key_dict.parent_otel_span = None
-    mock_user_api_key_dict.user_id = "test_user"
-    mock_user_api_key_dict.team_metadata = {}
+    mock_user_api_key_dict = UserAPIKeyAuth(user_id="test_user", team_metadata={})
 
     mock_credentials = {
         "api_key": "sk-test",
@@ -193,10 +191,7 @@ async def test_create_batch_with_x_litellm_model_encodes_output_and_error_file_i
     )
     mock_request = _make_mock_request(headers={"x-litellm-model": model_name})
     mock_fastapi_response = MagicMock()
-    mock_user_api_key_dict = MagicMock()
-    mock_user_api_key_dict.parent_otel_span = None
-    mock_user_api_key_dict.user_id = "test_user"
-    mock_user_api_key_dict.team_metadata = {}
+    mock_user_api_key_dict = UserAPIKeyAuth(user_id="test_user", team_metadata={})
 
     mock_credentials = {
         "api_key": "sk-test",
@@ -286,10 +281,7 @@ async def test_create_batch_without_x_litellm_model_returns_raw_ids(monkeypatch)
     mock_response = _make_batch_response(batch_id=raw_batch_id)
     mock_request = _make_mock_request(headers={})
     mock_fastapi_response = MagicMock()
-    mock_user_api_key_dict = MagicMock()
-    mock_user_api_key_dict.parent_otel_span = None
-    mock_user_api_key_dict.user_id = "test_user"
-    mock_user_api_key_dict.team_metadata = {}
+    mock_user_api_key_dict = UserAPIKeyAuth(user_id="test_user", team_metadata={})
 
     with (
         patch(

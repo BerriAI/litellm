@@ -1,4 +1,6 @@
 import hashlib
+import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Final
 from uuid import uuid4
@@ -6,8 +8,8 @@ from uuid import uuid4
 from e2e_metadata import step
 from psycopg import sql
 
-from .containers import Containers, Replica, failed, until
-from .database import GATE_KEY, Database
+from .containers import Containers, Replica, assert_contending, failed, until, waiting
+from .database import COORDINATOR_LOCK, GATE_KEY, PRISMA_LOCK, Database
 from .startup_models import Migration
 
 COMPLETE_SQL: Final = "CREATE TABLE migration_effect (id int PRIMARY KEY); INSERT INTO migration_effect VALUES (1);"
@@ -17,9 +19,17 @@ NEXT: Final = Migration(
     "CREATE TABLE migration_next (id int PRIMARY KEY); INSERT INTO migration_next VALUES (2);",
 )
 FATAL: Final = Migration(COMPLETE.name, "DO $$ BEGIN RAISE EXCEPTION 'MIGRATION_TEST_FATAL'; END $$;")
-GATED: Final = Migration(
-    COMPLETE.name, f"SELECT pg_advisory_lock({GATE_KEY}); {COMPLETE.script} SELECT pg_advisory_unlock({GATE_KEY});"
+_GATED_SQL: Final = (
+    f"SELECT pg_advisory_lock({GATE_KEY}); {COMPLETE.script} SELECT pg_advisory_unlock({GATE_KEY});"
 )
+GATED: Final = Migration(COMPLETE.name, f"SET LOCAL lock_timeout = '10s';\n{_GATED_SQL}")
+GATED_WITH_SHORT_LOCK_TIMEOUT: Final = Migration(COMPLETE.name, f"SET LOCAL lock_timeout = '2s';\n{_GATED_SQL}")
+RETRY: Final = re.compile(
+    "timed out waiting for a table lock|was already rolled back or completed by a concurrent migrate deploy"
+)
+LOCKED: Final = "Acquired the Prisma migration lock"
+RECOVERING: Final = "Waiting for the v2 migration coordinator lock"
+ROLLED_BACK: Final = "timed out waiting for a table lock, rolling its ledger row back and retrying"
 
 
 @step("Start {count} proxy containers on the test database")
@@ -29,6 +39,51 @@ def start_replicas(
     return tuple(stack.enter_context(containers.start(database, migrations)) for _ in range(count))
 
 
+def _contending_until(description: str, replicas: tuple[Replica, ...], condition: Callable[[], bool]) -> None:
+    def contending() -> bool:
+        assert_contending(replicas)
+        return condition()
+
+    until(description, contending)
+
+
+@step("Pause the first proxy container to fail a migration attempt, so another one rolls that attempt back")
+def rolled_back_by_another_replica(database: Database, replicas: tuple[Replica, ...]) -> None:
+    _contending_until(
+        "a replica taking the Prisma migration lock",
+        replicas,
+        lambda: any(LOCKED in replica.logs() for replica in replicas),
+    )
+    owner: Final = next(replica for replica in replicas if LOCKED in replica.logs())
+    others: Final = tuple(replica for replica in replicas if replica is not owner)
+    with ExitStack() as pause:
+        with database.lock(COORDINATOR_LOCK):
+            _contending_until("that replica's failed attempt", replicas, lambda: RECOVERING in owner.logs())
+            pause.enter_context(owner.paused())
+        _contending_until(
+            "another replica rolling back the paused replica's attempt",
+            replicas,
+            lambda: any(ROLLED_BACK in replica.logs() for replica in others),
+        )
+
+
+def _relocked_after_two_retries(replica: Replica) -> bool:
+    logs: Final = replica.logs()
+    retries: Final = tuple(match.end() for match in RETRY.finditer(logs))
+    return len(retries) >= 2 and LOCKED in logs[retries[1] :]
+
+
+@step("Keep the migration blocked until a proxy container retries twice, then hold the Prisma lock for 20s")
+def blocked_through_two_retries(database: Database, replicas: tuple[Replica, ...]) -> None:
+    _contending_until(
+        "a replica taking the Prisma migration lock again after its second retry",
+        replicas,
+        lambda: any(_relocked_after_two_retries(replica) for replica in replicas),
+    )
+    with database.lock(PRISMA_LOCK, wait_seconds=120):
+        waiting(replicas, 20)
+
+
 @step("Check that the migration {migration.name} ran exactly once")
 def assert_completed(database: Database, migration: Migration = COMPLETE) -> None:
     assert database.query(
@@ -36,6 +91,25 @@ def assert_completed(database: Database, migration: Migration = COMPLETE) -> Non
         '_prisma_migrations WHERE migration_name = %s',
         (migration.name,),
     ) == ((True, True, 1),), "Expected exactly one successful SQL execution"
+    assert database.query("SELECT id FROM migration_effect") == ((1,),)
+
+
+@step("Check that migration {migration.name} rolled back lock timeouts and completed exactly once")
+def assert_completed_after_lock_timeouts(database: Database, migration: Migration) -> None:
+    rows: Final = database.query(
+        "SELECT finished_at IS NOT NULL, rolled_back_at IS NOT NULL, applied_steps_count FROM "
+        "_prisma_migrations WHERE migration_name = %s ORDER BY started_at",
+        (migration.name,),
+    )
+    finished: Final = tuple(row for row in rows if row[0])
+    rolled_back: Final = tuple(row for row in rows if row[1])
+    assert finished == ((True, False, 1),), "Expected exactly one completed migration attempt"
+    assert rolled_back and all(row == (False, True, 0) for row in rolled_back), (
+        "Expected every failed migration attempt to be rolled back"
+    )
+    assert all(is_finished != is_rolled_back for is_finished, is_rolled_back, _ in rows), (
+        "Expected every migration attempt to be either completed or rolled back"
+    )
     assert database.query("SELECT id FROM migration_effect") == ((1,),)
 
 

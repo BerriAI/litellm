@@ -17,7 +17,6 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     CLICKHOUSE_BATCH_SIZE,
     CLICKHOUSE_FLUSH_INTERVAL_SECONDS,
-    CLICKHOUSE_MAX_BUFFERED_ROWS,
     CLICKHOUSE_MAX_RETRIES,
 )
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
@@ -41,6 +40,7 @@ class ClickHouseBatchLogger(CustomBatchLogger):
             batch_size=CLICKHOUSE_BATCH_SIZE,
             flush_interval=CLICKHOUSE_FLUSH_INTERVAL_SECONDS,
         )
+        self.log_queue: list[Mapping[str, object]]
         self._flush_task: asyncio.Task[None] | None = None
         self._stop: Final = asyncio.Event()
 
@@ -63,10 +63,6 @@ class ClickHouseBatchLogger(CustomBatchLogger):
                 return
             await self.flush_queue()
 
-    def is_full(self) -> bool:
-        """Backpressure signal: producers should reject (429) instead of enqueueing."""
-        return len(self.log_queue) >= CLICKHOUSE_MAX_BUFFERED_ROWS
-
     def enqueue(self, rows: Sequence[Mapping[str, object]]) -> None:
         """Never awaits ClickHouse. Kicks off an early flush once a full batch is queued."""
         self.start()
@@ -88,7 +84,7 @@ class ClickHouseBatchLogger(CustomBatchLogger):
     async def async_send_batch(self) -> None:
         await self.flush_queue()
 
-    async def _insert(self, batch: list[dict[str, object]]) -> bool:
+    async def _insert(self, batch: list[Mapping[str, object]]) -> bool:
         try:
             await self.storage.insert_rows(self.table, batch)
             self.rows_written += len(batch)

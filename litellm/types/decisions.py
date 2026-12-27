@@ -1,16 +1,33 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator, with_config
-from typing_extensions import ReadOnly, Required, TypedDict
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    PrivateAttr,
+    Tag,
+    field_validator,
+    model_serializer,
+    model_validator,
+    with_config,
+)
+from typing_extensions import ReadOnly, Required, Self, TypeAliasType, TypedDict
 
-from litellm.types.llms.base import LiteLLMPydanticObjectBase
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
 NoulCriteria: TypeAlias = Mapping[Literal["true", "false"], DecisionsJSON | None]
 MAX_DECISION_QUESTIONS: Final = 128
+MAX_ASSET_REFERENCE_BYTES: Final = 1024
+
+
+def _is_none(value: object) -> bool:
+    return value is None
 
 
 class NoulQuestion(LiteLLMPydanticObjectBase):
@@ -56,18 +73,147 @@ class ScoreQuestion(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class BoxQuestion(LiteLLMPydanticObjectBase):
+    type: Literal["box"]
+    instructions: Annotated[
+        DecisionsJSON,
+        Field(
+            description=(
+                "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in "
+                "`images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, "
+                "skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip "
+                "leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated "
+                "image keeps the name of its first position"
+            )
+        ),
+    ]
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
 DecisionQuestion: TypeAlias = Annotated[
-    NoulQuestion | ChoiceQuestion | ScoreQuestion,
+    NoulQuestion | ChoiceQuestion | ScoreQuestion | BoxQuestion,
     Field(discriminator="type"),
 ]
 
 DecisionQuestionMap: TypeAlias = Annotated[
     Mapping[Annotated[str, Field(min_length=1)], DecisionQuestion],
-    Field(min_length=1, max_length=MAX_DECISION_QUESTIONS),
+    Field(min_length=1),
 ]
 
 
-class DecisionsRequestBody(LiteLLMPydanticObjectBase):
+class DecisionsBase64Image(LiteLLMPydanticObjectBase):
+    content_type: Annotated[str, Field(pattern=r"^image/\S+$", description="An image/* media type, such as image/png")]
+    base64: Annotated[str, Field(min_length=1, description="Base64-encoded image bytes")]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+DecisionsImage: TypeAlias = (
+    Annotated[
+        str, Field(pattern=r"^(?i:data:image/[^;,\s]+(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\S+)$")
+    ]
+    | DecisionsBase64Image
+)
+
+
+class DecisionsAsset(LiteLLMPydanticObjectBase):
+    type: Literal["image"] | None = None
+    format: Annotated[Literal["png", "jpg", "jpeg"], Field(description="The image's format, in lowercase")]
+    data_base64: Annotated[
+        str, Field(pattern=r"^[A-Za-z0-9+/]+={0,2}$", description="Base64-encoded image bytes, no data: prefix")
+    ]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _fits_reference_limit(reference: str) -> str:
+    if len(reference.encode()) > MAX_ASSET_REFERENCE_BYTES:
+        raise ValueError(f"an asset reference can be at most {MAX_ASSET_REFERENCE_BYTES} bytes of UTF-8")
+    return reference
+
+
+DecisionsAssetReference: TypeAlias = Annotated[str, Field(pattern=r"\S"), AfterValidator(_fits_reference_limit)]
+DecisionsAssets: TypeAlias = Mapping[DecisionsAssetReference, DecisionsAsset]
+
+
+class DecisionsUploadedAsset(LiteLLMPydanticObjectBase):
+    type: Literal["image"] | None = None
+    part: Annotated[str, Field(description="The name of the multipart part holding the image's bytes")]
+    format: Annotated[
+        Literal["png", "jpg", "jpeg"] | None,
+        Field(description="The image's format, in lowercase. The proxy reads it from the bytes when they show it"),
+    ] = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DecisionsBase64Audio(LiteLLMPydanticObjectBase):
+    content_type: Annotated[str, Field(pattern=r"^audio/\S+$", description="An audio/* media type, such as audio/wav")]
+    base64: Annotated[str, Field(min_length=1, description="Base64-encoded audio bytes")]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DecisionsBase64Video(LiteLLMPydanticObjectBase):
+    content_type: Annotated[str, Field(pattern=r"^video/\S+$", description="A video/* media type, such as video/mp4")]
+    base64: Annotated[str, Field(min_length=1, description="Base64-encoded video bytes")]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DecisionsBase64Document(LiteLLMPydanticObjectBase):
+    content_type: Annotated[str, Field(pattern=r"^application/pdf$", description="A PDF media type (application/pdf)")]
+    base64: Annotated[str, Field(min_length=1, description="Base64-encoded PDF bytes")]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+DecisionsAudio: TypeAlias = Annotated[str, Field(pattern=r"^data:audio/[^;,\s]+;base64,.+$")] | DecisionsBase64Audio
+DecisionsVideo: TypeAlias = Annotated[str, Field(pattern=r"^data:video/[^;,\s]+;base64,.+$")] | DecisionsBase64Video
+DecisionsDocument: TypeAlias = (
+    Annotated[
+        str,
+        Field(pattern=r"^(?i:data:application/pdf(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\S+)$"),
+    ]
+    | DecisionsBase64Document
+)
+
+
+class DecisionsMediaBody(LiteLLMPydanticObjectBase):
+    audio: Annotated[
+        tuple[DecisionsAudio, ...],
+        Field(
+            max_length=4,
+            description="Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}",
+        ),
+    ] = ()
+    videos: Annotated[
+        tuple[DecisionsVideo, ...],
+        Field(
+            max_length=2,
+            description="Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}",
+        ),
+    ] = ()
+    documents: Annotated[
+        tuple[DecisionsDocument, ...],
+        Field(
+            description=(
+                "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, "
+                "an http(s) URL, or {content_type, base64}"
+            )
+        ),
+    ] = ()
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    @field_validator("audio", "videos", "documents", mode="before")
+    @classmethod
+    def _null_means_no_clips(cls, value: object) -> object:
+        return () if value is None else value
+
+
+class _DecisionsRequestFields(DecisionsMediaBody):
     state: Annotated[
         DecisionsJSON,
         Field(description="The thing being judged, such as a support ticket, a document or a chat transcript"),
@@ -76,12 +222,42 @@ class DecisionsRequestBody(LiteLLMPydanticObjectBase):
         DecisionQuestionMap,
         Field(description="Named noul, choice and score questions. Each key becomes a key in the answers"),
     ]
+    images: Annotated[
+        Sequence[DecisionsImage] | None,
+        Field(description="Images as data URLs or content_type plus base64, for providers that look at images"),
+    ] = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class DecisionsRequestBody(_DecisionsRequestFields):
+    assets: Annotated[
+        DecisionsAssets | None,
+        Field(
+            description=(
+                "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, "
+                "instructions or criteria where the image belongs"
+            )
+        ),
+    ] = None
+
+
 class DecisionsRequest(DecisionsRequestBody):
     model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+
+
+class DecisionsFormRequest(_DecisionsRequestFields):
+    model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+    assets: Annotated[
+        Mapping[DecisionsAssetReference, DecisionsUploadedAsset | DecisionsAsset] | None,
+        Field(
+            description=(
+                "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part "
+                "its `part` names or inline. Write the reference in state, instructions or criteria where the image "
+                "belongs"
+            )
+        ),
+    ] = None
 
 
 @with_config(ConfigDict(extra="allow"))
@@ -89,7 +265,12 @@ class DecisionsCallParams(TypedDict, total=False):
     model: Required[ReadOnly[str]]
     state: Required[ReadOnly[DecisionsJSON]]
     questions: Required[ReadOnly[DecisionQuestionMap]]
-    api_key: ReadOnly[str | None]
+    images: ReadOnly[Sequence[DecisionsImage] | None]
+    assets: ReadOnly[DecisionsAssets | None]
+    audio: ReadOnly[Sequence[DecisionsAudio]]
+    videos: ReadOnly[Sequence[DecisionsVideo]]
+    documents: ReadOnly[Sequence[DecisionsDocument]]
+    api_key: ReadOnly[StrAsGiven | None]
     api_base: ReadOnly[str | None]
     timeout: ReadOnly[float | None]
     custom_llm_provider: ReadOnly[str | None]
@@ -106,8 +287,19 @@ class NoulAnswer(LiteLLMPydanticObjectBase):
 class ChoiceAnswer(LiteLLMPydanticObjectBase):
     type: Literal["choice"]
     choice: str
-    confidence: float
+    confidence: float | None = None
     probabilities: Mapping[str, float]
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class MultiChoiceAnswer(LiteLLMPydanticObjectBase):
+    type: Literal["choice"]
+    multiple: Literal[True]
+    choices: Annotated[tuple[str, ...], Field(description="The choices at 0.5 or above, in the question's order")]
+    probabilities: Annotated[
+        Mapping[str, float], Field(description="Each choice's own probability, which need not add up to 1")
+    ]
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -115,16 +307,71 @@ class ChoiceAnswer(LiteLLMPydanticObjectBase):
 class ScoreAnswer(LiteLLMPydanticObjectBase):
     type: Literal["score"]
     score: float
-    confidence: float
+    confidence: float | None = None
     legend: Mapping[str, DecisionsJSON]
     probabilities: Mapping[str, float]
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class DecisionsBox(LiteLLMPydanticObjectBase):
+    top: float
+    bottom: float
+    left: float
+    right: float
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class BoxAnswer(LiteLLMPydanticObjectBase):
+    type: Literal["box"]
+    box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
+    confidence: float | None = None
+    found: Annotated[
+        float | None,
+        Field(default=None, exclude_if=_is_none, description="How likely the object is in the image at all"),
+    ]
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    @model_validator(mode="after")
+    def require_confidence_for_a_found_box(self) -> "BoxAnswer":
+        if self.box is not None and "confidence" not in self.model_fields_set:
+            raise ValueError("a box answer with a box needs a confidence")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_the_confidence_of_an_empty_box(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: Callable[[Self], object]
+    ):
+        raw: Final = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None or self.box is not None or self.confidence is not None:
+            return raw
+        return {key: value for key, value in serialized.items() if key != "confidence"}
+
+
+def _choice_answer_kind(answer: object) -> str | None:
+    if isinstance(answer, MultiChoiceAnswer):
+        return "multiple"
+    if isinstance(answer, ChoiceAnswer):
+        return "single"
+    fields: Final = as_str_mapping(answer)
+    if fields is None:
+        return None
+    return "multiple" if fields.get("multiple") is True else "single"
+
+
+SingleOrMultiChoiceAnswer = TypeAliasType(
+    "SingleOrMultiChoiceAnswer",
+    Annotated[
+        Annotated[ChoiceAnswer, Tag("single")] | Annotated[MultiChoiceAnswer, Tag("multiple")],
+        Discriminator(_choice_answer_kind),
+    ],
+)
+
 DecisionAnswer: TypeAlias = Annotated[
-    NoulAnswer | ChoiceAnswer | ScoreAnswer,
-    Field(discriminator="type"),
+    NoulAnswer | SingleOrMultiChoiceAnswer | ScoreAnswer | BoxAnswer, Field(discriminator="type")
 ]
 
 
@@ -156,9 +403,29 @@ class DecisionsResponse(_HiddenParamsResponse):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class OpenAIDecisionPromptCacheBreakpoint(LiteLLMPydanticObjectBase):
+    mode: Literal["explicit"]
+    ttl: str | None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class OpenAIDecisionPromptCacheOptions(LiteLLMPydanticObjectBase):
+    mode: str | None = None
+    ttl: str | None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class OpenAIDecisionPromptCacheOptionsFields(TypedDict, total=False):
+    mode: ReadOnly[Literal["implicit", "explicit"]]
+    ttl: ReadOnly[Literal["30m", "12h"]]
+
+
 class OpenAIDecisionInputText(LiteLLMPydanticObjectBase):
     type: Literal["input_text"]
     text: str
+    prompt_cache_breakpoint: OpenAIDecisionPromptCacheBreakpoint | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -167,22 +434,62 @@ class OpenAIDecisionInputImage(LiteLLMPydanticObjectBase):
     type: Literal["input_image"]
     image_url: str
     detail: str | None = None
+    prompt_cache_breakpoint: OpenAIDecisionPromptCacheBreakpoint | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionInputFile(LiteLLMPydanticObjectBase):
+    type: Literal["input_file"]
+    file_data: Annotated[
+        str | None,
+        Field(
+            pattern=r"^(?i:data:application/pdf(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+            description="A base64-encoded application/pdf data URL",
+        ),
+    ] = None
+    file_url: Annotated[
+        str | None,
+        Field(pattern=r"^(?i:https?://\S+)$", description="An http(s) URL pointing to a PDF document"),
+    ] = None
+    filename: str | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _require_file_source(self) -> "OpenAIDecisionInputFile":
+        if (self.file_data is None) == (self.file_url is None):
+            raise ValueError("input_file requires exactly one of file_data or file_url")
+        return self
+
+
+class OpenAIDecisionInputJSON(LiteLLMPydanticObjectBase):
+    type: Literal["input_json"]
+    data: Mapping[str, object] | Sequence[Mapping[str, object]]
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 OpenAIDecisionContentPart: TypeAlias = Annotated[
-    OpenAIDecisionInputText | OpenAIDecisionInputImage,
+    OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputFile | OpenAIDecisionInputJSON,
     Field(discriminator="type"),
 ]
 
 
 class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
-    role: Literal["user"] = "user"
+    role: Literal["user", "developer", "system"] = "user"
     type: Literal["message"] = "message"
     content: str | Sequence[OpenAIDecisionContentPart]
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _developer_and_system_are_text(self) -> "OpenAIDecisionInputMessage":
+        if self.role == "user" or isinstance(self.content, str):
+            return self
+        if any(not isinstance(part, OpenAIDecisionInputText) for part in self.content):
+            raise ValueError(f"{self.role} messages only accept input text")
+        return self
 
 
 OpenAIDecisionInput: TypeAlias = str | Sequence[OpenAIDecisionInputMessage]
@@ -249,17 +556,38 @@ class OpenAIScoreQuestion(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class OpenAIBoxQuestion(LiteLLMPydanticObjectBase):
+    type: Literal["box"]
+    name: Annotated[str | None, Field(description="Echoed in the matching answer")] = None
+    instructions: Annotated[
+        str,
+        Field(
+            description=(
+                "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts "
+                "are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question "
+                "can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), "
+                "and a repeated image keeps the name of its first position"
+            )
+        ),
+    ]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
 OpenAIDecisionQuestion: TypeAlias = Annotated[
-    OpenAIPredicateQuestion | OpenAIChoiceQuestion | OpenAIScoreQuestion,
+    OpenAIPredicateQuestion | OpenAIChoiceQuestion | OpenAIScoreQuestion | OpenAIBoxQuestion,
     Field(discriminator="type"),
 ]
 
 
-class OpenAIDecisionRequestBody(LiteLLMPydanticObjectBase):
+class OpenAIDecisionRequestBody(DecisionsMediaBody):
     input: Annotated[
         OpenAIDecisionInput,
         Field(
-            description="The text being judged, or user messages whose content mixes input_text and input_image parts"
+            description=(
+                "The text being judged, or user, developer, and system messages. "
+                "Developer and system messages are input text. User messages can mix input text, images, files, and JSON."
+            )
         ),
     ]
     questions: Annotated[
@@ -274,6 +602,11 @@ class OpenAIDecisionRequestBody(LiteLLMPydanticObjectBase):
         str | None,
         Field(description="A stable id for your end user. Sent to OpenAI and dropped for other providers"),
     ] = None
+    prompt_cache_key: Annotated[
+        str | None,
+        Field(description="Partitions prompt-cache reuse. Sent to OpenAI and dropped for other providers"),
+    ] = None
+    prompt_cache_options: OpenAIDecisionPromptCacheOptions | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -302,7 +635,7 @@ class OpenAIChoiceAnswer(LiteLLMPydanticObjectBase):
     name: str | None
     choice: str | bool
     probabilities: tuple[OpenAIChoiceProbability, ...]
-    confidence: float
+    confidence: float | None = None
 
     model_config = ConfigDict(frozen=True)
 
@@ -320,7 +653,7 @@ class OpenAIScoreAnswer(LiteLLMPydanticObjectBase):
     name: str | None
     score: float
     probabilities: tuple[OpenAIScoreProbability, ...]
-    confidence: float
+    confidence: float | None = None
 
     model_config = ConfigDict(frozen=True)
 
@@ -332,15 +665,36 @@ class OpenAIRefusalAnswer(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(frozen=True)
 
 
+class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
+    type: Literal["box"] = "box"
+    name: str | None
+    box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
+    confidence: float | None
+    found: Annotated[
+        float | None,
+        Field(default=None, exclude_if=_is_none, description="How likely the object is in the image at all"),
+    ]
+
+    model_config = ConfigDict(frozen=True)
+
+
 OpenAIDecisionAnswer: TypeAlias = Annotated[
-    OpenAIPredicateAnswer | OpenAIChoiceAnswer | OpenAIScoreAnswer | OpenAIRefusalAnswer,
+    OpenAIPredicateAnswer | OpenAIChoiceAnswer | OpenAIScoreAnswer | OpenAIBoxAnswer | OpenAIRefusalAnswer,
     Field(discriminator="type"),
 ]
+
+
+class OpenAIDecisionCacheWriteTokensDetails(LiteLLMPydanticObjectBase):
+    ttl_30m_tokens: int = 0
+    ttl_12h_tokens: int = 0
+
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIDecisionInputTokensDetails(LiteLLMPydanticObjectBase):
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_write_tokens_details: OpenAIDecisionCacheWriteTokensDetails | None = Field(default=None, exclude_if=_is_none)
 
     model_config = ConfigDict(frozen=True)
 
@@ -370,11 +724,13 @@ class OpenAIDecisionResponse(_HiddenParamsResponse):
 
 
 _NO_EXTRA: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_ASSETS: Final[Mapping[str, DecisionsAsset]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
 class DecisionsIRState:
     state: DecisionsJSON
+    images: tuple[DecisionsImage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,7 +774,16 @@ class DecisionsIRScoreQuestion:
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 
-DecisionsIRQuestion: TypeAlias = DecisionsIRPredicateQuestion | DecisionsIRChoiceQuestion | DecisionsIRScoreQuestion
+@dataclass(frozen=True, slots=True)
+class DecisionsIRBoxQuestion:
+    name: str | None
+    instructions: DecisionsJSON
+    extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
+
+
+DecisionsIRQuestion: TypeAlias = (
+    DecisionsIRPredicateQuestion | DecisionsIRChoiceQuestion | DecisionsIRScoreQuestion | DecisionsIRBoxQuestion
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +791,17 @@ class DecisionsIRRequest:
     input: DecisionsIRState | DecisionsIRMessages
     questions: tuple[DecisionsIRQuestion, ...]
     safety_identifier: str | None = None
+    prompt_cache_key: str | None = None
+    prompt_cache_options: OpenAIDecisionPromptCacheOptions | None = None
+    assets: Mapping[str, DecisionsAsset] = field(default_factory=lambda: _NO_ASSETS)
+    audio: tuple[DecisionsAudio, ...] = ()
+    videos: tuple[DecisionsVideo, ...] = ()
+    documents: tuple[DecisionsDocument, ...] = ()
+    drop_params: bool = False
+    google_request: Mapping[str, object] | None = None
+    google_route: bool = False
+    dropped_image_positions: frozenset[int] = frozenset()
+    provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,7 +819,14 @@ class DecisionsIRChoiceProbability:
 @dataclass(frozen=True, slots=True)
 class DecisionsIRChoiceAnswer:
     choice: str | bool
-    confidence: float
+    confidence: float | None
+    probabilities: tuple[DecisionsIRChoiceProbability, ...]
+    extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionsIRMultiChoiceAnswer:
+    choices: tuple[str | bool, ...]
     probabilities: tuple[DecisionsIRChoiceProbability, ...]
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
@@ -458,8 +841,16 @@ class DecisionsIRScoreProbability:
 @dataclass(frozen=True, slots=True)
 class DecisionsIRScoreAnswer:
     score: float
-    confidence: float
+    confidence: float | None
     probabilities: tuple[DecisionsIRScoreProbability, ...]
+    extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionsIRBoxAnswer:
+    box: DecisionsBox | None
+    confidence: float | None
+    found: float | None = None
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 
@@ -469,7 +860,12 @@ class DecisionsIRRefusal:
 
 
 DecisionsIRAnswer: TypeAlias = (
-    DecisionsIRPredicateAnswer | DecisionsIRChoiceAnswer | DecisionsIRScoreAnswer | DecisionsIRRefusal
+    DecisionsIRPredicateAnswer
+    | DecisionsIRChoiceAnswer
+    | DecisionsIRMultiChoiceAnswer
+    | DecisionsIRScoreAnswer
+    | DecisionsIRBoxAnswer
+    | DecisionsIRRefusal
 )
 
 
@@ -479,6 +875,7 @@ class DecisionsIRUsage:
     output_tokens: int = 0
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_write_tokens_details: OpenAIDecisionCacheWriteTokensDetails | None = None
     reasoning_tokens: int = 0
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
@@ -487,8 +884,9 @@ class DecisionsIRUsage:
 class DecisionsIRResponse:
     model: str | None
     answers: tuple[DecisionsIRAnswer, ...]
-    usage: DecisionsIRUsage
+    usage: DecisionsIRUsage | None
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
+    reported_cost: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

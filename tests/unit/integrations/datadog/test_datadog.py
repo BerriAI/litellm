@@ -3,7 +3,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Coroutine, Final, TypedDict
+from typing import Awaitable, Coroutine, Final, TypedDict, TypeVar
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -39,6 +39,17 @@ from datetime import datetime as datetime_class
 
 STANDARD_START_TIME: Final[datetime] = datetime(2025, 1, 1)
 STANDARD_END_TIME: Final[datetime] = datetime(2025, 1, 1, 0, 0, 1)
+
+
+_T = TypeVar("_T")
+
+
+async def _await_with_spawned_tasks(call: Awaitable[_T]) -> _T:
+    before: Final = asyncio.all_tasks()
+    result: Final = await call
+    spawned: Final = asyncio.all_tasks() - before - {asyncio.current_task()}
+    await asyncio.wait_for(asyncio.gather(*spawned), timeout=5)
+    return result
 
 
 def _discard_periodic_flush(coroutine: Coroutine[object, object, None]) -> None:
@@ -267,17 +278,19 @@ async def test_datadog_logging_http_request():
 
         # Make the completion call
         for _ in range(5):
-            response = await litellm.acompletion(
-                model="gpt-4.1-mini",
-                messages=[{"role": "user", "content": "what llm are u"}],
-                max_tokens=10,
-                temperature=0.2,
-                mock_response="Accepted",
+            response = await _await_with_spawned_tasks(
+                litellm.acompletion(
+                    model="gpt-4.1-mini",
+                    messages=[{"role": "user", "content": "what llm are u"}],
+                    max_tokens=10,
+                    temperature=0.2,
+                    mock_response="Accepted",
+                )
             )
             print(response)
 
-        # Wait for 5 seconds
-        await asyncio.sleep(6)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=5)
+        await dd_logger.flush_queue()
 
         # Assert that the mock was called
         assert mock_post.called, "HTTP request was not made"
@@ -892,10 +905,10 @@ async def test_a_failed_request_is_delivered_as_an_error_log_that_keeps_the_erro
 
 @pytest.mark.asyncio
 async def test_a_failing_redis_cache_is_delivered_to_datadog_as_redis_warnings(
-    delivery: tuple[DataDogLogger, respx.Route], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    delivery: tuple[DataDogLogger, respx.Route], monkeypatch: pytest.MonkeyPatch, socket_dir: Path
 ) -> None:
     datadog_logger, intake = delivery
-    absent_socket: Final = str(tmp_path / "absent.sock")
+    absent_socket: Final = str(socket_dir / "absent.sock")
     redis_cache: Final = Cache(type="redis", url=f"unix://{absent_socket}")
     monkeypatch.setattr(redis_cache.cache.service_logger_obj, "dd_logger", datadog_logger, raising=False)
     monkeypatch.setattr(litellm, "service_callback", ["datadog"])
@@ -920,3 +933,33 @@ async def test_a_failing_redis_cache_is_delivered_to_datadog_as_redis_warnings(
     assert {message["service"] for message in messages} == {"redis"}
     assert all(message["is_error"] is True for message in messages)
     assert all(absent_socket in message["error"] for message in messages)
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_v1_log_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    delivery: tuple[DataDogLogger, respx.Route],
+    monkeypatch: pytest.MonkeyPatch,
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    datadog_logger, intake = delivery
+    monkeypatch.setattr(litellm, "datadog_use_v1", True)
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+
+    datadog_logger.log_success_event(
+        {"messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}], "litellm_params": {"metadata": {}}},
+        {"id": "chatcmpl-1", "usage": {}},
+        STANDARD_START_TIME,
+        STANDARD_END_TIME,
+    )
+
+    assert intake.call_count == 1
+    delivered: Final = TypeAdapter(DatadogPayload).validate_json(intake.calls.last.request.content)
+    assert json.loads(delivered["message"])["messages"] == [{"role": "user", "content": logged_content}]

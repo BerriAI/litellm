@@ -1,5 +1,4 @@
-from enum import Enum
-from typing import Any, Literal, TypedDict
+from typing import Literal, TypedDict
 
 from pydantic import Field
 
@@ -38,13 +37,6 @@ class CompetitorIntentResult(TypedDict, total=False):
     evidence: list[CompetitorIntentEvidenceEntry]
 
 
-# Detection type enum
-class DetectionType(str, Enum):
-    PATTERN = "pattern"
-    BLOCKED_WORD = "blocked_word"
-    CATEGORY_KEYWORD = "category_keyword"
-
-
 # Typed detection dictionaries
 class PatternDetection(TypedDict):
     type: Literal["pattern"]
@@ -77,7 +69,7 @@ class CompetitorIntentDetection(TypedDict):
     action_hint: str
     entities: dict[str, list[str]]
     signals: list[str]
-    evidence: list[dict[str, Any]]
+    evidence: list[dict[str, object]]
 
 
 ContentFilterDetection = PatternDetection | BlockedWordDetection | CategoryKeywordDetection | CompetitorIntentDetection
@@ -157,7 +149,7 @@ class LitellmContentFilterGuardrailConfigModel(GuardrailConfigModel):
     )
 
     # Competitor intent blocker (generic; industry presets add domain_words, etc.)
-    competitor_intent_config: dict[str, Any] | None = Field(
+    competitor_intent_config: dict[str, object] | None = Field(
         default=None,
         description="Optional config for intent-based competitor comparison detection. "
         "Keys: brand_self (list), competitors (list), competitor_aliases (dict), "

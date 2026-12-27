@@ -31,6 +31,12 @@ def test_validate_environment_with_api_key():
     }
 
 
+def test_validate_environment_uses_provider_key(monkeypatch):
+    monkeypatch.setenv("GREENPT_API_KEY", "test-key")
+    headers = GreenPTRerankConfig().validate_environment(headers={}, model="green-rerank")
+    assert headers["Authorization"] == "Bearer test-key"
+
+
 def test_validate_environment_requires_api_key(monkeypatch):
     monkeypatch.delenv("GREENPT_API_KEY", raising=False)
     with pytest.raises(ValueError, match="GreenPT API key is required"):

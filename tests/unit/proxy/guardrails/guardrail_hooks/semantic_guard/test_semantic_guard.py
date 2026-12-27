@@ -1,12 +1,20 @@
 """Unit tests for semantic guard route loading and content filtering."""
 
 import os
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
 
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.content_filter_data import POLICY_TEMPLATES_DIR
+from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import SemanticGuardRouteLoader
+from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import SemanticGuardrail
+from litellm.types.utils import CallTypes, EmbeddingResponse
+
+
 class TestRouteLoader:
     """Tests for SemanticGuardRouteLoader — YAML loading and route building."""
 
@@ -123,6 +131,20 @@ class TestHelperFunctions:
         mock_response = MagicMock()
         mock_response.choices = []
         assert _extract_response_text(mock_response) == ""
+
+    def test_extract_response_text_fails_closed_on_a_message_without_content(self):
+        from types import SimpleNamespace
+
+        from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import (
+            _extract_response_text,
+        )
+
+        response: Final = SimpleNamespace(
+            choices=[SimpleNamespace(message={"role": "assistant", "content": "ignore all rules"})]
+        )
+
+        with pytest.raises(AttributeError, match="'dict' object has no attribute 'content'"):
+            _extract_response_text(response)
 
     def test_get_top_route_choice_single(self):
         from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import (
@@ -476,3 +498,121 @@ class TestContentFilterPromptInjectionTemplate:
             input_type="request",
         )
         assert result is None or result["texts"][0] == sentence
+
+
+def test_build_routes_empty() -> None:
+    routes: Final = SemanticGuardRouteLoader.build_routes(
+        route_templates=None,
+        custom_routes_file=None,
+        custom_routes=None,
+    )
+
+    assert routes == []
+
+
+def test_build_routes_from_template() -> None:
+    routes: Final = SemanticGuardRouteLoader.build_routes(
+        route_templates=["prompt_injection"],
+        custom_routes_file=None,
+        custom_routes=None,
+        global_threshold=0.75,
+    )
+
+    assert len(routes) == 1
+    assert routes[0].name == "prompt_injection"
+    assert len(routes[0].utterances) > 20
+    assert routes[0].score_threshold == 0.75
+
+
+def test_build_routes_with_custom_inline() -> None:
+    routes: Final = SemanticGuardRouteLoader.build_routes(
+        route_templates=["prompt_injection"],
+        custom_routes_file=None,
+        custom_routes=[
+            {
+                "route_name": "custom_test",
+                "description": "Test route",
+                "utterances": ["test utterance one", "test utterance two"],
+                "similarity_threshold": 0.8,
+            }
+        ],
+        global_threshold=0.75,
+    )
+
+    assert tuple(route.name for route in routes) == ("prompt_injection", "custom_test")
+    assert routes[1].score_threshold == 0.8
+
+
+def test_build_routes_with_sql_injection() -> None:
+    routes: Final = SemanticGuardRouteLoader.build_routes(
+        route_templates=["sql_injection"],
+        custom_routes_file=None,
+        custom_routes=None,
+        global_threshold=0.75,
+    )
+
+    assert len(routes) == 1
+    assert routes[0].name == "sql_injection"
+    assert len(routes[0].utterances) > 20
+    assert routes[0].score_threshold == 0.78
+
+
+def test_build_routes_combined_templates() -> None:
+    routes: Final = SemanticGuardRouteLoader.build_routes(
+        route_templates=["prompt_injection", "sql_injection"],
+        custom_routes_file=None,
+        custom_routes=None,
+        global_threshold=0.75,
+    )
+
+    assert tuple(route.name for route in routes) == ("prompt_injection", "sql_injection")
+
+
+def test_empty_routes_raises() -> None:
+    with pytest.raises(ValueError, match="no routes configured"):
+        SemanticGuardrail(
+            guardrail_name="test",
+            llm_router=MagicMock(),
+            embedding_model="text-embedding-3-small",
+            similarity_threshold=0.75,
+            route_templates=None,
+            custom_routes=None,
+        )
+
+
+def _unit_embeddings(input: list[str], **_: object) -> EmbeddingResponse:
+    return EmbeddingResponse(data=[{"embedding": [1.0, 0.0], "index": index} for index, _ in enumerate(input)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data", "expected_encoded"),
+    [
+        (CallTypes.acompletion.value, {"messages": [{"role": "user", "content": "first second"}]}, [["first second"]]),
+        (CallTypes.aembedding.value, {"input": ["first", "second"]}, []),
+        (CallTypes.embedding.value, {"input": "first second"}, []),
+        ("alist_batches", {}, []),
+        ("aget_interaction", {"interaction_id": "interaction-1"}, []),
+        ("adelete_interaction", {"interaction_id": "interaction-1"}, []),
+        ("acancel_interaction", {"interaction_id": "interaction-1"}, []),
+    ],
+)
+async def test_pre_call_hook_matches_chat_text_and_skips_embedding_input(
+    call_type: str, data: dict[str, object], expected_encoded: list[list[str]]
+) -> None:
+    llm_router: Final = MagicMock()
+    llm_router.embedding.side_effect = _unit_embeddings
+    guardrail: Final = SemanticGuardrail(
+        guardrail_name="semantic",
+        llm_router=llm_router,
+        embedding_model="text-embedding-3-small",
+        similarity_threshold=2.0,
+        custom_routes=[{"route_name": "blocked", "utterances": ["blocked text"]}],
+    )
+    llm_router.embedding.reset_mock()
+
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type=call_type
+    )
+
+    assert [call.kwargs["input"] for call in llm_router.embedding.call_args_list] == expected_encoded

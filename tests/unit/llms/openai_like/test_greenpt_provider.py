@@ -39,7 +39,7 @@ def test_greenpt_maps_max_completion_tokens():
     params = config.map_openai_params(
         non_default_params={"max_completion_tokens": 256},
         optional_params={},
-        model="greenpt/glm-5.2",
+        model="greenpt/glm-5.4",
         drop_params=False,
     )
     assert params == {"max_tokens": 256}
@@ -50,7 +50,7 @@ def test_greenpt_complete_url_appends_endpoint():
     url = config.get_complete_url(
         api_base=GREENPT_BASE_URL,
         api_key="test-key",
-        model="greenpt/glm-5.2",
+        model="greenpt/deepseek-v4.1-flash-1214",
         optional_params={},
         litellm_params={},
         stream=False,
@@ -62,13 +62,13 @@ def test_greenpt_provider_resolution():
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
     model, provider, _, api_base = get_llm_provider(
-        model="greenpt/glm-5.2",
+        model="greenpt/deepseek-v4.1-flash-1214",
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
     )
 
-    assert model == "glm-5.2"
+    assert model == "deepseek-v4.1-flash-1214"
     assert provider == "greenpt"
     assert api_base == GREENPT_BASE_URL
 
