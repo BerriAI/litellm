@@ -3851,6 +3851,63 @@ def test_a_caller_x_api_key_counts_when_the_deployment_own_key_beats_a_router_de
     assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is True
 
 
+def test_a_router_default_identity_credential_replacing_the_deployment_one_drops_the_caller_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_IDENTITY_TOKEN_FILE", "/var/run/token")
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_IDENTITY_PROVIDER_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("OPENAI_SERVICE_ACCOUNT_ID", raising=False)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="identity",
+                credential_info={},
+                credential_values={"openai_identity_provider_id": "provider", "openai_service_account_id": "sa"},
+            ),
+            CredentialItem(credential_name="static", credential_info={}, credential_values={"api_key": "static-key"}),
+        ],
+    )
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "litellm_credential_name": "static"}
+    )
+    router_defaults: Final = {"litellm_credential_name": "identity"}
+    details: Final = {"litellm_params": {"extra_headers": {"Authorization": "caller-token"}}, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
+
+
+@pytest.mark.parametrize(
+    ("cached_token", "caller_failure"),
+    [
+        pytest.param(None, False, id="uncached_keeps_the_old_cooldown"),
+        pytest.param("plain-provider-key", True, id="cached_plain_key"),
+    ],
+)
+def test_a_remote_oidc_key_reference_is_read_only_from_the_token_cache(
+    cached_token: str | None, caller_failure: bool
+) -> None:
+    from litellm.secret_managers.main import oidc_cache
+
+    reference: Final = "oidc/azure/api://claude-gateway"
+    if cached_token is not None:
+        oidc_cache.set_cache(key=reference, value=cached_token)
+    try:
+        deployment: Final = Deployment(
+            model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": reference}
+        )
+        details: Final = {
+            "litellm_params": {"extra_headers": {"x-api-key": "caller-key"}},
+            "call_type": "aanthropic_messages",
+        }
+
+        assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+    finally:
+        oidc_cache.delete_cache(key=reference)
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )

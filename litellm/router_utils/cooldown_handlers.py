@@ -134,7 +134,8 @@ _ACCOUNT_REJECTION_CODES_BY_HEADER: Final[Mapping[str, frozenset[str]]] = Mappin
 )
 _OWN_AUTHORIZATION_HANDLER_FLAG: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
 _KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
-_SECRET_REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
+_ENV_REFERENCE_PREFIX: Final = "os.environ/"
+_OIDC_REFERENCE_PREFIX: Final = "oidc/"
 _OPENAI_PROVIDERS: Final = frozenset({"openai", "text-completion-openai"})
 _KEY_REJECTION_CODE: Final = "invalid_api_key"
 _KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
@@ -1079,20 +1080,21 @@ def is_caller_credential_failure(
     )
     rejected_accounts: Final = _rejected_account_headers(exception)
     call_type: Final = model_call_details.get("call_type")
+    routed_headers: Final = (
+        _caller_credential_headers(
+            call_params, provider or "", call_type, _call_extra_header_names(call_params, deployment)
+        )
+        if _blamed(_AUTH_REJECTED, status)
+        else ()
+    )
+    key_headers_dropped: Final = any(header[0] in _KEY_HEADERS for header in routed_headers) and (
+        _sends_its_own_credential(deployment, router_defaults, provider or "", call_type)
+    )
     sent_headers: Final = tuple(
         header
-        for header in (
-            _caller_credential_headers(
-                call_params,
-                provider or "",
-                call_type,
-                _sends_its_own_credential(deployment, router_defaults, provider or "", call_type),
-                _call_extra_header_names(call_params, deployment),
-            )
-            if _blamed(_AUTH_REJECTED, status)
-            else ()
-        )
-        if header[0] not in _ACCOUNT_HEADERS or header[0] in rejected_accounts
+        for header in routed_headers
+        if (header[0] not in _ACCOUNT_HEADERS or header[0] in rejected_accounts)
+        and not (key_headers_dropped and header[0] in _KEY_HEADERS)
     )
     if not sent and not sent_headers:
         return False
@@ -1106,7 +1108,6 @@ def _caller_credential_headers(
     call_params: Mapping[str, object],
     provider: str,
     call_type: object,
-    sends_own_credential: bool,
     deployment_header_names: frozenset[str],
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
@@ -1114,9 +1115,7 @@ def _caller_credential_headers(
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
     caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
     read_by_provider: Final = (
-        caller_headers.names - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
-        if caller_headers is not None and call_type in caller_headers.call_types
-        else _NO_HEADERS
+        caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
     )
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
@@ -1244,28 +1243,51 @@ def _sends_its_own_credential(
 def _call_api_keys(deployment: Deployment, router_defaults: Mapping[str, object]) -> tuple[object, ...]:
     """The api_key values a call can send. The deployment's own api_key beats a credential the router defaults name."""
     own_key: Final = deployment.litellm_params.api_key
-    default_credential_name: Final = router_defaults.get("litellm_credential_name")
+    credential_name: Final = _call_credential_name(deployment, router_defaults)
+    credential_applies: Final = own_key is None or credential_name == deployment.litellm_params.litellm_credential_name
     return (
         router_defaults.get("api_key"),
         own_key,
-        _named_credential_values(deployment.litellm_params.litellm_credential_name).get("api_key"),
-        _named_credential_values(
-            default_credential_name if isinstance(default_credential_name, str) and own_key is None else None
-        ).get("api_key"),
+        _named_credential_values(credential_name if credential_applies else None).get("api_key"),
     )
 
 
 def _is_claude_oauth_token(api_key: object) -> bool:
-    """A key reference that cannot be read counts as a token, keeping the old cooldown rather than excusing it."""
+    """Key references are read without network I/O on this failure path: an ``oidc/`` reference only from a local
+    kind or the token cache. One that cannot be read that way counts as a token, keeping the old cooldown."""
+    if not isinstance(api_key, str):
+        return False
+    reference: Final = (
+        api_key.removeprefix(_ENV_REFERENCE_PREFIX)
+        if api_key.startswith(_ENV_REFERENCE_PREFIX + _OIDC_REFERENCE_PREFIX)
+        else api_key
+    )
+    own_key: Final = (
+        _local_oidc_secret(reference)
+        if reference.startswith(_OIDC_REFERENCE_PREFIX)
+        else _env_secret(reference)
+        if reference.startswith(_ENV_REFERENCE_PREFIX)
+        else reference
+    )
+    return own_key is None or own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+
+
+def _local_oidc_secret(reference: str) -> str | None:
+    from litellm.secret_managers.main import cached_oidc_token, resolve_local_oidc_reference
+
+    local: Final = resolve_local_oidc_reference(reference)
+    if not isinstance(local, str):
+        return None
+    return cached_oidc_token(reference) if local == reference else local
+
+
+def _env_secret(reference: str) -> str | None:
     from litellm.secret_managers.main import get_secret_str
 
-    if not isinstance(api_key, str) or not api_key.startswith(_SECRET_REFERENCE_PREFIXES):
-        return isinstance(api_key, str) and api_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
     try:
-        own_key: Final = get_secret_str(api_key)
-    except Exception:  # noqa: BLE001  # any secret manager or OIDC failure keeps the old cooldown
-        return True
-    return isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+        return get_secret_str(reference) or ""
+    except Exception:  # noqa: BLE001  # a secret manager failure keeps the old cooldown
+        return None
 
 
 def _uses_openai_workload_identity(sources: tuple[Mapping[str, object], ...]) -> bool:
@@ -1325,13 +1347,21 @@ def _call_credential_values(model_call_details: Mapping[str, object]) -> Mapping
 def _configured_by_precedence(
     deployment: Deployment, router_defaults: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
-    """The router defaults, the deployment's params, and the named credentials either of them sets."""
-    default_credential_name: Final = router_defaults.get("litellm_credential_name")
+    """The router defaults, the deployment's params, and the named credential the call uses: the one the router
+    defaults name, which replaces the deployment's own at call time, else the deployment's."""
     return (
         router_defaults,
         _CREDENTIAL_VALUES_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True)),
-        _named_credential_values(deployment.litellm_params.litellm_credential_name),
-        _named_credential_values(default_credential_name if isinstance(default_credential_name, str) else None),
+        _named_credential_values(_call_credential_name(deployment, router_defaults)),
+    )
+
+
+def _call_credential_name(deployment: Deployment, router_defaults: Mapping[str, object]) -> str | None:
+    default_credential_name: Final = router_defaults.get("litellm_credential_name")
+    return (
+        default_credential_name
+        if isinstance(default_credential_name, str)
+        else deployment.litellm_params.litellm_credential_name
     )
 
 
