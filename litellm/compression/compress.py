@@ -124,12 +124,50 @@ def _normalize_messages_for_compression(
     return normalized_messages, original_messages
 
 
+def _user_own_text(content: object) -> str | None:
+    """Text the user wrote themselves, or None for a tool-result-only row.
+
+    Anthropic sends tool results back as ``role: user`` rows whose blocks are
+    all ``tool_result``; that text is tool output, not the user's request. A
+    row mixing ``tool_result`` blocks with the user's own blocks still counts
+    as the request, with only the user's own text returned.
+    """
+    if not isinstance(content, list):
+        return _content_to_text(content)
+    if content and all(isinstance(part, Mapping) and part.get("type") == "tool_result" for part in content):
+        return None
+    own_parts: Final = [
+        part for part in content if not (isinstance(part, Mapping) and part.get("type") == "tool_result")
+    ]
+    return _content_to_text(own_parts)
+
+
+def _last_user_request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    """Index of the last user row carrying the user's own content.
+
+    Falls back to the last user row when every user row is tool results, so a
+    conversation with no user-authored row keeps its previous behaviour.
+    """
+    user_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role") == "user")
+    own_indices: Final = tuple(
+        index for index in user_indices if _user_own_text(messages[index].get("content", "")) is not None
+    )
+    if own_indices:
+        return own_indices[-1]
+    return user_indices[-1] if user_indices else None
+
+
 def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
-    """Return the text content of the last user message."""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return _content_to_text(msg.get("content", ""))
-    return ""
+    """Return the user's own text from their last request row.
+
+    Tool-result rows are skipped: ranking history against tool output keeps
+    whatever resembles the output and can cut what the user asked about.
+    """
+    index: Final = _last_user_request_index(messages)
+    if index is None:
+        return ""
+    own_text: Final = _user_own_text(messages[index].get("content", ""))
+    return own_text if own_text is not None else _content_to_text(messages[index].get("content", ""))
 
 
 def _extract_tool_use_ids(content: object) -> list[str]:
@@ -226,7 +264,10 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     """
     Return indices of messages that must never be compressed:
     - All system messages
-    - The last user message
+    - The last user message carrying the user's own content (a trailing
+      Anthropic tool-result row does not take its place; callers that expand
+      protection over whole tool exchanges still keep that exchange whole
+      through the protected last assistant row)
     - The last assistant message
     - Every message up to and including the last one carrying an Anthropic cache_control breakpoint
 
@@ -238,7 +279,8 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     cache read into a cache write.
     """
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
-    last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
+    last_user_index: Final = _last_user_request_index(messages)
+    last_user: Final = (last_user_index,) if last_user_index is not None else ()
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
 
@@ -419,8 +461,10 @@ def compress(
             compression_skipped_reason="below_trigger",
         )
 
-    # Extract query for relevance scoring
-    query: Final = _extract_last_user_message(normalized_messages)
+    # Extract query for relevance scoring. Read the original rows: the
+    # normalized surrogates flatten tool_result blocks into plain text, so
+    # they no longer show which user rows are tool output.
+    query: Final = _extract_last_user_message(original_messages)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
