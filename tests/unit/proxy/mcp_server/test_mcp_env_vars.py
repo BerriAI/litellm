@@ -23,6 +23,8 @@ from respx import MockRouter
 import litellm.proxy.mcp_server.utils as _mcp_utils
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _u(name: str):
     return getattr(_mcp_utils, name)

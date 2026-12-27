@@ -129,6 +129,8 @@ from tests._support.mcp_auth_profiles import (
     tickets_server,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _TSessionResult = TypeVar("_TSessionResult")
 
 

@@ -16,7 +16,9 @@ class ManagedFileContentRowsRepository:
     ) -> "LiteLLM_ManagedFileContentTable | None":
         from prisma.models import LiteLLM_ManagedFileContentTable
 
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedFileContentTable, row)
 
     async def delete_by_id(self, id_value: str) -> "LiteLLM_ManagedFileContentTable | None":

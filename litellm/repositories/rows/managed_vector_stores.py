@@ -18,7 +18,7 @@ class ManagedVectorStoresRowsRepository:
         from prisma.models import LiteLLM_ManagedVectorStoresTable
 
         rows: Final = await self._repository.records_by_vector_store_id_in_take(
-            list(vector_store_id_in), take, use_writer=use_writer
+            list(vector_store_id_in), take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
 
@@ -27,7 +27,9 @@ class ManagedVectorStoresRowsRepository:
     ) -> "LiteLLM_ManagedVectorStoresTable | None":
         from prisma.models import LiteLLM_ManagedVectorStoresTable
 
-        row: Final = await self._repository.record_by_vector_store_id(vector_store_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_vector_store_id(
+            vector_store_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedVectorStoresTable, row)
 
     async def records_by_vector_store_name_by_created_at_desc(
@@ -36,7 +38,7 @@ class ManagedVectorStoresRowsRepository:
         from prisma.models import LiteLLM_ManagedVectorStoresTable
 
         rows: Final = await self._repository.records_by_vector_store_name_by_created_at_desc(
-            vector_store_name, prefer_writer=prefer_writer, use_writer=use_writer
+            vector_store_name, prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
 
@@ -45,7 +47,9 @@ class ManagedVectorStoresRowsRepository:
     ) -> Sequence["LiteLLM_ManagedVectorStoresTable"]:
         from prisma.models import LiteLLM_ManagedVectorStoresTable
 
-        rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
 
     async def records_by_vector_store_id_in(
@@ -54,7 +58,7 @@ class ManagedVectorStoresRowsRepository:
         from prisma.models import LiteLLM_ManagedVectorStoresTable
 
         rows: Final = await self._repository.records_by_vector_store_id_in(
-            list(vector_store_id_in), use_writer=use_writer
+            list(vector_store_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
 

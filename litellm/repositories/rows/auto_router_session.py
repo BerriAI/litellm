@@ -17,6 +17,6 @@ class AutoRouterSessionRowsRepository:
         from prisma.models import LiteLLM_AutoRouterSession
 
         row: Final = await self._repository.first_record_by_api_key_and_session_id_by_last_turn_at_desc(
-            api_key, session_id, use_writer=use_writer
+            api_key, session_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_AutoRouterSession, row)

@@ -25,6 +25,8 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 )
 from litellm.types.proxy.management_endpoints.key_management_endpoints import BulkUpdateKeyRequest
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _UNTOUCHED: Final = object()
 _KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o"}]}
 _OTHER_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o-mini"}]}

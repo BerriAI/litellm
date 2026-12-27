@@ -18,19 +18,23 @@ class SearchToolsRowsRepository:
     ) -> "LiteLLM_SearchToolsTable | None":
         from prisma.models import LiteLLM_SearchToolsTable
 
-        row: Final = await self._repository.record_by_search_tool_id(search_tool_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_search_tool_id(
+            search_tool_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_SearchToolsTable, row)
 
     async def records_by_created_at_desc(self, *, use_writer: bool = False) -> Sequence["LiteLLM_SearchToolsTable"]:
         from prisma.models import LiteLLM_SearchToolsTable
 
-        rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_SearchToolsTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_SearchToolsTable"]:
         from prisma.models import LiteLLM_SearchToolsTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_SearchToolsTable.model_validate_json(row) for row in rows]
 
     async def insert_record(

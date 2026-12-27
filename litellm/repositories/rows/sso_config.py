@@ -19,8 +19,9 @@ class SsoConfigRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustSsoConfigRepository, client)
 
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> SsoConfigRow | None:
-
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(SsoConfigRow, row)
 
     async def update_sso_settings_by_id(self, id_value: str, sso_settings: str) -> SsoConfigRow | None:

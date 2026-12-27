@@ -29,18 +29,19 @@ class ConfigRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustConfigRepository, client)
 
     async def record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> ConfigRow | None:
-
-        row: Final = await self._repository.record_by_param_name(param_name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_param_name(
+            param_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(ConfigRow, row)
 
     async def records(self, *, use_writer: bool = False) -> Sequence[ConfigRow]:
-
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [ConfigRow.model_validate_json(row) for row in rows]
 
     async def first_record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> ConfigRow | None:
-
-        row: Final = await self._repository.first_record_by_param_name(param_name, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_param_name(
+            param_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(ConfigRow, row)
 
     async def find_many(self, param_names: Sequence[str]) -> Sequence[PrefetchedConfig]:

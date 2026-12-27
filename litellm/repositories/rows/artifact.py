@@ -12,7 +12,9 @@ class ArtifactRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustArtifactRepository, client)
 
     async def count_records_by_user_id(self, user_id: str, *, use_writer: bool = False) -> int:
-        return await self._repository.count_records_by_user_id(user_id, use_writer=use_writer)
+        return await self._repository.count_records_by_user_id(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
 
     async def delete_by_artifact_id(self, artifact_id: str) -> "LiteLLM_ArtifactTable | None":
         from prisma.models import LiteLLM_ArtifactTable

@@ -16,24 +16,28 @@ class TeamRowsRepository:
     async def record_by_team_id(self, team_id: str, *, use_writer: bool = False) -> "LiteLLM_TeamTable | None":
         from prisma.models import LiteLLM_TeamTable
 
-        row: Final = await self._repository.record_by_team_id(team_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_team_id(
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_TeamTable, row)
 
     async def count_records(self, *, use_writer: bool = False) -> int:
-        return await self._repository.count_records(use_writer=use_writer)
+        return await self._repository.count_records(use_writer=rust_database.read_from_writer(use_writer))
 
     async def records_by_team_id_in(
         self, team_id_in: Sequence[str], *, use_writer: bool = False
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_by_team_id_in(list(team_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_id_in(
+            list(team_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_by_organization_id_in_with_model(
@@ -42,14 +46,14 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         rows: Final = await self._repository.records_by_organization_id_in_with_model(
-            list(organization_id_in), use_writer=use_writer
+            list(organization_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_with_model(self, *, use_writer: bool = False) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_with_model(use_writer=use_writer)
+        rows: Final = await self._repository.records_with_model(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_by_team_alias_asc_take_skip(
@@ -57,7 +61,9 @@ class TeamRowsRepository:
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_by_team_alias_asc_take_skip(take, skip, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_alias_asc_take_skip(
+            take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def record_by_team_id_with_model_and_object_permission_and_organization(
@@ -66,14 +72,16 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         row: Final = await self._repository.record_by_team_id_with_model_and_object_permission_and_organization(
-            team_id, use_writer=use_writer
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_TeamTable, row)
 
     async def first_record_by_team_id(self, team_id: str, *, use_writer: bool = False) -> "LiteLLM_TeamTable | None":
         from prisma.models import LiteLLM_TeamTable
 
-        row: Final = await self._repository.first_record_by_team_id(team_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_team_id(
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_TeamTable, row)
 
     async def records_by_team_id_in_with_model(
@@ -81,7 +89,9 @@ class TeamRowsRepository:
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_by_team_id_in_with_model(list(team_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_id_in_with_model(
+            list(team_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_by_created_at_desc_take(
@@ -89,7 +99,9 @@ class TeamRowsRepository:
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_by_created_at_desc_take(take, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc_take(
+            take, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def record_by_team_id_with_model(
@@ -97,13 +109,15 @@ class TeamRowsRepository:
     ) -> "LiteLLM_TeamTable | None":
         from prisma.models import LiteLLM_TeamTable
 
-        row: Final = await self._repository.record_by_team_id_with_model(team_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_team_id_with_model(
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_TeamTable, row)
 
     async def records_take(self, take: int, *, use_writer: bool = False) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_take(take, use_writer=use_writer)
+        rows: Final = await self._repository.records_take(take, use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_by_team_alias(
@@ -111,7 +125,9 @@ class TeamRowsRepository:
     ) -> Sequence["LiteLLM_TeamTable"]:
         from prisma.models import LiteLLM_TeamTable
 
-        rows: Final = await self._repository.records_by_team_alias(team_alias, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_alias(
+            team_alias, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 
     async def records_by_organization_id_in(
@@ -120,7 +136,7 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         rows: Final = await self._repository.records_by_organization_id_in(
-            list(organization_id_in), use_writer=use_writer
+            list(organization_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
 

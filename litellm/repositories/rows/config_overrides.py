@@ -19,8 +19,9 @@ class ConfigOverridesRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustConfigOverridesRepository, client)
 
     async def record_by_config_type(self, config_type: str, *, use_writer: bool = False) -> ConfigOverrideRow | None:
-
-        row: Final = await self._repository.record_by_config_type(config_type, use_writer=use_writer)
+        row: Final = await self._repository.record_by_config_type(
+            config_type, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(ConfigOverrideRow, row)
 
     async def upsert_config_type_and_config_value(self, config_type: str, config_value: str) -> ConfigOverrideRow:

@@ -15,7 +15,9 @@ class ProjectRowsRepository:
     async def record_by_project_id(self, project_id: str, *, use_writer: bool = False) -> "LiteLLM_ProjectTable | None":
         from prisma.models import LiteLLM_ProjectTable
 
-        row: Final = await self._repository.record_by_project_id(project_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_project_id(
+            project_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ProjectTable, row)
 
     async def records_with_budget_and_object_permission(
@@ -23,7 +25,9 @@ class ProjectRowsRepository:
     ) -> Sequence["LiteLLM_ProjectTable"]:
         from prisma.models import LiteLLM_ProjectTable
 
-        rows: Final = await self._repository.records_with_budget_and_object_permission(use_writer=use_writer)
+        rows: Final = await self._repository.records_with_budget_and_object_permission(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in rows]
 
     async def record_by_project_id_with_budget_and_object_permission(
@@ -32,14 +36,16 @@ class ProjectRowsRepository:
         from prisma.models import LiteLLM_ProjectTable
 
         row: Final = await self._repository.record_by_project_id_with_budget_and_object_permission(
-            project_id, use_writer=use_writer
+            project_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ProjectTable, row)
 
     async def records_by_team_id(self, team_id: str, *, use_writer: bool = False) -> Sequence["LiteLLM_ProjectTable"]:
         from prisma.models import LiteLLM_ProjectTable
 
-        rows: Final = await self._repository.records_by_team_id(team_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_id(
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in rows]
 
     async def delete_by_project_id(self, project_id: str) -> "LiteLLM_ProjectTable | None":

@@ -17,13 +17,17 @@ class AccessGroupRowsRepository:
     ) -> "LiteLLM_AccessGroupTable | None":
         from prisma.models import LiteLLM_AccessGroupTable
 
-        row: Final = await self._repository.record_by_access_group_id(access_group_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_access_group_id(
+            access_group_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_AccessGroupTable, row)
 
     async def records_by_created_at_desc(self, *, use_writer: bool = False) -> Sequence["LiteLLM_AccessGroupTable"]:
         from prisma.models import LiteLLM_AccessGroupTable
 
-        rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_AccessGroupTable.model_validate_json(row) for row in rows]
 
     async def records_by_access_group_id_in(
@@ -32,7 +36,7 @@ class AccessGroupRowsRepository:
         from prisma.models import LiteLLM_AccessGroupTable
 
         rows: Final = await self._repository.records_by_access_group_id_in(
-            list(access_group_id_in), use_writer=use_writer
+            list(access_group_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_AccessGroupTable.model_validate_json(row) for row in rows]
 
@@ -41,5 +45,7 @@ class AccessGroupRowsRepository:
     ) -> "LiteLLM_AccessGroupTable | None":
         from prisma.models import LiteLLM_AccessGroupTable
 
-        row: Final = await self._repository.record_by_access_group_name(access_group_name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_access_group_name(
+            access_group_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_AccessGroupTable, row)

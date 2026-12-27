@@ -18,7 +18,7 @@ class ProxyModelRowsRepository:
         from prisma.models import LiteLLM_ProxyModelTable
 
         row: Final = await self._repository.record_by_model_id(
-            model_id, prefer_writer=prefer_writer, use_writer=use_writer
+            model_id, prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ProxyModelTable, row)
 
@@ -27,7 +27,9 @@ class ProxyModelRowsRepository:
     ) -> Sequence["LiteLLM_ProxyModelTable"]:
         from prisma.models import LiteLLM_ProxyModelTable
 
-        rows: Final = await self._repository.records_by_model_name_in(list(model_name_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_model_name_in(
+            list(model_name_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records_by_model_id_in(
@@ -36,14 +38,14 @@ class ProxyModelRowsRepository:
         from prisma.models import LiteLLM_ProxyModelTable
 
         rows: Final = await self._repository.records_by_model_id_in(
-            list(model_id_in), prefer_writer=prefer_writer, use_writer=use_writer
+            list(model_id_in), prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ProxyModelTable"]:
         from prisma.models import LiteLLM_ProxyModelTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records_by_model_id_not(
@@ -51,7 +53,9 @@ class ProxyModelRowsRepository:
     ) -> Sequence["LiteLLM_ProxyModelTable"]:
         from prisma.models import LiteLLM_ProxyModelTable
 
-        rows: Final = await self._repository.records_by_model_id_not(model_id_not, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_model_id_not(
+            model_id_not, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def records_by_model_name(
@@ -59,7 +63,9 @@ class ProxyModelRowsRepository:
     ) -> Sequence["LiteLLM_ProxyModelTable"]:
         from prisma.models import LiteLLM_ProxyModelTable
 
-        rows: Final = await self._repository.records_by_model_name(model_name, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_model_name(
+            model_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
 
     async def delete_by_model_id(self, model_id: str) -> "LiteLLM_ProxyModelTable | None":

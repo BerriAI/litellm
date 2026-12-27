@@ -31,6 +31,8 @@ from litellm.proxy.management_endpoints.key_management_endpoints import _validat
 from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _OWNER: Final = "owner-1"
 _TEAM_ADMIN: Final = "team-admin"
 _TEAM: Final = "team-1"

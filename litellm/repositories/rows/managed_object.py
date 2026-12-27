@@ -18,7 +18,7 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         row: Final = await self._repository.first_record_by_file_purpose_and_batch_processed(
-            file_purpose, batch_processed, use_writer=use_writer
+            file_purpose, batch_processed, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
@@ -28,7 +28,7 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         row: Final = await self._repository.first_record_by_model_object_id_and_file_purpose(
-            model_object_id, file_purpose, use_writer=use_writer
+            model_object_id, file_purpose, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
@@ -38,7 +38,7 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         row: Final = await self._repository.first_record_by_unified_object_id_and_file_purpose(
-            unified_object_id, file_purpose, use_writer=use_writer
+            unified_object_id, file_purpose, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
@@ -48,7 +48,7 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         rows: Final = await self._repository.records_by_status_in_and_file_purpose_by_created_at_asc_take(
-            list(status_in), file_purpose, take, use_writer=use_writer
+            list(status_in), file_purpose, take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in rows]
 
@@ -64,7 +64,11 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         rows: Final = await self._repository.records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take(
-            file_purpose, batch_processed, list(status_not_in), take, use_writer=use_writer
+            file_purpose,
+            batch_processed,
+            list(status_not_in),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in rows]
 
@@ -73,7 +77,9 @@ class ManagedObjectRowsRepository:
     ) -> "LiteLLM_ManagedObjectTable | None":
         from prisma.models import LiteLLM_ManagedObjectTable
 
-        row: Final = await self._repository.first_record_by_unified_object_id(unified_object_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_unified_object_id(
+            unified_object_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
     async def records_by_file_purpose_and_created_by_in(
@@ -82,7 +88,7 @@ class ManagedObjectRowsRepository:
         from prisma.models import LiteLLM_ManagedObjectTable
 
         rows: Final = await self._repository.records_by_file_purpose_and_created_by_in(
-            file_purpose, list(created_by_in), use_writer=use_writer
+            file_purpose, list(created_by_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in rows]
 
@@ -91,7 +97,9 @@ class ManagedObjectRowsRepository:
     ) -> "LiteLLM_ManagedObjectTable | None":
         from prisma.models import LiteLLM_ManagedObjectTable
 
-        row: Final = await self._repository.record_by_model_object_id(model_object_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_model_object_id(
+            model_object_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
     async def first_record_by_model_object_id(
@@ -99,7 +107,9 @@ class ManagedObjectRowsRepository:
     ) -> "LiteLLM_ManagedObjectTable | None":
         from prisma.models import LiteLLM_ManagedObjectTable
 
-        row: Final = await self._repository.first_record_by_model_object_id(model_object_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_model_object_id(
+            model_object_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
 
     async def set_batch_status_if_unprocessed(

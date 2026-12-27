@@ -16,7 +16,9 @@ class McpToolsetRowsRepository:
     ) -> "LiteLLM_MCPToolsetTable | None":
         from prisma.models import LiteLLM_MCPToolsetTable
 
-        row: Final = await self._repository.record_by_toolset_id(toolset_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_toolset_id(
+            toolset_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_MCPToolsetTable, row)
 
     async def first_record_by_toolset_name(
@@ -24,7 +26,9 @@ class McpToolsetRowsRepository:
     ) -> "LiteLLM_MCPToolsetTable | None":
         from prisma.models import LiteLLM_MCPToolsetTable
 
-        row: Final = await self._repository.first_record_by_toolset_name(toolset_name, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_toolset_name(
+            toolset_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_MCPToolsetTable, row)
 
     async def delete_by_toolset_id(self, toolset_id: str) -> "LiteLLM_MCPToolsetTable | None":

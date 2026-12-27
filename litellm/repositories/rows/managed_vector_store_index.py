@@ -17,7 +17,9 @@ class ManagedVectorStoreIndexRowsRepository:
     ) -> "LiteLLM_ManagedVectorStoreIndexTable | None":
         from prisma.models import LiteLLM_ManagedVectorStoreIndexTable
 
-        row: Final = await self._repository.record_by_index_name(index_name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_index_name(
+            index_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedVectorStoreIndexTable, row)
 
     async def records_by_created_at_desc(
@@ -25,7 +27,9 @@ class ManagedVectorStoreIndexRowsRepository:
     ) -> Sequence["LiteLLM_ManagedVectorStoreIndexTable"]:
         from prisma.models import LiteLLM_ManagedVectorStoreIndexTable
 
-        rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ManagedVectorStoreIndexTable.model_validate_json(row) for row in rows]
 
     async def records(
@@ -33,5 +37,7 @@ class ManagedVectorStoreIndexRowsRepository:
     ) -> Sequence["LiteLLM_ManagedVectorStoreIndexTable"]:
         from prisma.models import LiteLLM_ManagedVectorStoreIndexTable
 
-        rows: Final = await self._repository.records(prefer_writer=prefer_writer, use_writer=use_writer)
+        rows: Final = await self._repository.records(
+            prefer_writer=prefer_writer, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ManagedVectorStoreIndexTable.model_validate_json(row) for row in rows]

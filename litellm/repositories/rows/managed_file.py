@@ -17,7 +17,9 @@ class ManagedFileRowsRepository:
     ) -> "LiteLLM_ManagedFileTable | None":
         from prisma.models import LiteLLM_ManagedFileTable
 
-        row: Final = await self._repository.first_record_by_unified_file_id(unified_file_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_unified_file_id(
+            unified_file_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ManagedFileTable, row)
 
     async def first_record_by_flat_model_file_ids_has(
@@ -26,7 +28,7 @@ class ManagedFileRowsRepository:
         from prisma.models import LiteLLM_ManagedFileTable
 
         row: Final = await self._repository.first_record_by_flat_model_file_ids_has(
-            flat_model_file_ids_has, use_writer=use_writer
+            flat_model_file_ids_has, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ManagedFileTable, row)
 
@@ -36,7 +38,7 @@ class ManagedFileRowsRepository:
         from prisma.models import LiteLLM_ManagedFileTable
 
         rows: Final = await self._repository.records_by_flat_model_file_ids_has(
-            flat_model_file_ids_has, use_writer=use_writer
+            flat_model_file_ids_has, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]
 
@@ -46,7 +48,7 @@ class ManagedFileRowsRepository:
         from prisma.models import LiteLLM_ManagedFileTable
 
         rows: Final = await self._repository.records_by_flat_model_file_ids_has_by_created_at_asc(
-            flat_model_file_ids_has, use_writer=use_writer
+            flat_model_file_ids_has, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]
 
@@ -56,7 +58,7 @@ class ManagedFileRowsRepository:
         from prisma.models import LiteLLM_ManagedFileTable
 
         rows: Final = await self._repository.records_by_unified_file_id_in(
-            list(unified_file_id_in), use_writer=use_writer
+            list(unified_file_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]
 

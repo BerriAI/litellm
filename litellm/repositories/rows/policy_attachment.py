@@ -17,7 +17,9 @@ class PolicyAttachmentRowsRepository:
     ) -> "LiteLLM_PolicyAttachmentTable | None":
         from prisma.models import LiteLLM_PolicyAttachmentTable
 
-        row: Final = await self._repository.record_by_attachment_id(attachment_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_attachment_id(
+            attachment_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_PolicyAttachmentTable, row)
 
     async def records_by_created_at_desc(
@@ -25,7 +27,9 @@ class PolicyAttachmentRowsRepository:
     ) -> Sequence["LiteLLM_PolicyAttachmentTable"]:
         from prisma.models import LiteLLM_PolicyAttachmentTable
 
-        rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
+        rows: Final = await self._repository.records_by_created_at_desc(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_PolicyAttachmentTable.model_validate_json(row) for row in rows]
 
     async def delete_by_attachment_id(self, attachment_id: str) -> "LiteLLM_PolicyAttachmentTable | None":

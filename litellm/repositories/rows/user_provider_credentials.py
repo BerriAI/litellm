@@ -17,7 +17,9 @@ class UserProviderCredentialsRowsRepository:
     ) -> Sequence["LiteLLM_UserProviderCredentials"]:
         from prisma.models import LiteLLM_UserProviderCredentials
 
-        rows: Final = await self._repository.records_by_credential_name(credential_name, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_credential_name(
+            credential_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
 
     async def records_by_user_id(
@@ -25,7 +27,9 @@ class UserProviderCredentialsRowsRepository:
     ) -> Sequence["LiteLLM_UserProviderCredentials"]:
         from prisma.models import LiteLLM_UserProviderCredentials
 
-        rows: Final = await self._repository.records_by_user_id(user_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
 
     async def records_by_credential_name_in_and_user_id(
@@ -34,7 +38,7 @@ class UserProviderCredentialsRowsRepository:
         from prisma.models import LiteLLM_UserProviderCredentials
 
         rows: Final = await self._repository.records_by_credential_name_in_and_user_id(
-            list(credential_name_in), user_id, use_writer=use_writer
+            list(credential_name_in), user_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
 

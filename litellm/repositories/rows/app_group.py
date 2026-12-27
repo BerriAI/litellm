@@ -16,5 +16,7 @@ class AppGroupRowsRepository:
     ) -> "LiteLLM_AppGroupTable | None":
         from prisma.models import LiteLLM_AppGroupTable
 
-        row: Final = await self._repository.record_by_app_group_id(app_group_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_app_group_id(
+            app_group_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_AppGroupTable, row)

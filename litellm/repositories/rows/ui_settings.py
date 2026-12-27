@@ -21,12 +21,13 @@ class UiSettingsRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustUiSettingsRepository, client)
 
     async def find(self, *, use_writer: bool = False) -> JsonValue:
-        stored: Final = await self._repository.find(use_writer=use_writer)
+        stored: Final = await self._repository.find(use_writer=rust_database.read_from_writer(use_writer))
         return _JSON.validate_json(stored) if stored is not None else None
 
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> UiSettingsRow | None:
-
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(UiSettingsRow, row)
 
     async def upsert_id_and_ui_settings_with_replacement(

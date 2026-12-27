@@ -8,7 +8,7 @@ from typing import Final
 
 import pytest
 
-from litellm.repositories import rows
+from litellm.repositories import rows, rust_database
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +31,9 @@ class _Read:
     ) -> object:
         from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 
-        database: Final = getattr(client, "writer_db" if use_writer else "db")
-        selected: Final = WriterPinnedClient(database).db if prefer_writer and not use_writer else database
+        writer: Final = rust_database.read_from_writer(use_writer)
+        database: Final = getattr(client, "writer_db" if writer else "db")
+        selected: Final = WriterPinnedClient(database).db if prefer_writer and not writer else database
         values: Final = iter(("ui_settings",) if self.settings else args)
         where: dict[str, object] = {}
         for expression in self.fields:

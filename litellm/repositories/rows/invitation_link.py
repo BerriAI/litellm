@@ -17,13 +17,17 @@ class InvitationLinkRowsRepository:
     ) -> Sequence["LiteLLM_InvitationLink"]:
         from prisma.models import LiteLLM_InvitationLink
 
-        rows: Final = await self._repository.records_by_user_id_by_created_at_desc(user_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id_by_created_at_desc(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_InvitationLink.model_validate_json(row) for row in rows]
 
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_InvitationLink | None":
         from prisma.models import LiteLLM_InvitationLink
 
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_InvitationLink, row)
 
     async def delete_by_id(self, id_value: str) -> "LiteLLM_InvitationLink | None":

@@ -14,5 +14,7 @@ class AuditLogRowsRepository:
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_AuditLog | None":
         from prisma.models import LiteLLM_AuditLog
 
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_AuditLog, row)

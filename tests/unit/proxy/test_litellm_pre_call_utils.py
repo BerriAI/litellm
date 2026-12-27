@@ -94,6 +94,8 @@ from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_check_if_token_is_service_account():
     """

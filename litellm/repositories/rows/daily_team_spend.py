@@ -17,5 +17,7 @@ class DailyTeamSpendRowsRepository:
     ) -> Sequence["LiteLLM_DailyTeamSpend"]:
         from prisma.models import LiteLLM_DailyTeamSpend
 
-        rows: Final = await self._repository.records_by_api_key_and_date(api_key, date, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_api_key_and_date(
+            api_key, date, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_DailyTeamSpend.model_validate_json(row) for row in rows]

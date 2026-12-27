@@ -2849,9 +2849,11 @@ async def _remove_unbacked_team_models(
     if existing_team_row is None:
         return
 
-    updated_team_row: Final[LiteLLM_TeamTable] = await database_rows.TeamRowsRepository(
-        prisma_client
-    ).update_models_by_team_id(team_id, [model for model in existing_team_row.models if model not in names_to_remove])
+    updated_team_row: Final = await database_rows.TeamRowsRepository(prisma_client).update_models_by_team_id(
+        team_id, [model for model in existing_team_row.models if model not in names_to_remove]
+    )
+    if updated_team_row is None:
+        return
     await refresh_cached_team(
         team_row=updated_team_row,
         user_api_key_cache=user_api_key_cache,

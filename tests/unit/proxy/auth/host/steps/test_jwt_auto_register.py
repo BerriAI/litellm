@@ -8,6 +8,8 @@ from litellm.proxy.auth.host.steps.jwt_auto_register import create_key_mapping
 from litellm.proxy.utils import hash_token
 from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 CLAIM: Final = ("email", "dev@example.com")
 
 

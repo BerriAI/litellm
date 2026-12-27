@@ -10,6 +10,8 @@ import pytest
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 from litellm.types.proxy.policy_engine import PolicyCreateRequest, PolicyUpdateRequest
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_row(
     policy_id,

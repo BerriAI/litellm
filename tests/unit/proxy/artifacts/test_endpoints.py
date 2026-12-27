@@ -14,6 +14,8 @@ from litellm.proxy.artifacts.service import Artifact, PublishRequest, Refused, V
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, published_minutes_apart
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}), key_team_id="team-a")
 PAGE = "<script>document.title = document.cookie</script><p>report</p>"
 KEYS = {

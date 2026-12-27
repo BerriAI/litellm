@@ -15,5 +15,5 @@ class UserNotificationsRowsRepository:
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_UserNotifications"]:
         from prisma.models import LiteLLM_UserNotifications
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_UserNotifications.model_validate_json(row) for row in rows]

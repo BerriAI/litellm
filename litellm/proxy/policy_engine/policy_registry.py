@@ -881,10 +881,12 @@ class PolicyRegistry:
             if new_status == "published":
                 if current != "draft":
                     raise Exception(f"Only draft versions can be published. Current status: '{current}'.")
-                updated = await database_rows.PolicyRowsRepository(prisma_client).publish_version(
+                published: Final = await database_rows.PolicyRowsRepository(prisma_client).publish_version(
                     policy_id, "published", now, now, updated_by
                 )
-                return _row_to_policy_db_response(updated)
+                if published is None:
+                    raise Exception(f"Policy with ID {policy_id} not found")
+                return _row_to_policy_db_response(published)
 
             # new_status == "production"
             if current not in ("draft", "published"):
@@ -901,9 +903,12 @@ class PolicyRegistry:
             )
 
             # Promote this version to production
-            updated = await database_rows.PolicyRowsRepository(prisma_client).promote_version(
+            updated: Final = await database_rows.PolicyRowsRepository(prisma_client).promote_version(
                 policy_id, "production", now, now, updated_by
             )
+
+            if updated is None:
+                raise Exception(f"Policy with ID {policy_id} not found")
 
             # Update in-memory registry: remove old production (by name), add this one
             self.remove_policy(policy_name)

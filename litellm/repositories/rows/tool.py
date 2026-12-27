@@ -15,13 +15,15 @@ class ToolRowsRepository:
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ToolTable"]:
         from prisma.models import LiteLLM_ToolTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_ToolTable.model_validate_json(row) for row in rows]
 
     async def record_by_tool_name(self, tool_name: str, *, use_writer: bool = False) -> "LiteLLM_ToolTable | None":
         from prisma.models import LiteLLM_ToolTable
 
-        row: Final = await self._repository.record_by_tool_name(tool_name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_tool_name(
+            tool_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ToolTable, row)
 
     async def records_by_tool_name_in(
@@ -29,5 +31,7 @@ class ToolRowsRepository:
     ) -> Sequence["LiteLLM_ToolTable"]:
         from prisma.models import LiteLLM_ToolTable
 
-        rows: Final = await self._repository.records_by_tool_name_in(list(tool_name_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_tool_name_in(
+            list(tool_name_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ToolTable.model_validate_json(row) for row in rows]

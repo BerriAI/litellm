@@ -19,6 +19,8 @@ from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.types.mcp import MCPAuth, MCPTransport
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _FUTURE_EXPIRATION: Final = datetime.now(timezone.utc) + timedelta(hours=1)
 
 

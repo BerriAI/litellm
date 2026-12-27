@@ -14,7 +14,9 @@ class CacheConfigRowsRepository:
     async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_CacheConfig | None":
         from prisma.models import LiteLLM_CacheConfig
 
-        row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
+        row: Final = await self._repository.record_by_id(
+            id_value, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_CacheConfig, row)
 
     async def upsert_id_and_cache_settings_with_replacement(

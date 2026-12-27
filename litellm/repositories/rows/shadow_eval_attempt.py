@@ -18,6 +18,6 @@ class ShadowEvalAttemptRowsRepository:
         from prisma.models import LiteLLM_ShadowEvalAttempt
 
         row: Final = await self._repository.first_record_by_job_id_in_and_outcome_by_created_at_desc(
-            list(job_id_in), outcome, use_writer=use_writer
+            list(job_id_in), outcome, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_ShadowEvalAttempt, row)

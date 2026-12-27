@@ -13,6 +13,8 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.key_rotation_manager import KeyRotationManager
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TestKeyRotationManager:
     """Test the KeyRotationManager class functionality."""

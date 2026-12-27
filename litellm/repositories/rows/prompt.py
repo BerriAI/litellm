@@ -18,7 +18,7 @@ class PromptRowsRepository:
         from prisma.models import LiteLLM_PromptTable
 
         rows: Final = await self._repository.records_by_prompt_id_and_environment(
-            prompt_id, environment, use_writer=use_writer
+            prompt_id, environment, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_PromptTable.model_validate_json(row) for row in rows]
 
@@ -27,11 +27,13 @@ class PromptRowsRepository:
     ) -> Sequence["LiteLLM_PromptTable"]:
         from prisma.models import LiteLLM_PromptTable
 
-        rows: Final = await self._repository.records_by_prompt_id(prompt_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_prompt_id(
+            prompt_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_PromptTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_PromptTable"]:
         from prisma.models import LiteLLM_PromptTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_PromptTable.model_validate_json(row) for row in rows]

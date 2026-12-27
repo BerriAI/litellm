@@ -15,7 +15,7 @@ class ModelRowsRepository:
     async def records_with_team(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ModelTable"]:
         from prisma.models import LiteLLM_ModelTable
 
-        rows: Final = await self._repository.records_with_team(use_writer=use_writer)
+        rows: Final = await self._repository.records_with_team(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_ModelTable.model_validate_json(row) for row in rows]
 
     async def update_model_aliases_by_id(self, id_value: int, model_aliases: str | None) -> "LiteLLM_ModelTable | None":

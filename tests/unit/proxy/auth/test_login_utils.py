@@ -60,6 +60,8 @@ from litellm.proxy.auth.login_utils import (
 )
 from tests._master_key import MASTER_KEY
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # Successful DB-user logins schedule the background HIBP screen; disable it so
 # no test ever does live network I/O to haveibeenpwned.com from CI.
 _POLICY_NO_BREACH_CHECK = {"password_policy_check_breached_passwords": False}

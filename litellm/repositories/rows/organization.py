@@ -18,7 +18,7 @@ class OrganizationRowsRepository:
         from prisma.models import LiteLLM_OrganizationTable
 
         row: Final = await self._repository.record_by_organization_id_with_budget(
-            organization_id, use_writer=use_writer
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_OrganizationTable, row)
 
@@ -28,19 +28,21 @@ class OrganizationRowsRepository:
         from prisma.models import LiteLLM_OrganizationTable
 
         rows: Final = await self._repository.records_with_budget_by_created_at_desc_take_skip(
-            take, skip, use_writer=use_writer
+            take, skip, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_OrganizationTable.model_validate_json(row) for row in rows]
 
     async def count_records(self, *, use_writer: bool = False) -> int:
-        return await self._repository.count_records(use_writer=use_writer)
+        return await self._repository.count_records(use_writer=rust_database.read_from_writer(use_writer))
 
     async def record_by_organization_id(
         self, organization_id: str, *, use_writer: bool = False
     ) -> "LiteLLM_OrganizationTable | None":
         from prisma.models import LiteLLM_OrganizationTable
 
-        row: Final = await self._repository.record_by_organization_id(organization_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_organization_id(
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_OrganizationTable, row)
 
     async def record_by_organization_id_with_budget_and_members_and_teams(
@@ -49,7 +51,7 @@ class OrganizationRowsRepository:
         from prisma.models import LiteLLM_OrganizationTable
 
         row: Final = await self._repository.record_by_organization_id_with_budget_and_members_and_teams(
-            organization_id, use_writer=use_writer
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_OrganizationTable, row)
 
@@ -59,7 +61,7 @@ class OrganizationRowsRepository:
         from prisma.models import LiteLLM_OrganizationTable
 
         rows: Final = await self._repository.records_by_organization_id_in(
-            list(organization_id_in), use_writer=use_writer
+            list(organization_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_OrganizationTable.model_validate_json(row) for row in rows]
 

@@ -17,6 +17,8 @@ from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import (
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.outbound_credentials.types import CredError
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _RecordingStore:
     def __init__(self, access_token: str) -> None:

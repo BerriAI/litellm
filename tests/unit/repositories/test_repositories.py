@@ -47,6 +47,8 @@ from litellm.repositories.verification_token_repository import (
 )
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class MockRecord:
     """Mock database record for testing."""

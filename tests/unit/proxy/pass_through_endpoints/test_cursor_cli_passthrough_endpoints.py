@@ -50,6 +50,8 @@ from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _RUN: Final = "agent.v1.AgentService/RunSSE"
 _APPEND: Final = "aiserver.v1.BidiService/BidiAppend"
 _BASE: Final = "https://api2.cursor.sh"

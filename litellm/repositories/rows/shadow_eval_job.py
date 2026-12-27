@@ -20,7 +20,7 @@ class ShadowEvalJobRowsRepository:
         from prisma.models import LiteLLM_ShadowEvalJob
 
         rows: Final = await self._repository.records_by_stopped_at_null_and_ends_at_gt(
-            utc(ends_at_gt), use_writer=use_writer
+            utc(ends_at_gt), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ShadowEvalJob.model_validate_json(row) for row in rows]
 
@@ -29,5 +29,7 @@ class ShadowEvalJobRowsRepository:
     ) -> Sequence["LiteLLM_ShadowEvalJob"]:
         from prisma.models import LiteLLM_ShadowEvalJob
 
-        rows: Final = await self._repository.records_by_group_id(group_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_group_id(
+            group_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ShadowEvalJob.model_validate_json(row) for row in rows]

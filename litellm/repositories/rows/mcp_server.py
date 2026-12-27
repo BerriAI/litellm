@@ -15,13 +15,15 @@ class McpServerRowsRepository:
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_MCPServerTable"]:
         from prisma.models import LiteLLM_MCPServerTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in rows]
 
     async def record_by_server_id(self, server_id: str, *, use_writer: bool = False) -> "LiteLLM_MCPServerTable | None":
         from prisma.models import LiteLLM_MCPServerTable
 
-        row: Final = await self._repository.record_by_server_id(server_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_server_id(
+            server_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_MCPServerTable, row)
 
     async def records_by_server_id_in(
@@ -29,7 +31,9 @@ class McpServerRowsRepository:
     ) -> Sequence["LiteLLM_MCPServerTable"]:
         from prisma.models import LiteLLM_MCPServerTable
 
-        rows: Final = await self._repository.records_by_server_id_in(list(server_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_server_id_in(
+            list(server_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in rows]
 
     async def records_by_submitted_at_set_by_submitted_at_desc_take(
@@ -38,7 +42,7 @@ class McpServerRowsRepository:
         from prisma.models import LiteLLM_MCPServerTable
 
         rows: Final = await self._repository.records_by_submitted_at_set_by_submitted_at_desc_take(
-            take, use_writer=use_writer
+            take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in rows]
 
@@ -47,7 +51,9 @@ class McpServerRowsRepository:
     ) -> Sequence["LiteLLM_MCPServerTable"]:
         from prisma.models import LiteLLM_MCPServerTable
 
-        rows: Final = await self._repository.records_by_auth_type_and_oauth2_flow_null(auth_type, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_auth_type_and_oauth2_flow_null(
+            auth_type, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in rows]
 
     async def records_by_updated_by_and_auth_type_in(
@@ -56,7 +62,7 @@ class McpServerRowsRepository:
         from prisma.models import LiteLLM_MCPServerTable
 
         rows: Final = await self._repository.records_by_updated_by_and_auth_type_in(
-            updated_by, list(auth_type_in), use_writer=use_writer
+            updated_by, list(auth_type_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in rows]
 
@@ -65,7 +71,9 @@ class McpServerRowsRepository:
     ) -> "LiteLLM_MCPServerTable | None":
         from prisma.models import LiteLLM_MCPServerTable
 
-        row: Final = await self._repository.first_record_by_auth_type(auth_type, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_auth_type(
+            auth_type, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_MCPServerTable, row)
 
     async def assign_missing_oauth_flow(

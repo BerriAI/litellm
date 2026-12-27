@@ -17,5 +17,7 @@ class AdaptiveRouterStateRowsRepository:
     ) -> Sequence["LiteLLM_AdaptiveRouterState"]:
         from prisma.models import LiteLLM_AdaptiveRouterState
 
-        rows: Final = await self._repository.records_by_router_name(router_name, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_router_name(
+            router_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_AdaptiveRouterState.model_validate_json(row) for row in rows]

@@ -17,6 +17,8 @@ from fastapi import HTTPException
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy._types import LitellmUserRoles, Member, UserAPIKeyAuth
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _PROJECTS_ENABLED: Final = MappingProxyType({"team_admin_editable_team_fields": ["projects"]})
 _PROJECTS_DISABLED: Final = MappingProxyType({"team_admin_editable_team_fields": ["max_budget"]})
 

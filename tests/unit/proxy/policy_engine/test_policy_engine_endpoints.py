@@ -15,6 +15,8 @@ import litellm.proxy.policy_engine.policy_endpoints as policy_endpoints
 from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_policy_row(
     policy_id="uuid-1",

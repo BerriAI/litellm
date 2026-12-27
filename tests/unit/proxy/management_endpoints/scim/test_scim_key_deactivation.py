@@ -26,6 +26,8 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIMUserName,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _build_token_row(token: str, user_id: str, blocked: bool, metadata=None):
     row = MagicMock()

@@ -18,7 +18,9 @@ class GuardrailRowsRepository:
     ) -> "LiteLLM_GuardrailsTable | None":
         from prisma.models import LiteLLM_GuardrailsTable
 
-        row: Final = await self._repository.record_by_guardrail_id(guardrail_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_guardrail_id(
+            guardrail_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_GuardrailsTable, row)
 
     async def record_by_guardrail_name(
@@ -26,7 +28,9 @@ class GuardrailRowsRepository:
     ) -> "LiteLLM_GuardrailsTable | None":
         from prisma.models import LiteLLM_GuardrailsTable
 
-        row: Final = await self._repository.record_by_guardrail_name(guardrail_name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_guardrail_name(
+            guardrail_name, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_GuardrailsTable, row)
 
     async def records_by_status_by_created_at_desc(
@@ -34,13 +38,15 @@ class GuardrailRowsRepository:
     ) -> Sequence["LiteLLM_GuardrailsTable"]:
         from prisma.models import LiteLLM_GuardrailsTable
 
-        rows: Final = await self._repository.records_by_status_by_created_at_desc(status, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_status_by_created_at_desc(
+            status, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_GuardrailsTable"]:
         from prisma.models import LiteLLM_GuardrailsTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]
 
     async def records_by_guardrail_name_in_and_status(
@@ -49,7 +55,7 @@ class GuardrailRowsRepository:
         from prisma.models import LiteLLM_GuardrailsTable
 
         rows: Final = await self._repository.records_by_guardrail_name_in_and_status(
-            list(guardrail_name_in), status, use_writer=use_writer
+            list(guardrail_name_in), status, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]
 

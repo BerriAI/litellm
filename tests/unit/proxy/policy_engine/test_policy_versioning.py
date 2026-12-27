@@ -20,6 +20,8 @@ from litellm.types.proxy.policy_engine import (
     PolicyUpdateRequest,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_row(
     policy_id="pid-1",

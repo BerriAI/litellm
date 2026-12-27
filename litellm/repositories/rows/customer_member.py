@@ -18,6 +18,6 @@ class CustomerMemberRowsRepository:
         from prisma.models import LiteLLM_CustomerMemberTable
 
         rows: Final = await self._repository.records_by_parent_team_ids_has_some(
-            list(parent_team_ids_has_some), use_writer=use_writer
+            list(parent_team_ids_has_some), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_CustomerMemberTable.model_validate_json(row) for row in rows]

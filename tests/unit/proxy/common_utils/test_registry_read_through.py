@@ -9,6 +9,8 @@ import pytest
 from litellm.proxy.common_utils.registry_read_through import RegistryReadThrough, ThrottledTableReload
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm import Router
     from litellm.proxy._types import LiteLLM_ProxyModelTable

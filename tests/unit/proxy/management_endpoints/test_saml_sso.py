@@ -54,6 +54,8 @@ from litellm.proxy.management_endpoints.types import CustomOpenID
 from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import SSOIdentityAssertion
 from litellm.redis.stores.auth_cache import AuthObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _shared_cache(store: InMemoryCache | None = None) -> DualCache:
     """A DualCache whose replay guard is backed by a shared, atomic store.

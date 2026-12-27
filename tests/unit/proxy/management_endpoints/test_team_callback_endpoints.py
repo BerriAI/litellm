@@ -34,6 +34,8 @@ from litellm.proxy.management_endpoints.team_callback_endpoints import (
     router,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _NoOrgAdmins:
     async def is_org_admin(self, user_id: str, organization_id: str) -> bool:

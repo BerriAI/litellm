@@ -24,6 +24,8 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:

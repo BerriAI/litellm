@@ -8,13 +8,12 @@ from prisma.types import DatasourceOverride
 
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories.database import Database
 
 
 @asynccontextmanager
 async def connected_prisma(database_url: str | None = None) -> AsyncIterator[Prisma]:
-    client: Final = Prisma(
-        datasource=DatasourceOverride(url=database_url)
-    ) if database_url is not None else Prisma()
+    client: Final = Prisma(datasource=DatasourceOverride(url=database_url)) if database_url is not None else Prisma()
     await client.connect()
     try:
         yield client
@@ -33,3 +32,16 @@ async def connected_proxy_prisma(database_url: str | None = None) -> AsyncIterat
         yield client
     finally:
         await client.disconnect()
+
+
+@asynccontextmanager
+async def connected_proxy_database(writer_url: str, reader_url: str | None = None) -> AsyncIterator[PrismaClient]:
+    client: Final = PrismaClient(database_url=writer_url, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
+    await client.connect()
+    database: Final = await Database.open(
+        client, writer_url, reader_url, writer_connections=4, reader_connections=2 if reader_url else 0
+    )
+    try:
+        yield client
+    finally:
+        await database.aclose()

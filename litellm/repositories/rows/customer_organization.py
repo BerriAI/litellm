@@ -18,7 +18,7 @@ class CustomerOrganizationRowsRepository:
         from prisma.models import LiteLLM_CustomerOrganizationTable
 
         row: Final = await self._repository.record_by_customer_org_id_with_budget(
-            customer_org_id, use_writer=use_writer
+            customer_org_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_CustomerOrganizationTable, row)
 
@@ -26,7 +26,7 @@ class CustomerOrganizationRowsRepository:
         self, budget_template_ids_has: str, *, use_writer: bool = False
     ) -> int:
         return await self._repository.count_records_by_budget_template_ids_has(
-            budget_template_ids_has, use_writer=use_writer
+            budget_template_ids_has, use_writer=rust_database.read_from_writer(use_writer)
         )
 
     async def records_by_budget_id(
@@ -34,5 +34,7 @@ class CustomerOrganizationRowsRepository:
     ) -> Sequence["LiteLLM_CustomerOrganizationTable"]:
         from prisma.models import LiteLLM_CustomerOrganizationTable
 
-        rows: Final = await self._repository.records_by_budget_id(budget_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_budget_id(
+            budget_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_CustomerOrganizationTable.model_validate_json(row) for row in rows]

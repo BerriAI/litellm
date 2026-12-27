@@ -19,7 +19,7 @@ class McpUserCredentialsRowsRepository:
         from prisma.models import LiteLLM_MCPUserCredentials
 
         rows: Final = await self._repository.records_by_user_id_and_server_id_in(
-            user_id, list(server_id_in), use_writer=use_writer
+            user_id, list(server_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]
 
@@ -28,7 +28,9 @@ class McpUserCredentialsRowsRepository:
     ) -> Sequence["LiteLLM_MCPUserCredentials"]:
         from prisma.models import LiteLLM_MCPUserCredentials
 
-        rows: Final = await self._repository.records_by_server_id(server_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_server_id(
+            server_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]
 
     async def records_by_server_id_in(
@@ -36,7 +38,9 @@ class McpUserCredentialsRowsRepository:
     ) -> Sequence["LiteLLM_MCPUserCredentials"]:
         from prisma.models import LiteLLM_MCPUserCredentials
 
-        rows: Final = await self._repository.records_by_server_id_in(list(server_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_server_id_in(
+            list(server_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in rows]
 
     async def delete_rows_by_user_id_and_server_id_and_credential_b64(

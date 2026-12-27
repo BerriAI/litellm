@@ -17,7 +17,9 @@ class OrganizationMembershipRowsRepository:
     ) -> Sequence["LiteLLM_OrganizationMembership"]:
         from prisma.models import LiteLLM_OrganizationMembership
 
-        rows: Final = await self._repository.records_by_user_id(user_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in rows]
 
     async def records_by_user_id_in(
@@ -25,7 +27,9 @@ class OrganizationMembershipRowsRepository:
     ) -> Sequence["LiteLLM_OrganizationMembership"]:
         from prisma.models import LiteLLM_OrganizationMembership
 
-        rows: Final = await self._repository.records_by_user_id_in(list(user_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id_in(
+            list(user_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in rows]
 
     async def records_by_user_id_and_user_role(
@@ -33,7 +37,9 @@ class OrganizationMembershipRowsRepository:
     ) -> Sequence["LiteLLM_OrganizationMembership"]:
         from prisma.models import LiteLLM_OrganizationMembership
 
-        rows: Final = await self._repository.records_by_user_id_and_user_role(user_id, user_role, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_user_id_and_user_role(
+            user_id, user_role, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in rows]
 
     async def records_by_user_id_and_organization_id_and_user_role(
@@ -42,7 +48,7 @@ class OrganizationMembershipRowsRepository:
         from prisma.models import LiteLLM_OrganizationMembership
 
         rows: Final = await self._repository.records_by_user_id_and_organization_id_and_user_role(
-            user_id, organization_id, user_role, use_writer=use_writer
+            user_id, organization_id, user_role, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in rows]
 

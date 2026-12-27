@@ -21,6 +21,8 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.key_rotation_manager import KeyRotationManager
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def disable_audit_logging_for_mocked_key(monkeypatch: pytest.MonkeyPatch):

@@ -22,6 +22,8 @@ from prisma.actions import LiteLLM_TeamTableActions
 from litellm.proxy.management_endpoints.tool_management_endpoints import router
 from litellm.types.tool_management import LiteLLM_ToolTableRow
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # --- helpers ---
 
 

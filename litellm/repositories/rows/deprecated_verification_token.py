@@ -17,7 +17,9 @@ class DeprecatedVerificationTokenRowsRepository:
     ) -> "LiteLLM_DeprecatedVerificationToken | None":
         from prisma.models import LiteLLM_DeprecatedVerificationToken
 
-        row: Final = await self._repository.record_by_token(token, use_writer=use_writer)
+        row: Final = await self._repository.record_by_token(
+            token, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_DeprecatedVerificationToken, row)
 
     async def delete_rows_by_revoke_at_lt(self, revoke_at_lt: datetime) -> int:

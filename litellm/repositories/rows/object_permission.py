@@ -17,13 +17,15 @@ class ObjectPermissionRowsRepository:
     ) -> "LiteLLM_ObjectPermissionTable | None":
         from prisma.models import LiteLLM_ObjectPermissionTable
 
-        row: Final = await self._repository.record_by_object_permission_id(object_permission_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_object_permission_id(
+            object_permission_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_ObjectPermissionTable, row)
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_ObjectPermissionTable"]:
         from prisma.models import LiteLLM_ObjectPermissionTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in rows]
 
     async def records_by_blocked_tools_has_with_verification_tokens_and_teams(
@@ -32,7 +34,7 @@ class ObjectPermissionRowsRepository:
         from prisma.models import LiteLLM_ObjectPermissionTable
 
         rows: Final = await self._repository.records_by_blocked_tools_has_with_verification_tokens_and_teams(
-            blocked_tools_has, use_writer=use_writer
+            blocked_tools_has, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in rows]
 

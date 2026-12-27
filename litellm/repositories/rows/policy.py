@@ -16,13 +16,15 @@ class PolicyRowsRepository:
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_PolicyTable"]:
         from prisma.models import LiteLLM_PolicyTable
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_PolicyTable.model_validate_json(row) for row in rows]
 
     async def record_by_policy_id(self, policy_id: str, *, use_writer: bool = False) -> "LiteLLM_PolicyTable | None":
         from prisma.models import LiteLLM_PolicyTable
 
-        row: Final = await self._repository.record_by_policy_id(policy_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_policy_id(
+            policy_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_PolicyTable, row)
 
     async def first_record_by_policy_name_and_version_status(
@@ -31,7 +33,7 @@ class PolicyRowsRepository:
         from prisma.models import LiteLLM_PolicyTable
 
         row: Final = await self._repository.first_record_by_policy_name_and_version_status(
-            policy_name, version_status, use_writer=use_writer
+            policy_name, version_status, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_PolicyTable, row)
 
@@ -41,7 +43,7 @@ class PolicyRowsRepository:
         from prisma.models import LiteLLM_PolicyTable
 
         row: Final = await self._repository.first_record_by_policy_name_by_version_number_desc(
-            policy_name, use_writer=use_writer
+            policy_name, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_PolicyTable, row)
 
@@ -51,7 +53,7 @@ class PolicyRowsRepository:
         from prisma.models import LiteLLM_PolicyTable
 
         rows: Final = await self._repository.records_by_policy_name_by_version_number_desc(
-            policy_name, use_writer=use_writer
+            policy_name, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_PolicyTable.model_validate_json(row) for row in rows]
 
@@ -61,7 +63,7 @@ class PolicyRowsRepository:
         from prisma.models import LiteLLM_PolicyTable
 
         rows: Final = await self._repository.records_by_version_status_in_by_created_at_desc(
-            list(version_status_in), use_writer=use_writer
+            list(version_status_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_PolicyTable.model_validate_json(row) for row in rows]
 

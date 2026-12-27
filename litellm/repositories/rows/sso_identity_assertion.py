@@ -17,13 +17,15 @@ class SsoIdentityAssertionRowsRepository:
     ) -> "LiteLLM_SSOIdentityAssertion | None":
         from prisma.models import LiteLLM_SSOIdentityAssertion
 
-        row: Final = await self._repository.record_by_user_id(user_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_user_id(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_SSOIdentityAssertion, row)
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_SSOIdentityAssertion"]:
         from prisma.models import LiteLLM_SSOIdentityAssertion
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_SSOIdentityAssertion.model_validate_json(row) for row in rows]
 
     async def upsert_user_id_and_assertion_b64(

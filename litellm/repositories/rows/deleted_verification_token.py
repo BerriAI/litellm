@@ -17,7 +17,9 @@ class DeletedVerificationTokenRowsRepository:
     ) -> "LiteLLM_DeletedVerificationToken | None":
         from prisma.models import LiteLLM_DeletedVerificationToken
 
-        row: Final = await self._repository.first_record_by_token_by_deleted_at_desc(token, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_token_by_deleted_at_desc(
+            token, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_DeletedVerificationToken, row)
 
     async def first_record_by_key_id_by_deleted_at_asc(
@@ -25,7 +27,9 @@ class DeletedVerificationTokenRowsRepository:
     ) -> "LiteLLM_DeletedVerificationToken | None":
         from prisma.models import LiteLLM_DeletedVerificationToken
 
-        row: Final = await self._repository.first_record_by_key_id_by_deleted_at_asc(key_id, use_writer=use_writer)
+        row: Final = await self._repository.first_record_by_key_id_by_deleted_at_asc(
+            key_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_DeletedVerificationToken, row)
 
     async def records_by_token_in(
@@ -33,5 +37,7 @@ class DeletedVerificationTokenRowsRepository:
     ) -> Sequence["LiteLLM_DeletedVerificationToken"]:
         from prisma.models import LiteLLM_DeletedVerificationToken
 
-        rows: Final = await self._repository.records_by_token_in(list(token_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_token_in(
+            list(token_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_DeletedVerificationToken.model_validate_json(row) for row in rows]

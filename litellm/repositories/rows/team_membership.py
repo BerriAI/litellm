@@ -15,7 +15,9 @@ class TeamMembershipRowsRepository:
     async def records_by_team_id(self, team_id: str, *, use_writer: bool = False) -> Sequence["LiteLLM_TeamMembership"]:
         from prisma.models import LiteLLM_TeamMembership
 
-        rows: Final = await self._repository.records_by_team_id(team_id, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_team_id(
+            team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in rows]
 
     async def records_by_team_id_and_budget_id_not_with_budget(
@@ -24,7 +26,7 @@ class TeamMembershipRowsRepository:
         from prisma.models import LiteLLM_TeamMembership
 
         rows: Final = await self._repository.records_by_team_id_and_budget_id_not_with_budget(
-            team_id, budget_id_not, use_writer=use_writer
+            team_id, budget_id_not, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in rows]
 
@@ -34,7 +36,7 @@ class TeamMembershipRowsRepository:
         from prisma.models import LiteLLM_TeamMembership
 
         rows: Final = await self._repository.records_by_team_id_in_and_user_id_with_budget(
-            list(team_id_in), user_id, use_writer=use_writer
+            list(team_id_in), user_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in rows]
 

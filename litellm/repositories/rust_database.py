@@ -12,6 +12,7 @@ from typing import Final, NoReturn, TypeVar
 
 from pydantic import BaseModel
 
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.rust_bridge._rust import RustDatabase
 
 RepositoryT = TypeVar("RepositoryT")
@@ -75,6 +76,10 @@ def required_repository(kind: Callable[[RustDatabase], RepositoryT]) -> Reposito
     if found is None:
         _raise_no_db_connected()
     return found
+
+
+def read_from_writer(requested: bool) -> bool:
+    return requested or strict_cache_refill()
 
 
 def connected_repository(kind: Callable[[RustDatabase], RepositoryT], client: object) -> RepositoryT:

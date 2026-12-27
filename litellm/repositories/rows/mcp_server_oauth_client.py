@@ -17,13 +17,15 @@ class McpServerOauthClientRowsRepository:
     ) -> "LiteLLM_MCPServerOAuthClient | None":
         from prisma.models import LiteLLM_MCPServerOAuthClient
 
-        row: Final = await self._repository.record_by_server_id(server_id, use_writer=use_writer)
+        row: Final = await self._repository.record_by_server_id(
+            server_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return rust_database.decode(LiteLLM_MCPServerOAuthClient, row)
 
     async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_MCPServerOAuthClient"]:
         from prisma.models import LiteLLM_MCPServerOAuthClient
 
-        rows: Final = await self._repository.records(use_writer=use_writer)
+        rows: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_MCPServerOAuthClient.model_validate_json(row) for row in rows]
 
     async def records_by_server_id_in(
@@ -31,7 +33,9 @@ class McpServerOauthClientRowsRepository:
     ) -> Sequence["LiteLLM_MCPServerOAuthClient"]:
         from prisma.models import LiteLLM_MCPServerOAuthClient
 
-        rows: Final = await self._repository.records_by_server_id_in(list(server_id_in), use_writer=use_writer)
+        rows: Final = await self._repository.records_by_server_id_in(
+            list(server_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_MCPServerOAuthClient.model_validate_json(row) for row in rows]
 
     async def insert_if_absent(self, server_id: str, credentials: str | None) -> "LiteLLM_MCPServerOAuthClient | None":

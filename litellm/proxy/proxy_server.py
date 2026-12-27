@@ -13022,7 +13022,7 @@ class ProxyStartupEvent:
                 verbose_proxy_logger.info("Recorded heuristic-v1 tuning baseline for %s auto-router(s)", len(snapshot))
                 return snapshot
             competing_row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
-                TUNING_BASELINE_PARAM_NAME
+                TUNING_BASELINE_PARAM_NAME, use_writer=True
             )
             competing_value: Final = None if competing_row is None else competing_row.param_value
             competing_decoded: Final = as_str_mapping(

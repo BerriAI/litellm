@@ -18,6 +18,8 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     UnrestrictedAgentAccess,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 # ---------------------------------------------------------------------------
 # /team/daily/activity — per-team admin/permission requirement

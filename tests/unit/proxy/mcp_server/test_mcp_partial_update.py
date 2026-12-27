@@ -26,6 +26,8 @@ from litellm.proxy.mcp_server.db import (
 )
 from litellm.types.mcp_server.mcp_server_manager import PinnedMCPTool
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _credentials_cleared(value) -> bool:
     """The clear sentinel after the edge translation: prisma Json(None) (SQL null) or a bare None."""

@@ -10463,7 +10463,7 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variabl
         new_master_key="sk-new-master-key",
     )
 
-    stored = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    stored = json.loads(prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"])
     rotated = decrypt_if_encrypted_with(stored["ROTATION_TEST_ENCRYPTED"], "sk-new-master-key")
     assert {**stored, "ROTATION_TEST_ENCRYPTED": rotated} == {
         "ROTATION_TEST_ENCRYPTED": "stored-encrypted",
@@ -10506,7 +10506,7 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_an_environment_vari
         new_master_key="sk-new-master-key",
     )
 
-    stored = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    stored = json.loads(prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"])
     assert {key: decrypt_if_encrypted_with(value, "sk-new-master-key") for key, value in stored.items()} == {
         "ROTATION_TEST_SAVED_A_MOMENT_AGO": "saved-a-moment-ago"
     }
@@ -10602,7 +10602,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     )
 
     model_params: Final = tx.litellm_proxymodeltable.update_many.call_args.kwargs["data"]["litellm_params"].data
-    env_vars: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    env_vars: Final = json.loads(prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"])
     stored: Final = {
         "model": model_params["api_key"],
         "credential": rust_auth_stores.credential.rows[0]["credential_values"]["api_key"],

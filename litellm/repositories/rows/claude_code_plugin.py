@@ -16,7 +16,7 @@ class ClaudeCodePluginRowsRepository:
     async def record_by_name(self, name: str, *, use_writer: bool = False) -> "LiteLLM_ClaudeCodePluginTable | None":
         from prisma.models import LiteLLM_ClaudeCodePluginTable
 
-        row: Final = await self._repository.record_by_name(name, use_writer=use_writer)
+        row: Final = await self._repository.record_by_name(name, use_writer=rust_database.read_from_writer(use_writer))
         return rust_database.decode(LiteLLM_ClaudeCodePluginTable, row)
 
     async def records_by_enabled(
@@ -24,7 +24,9 @@ class ClaudeCodePluginRowsRepository:
     ) -> Sequence["LiteLLM_ClaudeCodePluginTable"]:
         from prisma.models import LiteLLM_ClaudeCodePluginTable
 
-        rows: Final = await self._repository.records_by_enabled(enabled, use_writer=use_writer)
+        rows: Final = await self._repository.records_by_enabled(
+            enabled, use_writer=rust_database.read_from_writer(use_writer)
+        )
         return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in rows]
 
     async def delete_by_name(self, name: str) -> "LiteLLM_ClaudeCodePluginTable | None":
