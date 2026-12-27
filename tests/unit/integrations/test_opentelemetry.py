@@ -3806,6 +3806,24 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
             ],
         )
 
+    def test_system_instructions_that_are_not_content_blocks_do_not_stop_later_attributes(self):
+        span = MagicMock()
+        OpenTelemetry().set_attributes(
+            span=span,
+            kwargs={
+                "model": "claude-opus-5-5",
+                "system": ["be nice"],
+                "optional_params": {},
+                "litellm_params": {"custom_llm_provider": "anthropic"},
+                "standard_logging_object": {"id": "test-id", "call_type": "acompletion", "metadata": {}},
+            },
+            response_obj={"model": "claude-opus-5-5"},
+        )
+
+        attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+        self.assertIn("gen_ai.operation.name", attributes)
+        self.assertNotIn("gen_ai.system_instructions", attributes)
+
     def test_embedding_token_array_input_does_not_stop_later_attributes(self):
         for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], [{"role": "user", "content": "hi"}, [1, 2, 3]]):
             with self.subTest(tokens=tokens):
