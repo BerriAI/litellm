@@ -337,6 +337,10 @@ def current_image_pick() -> ImagePick | None:
 
 
 def end_image_pick() -> None:
+    pick: Final = _image_pick.get()
+    if pick is not None:
+        pick.estimates.clear()
+        pick.unread_urls.clear()
     _ = _image_pick.set(None)
 
 
@@ -379,12 +383,9 @@ def _reusable(sizing: _Sizing) -> bool:
 
 
 def _url_image_dimensions(url: str) -> tuple[int, int]:
-    if _image_urls_sized_by_the_attempt.get():
-        pick: Final = _image_pick.get()
-        if pick is not None:
-            pick.unread_urls.add(url)
-        raise ValueError("An image URL is sized by the attempt's itpm check, not before the pick")
     sizes: Final = _image_sizes_this_call.get()
+    if _image_urls_sized_by_the_attempt.get():
+        return _size_read_earlier_in_the_call(sizes, url)
     if sizes is None:
         return _downloaded_image_size(url).dimensions
     known: Final = sizes.get(url)
@@ -417,6 +418,16 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
 def _note_unread(claim: _Sizing, url: str) -> None:
     if isinstance(claim.batch, ImagePick):
         claim.batch.unread_urls.add(url)
+
+
+def _size_read_earlier_in_the_call(sizes: Mapping[str, _Sizing] | None, url: str) -> tuple[int, int]:
+    known: Final = None if sizes is None else sizes.get(url)
+    if known is not None and known.size.done() and not _not_read_from_an_image(known.size):
+        return known.size.result().dimensions
+    pick: Final = _image_pick.get()
+    if pick is not None:
+        pick.unread_urls.add(url)
+    raise ValueError("An image URL is sized by the attempt's itpm check, not before the pick")
 
 
 def _downloaded_image_size(url: str) -> _ImageSize:

@@ -645,10 +645,8 @@ impl<H: RouterHost> Call<'_, H> {
         let over_this_deployment = error
             .attempt()
             .is_some_and(|failure| failure.is_a("RequestOverDeploymentItpmError"));
-        if self.raises_without_fallback(snapshot, request, &error) {
-            if over_this_deployment {
-                return self.same_group_hop(level, error, routed, failed_id).await;
-            }
+        let fallbacks_off = self.raises_without_fallback(snapshot, request, &error);
+        if fallbacks_off && !over_this_deployment {
             return Err(error);
         }
         // `async_function_with_fallbacks_common_utils` lists the group's deployments
@@ -670,7 +668,7 @@ impl<H: RouterHost> Call<'_, H> {
             &error,
             passed.as_ref(),
         );
-        if !order_path {
+        if !order_path && !fallbacks_off {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
                 model: level.target.group.clone(),
@@ -707,6 +705,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .await
             {
                 Ok(response) => return Ok(response),
+                Err(raised) if fallbacks_off => return Err(raised.unwrap_or(error)),
                 Err(Some(raised))
                     if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
                 {
@@ -724,6 +723,29 @@ impl<H: RouterHost> Call<'_, H> {
                     return Err(raised.unwrap_or(error));
                 }
             }
+        }
+        if order_path && over_this_deployment {
+            let tiers: Vec<Next> = targets
+                .iter()
+                .flatten()
+                .filter(|next| matches!(next, Next::Order(..) | Next::OrderPeers(..)))
+                .cloned()
+                .collect();
+            if !tiers.is_empty() {
+                match self.run_fallbacks(&mut level, tiers, true).await {
+                    Ok(response) => return Ok(response),
+                    Err(raised) if fallbacks_off => return Err(raised.unwrap_or(error)),
+                    Err(Some(raised))
+                        if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                    {
+                        return Err(raised);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if fallbacks_off {
+            return Err(error);
         }
         let Some(targets) = targets else {
             self.host.observe(&RouterEvent::FallbacksFailed {
@@ -1060,38 +1082,6 @@ impl<H: RouterHost> Call<'_, H> {
             }
             Err(last_hop_error)
         })
-    }
-
-    /// The hop a request alone over the picked deployment's itpm takes when its fallbacks are
-    /// off: its own group re-picked without the deployments that refused it, and the refusal
-    /// raised once none is left, since that hop sends it to no other model.
-    async fn same_group_hop(
-        &self,
-        mut level: Level<'_>,
-        error: Error,
-        routed: Option<String>,
-        failed_id: Option<String>,
-    ) -> Result<RouterResponse<H::Response>, Error> {
-        level.target.routed = routed;
-        level.target.failover_excluded =
-            failed_in_order_levels(&level, level.target.routed.as_deref());
-        let failover = match self
-            .weighted_failover(&level, &error, failed_id.as_deref())
-            .await
-        {
-            Ok(Some(failover)) => failover,
-            Ok(None) => return Err(error),
-            Err(raised) => {
-                self.level_failed(&level, &raised, true);
-                return Err(raised);
-            }
-        };
-        if let Next::Failover(_, excluded) = &failover {
-            level.target.failover_excluded = excluded.clone();
-        }
-        self.run_fallbacks(&mut level, vec![failover], true)
-            .await
-            .map_err(|raised| raised.unwrap_or(error))
     }
 
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the

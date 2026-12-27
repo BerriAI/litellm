@@ -3191,9 +3191,10 @@ async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_downl
 
 
 def _weighted_deployment(
-    model_name: str, mock_response: str, weight: int, itpm: int | None = None
+    model_name: str, mock_response: str, weight: int, itpm: int | None = None, order: int | None = None
 ) -> dict[str, object]:
     itpm_params: Final = {} if itpm is None else {"itpm": itpm}
+    order_params: Final = {} if order is None else {"order": order}
     return {
         "model_name": model_name,
         "litellm_params": {
@@ -3202,6 +3203,7 @@ def _weighted_deployment(
             "mock_response": mock_response,
             "weight": weight,
             **itpm_params,
+            **order_params,
         },
         "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
     }
@@ -3368,6 +3370,37 @@ async def test_a_request_to_a_group_of_itpm_deployments_is_counted_once_for_its_
             pass
 
     assert len(counted_models) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_settings"),
+    [({}, {}), ({}, {"disable_fallbacks": True}), ({"max_fallbacks": 0}, {})],
+    ids=["fallbacks-on", "request-disables-fallbacks", "router-allows-no-fallback"],
+)
+async def test_an_image_too_big_for_the_first_order_tier_goes_to_the_next_tier(
+    router_settings: Mapping[str, object], request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "roomy", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **router_settings,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "roomy"
+    assert image.call_count == 1
 
 
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:

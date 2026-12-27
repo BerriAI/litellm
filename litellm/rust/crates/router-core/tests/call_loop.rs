@@ -2443,6 +2443,51 @@ async fn a_request_over_one_deployments_itpm_re_picks_its_group_with_fallbacks_o
     assert_ne!(selected[0], selected[1]);
 }
 
+#[rstest]
+#[case::fallbacks_on(request(), json!({}))]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() }, json!({}))]
+#[case::no_fallback_allowed(request(), json!({"max_fallbacks": 0}))]
+#[tokio::test]
+async fn a_request_over_the_first_order_tiers_itpm_goes_to_the_next_tier_uncounted(
+    #[case] call: RouterRequest,
+    #[case] dynamic: serde_json::Value,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm()],
+    ));
+    let router = router(tiers(true), dynamic, host.clone());
+    let response = router.call(Op::from("acompletion"), call).await.unwrap();
+    assert_eq!(
+        (
+            response.deployment_id.as_str(),
+            response.attempted_fallbacks
+        ),
+        ("p2", 0)
+    );
+    assert_eq!(host.selected(), ["p1", "p2"]);
+}
+
+#[tokio::test]
+async fn a_plain_rate_limit_on_the_first_order_tier_with_fallbacks_disabled_stays_refused() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![plain_rate_limit()]));
+    let router = router(tiers(true), json!({}), host.clone());
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                disable_fallbacks: true,
+                ..request()
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.status == Some(429)),
+        "{refused:?}"
+    );
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 #[tokio::test]
 async fn re_picking_a_group_too_small_for_a_request_counts_only_the_fallback_after_it() {
     let host = Arc::new(ScriptedHost::failing(

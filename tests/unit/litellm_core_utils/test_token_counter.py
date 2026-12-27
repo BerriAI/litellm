@@ -4729,6 +4729,20 @@ def test_the_fit_check_leaves_an_image_url_for_the_attempt_to_download(monkeypat
     assert downloads.urls == [url]
 
 
+def test_the_fit_check_reuses_an_image_size_its_call_already_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        attempted: Final = get_image_dimensions(url)
+        with image_urls_left_for_the_attempt():
+            refit: Final = get_image_dimensions(url)
+
+    assert (attempted, refit) == ((512, 384), (512, 384))
+    assert downloads.urls == [url]
+
+
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:
     outcome: Final[Future[tuple[int, int]]] = Future()
     context: Final = contextvars.copy_context()
