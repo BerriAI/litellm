@@ -54,6 +54,9 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         for k, v in non_default_params.items():
             if k in supported_params:
                 optional_params[k] = v
+        # OVHcloud documents `diarize` (speaker separation) as its own form field.
+        if non_default_params.get("diarize") is not None:
+            optional_params["diarize"] = non_default_params["diarize"]
         return optional_params
 
     def get_complete_url(
@@ -125,6 +128,12 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             value = optional_params.get(key)
             if value is not None:
                 form_fields[key] = value
+
+        # OVHcloud expects `diarize` as a plain form field spelled "true" or "false".
+        diarize: Final = optional_params.get("diarize")
+        if diarize is not None:
+            lowered: Final = str(diarize).lower()
+            form_fields["diarize"] = lowered if lowered in ("true", "false") else diarize
 
         files: Final = {
             "file": (
