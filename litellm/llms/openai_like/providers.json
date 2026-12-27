@@ -230,6 +230,16 @@
       "max_completion_tokens": "max_tokens"
     }
   },
+  "blazeinfer": {
+    "base_url": "https://fast.blazeinfer.ai/v1",
+    "api_key_env": "BLAZEINFER_API_KEY",
+    "api_base_env": "BLAZEINFER_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
+  },
   "coralbricks": {
     "base_url": "https://inference.coralbricks.ai/v1",
     "api_key_env": "CORALBRICKS_API_KEY",
