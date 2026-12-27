@@ -9,6 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
 import pytest
+from pydantic_core import to_json
 
 import litellm
 from litellm.caching.caching import DualCache
@@ -27,7 +28,9 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     routed_models_of,
     team_member_budget_entity_id,
 )
+from litellm.repositories import rust_database
 from litellm.router import Router
+from litellm.rust_bridge._rust import RustBudgetWindowSpendRepository
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.utils import LiteLLMBatch, LiteLLMRealtimeStreamLoggingObject, ModelResponse, Usage
 from litellm.types.videos.main import VideoObject
@@ -626,31 +629,31 @@ class _WindowSpendDatabase:
         self.queued: tuple[WindowSpendTransaction, ...] = ()
         self.reachable = True
 
-    @property
-    def litellm_budgetwindowspend(self) -> "_WindowSpendDatabase":
-        return self
-
-    async def find_unique(self, where: Mapping[str, Mapping[str, str]]) -> _WindowRow | None:
+    async def find(
+        self, entity_type: str, entity_id: str, window_duration: str, *, use_writer: bool = False
+    ) -> str | None:
         await asyncio.sleep(0)
         self._answer()
-        return self.rows.get(where["entity_type_entity_id_window_duration"]["entity_id"])
+        row: Final = self.rows.get(entity_id)
+        return None if row is None else to_json(row).decode()
 
-    async def execute_raw(
+    async def open(
         self,
-        query: str,
         entity_type: str,
         entity_id: str,
         window_duration: str,
         window_start: datetime,
         replaces_window_start: datetime | None,
-    ) -> int:
+    ) -> None:
         await asyncio.sleep(0)
         self._answer()
         stored: Final = self.rows.get(entity_id)
-        if stored is not None and (replaces_window_start is None or stored.window_start > replaces_window_start):
-            return 0
-        self.rows = MappingProxyType({**self.rows, entity_id: _WindowRow(window_start=window_start, spend=0.0)})
-        return 1
+        if stored is not None and (
+            replaces_window_start is None or stored.window_start > replaces_window_start.replace(tzinfo=None)
+        ):
+            return
+        row: Final = _WindowRow(window_start=window_start.replace(tzinfo=None), spend=0.0)
+        self.rows = MappingProxyType({**self.rows, entity_id: row})
 
     async def queue(self, transaction: WindowSpendTransaction) -> None:
         self.queued = (*self.queued, transaction)
@@ -668,6 +671,16 @@ class _WindowSpendDatabase:
     def _answer(self) -> None:
         if not self.reachable:
             raise ConnectionError("database is unreachable")
+
+
+@pytest.fixture(autouse=True)
+def window_database(monkeypatch: pytest.MonkeyPatch) -> _WindowSpendDatabase:
+    database: Final = _WindowSpendDatabase()
+    previous: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database, "repository", lambda kind: database if kind is RustBudgetWindowSpendRepository else previous(kind)
+    )
+    return database
 
 
 def _upsert_window_spend(
@@ -1036,9 +1049,11 @@ async def test_a_team_model_is_gated_and_charged_under_its_public_name(budget_en
 
 
 @pytest.mark.asyncio
-async def test_spend_charged_while_the_database_is_unreachable_reaches_the_shared_window_without_wiping_it():
+async def test_spend_charged_while_the_database_is_unreachable_reaches_the_shared_window_without_wiping_it(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": ROOMY_CAP}
-    database: Final = _WindowSpendDatabase()
+    database: Final = window_database
     clock: Final = _Clock()
     clock.advance(WINDOW_EPOCH)
     replica_a: Final = _family_limiter(shared_windows=database.replica(), clock=clock.now)
@@ -1071,9 +1086,11 @@ async def test_spend_charged_while_the_database_is_unreachable_reaches_the_share
 
 
 @pytest.mark.asyncio
-async def test_end_user_windows_stay_on_the_replica_without_redis():
+async def test_end_user_windows_stay_on_the_replica_without_redis(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": FAMILY_CAP}
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     limiter: Final = _family_limiter(shared_windows=table.replica())
 
     await _log_success(
@@ -1171,9 +1188,11 @@ def test_glob_entries_match_the_whole_model_name_with_only_star_as_a_wildcard(pa
 
 
 @pytest.mark.asyncio
-async def test_replicas_without_redis_enforce_one_family_cap_together():
+async def test_replicas_without_redis_enforce_one_family_cap_together(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": FAMILY_CAP}
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     replica_a: Final = _family_limiter(shared_windows=table.replica())
     replica_b: Final = _family_limiter(shared_windows=table.replica())
 
@@ -1185,10 +1204,12 @@ async def test_replicas_without_redis_enforce_one_family_cap_together():
 
 
 @pytest.mark.asyncio
-async def test_replicas_sharing_redis_enforce_the_family_cap_without_the_database():
+async def test_replicas_sharing_redis_enforce_the_family_cap_without_the_database(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": FAMILY_CAP}
     redis: Final = _SharedRedisDouble()
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     replica_a: Final = _family_limiter(
         dual_cache=DualCache(redis_cache=redis),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
         shared_windows=table.replica(),
@@ -1208,9 +1229,11 @@ async def test_replicas_sharing_redis_enforce_the_family_cap_without_the_databas
 
 
 @pytest.mark.asyncio
-async def test_a_replica_charges_the_open_shared_window_instead_of_restarting_it():
+async def test_a_replica_charges_the_open_shared_window_instead_of_restarting_it(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": {"budget_limit": CHAT_COST * 1.5, "time_period": "1d"}}
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     clock: Final = _Clock()
     clock.advance(WINDOW_EPOCH)
     replica_a: Final = _family_limiter(shared_windows=table.replica(), clock=clock.now)
@@ -1228,9 +1251,11 @@ async def test_a_replica_charges_the_open_shared_window_instead_of_restarting_it
 
 
 @pytest.mark.asyncio
-async def test_key_info_on_one_replica_reports_spend_from_every_replica():
+async def test_key_info_on_one_replica_reports_spend_from_every_replica(
+    window_database: _WindowSpendDatabase,
+):
     budget: Final = {"claude-opus*": ROOMY_CAP}
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     replica_a: Final = _family_limiter(shared_windows=table.replica())
     replica_b: Final = _family_limiter(shared_windows=table.replica())
 
@@ -1251,9 +1276,11 @@ async def test_key_info_on_one_replica_reports_spend_from_every_replica():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budget_model", ["claude-opus*", "claude-opus-4-8"])
-async def test_replicas_starting_a_window_moments_apart_keep_each_others_spend(budget_model: str):
+async def test_replicas_starting_a_window_moments_apart_keep_each_others_spend(
+    budget_model: str, window_database: _WindowSpendDatabase,
+):
     budget: Final = {budget_model: ROOMY_CAP}
-    table: Final = _WindowSpendDatabase()
+    table: Final = window_database
     clock: Final = _Clock()
     clock.advance(WINDOW_EPOCH)
     replica_a: Final = _family_limiter(shared_windows=table.replica(), clock=clock.now)

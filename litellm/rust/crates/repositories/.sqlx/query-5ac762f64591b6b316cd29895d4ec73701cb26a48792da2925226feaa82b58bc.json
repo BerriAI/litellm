@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BudgetWindowSpend\"\n    (entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at)\nVALUES ($1, $2, $3, $4, 0, $4, $4)\nON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE\nSET window_start = EXCLUDED.window_start, spend = 0, updated_at = EXCLUDED.updated_at\nWHERE \"LiteLLM_BudgetWindowSpend\".window_start <= $5\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamp",
+        "Timestamp"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ac762f64591b6b316cd29895d4ec73701cb26a48792da2925226feaa82b58bc"
+}

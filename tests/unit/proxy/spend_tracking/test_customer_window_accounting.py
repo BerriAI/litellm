@@ -12,6 +12,8 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.accounting.projection import project
 from litellm.models.budget import BudgetLimit
+from litellm.models.budget_window_spend import BudgetWindowSpend
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     check_customer_hierarchy_windows,
@@ -58,7 +60,7 @@ LIMITS: Final = (
 
 
 @pytest.fixture
-def accounting_state(monkeypatch):
+def accounting_state(monkeypatch, rust_auth_stores: RustAuthStores):
     backend: Final = FakeSpendCounters()
     writer: Final = DBSpendUpdateWriter()
     prisma: Final = MagicMock()
@@ -66,7 +68,6 @@ def accounting_state(monkeypatch):
     prisma._spend_log_transactions_lock = asyncio.Lock()
     prisma.tool_usage_transactions = []
     prisma._tool_usage_transactions_lock = asyncio.Lock()
-    prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(ps, "spend_counter_store", backend.store())
     monkeypatch.setattr(ps, "proxy_logging_obj", SimpleNamespace(db_spend_update_writer=writer))
     monkeypatch.setattr(ps, "prisma_client", prisma)
@@ -132,36 +133,38 @@ async def test_accounting_snapshot_keeps_the_admitted_window_key(duration: str) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ("customer_org", "customer_team", "customer_member"))
-async def test_cold_counter_reseeds_exact_scope_without_scanning_logs(accounting_state, scope):
+async def test_cold_counter_reseeds_exact_scope_without_scanning_logs(
+    accounting_state, scope, rust_auth_stores: RustAuthStores
+):
     _, _, prisma = accounting_state
     counter: Final = customer_window_counters(scope, "member:one", LIMITS)[0]
-    prisma.db.litellm_budgetwindowspend.find_unique.return_value = SimpleNamespace(
+    rust_auth_stores.budget_window_spend.reader[
+        (counter.entity_type, counter.entity_id, counter.window_duration)
+    ] = BudgetWindowSpend(
         window_start=counter.window_start, spend=4.0
     )
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) == 4.0
-    prisma.db.litellm_budgetwindowspend.find_unique.assert_awaited_once_with(
-        where={
-            "entity_type_entity_id_window_duration": {
-                "entity_type": scope,
-                "entity_id": "member:one",
-                "window_duration": "1mo",
-            }
-        }
-    )
+    assert rust_auth_stores.budget_window_spend.lookups == [((scope, "member:one", "1mo"), False)]
     assert not prisma.db.litellm_spendlogs.group_by.called
 
 
 @pytest.mark.asyncio
-async def test_missing_period_is_zero_but_database_failure_remains_unknown(accounting_state):
+async def test_missing_period_is_zero_but_database_failure_remains_unknown(
+    accounting_state, rust_auth_stores: RustAuthStores
+):
     _, _, prisma = accounting_state
     counter: Final = customer_window_counters("customer_member", "member", LIMITS)[0]
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) == 0.0
-    prisma.db.litellm_budgetwindowspend.find_unique.side_effect = ConnectionError("unavailable")
+    rust_auth_stores.budget_window_spend.reader[
+        (counter.entity_type, counter.entity_id, counter.window_duration)
+    ] = ConnectionError("unavailable")
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) is None
 
 
 @pytest.mark.asyncio
-async def test_redis_failure_never_admits_from_incomplete_local_spend(accounting_state):
+async def test_redis_failure_never_admits_from_incomplete_local_spend(
+    accounting_state, rust_auth_stores: RustAuthStores
+):
     backend, _, prisma = accounting_state
     counter: Final = customer_window_counters("customer_member", "member", LIMITS)[0]
     backend.fail = True
@@ -178,7 +181,7 @@ async def test_redis_failure_never_admits_from_incomplete_local_spend(accounting
         )
         is None
     )
-    prisma.db.litellm_budgetwindowspend.find_unique.assert_not_awaited()
+    assert rust_auth_stores.budget_window_spend.lookups == []
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ import pytest
 from pydantic import BaseModel
 from pydantic_core import to_json
 
+from litellm.models.budget_window_spend import BudgetWindowSpend
 from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_TeamMembership,
@@ -31,6 +32,7 @@ from litellm.rust_bridge._rust import (
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustBudgetWindowSpendRepository,
     RustCredentialRepository,
     RustDatabaseFailure,
     RustEndUserRepository,
@@ -914,6 +916,43 @@ class FakeTagStore:
         return list(self._rows.reader)[:limit]
 
 
+WindowKey = tuple[str, str, str]
+
+
+@dataclass
+class BudgetWindowSpendRows:
+    """``LiteLLM_BudgetWindowSpend`` rows by ``(entity_type, entity_id, window_duration)``, reader and writer apart."""
+
+    reader: MutableMapping[WindowKey, Row] = field(default_factory=dict)
+    writer: MutableMapping[WindowKey, Row] = field(default_factory=dict)
+    lookups: list[tuple[WindowKey, bool]] = field(default_factory=list)
+    openings: list[tuple[WindowKey, datetime, datetime | None]] = field(default_factory=list)
+    before_read: Callable[[], Awaitable[None]] | None = None
+    winner: BudgetWindowSpend | None = None
+
+
+class FakeBudgetWindowSpendStore:
+    def __init__(self, rows: BudgetWindowSpendRows) -> None:
+        self._rows: Final = rows
+
+    async def find(
+        self, entity_type: str, entity_id: str, window_duration: str, *, use_writer: bool = False
+    ) -> str | None:
+        key: Final = entity_type, entity_id, window_duration
+        self._rows.lookups.append((key, use_writer))
+        if self._rows.before_read is not None:
+            await self._rows.before_read()
+        rows: Final = self._rows.writer if use_writer else self._rows.reader
+        return _encoded(rows.get(key))
+
+    async def open(
+        self, entity_type: str, entity_id: str, window_duration: str, start: datetime, replaces: datetime | None
+    ) -> None:
+        key: Final = entity_type, entity_id, window_duration
+        self._rows.openings.append((key, start, replaces))
+        self._rows.writer[key] = self._rows.winner or BudgetWindowSpend(window_start=start, spend=0.0)
+
+
 @dataclass
 class FakeSpendLogStore:
     """Window sums by (owner, owner_id); every lookup is logged as (owner, owner_id, since)."""
@@ -1046,6 +1085,7 @@ class RustAuthStores:
     access_group: RustStoreRows = field(default_factory=RustStoreRows)
     object_permission: RustStoreRows = field(default_factory=RustStoreRows)
     spend_log: FakeSpendLogStore = field(default_factory=FakeSpendLogStore)
+    budget_window_spend: BudgetWindowSpendRows = field(default_factory=BudgetWindowSpendRows)
 
     def by_kind(self) -> Mapping[Callable[..., object], object]:
         return {
@@ -1069,6 +1109,7 @@ class RustAuthStores:
             RustAccessGroupRepository: FakeAccessGroupStore(self.access_group),
             RustObjectPermissionRepository: FakeObjectPermissionStore(self.object_permission),
             RustSpendLogRepository: self.spend_log,
+            RustBudgetWindowSpendRepository: FakeBudgetWindowSpendStore(self.budget_window_spend),
         }
 
 

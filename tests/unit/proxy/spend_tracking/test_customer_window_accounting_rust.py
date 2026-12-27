@@ -4,13 +4,15 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.models.budget import BudgetLimit
+from litellm.models.budget_window_spend import BudgetWindowSpend
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -45,7 +47,7 @@ LIMITS: Final = (
 
 
 @pytest.fixture
-def accounting_state(monkeypatch):
+def accounting_state(monkeypatch, rust_auth_stores: RustAuthStores):
     backend: Final = SpendCounterStore(connect(None).spend_counters())
     writer: Final = DBSpendUpdateWriter()
     prisma: Final = MagicMock()
@@ -53,7 +55,6 @@ def accounting_state(monkeypatch):
     prisma._spend_log_transactions_lock = asyncio.Lock()
     prisma.tool_usage_transactions = []
     prisma._tool_usage_transactions_lock = asyncio.Lock()
-    prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(ps, "spend_counter_store", backend)
     monkeypatch.setattr(ps, "proxy_logging_obj", SimpleNamespace(db_spend_update_writer=writer))
     monkeypatch.setattr(ps, "prisma_client", prisma)
@@ -150,11 +151,15 @@ async def test_completion_after_reset_refunds_old_hold_and_charges_current_perio
 
 
 @pytest.mark.asyncio
-async def test_eviction_between_reserve_and_settle_restores_durable_floor(redis_accounting_state):
+async def test_eviction_between_reserve_and_settle_restores_durable_floor(
+    redis_accounting_state, rust_auth_stores: RustAuthStores
+):
     backend, _, prisma = redis_accounting_state
     counters: Final = customer_window_counters("customer_member", "member", LIMITS[:1])
     counter: Final = counters[0]
-    prisma.db.litellm_budgetwindowspend.find_unique.return_value = SimpleNamespace(
+    rust_auth_stores.budget_window_spend.reader[
+        (counter.entity_type, counter.entity_id, counter.window_duration)
+    ] = BudgetWindowSpend(
         window_start=counter.window_start, spend=5.0
     )
     entries: Final = [_held_entry(counter, 2.0)]

@@ -19,6 +19,7 @@ import pytest
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
+from litellm.models.budget_window_spend import BudgetWindowSpend
 from litellm.proxy.db.db_lookup_gate import LoopBoundSemaphore, db_lookup_stall_tracker
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.redis.stores.connection import connect
@@ -28,18 +29,19 @@ from litellm.redis.stores.spend_counters import (
     user_counter,
     user_window_counter,
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 WINDOW_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
-async def test_user_window_reseeds_from_maintained_balance() -> None:
-    prisma: Final = _FakePrismaClient(row=SimpleNamespace(window_start=WINDOW_START, spend=4.5))
+async def test_user_window_reseeds_from_maintained_balance(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("user", "u", "1h")] = _row(WINDOW_START, 4.5)
     result: Final = await SpendCounterReseed.window_from_db(prisma, "User", "u", "1h", WINDOW_START)
     assert result == 4.5
-    assert prisma.db.litellm_budgetwindowspend.where_clauses == [
-        {"entity_type_entity_id_window_duration": {"entity_type": "user", "entity_id": "u", "window_duration": "1h"}}
-    ]
     assert prisma.db.litellm_spendlogs.call_count == 0
 
 
@@ -152,15 +154,12 @@ class _InFlightCountingTable:
 class _FakePrismaClient:
     def __init__(
         self,
-        row: SimpleNamespace | None = None,
         spend_logs_total: float = 0.0,
-        error: Exception | None = None,
         end_user_row: SimpleNamespace | None = None,
         end_user_error: Exception | None = None,
         project_row: SimpleNamespace | None = None,
     ) -> None:
         self.db = SimpleNamespace(
-            litellm_budgetwindowspend=_FakeFindUniqueTable(row=row, error=error),
             litellm_spendlogs=_FakeSpendLogsTable(total=spend_logs_total),
             litellm_endusertable=_FakeFindUniqueTable(row=end_user_row, error=end_user_error),
             litellm_verificationtoken=_InFlightCountingTable(),
@@ -168,8 +167,8 @@ class _FakePrismaClient:
         )
 
 
-def _row(window_start: datetime, spend: float) -> SimpleNamespace:
-    return SimpleNamespace(window_start=window_start, spend=spend)
+def _row(window_start: datetime, spend: float) -> BudgetWindowSpend:
+    return BudgetWindowSpend(window_start=window_start, spend=spend)
 
 
 class _PausedSpendTable:
@@ -178,17 +177,22 @@ class _PausedSpendTable:
         self.read_started: Final = asyncio.Event()
         self.resume_read: Final = asyncio.Event()
 
-    async def find_unique(self, where: Mapping[str, object]) -> SimpleNamespace:
+    async def pause(self) -> None:
         self.read_started.set()
         await self.resume_read.wait()
-        return _row(WINDOW_START, self.spend)
+
+    async def find_unique(self, where: Mapping[str, object]) -> SimpleNamespace:
+        await self.pause()
+        return SimpleNamespace(spend=self.spend)
 
 
 async def _reseed_with_paused_table(
-    table: _PausedSpendTable, cache: SpendCounterStore, counter_key: str, window: bool
+    rust_auth_stores: RustAuthStores, table: _PausedSpendTable, cache: SpendCounterStore, counter_key: str, window: bool
 ) -> float | None:
-    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=table, litellm_budgetwindowspend=table))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=table))
     if window:
+        rust_auth_stores.budget_window_spend.reader[("team", "team-1", "1d")] = _row(WINDOW_START, table.spend)
+        rust_auth_stores.budget_window_spend.before_read = table.pause
         return await SpendCounterReseed.coalesced_window(
             prisma_client=prisma,
             spend_counter_store=cache,
@@ -206,10 +210,13 @@ async def _reseed_with_paused_table(
 
 
 @pytest.mark.asyncio
-async def test_window_from_table_reads_row_by_primary_key():
+async def test_window_from_table_reads_row_by_primary_key(
+    rust_auth_stores: RustAuthStores,
+):
     """The lookup must use the table's own entity_type values ("key"), not the
     "Key"/"Team" labels the counter keys and spend-log aggregates use."""
-    prisma = _FakePrismaClient(row=_row(WINDOW_START, 4.5))
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START, 4.5)
 
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
@@ -220,20 +227,14 @@ async def test_window_from_table_reads_row_by_primary_key():
     )
 
     assert result == 4.5
-    assert prisma.db.litellm_budgetwindowspend.where_clauses == [
-        {
-            "entity_type_entity_id_window_duration": {
-                "entity_type": "key",
-                "entity_id": "tok-1",
-                "window_duration": "30d",
-            }
-        }
-    ]
 
 
 @pytest.mark.asyncio
-async def test_window_from_table_maps_team_entity_type():
-    prisma = _FakePrismaClient(row=_row(WINDOW_START, 9.0))
+async def test_window_from_table_maps_team_entity_type(
+    rust_auth_stores: RustAuthStores,
+):
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("team", "team-1", "1d")] = _row(WINDOW_START, 9.0)
 
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
@@ -244,16 +245,17 @@ async def test_window_from_table_maps_team_entity_type():
     )
 
     assert result == 9.0
-    inner = prisma.db.litellm_budgetwindowspend.where_clauses[0]["entity_type_entity_id_window_duration"]
-    assert inner["entity_type"] == "team"
 
 
 @pytest.mark.asyncio
-async def test_window_from_table_trusts_row_newer_than_expected_window():
+async def test_window_from_table_trusts_row_newer_than_expected_window(
+    rust_auth_stores: RustAuthStores,
+):
     """Regression: a pod holding a stale ``reset_at`` computes an expected start
     behind a window another pod already rolled. Trusting only an exact match
     would make it re-add the previous window's spend to the current one."""
-    prisma = _FakePrismaClient(row=_row(WINDOW_START + timedelta(days=1), 2.0))
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START + timedelta(days=1), 2.0)
 
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
@@ -267,8 +269,13 @@ async def test_window_from_table_trusts_row_newer_than_expected_window():
 
 
 @pytest.mark.asyncio
-async def test_window_from_table_rejects_row_from_previous_window():
-    prisma = _FakePrismaClient(row=_row(WINDOW_START - timedelta(seconds=1), 99.0))
+async def test_window_from_table_rejects_row_from_previous_window(
+    rust_auth_stores: RustAuthStores,
+):
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(
+        WINDOW_START - timedelta(seconds=1), 99.0
+    )
 
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
@@ -282,10 +289,13 @@ async def test_window_from_table_rejects_row_from_previous_window():
 
 
 @pytest.mark.asyncio
-async def test_window_from_table_treats_naive_row_timestamp_as_utc():
+async def test_window_from_table_treats_naive_row_timestamp_as_utc(
+    rust_auth_stores: RustAuthStores,
+):
     """The column is ``timestamp(3)``, so a driver that hands back a naive value
     must still compare against the tz-aware expected start."""
-    prisma = _FakePrismaClient(row=_row(WINDOW_START.replace(tzinfo=None), 3.0))
+    prisma: Final = _FakePrismaClient()
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START.replace(tzinfo=None), 3.0)
 
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
@@ -300,15 +310,20 @@ async def test_window_from_table_treats_naive_row_timestamp_as_utc():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prisma, entity_type",
+    "connected, entity_type, row",
     [
-        (_FakePrismaClient(row=None), "Key"),
-        (_FakePrismaClient(row=_row(WINDOW_START, 1.0)), "Unsupported"),
-        (_FakePrismaClient(error=RuntimeError("connection reset")), "Key"),
-        (None, "Key"),
+        (True, "Key", None),
+        (True, "Unsupported", _row(WINDOW_START, 1.0)),
+        (True, "Key", RuntimeError("connection reset")),
+        (False, "Key", _row(WINDOW_START, 1.0)),
     ],
 )
-async def test_window_from_table_returns_none_without_a_usable_row(prisma, entity_type):
+async def test_window_from_table_returns_none_without_a_usable_row(
+    rust_auth_stores: RustAuthStores, connected: bool, entity_type: str, row: BudgetWindowSpend | RuntimeError | None
+):
+    prisma: Final = _FakePrismaClient() if connected else None
+    if row is not None:
+        rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = row
     result = await SpendCounterReseed.window_from_table(
         prisma_client=prisma,
         entity_type=entity_type,
@@ -321,10 +336,13 @@ async def test_window_from_table_returns_none_without_a_usable_row(prisma, entit
 
 
 @pytest.mark.asyncio
-async def test_window_from_db_prefers_the_row_over_the_spend_logs_aggregate():
+async def test_window_from_db_prefers_the_row_over_the_spend_logs_aggregate(
+    rust_auth_stores: RustAuthStores,
+):
     """The aggregate range-scans an unindexed table; a current row must keep it
     from running at all."""
-    prisma = _FakePrismaClient(row=_row(WINDOW_START, 4.5), spend_logs_total=100.0)
+    prisma: Final = _FakePrismaClient(spend_logs_total=100.0)
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START, 4.5)
 
     result = await SpendCounterReseed.window_from_db(
         prisma_client=prisma,
@@ -344,8 +362,10 @@ async def test_window_from_db_prefers_the_row_over_the_spend_logs_aggregate():
     [None, _row(WINDOW_START - timedelta(seconds=1), 99.0)],
     ids=["missing_row", "previous_window_row"],
 )
-async def test_window_from_db_falls_back_to_spend_logs(row):
-    prisma = _FakePrismaClient(row=row, spend_logs_total=7.25)
+async def test_window_from_db_falls_back_to_spend_logs(rust_auth_stores: RustAuthStores, row):
+    prisma: Final = _FakePrismaClient(spend_logs_total=7.25)
+    if row is not None:
+        rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = row
 
     result = await SpendCounterReseed.window_from_db(
         prisma_client=prisma,
@@ -360,9 +380,12 @@ async def test_window_from_db_falls_back_to_spend_logs(row):
 
 
 @pytest.mark.asyncio
-async def test_window_from_db_without_a_duration_skips_the_row_lookup():
+async def test_window_from_db_without_a_duration_skips_the_row_lookup(
+    rust_auth_stores: RustAuthStores,
+):
     """Callers that cannot name the window (no PK) keep the pre-table behavior."""
-    prisma = _FakePrismaClient(row=_row(WINDOW_START, 4.5), spend_logs_total=7.25)
+    prisma: Final = _FakePrismaClient(spend_logs_total=7.25)
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START, 4.5)
 
     result = await SpendCounterReseed.window_from_db(
         prisma_client=prisma,
@@ -373,12 +396,15 @@ async def test_window_from_db_without_a_duration_skips_the_row_lookup():
     )
 
     assert result == 7.25
-    assert prisma.db.litellm_budgetwindowspend.where_clauses == []
+    assert rust_auth_stores.budget_window_spend.lookups == []
 
 
 @pytest.mark.asyncio
-async def test_coalesced_window_seeds_a_cold_counter_from_the_row():
-    prisma = _FakePrismaClient(row=_row(WINDOW_START, 4.5), spend_logs_total=100.0)
+async def test_coalesced_window_seeds_a_cold_counter_from_the_row(
+    rust_auth_stores: RustAuthStores,
+):
+    prisma: Final = _FakePrismaClient(spend_logs_total=100.0)
+    rust_auth_stores.budget_window_spend.reader[("key", "tok-1", "30d")] = _row(WINDOW_START, 4.5)
     cache = SpendCounterStore(connect(None).spend_counters())
     counter_key = "spend:key:tok-1:window:30d"
 
@@ -401,6 +427,7 @@ async def test_coalesced_window_seeds_a_cold_counter_from_the_row():
 @pytest.mark.parametrize("window", [False, True], ids=["primary", "window"])
 @pytest.mark.parametrize("concurrent_spend", [989.01459411, 995.0, 900.0])
 async def test_cold_reseed_does_not_add_database_spend_to_concurrent_cache(
+    rust_auth_stores: RustAuthStores,
     window: bool,
     concurrent_spend: float,
 ) -> None:
@@ -408,7 +435,9 @@ async def test_cold_reseed_does_not_add_database_spend_to_concurrent_cache(
     counter_key: Final = "spend:team:team-1:window:1d" if window else "spend:user:user-1"
     db_spend: Final = 989.01459411
     table: Final = _PausedSpendTable(db_spend)
-    reseed_task: Final = asyncio.create_task(_reseed_with_paused_table(table, cache, counter_key, window))
+    reseed_task: Final = asyncio.create_task(
+        _reseed_with_paused_table(rust_auth_stores, table, cache, counter_key, window)
+    )
 
     await asyncio.wait_for(table.read_started.wait(), timeout=5)
     cache.set_local(counter_key, concurrent_spend)
@@ -425,7 +454,7 @@ async def test_cold_reseed_does_not_add_database_spend_to_concurrent_cache(
 @pytest.mark.parametrize("batch", [False, True], ids=["single_increment", "batch_increment"])
 @pytest.mark.parametrize("increment", [5.0, -5.0], ids=["charge", "refund"])
 async def test_cold_reseed_preserves_concurrent_local_increment(
-    monkeypatch: pytest.MonkeyPatch, window: bool, batch: bool, increment: float
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, window: bool, batch: bool, increment: float
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -437,7 +466,9 @@ async def test_cold_reseed_preserves_concurrent_local_increment(
     )
     table: Final = _PausedSpendTable(100.0)
     monkeypatch.setattr(proxy_server, "spend_counter_store", cache)
-    reseed_task: Final = asyncio.create_task(_reseed_with_paused_table(table, cache, counter_key, window))
+    reseed_task: Final = asyncio.create_task(
+        _reseed_with_paused_table(rust_auth_stores, table, cache, counter_key, window)
+    )
     await asyncio.wait_for(table.read_started.wait(), timeout=5)
 
     increment_task: Final = asyncio.create_task(

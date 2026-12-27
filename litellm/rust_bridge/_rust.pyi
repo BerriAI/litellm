@@ -2420,6 +2420,16 @@ class RustBudgetRepository:
     def find_team_member_default_budget(self, budget_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
+class RustBudgetWindowSpendRepository:
+    def __new__(cls, database: RustDatabase) -> RustBudgetWindowSpendRepository: ...
+    def find(
+        self, entity_type: str, entity_id: str, window_duration: str, *, use_writer: bool = False
+    ) -> Future[str | None]: ...
+    def open(
+        self, entity_type: str, entity_id: str, window_duration: str, start: datetime, replaces: datetime | None
+    ) -> Future[None]: ...
+
+@final
 class RustCredentialRepository:
     def __new__(cls, database: RustDatabase) -> RustCredentialRepository: ...
     def find_all(self) -> Future[list[str]]: ...
@@ -2944,6 +2954,7 @@ __all__ = [
     "RustAuthStep",
     "RustBridgeDeclined",
     "RustBudgetRepository",
+    "RustBudgetWindowSpendRepository",
     "RustCacheInvalidation",
     "RustCallContext",
     "RustClaimIdentity",

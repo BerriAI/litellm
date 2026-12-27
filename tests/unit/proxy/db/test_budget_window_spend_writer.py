@@ -20,6 +20,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_wire_payload,
 )
 from litellm.proxy.db.log_db_metrics import record_db_io
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 WINDOW_A = datetime(2026, 8, 1, tzinfo=timezone.utc)
 WINDOW_B = datetime(2026, 8, 31, tzinfo=timezone.utc)
@@ -491,26 +492,21 @@ async def test_many_window_rolls_deduplicate_at_the_newest_start_in_one_guarded_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("replaces_window_start", "replaced_param"), [(None, None), (WINDOW_A, datetime(2026, 8, 1))])
-async def test_open_window_spend_row_moves_only_the_window_the_caller_saw_end(replaces_window_start, replaced_param):
-    db = _FakeDB()
-
+@pytest.mark.parametrize("observed", [None, WINDOW_A, WINDOW_A.replace(tzinfo=None)])
+async def test_open_window_spend_row_carries_the_observed_utc_boundary(
+    rust_auth_stores: RustAuthStores, observed: datetime | None
+) -> None:
     await open_window_spend_row(
-        prisma_client=_FakePrismaClient(db),
         entity_type="model_max_budget",
         entity_id="k1",
         window_duration="1d",
-        window_start=WINDOW_B,
-        replaces_window_start=replaces_window_start,
+        window_start=WINDOW_B.astimezone(timezone(timedelta(hours=9))),
+        replaces_window_start=observed,
     )
 
-    ((query, params),) = db.execute_raw_calls
-    normalized = " ".join(query.split())
-    assert "ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE" in normalized
-    assert normalized.endswith(
-        "WHERE \"LiteLLM_BudgetWindowSpend\".window_start <= ($5::timestamptz AT TIME ZONE 'UTC')"
-    )
-    assert params == ("model_max_budget", "k1", "1d", datetime(2026, 8, 31), replaced_param)
+    assert rust_auth_stores.budget_window_spend.openings == [
+        (("model_max_budget", "k1", "1d"), WINDOW_B, None if observed is None else WINDOW_A)
+    ]
 
 
 @pytest.mark.asyncio

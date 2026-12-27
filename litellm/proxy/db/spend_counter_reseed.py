@@ -33,12 +33,12 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
+from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
-    BudgetWindowSpendRepository,
     CustomerMemberRepository,
     CustomerOrganizationRepository,
     CustomerTeamRepository,
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetWindowSpend
     from prisma.types import LiteLLM_EndUserTableWhereUniqueInput
 
+    from litellm.models.budget_window_spend import BudgetWindowSpend
     from litellm.proxy.utils import PrismaClient
 
 
@@ -87,7 +88,7 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def recorded_window_spend(
-    row: "LiteLLM_BudgetWindowSpend | None",
+    row: "BudgetWindowSpend | LiteLLM_BudgetWindowSpend | None",
     entity_type: str,
     expected_window_start: datetime | None,
 ) -> float | None:
@@ -416,15 +417,7 @@ class SpendCounterReseed:
             return None
 
         try:
-            row: Final = await BudgetWindowSpendRepository(prisma_client).table.find_unique(
-                where={
-                    "entity_type_entity_id_window_duration": {
-                        "entity_type": row_entity_type,
-                        "entity_id": entity_id,
-                        "window_duration": window_duration,
-                    }
-                }
-            )
+            row: Final = await BudgetWindowSpendRepository().find(row_entity_type, entity_id, window_duration)
         except Exception:  # noqa: BLE001  # any read failure (DB, stale prisma client) must degrade to the aggregate path
             verbose_proxy_logger.exception(
                 "SpendCounterReseed.window_from_table: failed for %s=%s window=%s",

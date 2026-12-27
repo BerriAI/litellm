@@ -10,7 +10,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     build_window_spend_transaction,
 )
-from litellm.repositories.table_repositories import BudgetWindowSpendRepository
+from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 from litellm.router_strategy.budget_limiter import budget_window_seconds
 
 if TYPE_CHECKING:
@@ -98,13 +98,10 @@ class DatabaseSharedWindows:
         if prisma_client is None:
             return now
         try:
-            seen: Final = await _fetch_row(
-                prisma_client=prisma_client, spend_key=spend_key, budget_duration=budget_duration, use_writer=True
-            )
+            seen: Final = await _fetch_row(spend_key=spend_key, budget_duration=budget_duration, use_writer=True)
             if seen is not None and seen.is_open(budget_duration=budget_duration, now=now):
                 return seen.started_at
             await open_window_spend_row(
-                prisma_client=prisma_client,
                 entity_type=MODEL_BUDGET_WINDOW_ENTITY_TYPE,
                 entity_id=spend_key,
                 window_duration=budget_duration,
@@ -113,9 +110,7 @@ class DatabaseSharedWindows:
                 if seen is None
                 else datetime.fromtimestamp(seen.started_at, tz=timezone.utc),
             )
-            opened: Final = await _fetch_row(
-                prisma_client=prisma_client, spend_key=spend_key, budget_duration=budget_duration, use_writer=True
-            )
+            opened: Final = await _fetch_row(spend_key=spend_key, budget_duration=budget_duration, use_writer=True)
         except Exception:  # noqa: BLE001  # an unreachable database leaves this replica on its own window
             verbose_proxy_logger.exception("Unable to open the shared model budget window")
             return None
@@ -144,25 +139,15 @@ class DatabaseSharedWindows:
         if prisma_client is None:
             return None
         try:
-            return await _fetch_row(
-                prisma_client=prisma_client, spend_key=spend_key, budget_duration=budget_duration, use_writer=False
-            )
+            return await _fetch_row(spend_key=spend_key, budget_duration=budget_duration, use_writer=False)
         except Exception:  # noqa: BLE001  # an unreadable row leaves enforcement on this replica's own counter
             verbose_proxy_logger.exception("Unable to read shared model budget spend")
             return None
 
 
-async def _fetch_row(
-    prisma_client: "PrismaClient", spend_key: str, budget_duration: str, use_writer: bool
-) -> SharedWindow | None:
-    row: Final = await BudgetWindowSpendRepository(prisma_client, use_writer=use_writer).table.find_unique(
-        where={
-            "entity_type_entity_id_window_duration": {
-                "entity_type": MODEL_BUDGET_WINDOW_ENTITY_TYPE,
-                "entity_id": spend_key,
-                "window_duration": budget_duration,
-            }
-        }
+async def _fetch_row(spend_key: str, budget_duration: str, use_writer: bool) -> SharedWindow | None:
+    row: Final = await BudgetWindowSpendRepository().find(
+        MODEL_BUDGET_WINDOW_ENTITY_TYPE, spend_key, budget_duration, use_writer=use_writer
     )
     if row is None:
         return None

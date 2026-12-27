@@ -34,6 +34,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -77,16 +78,6 @@ _ROLL_WINDOW_SPEND_ROWS_SQL: Final = (
     "FROM unnest($3::text[], $4::text[]) AS windows(duration, starts)) AS pending "
     "WHERE stored.entity_type = $1 AND stored.entity_id = $2 "
     "AND stored.window_duration = pending.duration AND stored.window_start < pending.window_start"
-)
-
-_OPEN_WINDOW_SPEND_SQL: Final = (
-    'INSERT INTO "LiteLLM_BudgetWindowSpend" '
-    "(entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at) "
-    "VALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), 0, "
-    "($4::timestamptz AT TIME ZONE 'UTC'), ($4::timestamptz AT TIME ZONE 'UTC')) "
-    "ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE SET "
-    "window_start = EXCLUDED.window_start, spend = 0, updated_at = EXCLUDED.updated_at "
-    "WHERE \"LiteLLM_BudgetWindowSpend\".window_start <= ($5::timestamptz AT TIME ZONE 'UTC')"
 )
 
 _HAS_DELIVERY: Final = 'EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id)'
@@ -614,7 +605,6 @@ async def roll_window_spend_rows(
 
 
 async def open_window_spend_row(
-    prisma_client: "PrismaClient",
     entity_type: str,
     entity_id: str,
     window_duration: str,
@@ -628,12 +618,6 @@ async def open_window_spend_row(
     A writer that lost the race leaves the winner's window in place, so reading
     the row back gives every writer the same window start.
     """
-    async with db_span("open_window_spend_row", "LiteLLM_BudgetWindowSpend"):
-        await prisma_client.db.execute_raw(
-            _OPEN_WINDOW_SPEND_SQL,
-            entity_type,
-            entity_id,
-            window_duration,
-            to_naive_utc(window_start),
-            None if replaces_window_start is None else to_naive_utc(replaces_window_start),
-        )
+    await BudgetWindowSpendRepository().open(
+        entity_type, entity_id, window_duration, window_start, replaces_window_start
+    )

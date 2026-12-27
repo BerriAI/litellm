@@ -230,6 +230,9 @@ async def test_registered_proxy_callbacks_charge_model_windows_before_persisting
     logging.model_call_details["response_cost"] = 0.25
     response = ModelResponse(id="registered-window", model="ledger-test", usage=Usage(prompt_tokens=10, completion_tokens=5))
     await client.db.connect()
+    database: Final = await Database.open(
+        client, parity_database, None, writer_connections=2, reader_connections=0
+    )
     try:
         await logging.async_success_handler(response, _NOW, _NOW, standard_logging_object={
             "model": "ledger-test", "model_group": "ledger-test", "response_cost": 0.25,
@@ -245,6 +248,7 @@ async def test_registered_proxy_callbacks_charge_model_windows_before_persisting
             assert connection.execute('SELECT spend FROM "LiteLLM_BudgetWindowSpend" WHERE entity_type=\'model_max_budget\'').fetchall() == [(0.25,)]
             assert connection.execute('SELECT spend FROM "LiteLLM_SpendLogs"').fetchall() == [(0.25,)]
     finally:
+        await database.aclose()
         await client.db.disconnect()
 
 
