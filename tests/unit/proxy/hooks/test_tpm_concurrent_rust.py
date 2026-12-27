@@ -1243,6 +1243,68 @@ async def test_generate_content_naming_a_deployment_reserves_the_candidates_that
     assert await _reserved_output_candidates(router, deployment_id, {}) == returned_candidates
 
 
+_OPENAI_CREDENTIAL: Final = CredentialItem(
+    credential_name="openai-credential", credential_values={"custom_llm_provider": "openai"}, credential_info={}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "model_alias_map", "credentials", "returned_candidates"),
+    [
+        pytest.param(_CLAUDE["litellm_params"], {}, [], 1, id="plain-claude"),
+        pytest.param(
+            {**_GEMINI["litellm_params"], "litellm_credential_name": "openai-credential"},
+            {},
+            [_OPENAI_CREDENTIAL],
+            3,
+            id="vertex-with-a-credential-naming-openai",
+        ),
+        pytest.param(
+            _GEMINI["litellm_params"],
+            {"vertex_ai/gemini-3.8-flash": "anthropic/claude-haiku-5-5"},
+            [],
+            3,
+            id="model-alias-map-sends-vertex-to-claude",
+        ),
+    ],
+)
+async def test_generate_content_keeps_every_candidate_a_deployment_returns_as_listed(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, object],
+    model_alias_map: Mapping[str, str],
+    credentials: Sequence[CredentialItem],
+    returned_candidates: int,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    monkeypatch.setattr(litellm, "credential_list", list(credentials))
+    router: Final = Router(model_list=[{"model_name": "genai-group", "litellm_params": dict(deployment_params)}])
+
+    assert await _reserved_output_candidates(router, "genai-group", {}) == returned_candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gemini_deployment_id", "returned_candidates"),
+    [
+        pytest.param("shared-name", 3, id="alias-is-also-a-gemini-deployment-id"),
+        pytest.param("gemini-deployment", 1, id="alias-only"),
+    ],
+)
+async def test_generate_content_judges_a_deployment_id_an_alias_also_names(
+    gemini_deployment_id: str, returned_candidates: int
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude-genai", **_CLAUDE},
+            {"model_name": "gemini-genai", **_GEMINI, "model_info": {"id": gemini_deployment_id}},
+        ],
+        model_group_alias={"shared-name": "claude-genai"},
+    )
+
+    assert await _reserved_output_candidates(router, "shared-name", {}) == returned_candidates
+
+
 async def _reserved_chat_choices(
     router: Router,
     model: str,

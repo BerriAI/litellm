@@ -5169,6 +5169,24 @@ def test_get_chain_id_from_headers_generic_vendor_session_id():
     )
 
 
+
+@pytest.mark.parametrize(
+    ("headers", "body", "session_id"),
+    [
+        pytest.param([(b"x-litellm-session-id", b"session-0001")], {}, "session-0001", id="litellm-session-header"),
+        pytest.param([], {"litellm_metadata": {"session_id": "session-0002"}}, "session-0002", id="litellm-metadata"),
+        pytest.param([], {}, None, id="no-session"),
+    ],
+)
+def test_request_routing_metadata_names_the_session_the_request_carries(
+    headers: list[tuple[bytes, bytes]], body: Mapping[str, object], session_id: str | None
+):
+    from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
+
+    request: Final = Request({"type": "http", "path": "/v1/chat/completions", "headers": headers})
+
+    assert request_routing_metadata(request, body, UserAPIKeyAuth()).get("session_id") == session_id
+
 CODEX_USER_AGENT = "codex_cli_rs/0.62.0 (Mac OS 25.5.0; arm64) Apple_Terminal"
 CODEX_SESSION_UUID = "0199f0c2-8b41-7c3e-9a52-6d1f4b8e2a77"
 

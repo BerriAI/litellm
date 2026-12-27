@@ -1226,6 +1226,60 @@ async def test_a_budget_hold_counts_every_choice_a_request_or_deployment_lets_th
     assert await reserved(3) - one_output == pytest.approx(2 * one_more_output)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "general_settings", "returned_choices"),
+    [
+        pytest.param((), {}, 1, id="no-session"),
+        pytest.param(((b"x-litellm-session-id", b"session-0001"),), {}, 3, id="litellm-session-header"),
+        pytest.param(((b"x-claude-code-session-id", b"e96634a3-fa28-4083"),), {}, 3, id="client-session-header"),
+        pytest.param((), {"missing_session_id": "generate"}, 3, id="proxy-stamps-a-session-id"),
+    ],
+)
+async def test_a_budget_hold_counts_every_choice_for_a_session_a_guardrail_can_pin(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: tuple[tuple[bytes, bytes], ...],
+    general_settings: Mapping[str, object],
+    returned_choices: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "mistral-group",
+                "litellm_params": {"model": "mistral/mistral-large-latest", "api_key": "k", **prices},
+            },
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+    route: Final = "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body=_many_outputs_body("mistral-group", route, count),
+            route=route,
+            llm_router=router,
+            valid_token=_budgeted_token(),
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            request=Request({"type": "http", "path": route, "headers": [*headers]}),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_choices - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_choices > 1)
+
+
 @pytest.mark.parametrize(
     "cached_content",
     [

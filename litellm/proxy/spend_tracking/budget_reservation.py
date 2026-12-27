@@ -325,7 +325,7 @@ async def reserve_budget_for_request(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
     )
     sent_bodies: Final = await _with_outputs_a_reachable_route_returns(
-        reachable_bodies, request_body, route, model, llm_router, valid_token, prisma_client, proxy_logging_obj
+        reachable_bodies, request_body, route, model, llm_router, valid_token, prisma_client, proxy_logging_obj, request
     )
     estimates: Final = await asyncio.gather(
         *(
@@ -392,9 +392,12 @@ async def _with_outputs_a_reachable_route_returns(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     proxy_logging_obj: ProxyLogging,
+    request: Request | None,
 ) -> tuple[Mapping[str, object], ...]:
     outputs: Final = _asked_outputs(reachable_bodies, route)
     if outputs is None or llm_router is None or not isinstance(model, str):
+        return tuple(reachable_bodies)
+    if _gets_a_session_id(request, request_body):
         return tuple(reachable_bodies)
     from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
     from litellm.proxy.litellm_pre_call_utils import caller_alias_target
@@ -417,6 +420,15 @@ async def _with_outputs_a_reachable_route_returns(
     ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _gets_a_session_id(request: Request | None, request_body: Mapping[str, object]) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import request_session_id
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("missing_session_id") == "generate" or (
+        request is not None and request_session_id(request, request_body) is not None
+    )
 
 
 def _served_model(

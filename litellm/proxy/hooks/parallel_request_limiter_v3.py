@@ -488,6 +488,13 @@ def _as_called(params: Mapping[str, object]) -> Mapping[str, object] | None:
     return {**credentialed, "model": litellm.model_alias_map[model]}
 
 
+def _as_listed_and_as_called(
+    entry: "Mapping[str, object] | Deployment",
+) -> tuple[Mapping[str, object] | None, ...]:
+    listed: Final = _route_params(entry)
+    return (listed, _as_called(listed))
+
+
 def _route_key(params: Mapping[str, object]) -> str:
     return repr(tuple(params.get(field) for field in _ROUTE_FIELDS))
 
@@ -532,7 +539,7 @@ def group_returns_every_output(
         else registry.deployment(model)
     )
     serving: Final = (named,) if named is not None else tuple(registry.deployments(model, team_id=team_id) or ())
-    called: Final = tuple(_as_called(_route_params(entry)) for entry in serving)
+    called: Final = tuple(itertools.chain.from_iterable(_as_listed_and_as_called(entry) for entry in serving))
     if not called or None in called:
         return True
     routes: Final = MappingProxyType({_route_key(params): params for params in called if params is not None})
@@ -560,7 +567,9 @@ def resolve_returned_outputs(
     alias_maps: Final = (router.registry().aliases(), override.get("model_group_alias"))  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
     named: Final = frozenset((model, *_sensitive_data_route_targets()))
     groups: Final = _reachable_groups(router, request, team_id, alias_maps, named)
-    served: Final = sorted(group for group in groups if _alias_target(alias_maps, group) is None)
+    served: Final = sorted(
+        group for group in groups if _alias_target(alias_maps, group) is None or _serves(router, group, team_id)
+    )
     return any(group_returns_every_output(router, group, team_id, outputs) for group in served)
 
 
@@ -578,6 +587,11 @@ def _sensitive_data_route_targets() -> tuple[str, ...]:
             ),
         )
     )
+
+
+def _serves(router: "Router", name: str, team_id: str | None) -> bool:
+    registry: Final = router.registry()
+    return registry.has_deployment(name) or bool(registry.deployments(name, team_id=team_id))
 
 
 def _alias_target(alias_maps: Sequence[object], group: str) -> str | None:
