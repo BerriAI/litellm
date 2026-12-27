@@ -3924,8 +3924,9 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
     assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
 
 
+@pytest.mark.parametrize("own_key", ["the-models-own-key", "secret-read-through-the-reference"])
 def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_its_named_credentials_reference(
-    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch, own_key: str
 ) -> None:
     import asyncio
 
@@ -3938,7 +3939,7 @@ def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_it
                 "model_name": "gpt",
                 "litellm_params": {
                     "model": "openai/gpt-4o-mini",
-                    "api_key": "the-models-own-key",
+                    "api_key": own_key,
                     "litellm_credential_name": "vault-cred",
                 },
                 "model_info": {"id": "dep-1"},
@@ -3970,7 +3971,7 @@ def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_it
     assert (
         viewed.credential_values["api_key"],
         CredentialAccessor.get_credential_values("copied-cred")["api_key"],
-    ) == (_masked({"api_key": "the-models-own-key"})["api_key"], "the-models-own-key")
+    ) == (_masked({"api_key": own_key})["api_key"], own_key)
 
 
 def _personal_claude():

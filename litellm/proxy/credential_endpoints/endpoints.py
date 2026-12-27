@@ -366,12 +366,7 @@ def _as_written(credential_name: str | None, credential_values: Mapping[str, obj
     named: Final = None if credential_name is None else CredentialAccessor.find_credential(credential_name)
     if not isinstance(named, ResolvedCredentialItem):
         return credential_values
-    served_from_reference: Final = {
-        key: reference
-        for key, reference in named.references.items()
-        if credential_values.get(key) in (None, named.credential_values.get(key))
-    }
-    return MappingProxyType({**credential_values, **served_from_reference})
+    return MappingProxyType({**named.references, **credential_values})
 
 
 def _resolve_deployment_credentials(llm_router: litellm.Router | None, model_id: str) -> Mapping[str, object]:
