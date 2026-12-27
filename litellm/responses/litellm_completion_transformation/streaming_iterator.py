@@ -112,6 +112,11 @@ from litellm.types.utils import Delta as ChatCompletionDelta
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
+def _starts_thinking_after_text(block: Mapping[str, object]) -> bool:
+    """A fragment with a ``text_offset`` and nothing else places a block that already ended, so no thinking follows it."""
+    return bool(block.get("text_offset")) and any(block.get(key) for key in ("thinking", "signature", "data"))
+
+
 def _text_offset_of(delta: tuple[int, str]) -> int:
     return delta[0]
 
@@ -783,9 +788,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
-        finished: Final = self._finished_web_search_call_ids
+        finished: Final = () if self.sent_message_item_added_event else self._finished_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        self._finished_web_search_call_ids = ()
+        self._finished_web_search_call_ids = self._finished_web_search_call_ids[len(finished) :]
         for call_id in (*(call_id for call_id in arrived if call_id not in claimed), *finished):
             if call_id in self._queued_web_search_call_ids:
                 continue
@@ -1177,7 +1182,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _reasoning_follows_open_text(self, delta: ChatCompletionDelta | None) -> bool:
         blocks: Final = attribute_items(delta, "thinking_blocks")
         if blocks:
-            return any((as_str_mapping(block) or {}).get("text_offset") for block in blocks)
+            return any(_starts_thinking_after_text(as_str_mapping(block) or {}) for block in blocks)
         return bool(getattr(delta, "reasoning_content", None)) and any(self._open_message_text_parts)
 
     def _queue_reasoning_written_after_text(self, chunk: ModelResponseStream) -> None:

@@ -3941,6 +3941,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     reasoning: JsonValue = None
     reasoning_effort: JsonValue = None
     chat_template_kwargs: JsonValue = None
+    chat_template_args: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None

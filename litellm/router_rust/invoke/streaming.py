@@ -2552,12 +2552,19 @@ def _provider_stream(source: object) -> object:
     return stream
 
 
-def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
+async def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
+    """Raises the error a fallback's frame before content carries, after closing that fallback as a
+    superseded attempt so its end-of-stream logging records the failure."""
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-    from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
+    from litellm.llms.anthropic.messages.native.streaming_iterator import (
+        aclose_superseded_attempt,
+        parse_anthropic_error_event,
+    )
 
     error_event: Final = parse_anthropic_error_event(frame)
     if error_event is not None:
+        with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+            await aclose_superseded_attempt(source)
         raise _bridged_stream_failure(_provider_stream(source)) or anthropic_error_frame_exception(*error_event, model)
 
 
@@ -2583,7 +2590,7 @@ async def _anthropic_fallback_attempt(
         wrapper.await_fallback(holding)
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
             if holding:
-                _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
+                await _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
                 if _is_anthropic_preamble_chunk(fallback_item) or _is_keepalive_frame(fallback_item):
                     held = (*held, fallback_item)
                     continue

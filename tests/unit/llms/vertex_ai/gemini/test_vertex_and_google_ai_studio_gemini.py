@@ -1327,12 +1327,6 @@ def test_streaming_chunk_with_tool_calls_no_thought_no_reasoning_content():
     assert streaming_chunk.choices[0].delta.tool_calls[0].function.name == "get_current_time"
 
 
-
-
-
-
-
-
 def test_vertex_ai_usage_metadata_response_token_count():
     """For Gemini Live API"""
 
@@ -4206,6 +4200,146 @@ def test_gemini_grounding_citations_cover_the_cited_sentence_in_non_ascii_text(
         (message.content[citation["start_index"] : citation["end_index"]], citation["url"])
         for citation in (annotation["url_citation"] for annotation in message.annotations)
     ] == [(sentences[0], "https://example.com/linz"), (sentences[1], "https://example.com/wien")]
+
+
+_PLAN: Final = "I will look up the race — then the standings. "
+_CITED_SENTENCES: Final = ("Räikkönen won the race.", "He leads the championship.")
+
+
+def _split_turn_grounding(counted_from: str, sentences: Sequence[str]) -> dict[str, object]:
+    starts: Final = tuple(len(counted_from[: counted_from.rindex(sentence)].encode()) for sentence in sentences)
+    return {
+        "groundingChunks": [
+            {"web": {"uri": f"https://example.com/{index}", "title": str(index)}} for index in range(len(sentences))
+        ],
+        "groundingSupports": [
+            {
+                "segment": {"startIndex": start, "endIndex": start + len(sentence.encode()), "text": sentence},
+                "groundingChunkIndices": [index],
+            }
+            for index, (start, sentence) in enumerate(zip(starts, sentences))
+        ],
+    }
+
+
+def _mock_split_turn(
+    respx_mock: respx.MockRouter,
+    plan: str,
+    answer: str,
+    grounding: Mapping[str, object],
+    *,
+    thinks_before_answer: bool = True,
+) -> None:
+    opening: Final = ({"text": "Plan the lookup", "thought": True}, {"text": plan})
+    before_answer: Final = ({"text": "Read the results", "thought": True},) if thinks_before_answer else ()
+    parts: Final = (*opening, *before_answer, {"text": answer})
+    chunks: Final = (*opening, *before_answer, {"text": answer[:5]}, {"text": answer[5:]})
+
+    def event(*event_parts: Mapping[str, object], **candidate_fields: object) -> dict[str, object]:
+        return {
+            "candidates": [{"content": {"role": "model", "parts": list(event_parts)}, "index": 0, **candidate_fields}],
+            "usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 12, "totalTokenCount": 18},
+        }
+
+    respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:generateContent").mock(
+        return_value=httpx.Response(200, json=event(*parts, finishReason="STOP", groundingMetadata=grounding))
+    )
+    respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:streamGenerateContent?alt=sse").mock(
+        return_value=_gemini_sse(
+            *map(event, chunks), event({"text": ""}, finishReason="STOP", groundingMetadata=grounding)
+        )
+    )
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize("counted_from_last_part", [True, False], ids=["last_part", "whole_turn"])
+@pytest.mark.parametrize(
+    "plan",
+    [_PLAN, f"{_PLAN}My guess is this. {' '.join(_CITED_SENTENCES)} Let me check. "],
+    ids=["plan", "plan_guesses_the_cited_sentences"],
+)
+@pytest.mark.parametrize("thinks_before_answer", [True, False], ids=["thinks_again", "answers_at_once"])
+def test_gemini_citations_cover_the_cited_sentence_when_the_answer_follows_a_plan(
+    respx_mock: respx.MockRouter, stream: bool, counted_from_last_part: bool, plan: str, thinks_before_answer: bool
+) -> None:
+    answer: Final = "Results are in. " + " ".join(_CITED_SENTENCES)
+    _mock_split_turn(
+        respx_mock,
+        plan,
+        answer,
+        _split_turn_grounding(answer if counted_from_last_part else plan + answer, _CITED_SENTENCES),
+        thinks_before_answer=thinks_before_answer,
+    )
+
+    response: Final = litellm.completion(**_SEARCHED_REQUEST, stream=stream)
+    message: Final = (litellm.stream_chunk_builder(list(response)) if stream else response).choices[0].message
+    citations: Final = tuple(annotation["url_citation"] for annotation in message.annotations)
+
+    assert message.content == plan + answer
+    assert [message.content[citation["start_index"] : citation["end_index"]] for citation in citations] == list(
+        _CITED_SENTENCES
+    )
+    assert all(citation["start_index"] >= len(plan) for citation in citations)
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize("plan", ["", _PLAN], ids=["cited_in_the_first_part", "cited_in_the_last_part"])
+def test_gemini_citation_stays_on_the_first_of_two_identical_sentences_when_its_offset_says_so(
+    respx_mock: respx.MockRouter, plan: str, stream: bool
+) -> None:
+    sentence: Final = _CITED_SENTENCES[0]
+    cited_from: Final = f"Found it. {sentence} "
+    repeat_of_it: Final = f"Found it. {sentence}"
+    _mock_split_turn(
+        respx_mock,
+        plan or cited_from,
+        cited_from + repeat_of_it if plan else repeat_of_it,
+        _split_turn_grounding(cited_from, (sentence,)),
+    )
+
+    response: Final = litellm.completion(**_SEARCHED_REQUEST, stream=stream)
+    message: Final = (litellm.stream_chunk_builder(list(response)) if stream else response).choices[0].message
+
+    assert [annotation["url_citation"]["start_index"] for annotation in message.annotations] == [
+        message.content.index(sentence)
+    ]
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("counted_from_last_part", [True, False], ids=["last_part", "whole_turn"])
+def test_gemini_responses_stream_sends_every_citation_on_the_answer_after_a_plan(
+    respx_mock: respx.MockRouter, counted_from_last_part: bool
+) -> None:
+    answer: Final = "Results are in. " + " ".join(_CITED_SENTENCES)
+    _mock_split_turn(
+        respx_mock,
+        _PLAN,
+        answer,
+        _split_turn_grounding(answer if counted_from_last_part else _PLAN + answer, _CITED_SENTENCES),
+    )
+
+    events: Final = list(
+        litellm.responses(
+            model="gemini/gemini-3-flash-preview",
+            input="Say what you will look up, then who won the race",
+            tools=[{"type": "web_search_preview"}],
+            stream=True,
+            api_key="test-api-key",
+        )
+    )
+    plan_message, answer_message = (item for item in events[-1].response.output if item.type == "message")
+    streamed: Final = tuple(event for event in events if event.type == "response.output_text.annotation.added")
+
+    assert (plan_message.content[0].text, answer_message.content[0].text) == (_PLAN, answer)
+    assert not plan_message.content[0].annotations
+    assert [
+        answer[annotation.start_index : annotation.end_index] for annotation in answer_message.content[0].annotations
+    ] == list(_CITED_SENTENCES)
+    assert [
+        (event.item_id, answer[event.annotation["start_index"] : event.annotation["end_index"]]) for event in streamed
+    ] == [(answer_message.id, sentence) for sentence in _CITED_SENTENCES]
 
 
 @pytest.mark.usefixtures("_gemini_httpx_transport")
@@ -9417,7 +9551,11 @@ def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: 
                             "role": "model",
                             "parts": [
                                 {
-                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
+                                    "functionCall": {
+                                        "id": "call_weather",
+                                        "name": "get_weather",
+                                        "args": {"city": "Paris"},
+                                    },
                                     "thoughtSignature": thought_signature,
                                 }
                             ],

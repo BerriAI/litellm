@@ -5,7 +5,7 @@ User repository for database operations on LiteLLM_UserTable.
 import asyncio
 import json
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import chain
@@ -19,8 +19,7 @@ from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.prisma_protocols import EngineConnection, EngineTransaction, TableActions
-from litellm.repositories.prisma_transaction import isolated_transaction
+from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -153,12 +152,8 @@ class _UserTransaction(_UserDb, Protocol):
     async def query_raw(self, query: str, *args: object) -> object: ...
 
 
-class _UserEngineTransaction(_UserTransaction, EngineTransaction, Protocol): ...
-
-
 class _PrismaClientView(Protocol):
-    @property
-    def db(self) -> EngineConnection[_UserEngineTransaction]: ...
+    def tx(self) -> AbstractAsyncContextManager[_UserTransaction]: ...
 
 
 class _UserTable(PrismaTableRepository["prisma_models.LiteLLM_UserTable"]):
@@ -394,8 +389,9 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
 
-        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "db")
-        async with isolated_transaction(client.db, isolation_level="ReadCommitted") as transaction:
+        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
+        async with client.tx() as transaction:
+            await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await transaction.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(468530001)")
             existing: Final = await transaction.litellm_usertable.find_unique(where={"user_id": data["user_id"]})
             if existing is not None:
