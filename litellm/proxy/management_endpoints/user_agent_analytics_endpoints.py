@@ -148,10 +148,12 @@ _ROLLUP_WITH_OWNER: Final = f"""
     FROM {{rollup}}
     LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
     CROSS JOIN LATERAL (
-        SELECT COALESCE(
-            vt.user_id,
-            substring(rollup.api_key FROM '^{JWT_SESSION_KEY_PREFIX}-(?!{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX})(.+)$')
-        ) AS user_id
+        SELECT CASE
+            WHEN vt.user_id IS NOT NULL THEN vt.user_id
+            WHEN rollup.api_key LIKE '{JWT_SESSION_KEY_PREFIX}-%'
+                AND rollup.api_key NOT LIKE '{JWT_SESSION_KEY_PREFIX}-{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX}%'
+                THEN substr(rollup.api_key, {len(JWT_SESSION_KEY_PREFIX) + 2})
+        END AS user_id
     ) owner
 """
 
@@ -743,7 +745,7 @@ async def get_per_user_analytics(
         top_tag AS (
             SELECT DISTINCT ON (owner.user_id) owner.user_id, rollup.tag
             {_ROLLUP_WITH_OWNER.format(rollup='"LiteLLM_DailyTagSpend" rollup')}
-            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "TRUE"}
+            WHERE rollup.date >= $1 AND rollup.date <= $2 AND owner.user_id <> '' AND {tag_condition or "TRUE"}
             GROUP BY owner.user_id, rollup.tag
             ORDER BY
                 owner.user_id,
