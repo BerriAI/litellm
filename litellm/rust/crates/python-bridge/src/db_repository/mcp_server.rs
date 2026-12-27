@@ -536,11 +536,10 @@ impl RustMcpServerRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
+                repository
                     .change_matching_revision(&server_id, &changes, expected_at)
                     .await
-                    .map_err(map_error)?;
-                Ok(row.map(super::record_json))
+                    .map_err(map_error)
             })?,
         )
     }

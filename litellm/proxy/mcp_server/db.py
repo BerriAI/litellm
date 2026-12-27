@@ -1052,12 +1052,21 @@ async def delete_mcp_server(
                 e,
             )
         for remove, label in (
-            (database_rows.McpUserCredentialsRowsRepository(prisma_client).remove_server_rows, "credential"),
-            (database_rows.McpUserEnvVarsRowsRepository(prisma_client).remove_server_rows, "env var"),
-            (database_rows.McpServerOauthClientRowsRepository(prisma_client).remove_server_rows, "OAuth client"),
+            (
+                lambda: database_rows.McpUserCredentialsRowsRepository(prisma_client).remove_server_rows(server_id),
+                "credential",
+            ),
+            (
+                lambda: database_rows.McpUserEnvVarsRowsRepository(prisma_client).remove_server_rows(server_id),
+                "env var",
+            ),
+            (
+                lambda: database_rows.McpServerOauthClientRowsRepository(prisma_client).remove_server_rows(server_id),
+                "OAuth client",
+            ),
         ):
             try:
-                await remove(server_id)
+                await remove()
             except Exception as e:
                 verbose_proxy_logger.warning(
                     "MCP server %s deleted but per-user %s cleanup failed; "
@@ -1286,6 +1295,17 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _update_matching_revision(
+    servers: database_rows.McpServerRowsRepository, server_id: str, changes: Mapping[str, object], expected_at: datetime
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    if not await servers.change_matching_revision(server_id, changes, expected_at):
+        return None
+    saved: Final = await servers.record_by_server_id(server_id)
+    if saved is None:
+        raise RuntimeError("Could not read back the updated MCP server inside its write transaction")
+    return saved
+
+
 async def _publish_server_change(server: "prisma_db_models.LiteLLM_MCPServerTable | None") -> None:
     if server is not None:
         await publish_config_change_for_object_type(MCPServerRepository.table_name)
@@ -1331,7 +1351,7 @@ async def _update_mcp_server_row(
         if protocol_write and stored is not None:
             _validate_mcp_protocol_write(stored, update_data)
         if expected_updated_at is not None:
-            return await servers.change_matching_revision(server_id, update_data, expected_updated_at)
+            return await _update_matching_revision(servers, server_id, update_data, expected_updated_at)
         return await servers.change_server(server_id, update_data)
 
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
@@ -2695,7 +2715,8 @@ async def decide_pending_mcp_server(
     if pending.updated_at is None:
         return None
     async with _conditional_write_transaction(prisma_client) as tx:
-        written: Final = await database_rows.McpServerRowsRepository(tx).change_matching_revision(
+        written: Final = await _update_matching_revision(
+            database_rows.McpServerRowsRepository(tx),
             pending.server_id,
             {
                 "approval_status": decision,

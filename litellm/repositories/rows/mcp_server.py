@@ -269,10 +269,8 @@ class McpServerRowsRepository:
 
     async def change_matching_revision(
         self, server_id: str, changes: Mapping[str, object], expected_at: datetime
-    ) -> "LiteLLM_MCPServerTable | None":
-        from prisma.models import LiteLLM_MCPServerTable
-
-        stored: Final = await self._repository.change_matching_revision(
+    ) -> int:
+        return await self._repository.change_matching_revision(
             server_id,
             encode_fields(
                 changes,
@@ -349,7 +347,6 @@ class McpServerRowsRepository:
             ),
             rust_database.utc(expected_at),
         )
-        return rust_database.decode(LiteLLM_MCPServerTable, stored)
 
     async def create_server(self, values: Mapping[str, object]) -> "LiteLLM_MCPServerTable":
         from prisma.models import LiteLLM_MCPServerTable

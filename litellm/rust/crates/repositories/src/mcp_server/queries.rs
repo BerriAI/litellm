@@ -326,15 +326,16 @@ pub(super) async fn change_matching_revision(
     server_id: &str,
     changes: &serde_json::value::RawValue,
     expected_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<crate::RawJson>, litellm_db::Error> {
-    Ok(sqlx::query_file_scalar!(
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
         "src/mcp_server/queries/change_matching_revision.sql",
         server_id,
         sqlx::types::Json(changes) as _,
         expected_at
     )
-    .fetch_optional(executor)
-    .await?)
+    .execute(executor)
+    .await?
+    .rows_affected())
 }
 
 pub(super) async fn create_server(

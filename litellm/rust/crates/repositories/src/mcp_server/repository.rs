@@ -552,7 +552,7 @@ impl McpServerRepository {
         server_id: &str,
         changes: &serde_json::value::RawValue,
         expected_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    ) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
             call_type: "update",
             table: Some("LiteLLM_MCPServerTable"),

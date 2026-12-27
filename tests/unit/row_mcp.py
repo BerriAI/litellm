@@ -39,8 +39,7 @@ async def answer_mcp(rows: object, name: str, args: Sequence[object]) -> object:
             key: Final = "server_id" if name == "change_server" else "toolset_id"
             return await rows.update(where={key: args[0]}, data=args[1])
         case "change_matching_revision":
-            found: Final = await rows.update_many(where={"server_id": args[0], "updated_at": args[2]}, data=args[1])
-            return await rows.find_unique(where={"server_id": args[0]}) if found else None
+            return await rows.update_many(where={"server_id": args[0], "updated_at": args[2]}, data=args[1])
         case "remove_server":
             return await rows.delete(where={"server_id": args[0]})
         case "remove_server_rows":
