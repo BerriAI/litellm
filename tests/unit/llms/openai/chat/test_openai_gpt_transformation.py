@@ -2097,7 +2097,7 @@ class TestToolReferenceText:
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(extra_parts=({"type": "text", "text": "loaded"},)),
-            optional_params={},
+            optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
             litellm_params={},
             headers={},
         )
@@ -2110,7 +2110,7 @@ class TestToolReferenceText:
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
-            optional_params={},
+            optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
             litellm_params={},
             headers={},
         )
@@ -2123,7 +2123,7 @@ class TestToolReferenceText:
         request = await self.config.async_transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
-            optional_params={},
+            optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
             litellm_params={},
             headers={},
         )

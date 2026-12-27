@@ -310,7 +310,9 @@ class AzureOpenAIConfig(BaseConfig):
             if drops_unsupported_params(litellm_params.get("drop_params"))
             else ordered_messages
         )
-        stripped_messages: Final = tool_references_as_text_in_tool_messages(wire_messages)
+        stripped_messages: Final = tool_references_as_text_in_tool_messages(
+            wire_messages, tools=optional_params.get("tools")
+        )
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
         azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
         request_params: Final = MappingProxyType(

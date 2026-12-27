@@ -188,7 +188,7 @@ def test_transform_request_names_the_tools_a_tool_search_loaded():
     request = AzureOpenAIConfig().transform_request(
         model="gpt-4o",
         messages=messages,
-        optional_params={},
+        optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
         litellm_params={},
         headers={},
     )

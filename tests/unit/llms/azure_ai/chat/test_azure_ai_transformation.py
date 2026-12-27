@@ -2494,7 +2494,7 @@ def test_azure_ai_tool_result_names_the_tools_a_tool_search_loaded():
     request: Final = AzureAIStudioConfig().transform_request(
         model="fw-glm-5.2",
         messages=messages,
-        optional_params={},
+        optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
         litellm_params={},
         headers={},
     )

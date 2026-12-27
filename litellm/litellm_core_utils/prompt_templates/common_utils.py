@@ -200,7 +200,7 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     split_media_for_tpm as split_media_for_tpm,  # noqa: PLC0414  # public compatibility re-export
 )
-from litellm.litellm_core_utils.tool_fields import truncate_tool_name
+from litellm.litellm_core_utils.tool_fields import declared_function_names, truncate_tool_name
 from litellm.types.llms.anthropic import ANTHROPIC_UNRENDERED_BLOCK_TYPES
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -1912,13 +1912,17 @@ def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
     return isinstance(content, list) and any(_is_tool_reference_part(part) for part in content)
 
 
-def _tool_reference_as_text(part: object) -> object | None:
+def _declared_tool_name(name: object, declared_names: frozenset[str]) -> str | None:
+    if not isinstance(name, str):
+        return None
+    return next((sent for sent in (name, truncate_tool_name(name)) if sent in declared_names), None)
+
+
+def _tool_reference_as_text(part: object, declared_names: frozenset[str]) -> object | None:
     if not _is_tool_reference_part(part):
         return part
-    name: Final = (as_str_mapping(part) or {}).get("tool_name")
-    if not isinstance(name, str) or not name:
-        return None
-    return ChatCompletionTextObject(type="text", text=f"Loaded tool {truncate_tool_name(name)}.")
+    name: Final = _declared_tool_name((as_str_mapping(part) or {}).get("tool_name"), declared_names)
+    return None if name is None else ChatCompletionTextObject(type="text", text=f"Loaded tool {name}.")
 
 
 def _plain_text(part: object) -> str | None:
@@ -1927,10 +1931,11 @@ def _plain_text(part: object) -> str | None:
     return text if fields.keys() == {"type", "text"} and isinstance(text, str) else None
 
 
-def _tool_references_as_text(message: AllMessageValues) -> AllMessageValues:
+def _tool_references_as_text(message: AllMessageValues, declared_names: frozenset[str]) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
-    rendered: Final = map(_tool_reference_as_text, as_object_list(message.get("content")) or ())
+    content: Final = as_object_list(message.get("content")) or ()
+    rendered: Final = (_tool_reference_as_text(part, declared_names) for part in content)
     parts: Final = tuple(part for part in rendered if part is not None)
     texts: Final = tuple(text for text in map(_plain_text, parts) if text is not None)
     rewritten: Final = {**message, "content": "\n".join(texts) if len(texts) == len(parts) else list(parts)}
@@ -1939,17 +1944,21 @@ def _tool_references_as_text(message: AllMessageValues) -> AllMessageValues:
 
 def tool_references_as_text_in_tool_messages(
     messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+    tools: object,
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
     """
-    Replace tool_reference content parts in role:"tool" messages with "Loaded tool <name>." text.
+    Replace each tool_reference part in role:"tool" messages with "Loaded tool <name>." text when
+    ``tools`` declares that name, and drop the rest.
 
     The OpenAI chat spec only accepts text in tool messages, so strict providers reject a
     tool_reference part, and a model that never sees the names concludes its tool search found
-    nothing. Names over OpenAI's length limit take the short form the tools list declares.
+    nothing. The name comes from the caller's history, which guardrails do not scan, so only a name
+    the model already reads in ``tools`` is written, in the short form when it was truncated there.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages
-    return [_tool_references_as_text(message) for message in messages]
+    declared_names: Final = declared_function_names(tools)
+    return [_tool_references_as_text(message, declared_names) for message in messages]
 
 
 def _is_reasoning_only_assistant_message(message: Mapping[str, object]) -> bool:

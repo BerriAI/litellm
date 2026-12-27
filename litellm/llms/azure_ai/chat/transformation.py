@@ -683,7 +683,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(tool_references_as_text_in_tool_messages(messages))
+        copied_messages: Final = copy.deepcopy(tool_references_as_text_in_tool_messages(messages, tools=None))
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]
             if deployment_reads_breakpoints
@@ -773,7 +773,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         return {
             "model": model,
             "messages": self._transform_messages(
-                messages,
+                tool_references_as_text_in_tool_messages(messages, tools=optional_params.get("tools")),
                 model,
                 _deployment_reads_breakpoints(model, deployment_params),
                 bool(litellm_params.get("drop_params") or litellm.drop_params),
