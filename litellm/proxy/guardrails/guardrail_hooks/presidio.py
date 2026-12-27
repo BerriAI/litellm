@@ -107,6 +107,7 @@ from litellm.types.utils import (
     GuardrailStatus,
     Message,
     StreamingChoices,
+    TextChoices,
     TextCompletionResponse,
 )
 from litellm.utils import (
@@ -2076,22 +2077,35 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         streamed_choices: Final = tuple(
             chain.from_iterable(chunk.choices for chunk in chunks if isinstance(chunk, TextCompletionResponse))
         )
+        texts: Final = {
+            index: "".join(choice.text or "" for choice in streamed_choices if (choice.index or 0) == index)
+            for index in dict.fromkeys(choice.index or 0 for choice in streamed_choices)
+        }
         masked_text: Final = self._pii_processor(request_data, "mask").text
         try:
-            for index in dict.fromkeys(choice.index or 0 for choice in streamed_choices):
-                head, *tail = (choice for choice in streamed_choices if (choice.index or 0) == index)
-                text = "".join(choice.text or "" for choice in (head, *tail))
-                masked = await masked_text(text) if text else text
-                if masked == text:
-                    continue
-                head.text = masked
-                for choice in tail:
-                    choice.text = ""
+            masked: Final = {index: await masked_text(text) for index, text in texts.items() if text}
         except BlockedPiiEntityError:
             raise
         except Exception as e:  # noqa: BLE001  # a chat stream also relays its chunks when masking fails
             verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
-        return chunks
+            return chunks
+        changed: Final = {index: text for index, text in masked.items() if text != texts[index]}
+        carriers: Final = {
+            index: next(id(choice) for choice in streamed_choices if (choice.index or 0) == index) for index in changed
+        }
+
+        def masked_choice(choice: TextChoices) -> TextChoices:
+            index: Final = choice.index or 0
+            if index not in changed:
+                return choice
+            return choice.model_copy(update={"text": changed[index] if id(choice) == carriers[index] else ""})
+
+        return tuple(
+            chunk.model_copy(update={"choices": [masked_choice(choice) for choice in chunk.choices]})
+            if isinstance(chunk, TextCompletionResponse)
+            else chunk
+            for chunk in chunks
+        )
 
     def _is_anthropic_first_frame(self, chunk: bytes) -> bool:
         if is_anthropic_sse_stream((chunk,)):
