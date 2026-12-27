@@ -11,9 +11,10 @@ Invariants under test (see litellm/router_utils/canonical_model_resolution.py):
 
 import pytest
 
+import litellm
 from litellm import Router
-from litellm.proxy.auth.auth_checks import _can_object_call_model
 from litellm.proxy._types import ProxyException
+from litellm.proxy.auth.auth_checks import _can_object_call_model
 from litellm.router_utils.canonical_model_resolution import (
     build_canonical_index,
     canonicalize,
@@ -69,6 +70,41 @@ class TestBuildIndexAndLookup:
         )
         assert lookup(index, DATED) == ANTHROPIC_GROUP
         assert lookup(index, UNDATED) == ANTHROPIC_GROUP
+
+    def test_dated_variant_index_scans_cost_map_once(self, monkeypatch: pytest.MonkeyPatch):
+        class CountingCostMap(dict):
+            scans = 0
+
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        cost_map = CountingCostMap(litellm.model_cost)
+        cost_map["claude-haiku-4-5-20990101"] = {
+            **cost_map[UNDATED],
+            "input_cost_per_token": -1,
+        }
+        cost_map["claude-haiku-4-5-20990102"] = None
+        monkeypatch.setattr(litellm, "model_cost", cost_map)
+
+        index = build_canonical_index(
+            [
+                {
+                    "model_name": ANTHROPIC_GROUP,
+                    "litellm_params": {"model": ANTHROPIC_GROUP},
+                },
+                {
+                    "model_name": "other-group",
+                    "litellm_params": {"model": "openai/gpt-4o"},
+                },
+            ]
+        )
+
+        assert cost_map.scans == 1
+        assert lookup(index, DATED) == ANTHROPIC_GROUP
+        assert lookup(index, "gpt-4o") == "other-group"
+        assert ("anthropic", "claude-haiku-4-5-20990101") not in index
+        assert ("anthropic", "claude-haiku-4-5-20990102") not in index
 
     def test_no_family_version_hop(self):
         """claude-sonnet-5 must never resolve to a haiku group (different model)."""
@@ -493,7 +529,6 @@ class TestCanonicalTargetReAuth:
         from unittest.mock import AsyncMock, patch
 
         from litellm.proxy._types import UserAPIKeyAuth
-
         from litellm.proxy.route_llm_request import _canonical_target_is_allowed
 
         with patch(

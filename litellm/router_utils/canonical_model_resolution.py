@@ -35,6 +35,7 @@ succeeds today can never be re-pointed by this module.
 See also ``Router.resolve_canonical_model_name``.
 """
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
@@ -209,6 +210,16 @@ def build_canonical_index(
             verbose_router_logger.debug("canonical-resolution: skipping deployment: %s", exc)
             continue
 
+    if not any(identity is not None for identity in group_identity.values()):
+        return MappingProxyType(index)
+
+    dated_by_base: Final[defaultdict[str, list[str]]] = defaultdict(list)  # mutable-ok: linear-time local bucketing
+    for dated, entry in litellm.model_cost.items():
+        if not isinstance(dated, str) or not isinstance(entry, Mapping):
+            continue
+        for base in _undated_variants(dated):
+            dated_by_base[base].append(dated)
+
     for model_group, identity in group_identity.items():
         if identity is None:
             continue
@@ -222,14 +233,7 @@ def build_canonical_index(
             if _same_model_per_cost_map(canonical_name, candidate)
         )
         dated_siblings = tuple(  # rebind-ok: per-group loop variable
-            dated
-            for dated, entry in litellm.model_cost.items()
-            if isinstance(dated, str)
-            and isinstance(entry, Mapping)
-            and dated != canonical_name
-            and dated not in undated_siblings
-            and _undated_variants(dated) == (canonical_name,)
-            and _same_model_per_cost_map(canonical_name, dated)
+            dated for dated in dated_by_base.get(canonical_name, ()) if _same_model_per_cost_map(canonical_name, dated)
         )
         spellings = (canonical_name, *undated_siblings, *dated_siblings)  # rebind-ok: per-group loop variable
 
