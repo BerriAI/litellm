@@ -564,6 +564,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             self._periodic_flush_task: asyncio.Task[None] | None = None
             self._periodic_flush_tasks: Final = weakref.WeakSet[asyncio.Task[None]]()
             self._periodic_flush_guard: Final = threading.Lock()
+            self._periodic_flush_turn: Final = threading.Lock()
             self._logging_loops: Final = weakref.WeakSet[asyncio.AbstractEventLoop]()
             self._async_queued_sync_calls: Final = _RememberedCalls()
             self._sync_sent_calls: Final = _RememberedCalls()
@@ -641,12 +642,23 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
     async def _periodic_flush_until_this_loop_ends(self) -> None:
         try:
-            await self.periodic_flush()
+            while True:
+                await asyncio.sleep(self.flush_interval)
+                await self._flush_unless_another_loop_is_sending()
         except asyncio.CancelledError:
             # Only a cancelled timer hands over. The garbage collector closing a timer whose loop is gone runs on
             # whichever thread is allocating, which may already hold the guard
             self._hand_periodic_flush_to_another_loop()
             raise
+
+    async def _flush_unless_another_loop_is_sending(self) -> None:
+        # flush_lock is an asyncio lock, which cannot wait across event loops, so only one loop's timer sends at a time
+        if not self._periodic_flush_turn.acquire(blocking=False):
+            return
+        try:
+            await self.flush_queue()
+        finally:
+            self._periodic_flush_turn.release()
 
     def _hand_periodic_flush_to_another_loop(self) -> None:
         try:

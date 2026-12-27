@@ -10,15 +10,16 @@ spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 """
 
 import asyncio
+import contextvars
 import gc
 import json
 import os
 import queue
 import threading
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -1497,6 +1498,8 @@ class _AppThreadWithItsOwnEventLoop:
 
 
 _FlushTimer = tuple[asyncio.AbstractEventLoop, asyncio.Event]
+_TaskResult = TypeVar("_TaskResult")
+_REAL_SLEEP: Final = asyncio.sleep
 
 
 @pytest.fixture
@@ -1572,10 +1575,16 @@ def test_spans_queued_from_a_second_event_loop_are_still_sent_after_the_first_lo
 
 
 class _LoopThatCollectsGarbageWhenRunningCodeCreatesATask(asyncio.SelectorEventLoop):
-    def create_task(self, *args: Any, **kwargs: Any) -> Any:
+    def create_task(
+        self,
+        coro: Coroutine[object, object, _TaskResult],
+        *,
+        name: str | None = None,
+        context: contextvars.Context | None = None,
+    ) -> asyncio.Task[_TaskResult]:
         if self.is_running():
             _ = gc.collect()
-        return super().create_task(*args, **kwargs)
+        return super().create_task(coro, name=name, context=context)
 
 
 def test_sync_calls_that_each_log_on_a_short_lived_event_loop_never_freeze_on_a_discarded_flush_timer(
@@ -1639,6 +1648,67 @@ def test_event_loop_that_runs_only_during_its_own_calls_still_sends_its_spans_wh
     finally:
         first.close()
         second.close()
+
+
+def test_paused_event_loop_whose_flush_timer_fires_during_another_loops_send_still_sends_later_spans(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    flush_timers: "queue.Queue[_FlushTimer]",
+    respx_mock: respx.MockRouter,
+) -> None:
+    send_started: Final = asyncio.Event()
+    intake_replies: Final = asyncio.Event()
+    batch_sizes: Final[list[int]] = []
+
+    async def reply_when_the_test_allows(request: httpx.Request) -> httpx.Response:
+        batch_sizes.append(len(json.loads(request.content)["data"]["attributes"]["spans"]))
+        send_started.set()
+        if len(batch_sizes) == 1:
+            _ = await intake_replies.wait()
+        return httpx.Response(202)
+
+    _ = respx_mock.post(INTAKE_URL).mock(side_effect=reply_when_the_test_allows)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    def log_one_call_on(paused_loop: asyncio.AbstractEventLoop) -> None:
+        paused_loop.run_until_complete(
+            logger_built_without_event_loop.async_log_success_event(
+                build_payload(), None, start, start + timedelta(seconds=2)
+            )
+        )
+
+    def fire_the_flush_timer_of(paused_loop: asyncio.AbstractEventLoop) -> None:
+        armed: Final = [flush_timers.get() for _ in range(flush_timers.qsize())]
+        for timer in armed:
+            if timer[0] is paused_loop:
+                timer[1].set()
+            else:
+                flush_timers.put(timer)
+
+    first: Final = asyncio.new_event_loop()
+    second: Final = asyncio.new_event_loop()
+    third: Final = asyncio.new_event_loop()
+    try:
+        for paused_loop in (first, second, third):
+            log_one_call_on(paused_loop)
+        fire_the_flush_timer_of(first)
+        first.run_until_complete(asyncio.wait_for(send_started.wait(), timeout=30))
+        send_started.clear()
+
+        for paused_loop in (second, third):
+            fire_the_flush_timer_of(paused_loop)
+            paused_loop.run_until_complete(_REAL_SLEEP(0))
+        intake_replies.set()
+        first.run_until_complete(_REAL_SLEEP(0))
+        log_one_call_on(second)
+        fire_the_flush_timer_of(third)
+        third.run_until_complete(asyncio.wait_for(send_started.wait(), timeout=30))
+
+        assert batch_sizes == [3, 1], "a loop's timer must outlive the turns it skipped while another loop was sending"
+    finally:
+        first.close()
+        second.close()
+        third.close()
 
 
 def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
