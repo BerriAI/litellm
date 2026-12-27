@@ -458,4 +458,148 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    fn remove_team_memberships<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .remove_team_memberships(&team_id, &user_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_user_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_in(&user_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_ids, *, use_writer=false))]
+    fn records_by_user_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_user_id_in(&user_ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn link_budget<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        budget_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .link_budget(&user_id, &team_id, &budget_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn unlink_budget<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .unlink_budget(&user_id, &team_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_ids, *, use_writer=false))]
+    fn shared_budget_ids<'py>(
+        &self,
+        py: Python<'py>,
+        budget_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .shared_budget_ids(&budget_ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, team_id, budget_id))]
+    fn insert_membership<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        budget_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_membership(&user_id, &team_id, budget_id.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

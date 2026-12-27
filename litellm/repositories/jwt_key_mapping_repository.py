@@ -36,9 +36,9 @@ class JWTKeyMappingRepository(PrismaTableRepository["prisma_models.LiteLLM_JWTKe
 
     async def mapped_claims(self, hashed_tokens: Sequence[str]) -> tuple[JWTClaimScope, ...]:
         """The claim scopes mapped to any of ``hashed_tokens``."""
-        claims: Final = await rust_database.required_repository(RustJwtKeyMappingRepository).mapped_claims(
-            list(hashed_tokens)
-        )
+        claims: Final = await rust_database.connected_repository(
+            RustJwtKeyMappingRepository, self.prisma_client
+        ).mapped_claims(list(hashed_tokens))
         return tuple(JWTClaimScope(*claim) for claim in claims)
 
     async def insert(

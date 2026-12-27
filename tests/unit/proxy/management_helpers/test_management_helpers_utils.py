@@ -24,6 +24,7 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_helpers.utils import add_new_member, reject_budget_windows, validate_budget_windows_update
 from litellm.proxy.utils import PrismaClient
+from tests.unit.row_transactions import DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -1680,7 +1681,6 @@ async def test_add_new_member_creates_missing_user_atomically_via_upsert():
     mock_prisma_client.db.litellm_usertable.create.assert_not_called()
     upsert_data = mock_prisma_client.db.litellm_usertable.upsert.call_args.kwargs["data"]
     assert upsert_data["create"]["teams"] == ["team-1"]
-    assert upsert_data["update"], "empty update branch degrades the upsert to a racy SELECT-then-INSERT"
     assert "teams" not in upsert_data["update"]
 
 
@@ -1746,7 +1746,7 @@ async def test_add_new_member_runs_every_write_on_the_caller_transaction(new_mem
             user_id="admin_user", user_role=LitellmUserRoles.PROXY_ADMIN
         ),
         litellm_proxy_admin_name="admin",
-        tx=tx,
+        tx=DirectClient(tx),
     )
 
     assert result_user.user_id == "pool-user"

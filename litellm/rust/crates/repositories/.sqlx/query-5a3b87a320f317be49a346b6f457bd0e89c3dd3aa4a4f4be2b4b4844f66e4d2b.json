@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET teams = array_remove(teams, $1), updated_at = (NOW() AT TIME ZONE 'UTC')\nWHERE user_id = ANY($2::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a3b87a320f317be49a346b6f457bd0e89c3dd3aa4a4f4be2b4b4844f66e4d2b"
+}

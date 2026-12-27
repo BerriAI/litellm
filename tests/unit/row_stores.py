@@ -1064,6 +1064,7 @@ _STORES: Final = MappingProxyType(
             "litellm_teammembership",
             MappingProxyType(
                 {
+                    "records_by_user_id_in": _Read("find_many", ("user_id.in",)),
                     "memberships_by_team_and_users": _Read(
                         "find_many", ("team_id.in", "user_id.in?"), include=("litellm_budget_table",)
                     ),

@@ -128,3 +128,6 @@ class OrganizationMembershipRowsRepository:
             encode_fields(values, ("organization_id", "user_id", "user_role", "budget_id"))
         )
         return LiteLLM_OrganizationMembership.model_validate_json(stored)
+
+    async def delete_rows_by_user_id_in(self, user_ids: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_user_id_in(list(user_ids))

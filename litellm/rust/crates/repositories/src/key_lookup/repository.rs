@@ -1746,4 +1746,86 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn team_user_keys(
+        &self,
+        team_id: &str,
+        user_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::team_user_keys(db, team_id, user_ids).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn delete_team_user_keys(
+        &self,
+        team_id: &str,
+        user_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_team_user_keys(db, team_id, user_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_keys_for_users(
+        &self,
+        user_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::remove_keys_for_users(db, user_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_keys_for_team_users(
+        &self,
+        team_id: &str,
+        user_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::remove_keys_for_team_users(db, team_id, user_ids).await,
+                )
+            })
+            .await
+    }
 }

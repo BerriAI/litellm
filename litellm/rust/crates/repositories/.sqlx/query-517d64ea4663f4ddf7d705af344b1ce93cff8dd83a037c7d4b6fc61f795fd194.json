@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_TeamMembership\" WHERE user_id = ANY($1::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "517d64ea4663f4ddf7d705af344b1ce93cff8dd83a037c7d4b6fc61f795fd194"
+}

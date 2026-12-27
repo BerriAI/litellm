@@ -56,17 +56,10 @@ from litellm.proxy.common_utils.timezone_utils import (
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories import rows as database_rows
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.team_membership_repository import TeamMembershipRepository
-from litellm.repositories.user_repository import UserRepository
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.row_values import insert_or_read
 
-_BUDGET_DATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
-
-
-class _PrismaRecord(Protocol):
-    """Row surface the management helpers read back from Prisma."""
-
-    def model_dump(self) -> Mapping[str, object]: ...
+_ROW_DATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 class _PrismaUserRecord(Protocol):
@@ -83,64 +76,6 @@ class _PrismaBudgetRecord(Protocol):
     budget_id: str
 
     def model_dump(self) -> Mapping[str, object]: ...
-
-
-class _PrismaBudgetTable(Protocol):
-    """Budget table actions the management helpers issue."""
-
-    async def create(self, *, data: Mapping[str, object]) -> _PrismaBudgetRecord: ...
-
-    async def find_unique(self, *, where: Mapping[str, object]) -> _PrismaBudgetRecord | None: ...
-
-
-class _PrismaUserTable(Protocol):
-    """User table actions the management helpers issue."""
-
-    async def update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def upsert(
-        self, *, where: Mapping[str, object], data: Mapping[str, Mapping[str, object]]
-    ) -> _PrismaUserRecord | None: ...
-
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_PrismaUserRecord]: ...
-
-
-class _PrismaTeamMembershipTable(Protocol):
-    """Team membership table actions the management helpers issue."""
-
-    async def upsert(
-        self, *, where: Mapping[str, object], data: Mapping[str, Mapping[str, object]], include: Mapping[str, bool]
-    ) -> _PrismaRecord: ...
-
-
-class BudgetWriteTx(Protocol):
-    """Where `resolve_member_budget_id` reads and writes budgets when the caller owns the transaction."""
-
-    @property
-    def litellm_budgettable(self) -> _PrismaBudgetTable: ...
-
-
-class MemberWriteTx(BudgetWriteTx, Protocol):
-    """Transaction surface `add_new_member` writes through when the caller owns one.
-
-    A caller already holding a transaction, and with it a pooled connection plus that
-    transaction's locks, passes it here so these writes reuse that connection rather than
-    checking out another one that lock waiters may already have drained from the pool.
-    """
-
-    @property
-    def litellm_usertable(self) -> _PrismaUserTable: ...
-
-    @property
-    def litellm_teammembership(self) -> _PrismaTeamMembershipTable: ...
-
-
-def _user_table(prisma_client: PrismaClient, tx: MemberWriteTx | None) -> _PrismaUserTable:
-    return tx.litellm_usertable if tx is not None else UserRepository(prisma_client).table
-
-
-def _budget_table(prisma_client: PrismaClient, tx: BudgetWriteTx | None) -> _PrismaBudgetTable:
-    return tx.litellm_budgettable if tx is not None else BudgetRepository(prisma_client).table
 
 
 def reject_budget_windows(row: Mapping[str, object]) -> None:
@@ -186,15 +121,11 @@ async def budget_is_named_outside_its_relations(db: object, budget_id: str) -> b
     return litellm.max_end_user_budget_id == budget_id or any(row.get("referenced") is True for row in rows)
 
 
-def _team_membership_table(prisma_client: PrismaClient, tx: MemberWriteTx | None) -> _PrismaTeamMembershipTable:
-    return tx.litellm_teammembership if tx is not None else TeamMembershipRepository(prisma_client).table
-
-
 async def _find_users_by_email(
-    prisma_client: PrismaClient, tx: MemberWriteTx | None, user_email: str
+    prisma_client: PrismaClient, tx: database_transactions.QueryTransaction | None, user_email: str
 ) -> Sequence[_PrismaUserRecord]:
     if tx is not None:
-        return await tx.litellm_usertable.find_many(where={"user_email": user_email})
+        return await database_rows.UserRowsRepository(tx).records_by_user_email(user_email)
     rows: Final[Sequence[_PrismaUserRecord] | None] = await prisma_client.get_data(
         key_val={"user_email": user_email},
         table_name="user",
@@ -203,27 +134,13 @@ async def _find_users_by_email(
     return rows if rows is not None else ()
 
 
-async def _upsert_user_row(
-    user_table: _PrismaUserTable, user_id: str, create_data: Mapping[str, object]
-) -> _PrismaUserRecord | None:
-    """Insert the user row if it is absent, leaving an existing row as it is.
-
-    Upserting keeps concurrent provisioning of the same new user from racing on create.
-    The update branch re-states user_id rather than being empty because Prisma only
-    compiles an upsert down to INSERT ... ON CONFLICT when the update is non-empty, and
-    otherwise falls back to a racy SELECT-then-INSERT.
-    """
-    return await user_table.upsert(
-        where={"user_id": user_id},
-        data={"create": create_data, "update": {"user_id": user_id}},
-    )
-
-
 async def _create_user_row(
-    prisma_client: PrismaClient, tx: MemberWriteTx | None, user_data: dict[str, object]
+    prisma_client: PrismaClient, tx: database_transactions.QueryTransaction | None, user_data: dict[str, object]
 ) -> _PrismaUserRecord | None:
     if tx is not None:
-        return await _upsert_user_row(tx.litellm_usertable, str(user_data["user_id"]), jsonify_object(user_data))
+        return await database_rows.UserRowsRepository(tx).upsert_user(
+            _ROW_DATA_MAPPING.validate_python(jsonify_object(user_data)), {}
+        )
     return await prisma_client.insert_data(data=user_data, table_name="user")
 
 
@@ -324,7 +241,7 @@ async def handle_budget_for_entity(
     budget_params: Final = LiteLLM_BudgetTable.model_fields.keys() - {"budget_id"}
 
     # Extract budget fields from data
-    _json_data: Final = _BUDGET_DATA_MAPPING.validate_python(
+    _json_data: Final = _ROW_DATA_MAPPING.validate_python(
         data.model_dump(exclude_none=True) if isinstance(data, BaseModel) else data
     )
     _budget_data: Final = MappingProxyType(
@@ -407,7 +324,7 @@ async def _clone_team_default_budget_for_member(
     user_api_key_dict: UserAPIKeyAuth,
     litellm_proxy_admin_name: str,
     budget_duration_override: str | None = None,
-    tx: BudgetWriteTx | None = None,
+    tx: database_transactions.QueryTransaction | None = None,
 ) -> str | None:
     """
     Create a new budget row that copies the values from the team's default
@@ -422,8 +339,9 @@ async def _clone_team_default_budget_for_member(
     member while keeping the default's other limits, so an admin can set a
     member's reset cadence without discarding the team default's max_budget.
     """
-    budget_table: Final[_PrismaBudgetTable] = _budget_table(prisma_client, tx)
-    default_budget: Final = await budget_table.find_unique(where={"budget_id": default_team_budget_id})
+    default_budget: Final = await database_rows.BudgetRowsRepository(
+        tx if tx is not None else prisma_client
+    ).record_by_budget_id(default_team_budget_id)
     if default_budget is None:
         return None
 
@@ -451,7 +369,9 @@ async def _clone_team_default_budget_for_member(
     if cloned_data.get("budget_duration"):
         cloned_data["budget_reset_at"] = get_budget_reset_time(cloned_data["budget_duration"])
 
-    new_budget: Final[_PrismaBudgetRecord] = await budget_table.create(data=jsonify_object(cloned_data))
+    new_budget: Final[_PrismaBudgetRecord] = await database_rows.BudgetRowsRepository(
+        tx if tx is not None else prisma_client
+    ).insert_values(_ROW_DATA_MAPPING.validate_python(jsonify_object(cloned_data)))
     return new_budget.budget_id
 
 
@@ -463,7 +383,7 @@ async def resolve_member_budget_id(
     allowed_models: list[str] | None,
     budget_duration: str | None,
     default_team_budget_id: str | None,
-    tx: BudgetWriteTx | None = None,
+    tx: database_transactions.QueryTransaction | None = None,
 ) -> str | None:
     """
     Resolve the budget a new team member should be linked to.
@@ -480,9 +400,9 @@ async def resolve_member_budget_id(
     has_explicit_limit: Final = max_budget_in_team is not None or allowed_models is not None
 
     if not has_explicit_limit and default_team_budget_id is not None and budget_duration is None:
-        default_budget: Final = await _budget_table(prisma_client, tx).find_unique(
-            where={"budget_id": default_team_budget_id}
-        )
+        default_budget: Final = await database_rows.BudgetRowsRepository(
+            tx if tx is not None else prisma_client
+        ).record_by_budget_id(default_team_budget_id)
         if default_budget is not None:
             reject_budget_windows(default_budget.model_dump())
         return default_team_budget_id if default_budget is not None else None
@@ -516,8 +436,9 @@ async def resolve_member_budget_id(
     if member_budget_duration is not None:
         budget_data["budget_duration"] = member_budget_duration
         budget_data["budget_reset_at"] = get_budget_reset_time(budget_duration=member_budget_duration)
-    budget_table: Final[_PrismaBudgetTable] = _budget_table(prisma_client, tx)
-    response: Final = await budget_table.create(data=budget_data)
+    response: Final = await database_rows.BudgetRowsRepository(tx if tx is not None else prisma_client).insert_values(
+        budget_data
+    )
     return response.budget_id
 
 
@@ -525,22 +446,22 @@ _resolve_member_budget_id: Final = resolve_member_budget_id
 
 
 async def _team_default_budget_duration(
-    prisma_client: PrismaClient, default_team_budget_id: str, tx: BudgetWriteTx | None
+    prisma_client: PrismaClient, default_team_budget_id: str, tx: database_transactions.QueryTransaction | None
 ) -> str | None:
     """The reset period a member with models of their own and no cap of their own must carry.
 
     Their cap is read from the team default at auth time, but spend is only reset for a
     member whose own budget row has a reset date.
     """
-    default_budget: Final = await _budget_table(prisma_client, tx).find_unique(
-        where={"budget_id": default_team_budget_id}
-    )
+    default_budget: Final = await database_rows.BudgetRowsRepository(
+        tx if tx is not None else prisma_client
+    ).record_by_budget_id(default_team_budget_id)
     duration: Final = default_budget.model_dump().get("budget_duration") if default_budget is not None else None
     return duration if isinstance(duration, str) and duration else None
 
 
 async def _append_team_id_if_absent(
-    prisma_client: PrismaClient, user_id: str, team_id: str, tx: MemberWriteTx | None = None
+    prisma_client: PrismaClient, user_id: str, team_id: str, tx: database_transactions.QueryTransaction | None = None
 ) -> None:
     """Append team_id to a user's teams array, only if it is not already present.
 
@@ -550,10 +471,8 @@ async def _append_team_id_if_absent(
     number of teams a user belongs to). Teams added concurrently for a different
     team id are unaffected, since each update filters on its own team id.
     """
-    user_table: Final[_PrismaUserTable] = _user_table(prisma_client, tx)
-    await user_table.update_many(
-        where={"user_id": user_id, "NOT": {"teams": {"has": team_id}}},
-        data={"teams": {"push": [team_id]}},
+    await database_rows.UserRowsRepository(tx if tx is not None else prisma_client).append_team_if_missing(
+        [user_id], team_id
     )
 
 
@@ -567,7 +486,7 @@ async def add_new_member(
     default_team_budget_id: str | None = None,
     allowed_models: list[str] | None = None,
     budget_duration: str | None = None,
-    tx: MemberWriteTx | None = None,
+    tx: database_transactions.QueryTransaction | None = None,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_TeamMembership | None]:
     """
     Add a new member to a team
@@ -587,11 +506,9 @@ async def add_new_member(
         new_user_defaults = get_new_internal_user_defaults(user_id=new_member.user_id)
         # The teams append lives in the filtered update below rather than the upsert's
         # update branch so an already-existing user does not get a duplicate team id.
-        _returned_user: _PrismaUserRecord | None = await _upsert_user_row(
-            _user_table(prisma_client, tx),
-            new_member.user_id,
-            {"teams": [team_id], **new_user_defaults},
-        )
+        _returned_user: _PrismaUserRecord | None = await database_rows.UserRowsRepository(
+            tx if tx is not None else prisma_client
+        ).upsert_user({"teams": [team_id], **new_user_defaults}, {})
         await _append_team_id_if_absent(prisma_client, new_member.user_id, team_id, tx)
         if _returned_user is not None:
             returned_user = LiteLLM_UserTable.model_validate(_returned_user.model_dump())
@@ -630,17 +547,12 @@ async def add_new_member(
     )
 
     if returned_user is not None and returned_user.user_id is not None:
-        membership_table: Final[_PrismaTeamMembershipTable] = _team_membership_table(prisma_client, tx)
-        membership_key: Final[Mapping[str, object]] = {"user_id": returned_user.user_id, "team_id": team_id}
-        budget_link: Final[Mapping[str, str]] = (
-            MappingProxyType({"budget_id": _budget_id}) if _budget_id is not None else MappingProxyType({})
+        memberships: Final = database_rows.TeamMembershipRowsRepository(tx if tx is not None else prisma_client)
+        member_id: Final = returned_user.user_id
+        _returned_team_membership: Final = await insert_or_read(
+            lambda: memberships.insert_membership(member_id, team_id, _budget_id),
+            lambda: memberships.record_by_user_id_and_team_id_with_budget(member_id, team_id, use_writer=True),
         )
-        _returned_team_membership: Final = await membership_table.upsert(
-            where={"user_id_team_id": membership_key},
-            data={"create": {**membership_key, **budget_link}, "update": {}},
-            include={"litellm_budget_table": True},
-        )
-
         returned_team_membership = LiteLLM_TeamMembership.model_validate(_returned_team_membership.model_dump())
 
     if returned_user is None:

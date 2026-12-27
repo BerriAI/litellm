@@ -76,10 +76,6 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     team_member_add,
     team_member_delete,
 )
-from litellm.proxy.management_helpers.access_group_team_sync import (
-    DETACH_TEAM_FROM_USERS_SQL,
-    TEAM_ADVISORY_LOCK_SQL,
-)
 from litellm.proxy.management_helpers.bulk_user_creation import (
     BULK_NEW_USER_CONCURRENCY,
     _bounded,  # pyright: ignore[reportPrivateUsage]  # the bounded gather /user/bulk_new runs its row writes through
@@ -87,7 +83,7 @@ from litellm.proxy.management_helpers.bulk_user_creation import (
 from litellm.proxy.management_helpers.bulk_user_deletion import delete_users_from_current_teams
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.team_roster_sync import (
-    ROSTER_TX_TIMEOUT,
+    ROSTER_TX_TIMEOUT_MS,
     MembersMissing,
     RosterDelta,
     RosterPlan,
@@ -97,7 +93,6 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     TeamGone,
     new_team_request_with_defaults,
     sync_team_roster,
-    user_tx_db,
 )
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     PrismaClient,
@@ -445,9 +440,7 @@ async def _recompute_scim_member_roles(prisma_client: PrismaClient, user_ids: It
     ids: Final = tuple(dict.fromkeys(user_ids))
     if not ids:
         return
-    async with database_transactions.transaction(
-        prisma_client, timeout_ms=int(ROSTER_TX_TIMEOUT.total_seconds() * 1000)
-    ) as tx:
+    async with database_transactions.transaction(prisma_client, timeout_ms=ROSTER_TX_TIMEOUT_MS) as tx:
         await _write_scim_member_roles_tx(tx, ids, admin_group=admin_group)
 
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -1111,11 +1104,11 @@ async def _sync_requested_teams(
 
 
 async def _detach_deleted_team(prisma_client: PrismaClient, user_id: str, team_id: str) -> None:
-    async with prisma_client.tx() as tx:
-        await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+    async with database_transactions.transaction(prisma_client) as tx:
+        await database_rows.TeamMembershipRowsRepository(tx).lock_team(team_id)
         if await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id) is not None:
             return
-        await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, [user_id])
+        await database_rows.UserRowsRepository(tx).detach_team(team_id, [user_id])
 
 
 SCIM_BLOCKED_METADATA_KEY: Final = "scim_blocked"
@@ -2656,15 +2649,12 @@ async def _add_user_to_team(user_id: str, team_id: str) -> None:
 
 async def _restore_team_on_roster_member(user_id: str, team_id: str) -> None:
     prisma_client: Final = await _get_prisma_client_or_raise_exception()
-    async with prisma_client.tx() as tx:
-        await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+    async with database_transactions.transaction(prisma_client) as tx:
+        await database_rows.TeamMembershipRowsRepository(tx).lock_team(team_id)
         roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id)
         if roster is None or all(member.user_id != user_id for member in roster):
             return
-        restored: Final = await user_tx_db(tx).update_many(
-            where={"user_id": user_id, "NOT": {"teams": {"has": team_id}}},
-            data={"teams": {"push": [team_id]}},
-        )
+        restored: Final = await database_rows.UserRowsRepository(tx).append_team_if_missing([user_id], team_id)
     if restored:
         from litellm.proxy.proxy_server import user_api_key_cache
 

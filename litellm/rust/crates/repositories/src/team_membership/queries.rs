@@ -529,6 +529,106 @@ pub(super) async fn delete_rows_by_team_id_in(
     .rows_affected())
 }
 
+pub(super) async fn remove_team_memberships(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/remove_team_memberships.sql",
+        team_id,
+        user_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn delete_rows_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/delete_rows_by_user_id_in.sql",
+        user_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn records_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/records_by_user_id_in.sql",
+        user_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn link_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+    budget_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/link_budget.sql",
+        user_id,
+        team_id,
+        budget_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn unlink_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/unlink_budget.sql",
+        user_id,
+        team_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn shared_budget_ids(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<Vec<String>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/shared_budget_ids.sql",
+        budget_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn insert_membership(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+    budget_id: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/insert_membership.sql",
+        user_id,
+        team_id,
+        budget_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

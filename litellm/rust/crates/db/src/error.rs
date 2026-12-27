@@ -1,6 +1,7 @@
 use std::io;
 
 use rustls::CertificateError;
+use sqlx::postgres::{PgDatabaseError, PgSeverity};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -52,9 +53,7 @@ impl Error {
                 ErrorKind::Unreachable
             }
             Self::Query(sqlx::Error::PoolTimedOut) => ErrorKind::Capacity,
-            Self::Query(sqlx::Error::Database(error)) => {
-                sqlstate_kind(error.code().as_deref(), error.message())
-            }
+            Self::Query(sqlx::Error::Database(error)) => sqlstate_kind(error.as_ref()),
             _ => ErrorKind::Other,
         }
     }
@@ -138,9 +137,20 @@ fn names_host_with_trailing_dot(error: &io::Error) -> bool {
     })
 }
 
-fn sqlstate_kind(code: Option<&str>, message: &str) -> ErrorKind {
-    match code {
-        Some("0A000") if message.contains("cached plan must not change result type") => {
+fn sqlstate_kind(error: &dyn sqlx::error::DatabaseError) -> ErrorKind {
+    match error.code().as_deref() {
+        Some("55000")
+            if error
+                .try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|pg| pg.severity() == PgSeverity::Fatal) =>
+        {
+            ErrorKind::Unreachable
+        }
+        Some("0A000")
+            if error
+                .message()
+                .contains("cached plan must not change result type") =>
+        {
             ErrorKind::StalePlan
         }
         Some("53300") => ErrorKind::Capacity,
@@ -288,6 +298,7 @@ mod tests {
     #[case::admin_shutdown("57P01", ErrorKind::Unreachable, true, true, true)]
     #[case::cannot_connect_now("57P03", ErrorKind::Unreachable, true, true, true)]
     #[case::connection_failure("08006", ErrorKind::Unreachable, true, true, true)]
+    #[case::object_in_wrong_state("55000", ErrorKind::Other, false, false, true)]
     #[case::undefined_table("42P01", ErrorKind::Other, false, false, true)]
     #[case::feature_not_supported_without_a_stale_plan(
         "0A000",

@@ -335,4 +335,23 @@ impl OrganizationMembershipRepository {
             })
             .await
     }
+    pub async fn delete_rows_by_user_id_in(
+        &self,
+        user_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_user_id_in(db, user_ids).await,
+                )
+            })
+            .await
+    }
 }

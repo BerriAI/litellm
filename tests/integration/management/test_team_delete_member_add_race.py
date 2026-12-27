@@ -25,11 +25,10 @@ from datetime import timedelta
 from typing import Final
 from unittest.mock import MagicMock
 
-from psycopg import AsyncConnection
-from psycopg.rows import dict_row
-
 import pytest
 from fastapi import HTTPException
+from psycopg import AsyncConnection
+from psycopg.rows import dict_row
 
 from litellm.proxy._types import (
     DeleteTeamRequest,
@@ -38,8 +37,7 @@ from litellm.proxy._types import (
     TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _DELETE_SEEDED = 'DELETE FROM "LiteLLM_TeamMembership" WHERE team_id = $1'
 _DELETE_USER = 'DELETE FROM "LiteLLM_UserTable" WHERE user_id = $1'
@@ -114,19 +112,6 @@ async def _clean_db(team_id: str, user_id: str):
         await db.disconnect()
 
 
-@asynccontextmanager
-async def _real_prisma_client():
-    """The full app-level PrismaClient, not the raw generated client: add_new_member reads
-    and writes through PrismaClient.get_data/insert_data, which the raw client doesn't have."""
-    proxy_logging_obj = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    client = PrismaClient(database_url=os.environ["DATABASE_URL"], proxy_logging_obj=proxy_logging_obj)
-    await client.connect()
-    try:
-        yield client
-    finally:
-        await client.db.disconnect()
-
-
 def _admin_auth():
     return UserAPIKeyAuth(user_id="lit5544-admin", api_key="sk-lit5544", user_role=LitellmUserRoles.PROXY_ADMIN.value)
 
@@ -148,7 +133,7 @@ async def test_member_add_blocked_by_delete_writes_no_dangling_reference():
     async with _clean_db(team_id, user_id) as db:
         await db.litellm_teamtable.create(data={"team_id": team_id, "team_alias": team_id, "members_with_roles": "[]"})
 
-        async with _real_prisma_client() as prisma_client:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as prisma_client:
             from prisma import Prisma
 
             blocker = Prisma()
@@ -214,7 +199,7 @@ async def test_member_delete_blocked_by_member_add_removes_from_the_fresh_roster
             data={"team_id": team_id, "team_alias": team_id, "members_with_roles": seeded_roster}
         )
 
-        async with _real_prisma_client() as prisma_client:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as prisma_client:
             original_prisma_client = proxy_server_module.prisma_client
             proxy_server_module.prisma_client = prisma_client
 
@@ -266,14 +251,13 @@ async def test_delete_blocked_by_member_add_sweeps_the_fresh_reference():
     stranded on a team id the delete is about to remove.
     """
     import litellm.proxy.proxy_server as proxy_server_module
-    from litellm.proxy._types import LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import delete_team
 
     team_id, user_id = _race_ids()
     async with _clean_db(team_id, user_id) as db:
         await db.litellm_teamtable.create(data={"team_id": team_id, "team_alias": team_id, "members_with_roles": "[]"})
 
-        async with _real_prisma_client() as prisma_client:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as prisma_client:
             proxy_logging_obj = prisma_client.proxy_logging_obj
             original_prisma_client = proxy_server_module.prisma_client
             original_admin_name = proxy_server_module.litellm_proxy_admin_name

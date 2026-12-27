@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Iterator
 from typing import Final
@@ -206,3 +207,152 @@ async def test_bulk_key_archives_keep_each_identity_and_json_document(writer: st
         assert record["token"] == record["key_id"] == key.token
         assert record["metadata"] == key.metadata
         assert (record["organization_id"], record["litellm_changed_by"]) == ("archive-org", "actor")
+
+
+@pytest.mark.asyncio
+async def test_deleting_keys_captures_active_and_inactive_claims_before_the_cascade(writer: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_helpers.bulk_user_deletion import _delete_user_keys
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    write_rows(
+        """WITH added AS (
+               INSERT INTO "LiteLLM_VerificationToken" (token,user_id,team_id,metadata)
+               VALUES ('local-one','delete-owner','local-team','{"scope":"one"}'),
+                      ('local-two','delete-owner','other-team','{"scope":"two"}'),
+                      ('local-moved','delete-owner','local-team','{"scope":"keep"}')
+               RETURNING token
+           )
+           INSERT INTO "LiteLLM_JWTKeyMapping" (id,token,jwt_claim_name,jwt_claim_value,jwt_issuer,is_active)
+           SELECT m.id, added.token, 'sub', m.id, m.issuer, m.enabled FROM added
+           JOIN (VALUES ('one','local-one','',true),('disabled','local-one','issuer',false),
+                        ('two','local-two','issuer',true),('kept','local-moved','issuer',true))
+             AS m(id,token,issuer,enabled) ON added.token=m.token""",
+        (),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        async with transactions.transaction(client) as tx:
+            write_rows(
+                """UPDATE "LiteLLM_VerificationToken" SET user_id='keep-owner' WHERE token='local-moved'""",
+                (),
+                database_url=writer,
+            )
+            removed: Final = await rows.KeyLookupRowsRepository(tx).remove_keys_for_team_users(
+                "local-team", ["delete-owner"]
+            )
+            assert len(removed) == 1 and removed[0].key.metadata == {"scope": "one"}
+            assert set(removed[0].claims) == {("sub", "one", ""), ("sub", "disabled", "issuer")}
+            deleted: Final = await _delete_user_keys(
+                tx, frozenset(("delete-owner",)), UserAPIKeyAuth(user_id="editor"), None
+            )
+            assert tuple(row.token for row in deleted.keys) == ("local-two",)
+            assert deleted.jwt_mapping_cache_keys == (AuthObject.jwt_key_mapping("sub", "two", "issuer").key,)
+    assert read_rows(
+        """SELECT j.id, k.token FROM "LiteLLM_VerificationToken" k
+           JOIN "LiteLLM_JWTKeyMapping" j USING(token) WHERE k.token IN ('local-one','local-two','local-moved')""",
+        (),
+        database_url=writer,
+    ) == [{"id": "kept", "token": "local-moved"}]
+    assert read_rows(
+        """SELECT token,metadata,deleted_by FROM "LiteLLM_DeletedVerificationToken" WHERE token='local-two'""",
+        (),
+        database_url=writer,
+    ) == [{"token": "local-two", "metadata": {"scope": "two"}, "deleted_by": "editor"}]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_bulk_users_leave_no_partial_insert_and_roster_adds_are_idempotent(writer: str) -> None:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    existing: Final = {"user_id": "bulk-duplicate", "user_alias": "first", "teams": ["first", "last"]}
+    incoming: Final = {"user_id": "bulk-late", "user_alias": "second", "teams": [], "metadata": '{"source":"sync"}'}
+    async with connected_proxy_database(writer) as client:
+        users: Final = rows.UserRowsRepository(client)
+        assert await users.create_users((existing,)) == 1
+        with pytest.raises(transactions.QueryFailure) as rejected:
+            await users.create_users((incoming, {**existing, "user_alias": "wrong"}))
+        assert rejected.value.sqlstate == "23505"
+        assert not PrismaDBExceptionHandler.is_database_infrastructure_error(rejected.value)
+        assert await users.record_by_user_id("bulk-late") is None
+        saved: Final = await users.create_user_record(incoming)
+        assert saved.metadata == {"source": "sync"}
+        ids: Final = ("bulk-duplicate", "bulk-late")
+        assert await users.append_team_if_missing(ids, "last") == 1
+        assert await users.append_team_if_missing(ids, "last") == 0
+        assert not await users.missing_team(ids, "last")
+        assert await users.detach_team("last", ["bulk-duplicate"]) == 1
+        retained: Final = await users.record_by_user_id("bulk-duplicate")
+        assert retained is not None and (retained.user_alias, retained.teams) == ("first", ["first"])
+
+
+@pytest.mark.asyncio
+async def test_budget_assignment_protects_shared_caps_and_disconnects_only_the_selected_member(writer: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.common_utils import upsert_budget_and_membership
+
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        async with transactions.transaction(client) as tx:
+            budgets: Final = rows.BudgetRowsRepository(tx)
+            members: Final = rows.TeamMembershipRowsRepository(tx)
+            actor: Final = UserAPIKeyAuth(user_id="editor")
+            assert (
+                await budgets.create_member_budgets(
+                    (
+                        {
+                            "budget_id": "shared-cap",
+                            "created_by": "editor",
+                            "updated_by": "editor",
+                            "allowed_models": ["a"],
+                        },
+                        {
+                            "budget_id": "other-cap",
+                            "created_by": "editor",
+                            "updated_by": "editor",
+                            "allowed_models": ["b"],
+                        },
+                    )
+                )
+                == 2
+            )
+            assert await members.link_budget("a", "left", "shared-cap") == 1
+            assert await members.link_budget("b", "right", "shared-cap") == 1
+            assert await members.insert_membership("a", "left", "other-cap") is None
+            shared: Final = frozenset(await members.shared_budget_ids(["shared-cap", "other-cap"]))
+            assert shared == {"shared-cap"}
+            await upsert_budget_and_membership(
+                tx,
+                user_id="a",
+                team_id="left",
+                existing_budget_id="shared-cap",
+                user_api_key_dict=actor,
+                budget_patch={"max_budget": 23},
+                shared_budget_ids=shared,
+            )
+            changed: Final = await members.record_by_user_id_and_team_id_with_budget("a", "left")
+            assert changed is not None and changed.budget_id != "shared-cap"
+            assert changed.litellm_budget_table is not None and changed.litellm_budget_table.max_budget == 23
+            assert await members.unlink_budget("a", "left") == 1
+        current: Final = rows.TeamMembershipRowsRepository(client)
+        other: Final = await current.record_by_user_id_and_team_id_with_budget("b", "right")
+        assert other is not None and other.budget_id == "shared-cap" and other.litellm_budget_table is not None
+        assert other.litellm_budget_table.max_budget is None
+        detached: Final = await current.record_by_user_id_and_team_id("a", "left")
+        assert detached is not None and detached.budget_id is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_invites_keep_the_first_users_profile_when_the_update_is_empty(writer: str) -> None:
+    async with connected_proxy_database(writer) as client:
+        users: Final = rows.UserRowsRepository(client)
+        candidates: Final = ("a", "b", "c", "d")
+        records: Final = await asyncio.gather(
+            *(
+                users.upsert_user({"user_id": "invite-race", "user_alias": alias, "teams": [alias]}, {})
+                for alias in candidates
+            )
+        )
+        stored: Final = await users.record_by_user_id("invite-race")
+        assert stored is not None and stored.user_alias in candidates
+        assert stored.teams == [stored.user_alias]
+        assert all((row.user_alias, row.teams) == (stored.user_alias, stored.teams) for row in records)

@@ -51,6 +51,8 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 from litellm.types.proxy.management_endpoints.customer_hierarchy import CustomerMember, Organization
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark: Final = pytest.mark.usefixtures("row_stores")
+
 NOW: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 

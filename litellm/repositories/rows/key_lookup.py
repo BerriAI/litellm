@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
+
+from pydantic import TypeAdapter
 
 from litellm.repositories import rust_database
 from litellm.repositories.row_values import encode_fields
@@ -9,6 +11,23 @@ from litellm.rust_bridge._rust import RustKeyLookupRepository
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_VerificationToken
+
+
+class RemovedKey(NamedTuple):
+    key: "LiteLLM_VerificationToken"
+    claims: tuple[tuple[str, str, str], ...]
+
+
+_CLAIMS: Final = TypeAdapter(tuple[tuple[str, str, str], ...])
+
+
+def _removed_keys(stored: Sequence[str]) -> tuple[RemovedKey, ...]:
+    from prisma.models import LiteLLM_VerificationToken
+
+    return tuple(
+        RemovedKey(LiteLLM_VerificationToken.model_validate(row["key"]), _CLAIMS.validate_python(row["claims"]))
+        for row in rust_database.raw_rows(stored)
+    )
 
 
 class KeyLookupRowsRepository:
@@ -916,3 +935,24 @@ class KeyLookupRowsRepository:
             list(team_ids), use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def team_user_keys(
+        self, team_id: str, user_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.team_user_keys(
+            team_id, list(user_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def delete_team_user_keys(self, team_id: str, user_ids: Sequence[str]) -> int:
+        return await self._repository.delete_team_user_keys(team_id, list(user_ids))
+
+    async def remove_keys_for_users(self, user_ids: Sequence[str]) -> tuple[RemovedKey, ...]:
+        stored: Final = await self._repository.remove_keys_for_users(list(user_ids))
+        return _removed_keys(stored)
+
+    async def remove_keys_for_team_users(self, team_id: str, user_ids: Sequence[str]) -> tuple[RemovedKey, ...]:
+        stored: Final = await self._repository.remove_keys_for_team_users(team_id, list(user_ids))
+        return _removed_keys(stored)

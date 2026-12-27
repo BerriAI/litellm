@@ -8,6 +8,7 @@ from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -797,7 +798,7 @@ def _has_meaningful_budget_limit(budget_values: Mapping[str, object]) -> bool:
 
 
 async def upsert_budget_and_membership(
-    tx,
+    tx: database_transactions.QueryTransaction,
     *,
     team_id: str,
     user_id: str,
@@ -859,14 +860,12 @@ async def upsert_budget_and_membership(
         existing_budget_id == team_default_budget_id or existing_budget_id in (shared_budget_ids or frozenset())
     )
 
-    async def _disconnect():
-        await tx.litellm_teammembership.update(
-            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}},
-            data={"litellm_budget_table": {"disconnect": True}},
-        )
+    async def _disconnect() -> None:
+        if not await database_rows.TeamMembershipRowsRepository(tx).unlink_budget(user_id, team_id):
+            raise RuntimeError("Membership disappeared while unlinking the member budget")
 
     if existing_budget_id is not None and not is_shared_default:
-        existing_budget: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": existing_budget_id})
+        existing_budget: Final = await database_rows.BudgetRowsRepository(tx).record_by_budget_id(existing_budget_id)
         merged: Final = (
             _BUDGET_COLUMNS.validate_python(existing_budget.model_dump()) if existing_budget is not None else {}
         )
@@ -876,14 +875,19 @@ async def upsert_budget_and_membership(
         if not _has_meaningful_budget_limit(merged):
             await _disconnect()
             return
-        await tx.litellm_budgettable.update(
-            where={"budget_id": existing_budget_id},
-            data={"updated_by": user_api_key_dict.user_id or "", **_prisma_payload(write_data)},
-        )
+        if (
+            await database_rows.BudgetRowsRepository(tx).change_values(
+                existing_budget_id, {"updated_by": user_api_key_dict.user_id or "", **_prisma_payload(write_data)}
+            )
+            is None
+        ):
+            raise RuntimeError("The member budget no longer exists")
         return
 
     source_row: Final = (
-        await tx.litellm_budgettable.find_unique(where={"budget_id": existing_budget_id}) if is_shared_default else None
+        await database_rows.BudgetRowsRepository(tx).record_by_budget_id(existing_budget_id)
+        if existing_budget_id is not None
+        else None
     )
     source: Final[Mapping[str, object]] = (
         MappingProxyType(_BUDGET_COLUMNS.validate_python(source_row.model_dump()))
@@ -933,32 +937,8 @@ async def upsert_budget_and_membership(
             await _disconnect()
         return
 
-    new_budget: Final = await tx.litellm_budgettable.create(
-        data=_prisma_payload(create_data),
-        include={"team_membership": True},
-    )
-    await tx.litellm_teammembership.upsert(
-        where={
-            "user_id_team_id": {
-                "user_id": user_id,
-                "team_id": team_id,
-            }
-        },
-        data={
-            "create": {
-                "user_id": user_id,
-                "team_id": team_id,
-                "litellm_budget_table": {
-                    "connect": {"budget_id": new_budget.budget_id},
-                },
-            },
-            "update": {
-                "litellm_budget_table": {
-                    "connect": {"budget_id": new_budget.budget_id},
-                },
-            },
-        },
-    )
+    new_budget: Final = await database_rows.BudgetRowsRepository(tx).insert_values(_prisma_payload(create_data))
+    await database_rows.TeamMembershipRowsRepository(tx).link_budget(user_id, team_id, new_budget.budget_id)
 
 
 _upsert_budget_and_membership: Final = upsert_budget_and_membership

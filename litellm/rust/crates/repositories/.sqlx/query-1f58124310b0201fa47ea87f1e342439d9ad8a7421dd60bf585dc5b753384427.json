@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BudgetTable\" AS r (\"budget_id\", \"allowed_models\", \"created_by\", \"updated_by\", \"updated_at\")\nSELECT CASE WHEN batch.item ? 'budget_id' THEN v.\"budget_id\" ELSE gen_random_uuid()::text END,\n        CASE WHEN batch.item ? 'allowed_models' THEN v.\"allowed_models\" ELSE '{}' END,\n        v.\"created_by\",\n        v.\"updated_by\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_array_elements($1::jsonb) AS batch(item)\nCROSS JOIN LATERAL jsonb_populate_record(NULL::\"LiteLLM_BudgetTable\", batch.item) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1f58124310b0201fa47ea87f1e342439d9ad8a7421dd60bf585dc5b753384427"
+}

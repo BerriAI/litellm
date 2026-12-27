@@ -3,7 +3,6 @@ import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -35,15 +34,14 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     _schedule_team_membership_audit_log,  # pyright: ignore[reportPrivateUsage]  # same audit row /team/member_add writes
     member_cache_keys,
 )
-from litellm.proxy.management_helpers.access_group_team_sync import (
-    DETACH_TEAM_FROM_USERS_SQL,
-    TEAM_ADVISORY_LOCK_SQL,
-    USER_ROWS_LOCK_SQL,
-)
 from litellm.proxy.management_helpers.utils import reject_budget_windows
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories import rows as database_rows
-from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.chunked_in import (
+    fetch_in_chunks,
+    write_in_chunks,
+)
 from litellm.types.proxy.management_endpoints.ui_sso import DefaultTeamSSOParams
 
 if TYPE_CHECKING:
@@ -52,7 +50,7 @@ if TYPE_CHECKING:
 
     from litellm.repositories.prisma_protocols import TableActions
 
-ROSTER_TX_TIMEOUT: Final = timedelta(seconds=60)
+ROSTER_TX_TIMEOUT_MS: Final = 60_000
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _TEAM_DEFAULTS: Final[TypeAdapter[DefaultTeamSSOParams | Mapping[str, object] | None]] = TypeAdapter(
     DefaultTeamSSOParams | dict[str, object] | None
@@ -146,34 +144,14 @@ class _BudgetData(TypedDict):
     updated_by: ReadOnly[str]
 
 
-class _RosterData(TypedDict):
-    members_with_roles: ReadOnly[str]
-
-
 @dataclass(frozen=True, slots=True)
 class _Removal:
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
 
 
-def team_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamTable]":
-    return tx.litellm_teamtable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
 def user_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_UserTable]":
     return tx.litellm_usertable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
-def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamMembership]":
-    return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
-def _budget_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_BudgetTable]":
-    return tx.litellm_budgettable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
-def _token_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return tx.litellm_verificationtoken  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
 def _changes_nothing(plan: RosterPlan) -> bool:
@@ -214,21 +192,24 @@ def _confirmed_members(plan: RosterPlan, roster_ids: frozenset[str]) -> frozense
             assert_never(plan)
 
 
-async def _members_missing_team(tx: "Prisma", team_id: str, user_ids: Sequence[str]) -> frozenset[str]:
-    rows: Final = await find_many_in(user_tx_db(tx), "user_id", user_ids, where={"NOT": {"teams": {"has": team_id}}})
+async def _members_missing_team(
+    tx: database_transactions.QueryTransaction, team_id: str, user_ids: Sequence[str]
+) -> frozenset[str]:
+    rows: Final = await fetch_in_chunks(
+        user_ids, lambda chunk: database_rows.UserRowsRepository(tx).missing_team(chunk, team_id)
+    )
     return frozenset(row.user_id for row in rows)
 
 
-async def _restore_team_on_members(tx: "Prisma", team_id: str, user_ids: Sequence[str]) -> None:
+async def _restore_team_on_members(
+    tx: database_transactions.QueryTransaction, team_id: str, user_ids: Sequence[str]
+) -> None:
     if not user_ids:
         return
-    await update_many_in(
-        user_tx_db(tx),
-        "user_id",
+    await write_in_chunks(
         user_ids,
-        data={"teams": {"push": [team_id]}},
+        lambda chunk: database_rows.UserRowsRepository(tx).append_team_if_missing(chunk, team_id),
         atomicity="caller_transaction",
-        where={"NOT": {"teams": {"has": team_id}}},
     )
 
 
@@ -245,7 +226,7 @@ def _default_member_budget_id(team: LiteLLM_TeamTable) -> str | None:
 
 
 async def _member_budget_ids(
-    tx: "Prisma",
+    tx: database_transactions.QueryTransaction,
     team: LiteLLM_TeamTable,
     user_ids: Sequence[str],
     user_api_key_dict: UserAPIKeyAuth,
@@ -260,19 +241,19 @@ async def _member_budget_ids(
             )
             for _ in user_ids
         )
-        await _budget_tx_db(tx).create_many(data=budgets)
+        await database_rows.BudgetRowsRepository(tx).create_member_budgets(budgets)
         return MappingProxyType(dict(zip(user_ids, (budget["budget_id"] for budget in budgets), strict=True)))
     default_budget_id: Final = _default_member_budget_id(team)
     if default_budget_id is None:
         return MappingProxyType({})
-    default_budget: Final = await _budget_tx_db(tx).find_unique(where={"budget_id": default_budget_id})
+    default_budget: Final = await database_rows.BudgetRowsRepository(tx).record_by_budget_id(default_budget_id)
     if default_budget is not None:
         reject_budget_windows(default_budget.model_dump())
     return MappingProxyType(dict.fromkeys(user_ids, default_budget_id if default_budget is not None else None))
 
 
 async def _add_members(
-    tx: "Prisma",
+    tx: database_transactions.QueryTransaction,
     team: LiteLLM_TeamTable,
     user_ids: Sequence[str],
     user_api_key_dict: UserAPIKeyAuth,
@@ -280,57 +261,57 @@ async def _add_members(
 ) -> tuple[Member, ...] | MembersMissing:
     if not user_ids:
         return ()
-    rows: Final = await find_many_in(user_tx_db(tx), "user_id", user_ids)
+    rows: Final = await fetch_in_chunks(user_ids, database_rows.UserRowsRepository(tx).records_by_user_id_in)
     email_of: Final = MappingProxyType({row.user_id: row.user_email for row in rows})
     missing: Final = tuple(user_id for user_id in user_ids if user_id not in email_of)
     if missing:
         return MembersMissing(team_id=team.team_id, user_ids=missing)
     budget_ids: Final = await _member_budget_ids(tx, team, user_ids, user_api_key_dict, litellm_proxy_admin_name)
-    await _membership_tx_db(tx).create_many(
-        data=tuple(
+    await database_rows.TeamMembershipRowsRepository(tx).add_missing_memberships(
+        tuple(
             _MembershipData(team_id=team.team_id, user_id=user_id, budget_id=budget_ids.get(user_id))
             for user_id in user_ids
-        ),
-        skip_duplicates=True,
+        )
     )
-    await update_many_in(
-        user_tx_db(tx),
-        "user_id",
+    await write_in_chunks(
         user_ids,
-        data={"teams": {"push": [team.team_id]}},
+        lambda chunk: database_rows.UserRowsRepository(tx).append_team_if_missing(chunk, team.team_id),
         atomicity="caller_transaction",
-        where={"NOT": {"teams": {"has": team.team_id}}},
     )
     return tuple(Member(user_id=user_id, user_email=email_of[user_id], role="user") for user_id in user_ids)
 
 
 async def _remove_members(
-    tx: "Prisma",
-    prisma_client: PrismaClient,
+    tx: database_transactions.QueryTransaction,
     team_id: str,
     user_ids: Sequence[str],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> _Removal:
     if not user_ids:
         return _Removal(deleted_keys=(), jwt_mapping_cache_keys=())
-    keys: Final = await find_many_in(_token_tx_db(tx), "user_id", user_ids, where={"team_id": team_id})
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=tuple(key.token for key in keys), prisma_client=prisma_client
+    keys: Final = await fetch_in_chunks(
+        user_ids, lambda chunk: database_rows.KeyLookupRowsRepository(tx).team_user_keys(team_id, chunk)
     )
-    await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, list(user_ids))
-    await delete_many_in(
-        _membership_tx_db(tx), "user_id", user_ids, atomicity="caller_transaction", where={"team_id": team_id}
+    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
+        hashed_tokens=tuple(key.token for key in keys), prisma_client=tx
+    )
+    await database_rows.UserRowsRepository(tx).detach_team(team_id, list(user_ids))
+    await write_in_chunks(
+        user_ids,
+        lambda chunk: database_rows.TeamMembershipRowsRepository(tx).remove_team_memberships(team_id, chunk),
+        atomicity="caller_transaction",
     )
     if keys:
         await _persist_deleted_verification_tokens(
             keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
-            prisma_client=prisma_client,
+            prisma_client=tx,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=None,
-            tx=tx,
         )
-        await delete_many_in(
-            _token_tx_db(tx), "user_id", user_ids, atomicity="caller_transaction", where={"team_id": team_id}
+        await write_in_chunks(
+            user_ids,
+            lambda chunk: database_rows.KeyLookupRowsRepository(tx).delete_team_user_keys(team_id, chunk),
+            atomicity="caller_transaction",
         )
     return _Removal(deleted_keys=keys, jwt_mapping_cache_keys=jwt_mapping_cache_keys)
 
@@ -389,9 +370,9 @@ async def sync_team_roster(
     if _changes_nothing(plan):
         return await _unchanged_roster(prisma_client, team_id)
     try:
-        async with prisma_client.tx(timeout=ROSTER_TX_TIMEOUT) as tx:
-            await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
-            team_row: Final = await team_tx_db(tx).find_unique(where={"team_id": team_id})
+        async with database_transactions.transaction(prisma_client, timeout_ms=ROSTER_TX_TIMEOUT_MS) as tx:
+            await database_rows.TeamMembershipRowsRepository(tx).lock_team(team_id)
+            team_row: Final = await database_rows.TeamRowsRepository(tx).record_by_team_id(team_id)
             if team_row is None:
                 return TeamGone(team_id=team_id)
             team: Final = LiteLLM_TeamTable.model_validate(team_row.model_dump())
@@ -401,17 +382,16 @@ async def sync_team_roster(
             to_restore: Final = await _members_missing_team(tx, team_id, sorted(_confirmed_members(plan, roster_ids)))
             if not to_add and not to_remove and not to_restore:
                 return RosterSync(team=team, added=frozenset(), removed=frozenset())
-            await tx.query_raw(USER_ROWS_LOCK_SQL, sorted(to_add | to_remove | to_restore))
+            await database_rows.UserRowsRepository(tx).lock_roster_users(sorted(to_add | to_remove | to_restore))
             added: Final = await _add_members(tx, team, sorted(to_add), user_api_key_dict, litellm_proxy_admin_name)
             if isinstance(added, MembersMissing):
                 return added
             await _restore_team_on_members(tx, team_id, sorted(to_restore))
-            removal: Final = await _remove_members(tx, prisma_client, team_id, sorted(to_remove), user_api_key_dict)
+            removal: Final = await _remove_members(tx, team_id, sorted(to_remove), user_api_key_dict)
             after: Final = (*(member for member in roster if member.user_id not in to_remove), *added)
             written: Final = (
-                await team_tx_db(tx).update(
-                    where={"team_id": team_id},
-                    data=_RosterData(members_with_roles=json.dumps(tuple(member.model_dump() for member in after))),
+                await database_rows.TeamRowsRepository(tx).replace_roster(
+                    team_id, json.dumps(tuple(member.model_dump() for member in after))
                 )
                 if to_add or to_remove
                 else team_row

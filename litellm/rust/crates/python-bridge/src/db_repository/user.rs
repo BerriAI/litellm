@@ -1666,6 +1666,179 @@ impl RustUserRepository {
             })?,
         )
     }
+    #[pyo3(signature = (user_ids, team_id, *, use_writer=false))]
+    fn missing_team<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        team_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .missing_team(&user_ids, &team_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn append_team_if_missing<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        team_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .append_team_if_missing(&user_ids, &team_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn detach_team<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .detach_team(&team_id, &user_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_user_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_in(&user_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_ids, emails, *, use_writer=false))]
+    fn users_by_ids_or_exact_emails<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        emails: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .users_by_ids_or_exact_emails(&user_ids, &emails, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (emails, *, use_writer=false))]
+    fn users_by_exact_emails<'py>(
+        &self,
+        py: Python<'py>,
+        emails: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .users_by_exact_emails(&emails, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_new_user_ids<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .lock_new_user_ids(&user_ids)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn set_teams<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        teams: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_teams(&user_id, &teams)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn create_users<'py>(&self, py: Python<'py>, rows: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let rows = super::json_document("rows", rows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.create_users(&rows).await.map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT budget_id AS \"budget_id!\"\nFROM \"LiteLLM_TeamMembership\"\nWHERE budget_id = ANY($1::text[])\nGROUP BY budget_id HAVING count(*) > 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_TeamMembership\"",
+            "name": "budget_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "dab1e644a30953ef8ce1b5885134b0660e957b0e224182282134f6bd8a43ea1a"
+}

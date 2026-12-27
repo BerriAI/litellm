@@ -1915,8 +1915,9 @@ class _TeamMembershipRows:
     def __init__(self, rows: Sequence[tuple[str, str]]) -> None:
         self.rows: set[tuple[str, str]] = set(rows)
 
-    async def delete_many(self, where: Mapping[str, str]) -> int:
-        doomed: Final = {(where["team_id"], where["user_id"])} & self.rows
+    async def delete_many(self, where: Mapping[str, object]) -> int:
+        users: Final = cast(Mapping[str, Sequence[str]], where["user_id"])
+        doomed: Final = {pair for pair in self.rows if pair[0] == where["team_id"] and pair[1] in users["in"]}
         self.rows -= doomed
         return len(doomed)
 
@@ -1974,7 +1975,7 @@ class _OrgMemberDeleteTx:
         return getattr(self._db, table_name)
 
     async def query_raw(self, sql: str, team_id: str) -> list[Mapping[str, object]]:
-        from litellm.proxy.management_endpoints.team_endpoints import TEAM_ADVISORY_LOCK_SQL
+        from tests.unit.row_transactions import TEAM_ADVISORY_LOCK_SQL
 
         if sql == TEAM_ADVISORY_LOCK_SQL:
             return []

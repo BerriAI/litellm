@@ -168,6 +168,7 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -4542,7 +4543,7 @@ async def get_jwt_key_mapping_cache_keys_for_token(
 
 async def get_jwt_key_mapping_cache_keys_for_tokens(
     hashed_tokens: Sequence[str],
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient | database_transactions.QueryTransaction,
 ) -> tuple[str, ...]:
     """Cache keys of every JWT claim mapped to any of the given virtual keys."""
     if not hashed_tokens:

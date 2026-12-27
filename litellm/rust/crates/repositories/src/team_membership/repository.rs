@@ -568,6 +568,151 @@ impl TeamMembershipRepository {
             })
             .await
     }
+    pub async fn remove_team_memberships(
+        &self,
+        team_id: &str,
+        user_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_team_memberships(db, team_id, user_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_rows_by_user_id_in(
+        &self,
+        user_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_user_id_in(db, user_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn records_by_user_id_in(
+        &self,
+        user_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_user_id_in(db, user_ids).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn link_budget(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        budget_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::link_budget(db, user_id, team_id, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn unlink_budget(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::unlink_budget(db, user_id, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn shared_budget_ids(
+        &self,
+        budget_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::shared_budget_ids(db, budget_ids).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn insert_membership(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        budget_id: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_membership(db, user_id, team_id, budget_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps every member add starts with, in the lock order the management endpoints use: the team's advisory

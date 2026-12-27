@@ -635,3 +635,13 @@ class TeamRowsRepository:
 
     async def delete_rows_by_team_id_in(self, team_ids: Sequence[str]) -> int:
         return await self._repository.delete_rows_by_team_id_in(list(team_ids))
+
+    async def replace_roster(self, team_id: str, members: str) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.replace_roster(team_id, members)
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def roster_under_advisory_lock(self, team_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.roster_under_advisory_lock(team_id)
+        return rust_database.raw_rows(stored)

@@ -81,3 +81,6 @@ class InvitationLinkRowsRepository:
             invite, accepted, rust_database.utc(accepted_at), updated_by
         )
         return rust_database.decode(LiteLLM_InvitationLink, stored)
+
+    async def remove_user_invitations(self, user_ids: Sequence[str]) -> int:
+        return await self._repository.remove_user_invitations(list(user_ids))

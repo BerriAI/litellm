@@ -5,8 +5,8 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-import litellm.proxy.proxy_server as proxy_server
 import litellm.proxy.management_endpoints.team_endpoints as team_endpoints
+import litellm.proxy.proxy_server as proxy_server
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LitellmUserRoles,
@@ -15,9 +15,9 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
-    TEAM_ADVISORY_LOCK_SQL,
     team_member_update,
 )
+from tests.unit.row_transactions import TEAM_ADVISORY_LOCK_SQL
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 

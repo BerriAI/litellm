@@ -1198,6 +1198,118 @@ pub(super) async fn strip_deleted_teams(
     )
 }
 
+pub(super) async fn missing_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/missing_team.sql", user_ids, team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn append_team_if_missing(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    team_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/append_team_if_missing.sql",
+        user_ids,
+        team_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn detach_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/user/queries/detach_team.sql", team_id, user_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn delete_rows_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/user/queries/delete_rows_by_user_id_in.sql", user_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn users_by_ids_or_exact_emails(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    emails: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/users_by_ids_or_exact_emails.sql",
+        user_ids,
+        emails
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn users_by_exact_emails(
+    executor: impl sqlx::PgExecutor<'_>,
+    emails: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/users_by_exact_emails.sql", emails)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_new_user_ids(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/user/queries/lock_new_user_ids.sql", user_ids)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn set_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    teams: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/set_teams.sql", user_id, teams)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn create_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/create_users.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

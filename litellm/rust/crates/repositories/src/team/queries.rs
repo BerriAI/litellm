@@ -1084,6 +1084,29 @@ pub(super) async fn delete_rows_by_team_id_in(
     )
 }
 
+pub(super) async fn replace_roster(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    members: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/replace_roster.sql", team_id, members)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn roster_under_advisory_lock(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/roster_under_advisory_lock.sql", team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

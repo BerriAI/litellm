@@ -198,4 +198,23 @@ impl RustInvitationLinkRepository {
             })?,
         )
     }
+
+    fn remove_user_invitations<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .remove_user_invitations(&user_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

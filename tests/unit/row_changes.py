@@ -63,6 +63,9 @@ class Write:
 
 WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
     {
+        ("litellm_teammembership", "delete_rows_by_user_id_in"): Write("delete_many", where=("user_id.in",)),
+        ("litellm_organizationmembership", "delete_rows_by_user_id_in"): Write("delete_many", where=("user_id.in",)),
+        ("litellm_usertable", "delete_rows_by_user_id_in"): Write("delete_many", where=("user_id.in",)),
         ("litellm_teamtable", "delete_rows_by_team_id_in"): Write("delete_many", where=("team_id.in",)),
         ("litellm_teammembership", "delete_rows_by_team_id_in"): Write("delete_many", where=("team_id.in",)),
         ("litellm_verificationtoken", "delete_rows_by_token_in"): Write("delete_many", where=("token.in",)),

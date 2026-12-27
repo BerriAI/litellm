@@ -77,9 +77,6 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     user_api_key_auth,  # Assuming this dependency is needed
     validate_team_org_change,
 )
-from litellm.proxy.management_helpers.access_group_team_sync import (
-    TEAM_ADVISORY_LOCK_SQL,
-)
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
@@ -109,7 +106,7 @@ from tests.unit.proxy.rust_auth_stores import (
     install_rust_auth_stores,
 )
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
-from tests.unit.row_transactions import DirectClient
+from tests.unit.row_transactions import TEAM_ADVISORY_LOCK_SQL, DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -5597,7 +5594,7 @@ async def test_team_member_delete_cleans_membership(mock_db_client, mock_admin_a
 
     # Assert membership cleanup executed
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_with(
-        where={"team_id": test_team_id, "user_id": test_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [test_user_id]}}
     )
 
 
@@ -5868,7 +5865,7 @@ async def test_team_member_delete_reads_on_the_lock_holding_transaction(mock_db_
 
     tx.litellm_usertable.update.assert_awaited_once_with(where={"user_id": test_user_id}, data={"teams": {"set": []}})
     tx.litellm_teammembership.delete_many.assert_awaited_once_with(
-        where={"team_id": test_team_id, "user_id": test_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [test_user_id]}}
     )
 
 
@@ -5958,7 +5955,7 @@ async def test_team_member_delete_by_email_the_user_row_does_not_carry(
         mock_db_client.db.litellm_usertable.update.assert_not_awaited()
 
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
-        where={"team_id": test_team_id, "user_id": test_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [test_user_id]}}
     )
 
 
@@ -6016,7 +6013,7 @@ async def test_team_member_delete_clears_team_left_on_the_user_row_without_a_ros
         data={"teams": {"set": ["other-team"]}},
     )
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
-        where={"team_id": test_team_id, "user_id": test_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [test_user_id]}}
     )
 
 
@@ -6141,7 +6138,7 @@ async def test_team_member_delete_leaves_a_bystander_named_by_a_conflicting_user
         data={"teams": {"set": []}},
     )
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
-        where={"team_id": test_team_id, "user_id": roster_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [roster_user_id]}}
     )
     mock_db_client.db.litellm_verificationtoken.delete_many.assert_awaited_once_with(
         where={"user_id": {"in": [roster_user_id]}, "team_id": test_team_id}
@@ -6209,7 +6206,7 @@ async def test_team_member_delete_by_email_only_touches_the_row_carrying_the_sta
         data={"teams": {"set": []}},
     )
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
-        where={"team_id": test_team_id, "user_id": stale_user_id}
+        where={"team_id": test_team_id, "user_id": {"in": [stale_user_id]}}
     )
     mock_db_client.db.litellm_verificationtoken.delete_many.assert_awaited_once_with(
         where={"user_id": {"in": [stale_user_id]}, "team_id": test_team_id}
@@ -9325,8 +9322,8 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
     # one pass for the membership rows, under the lock alongside the delete
     assert mock_membership_delete_many.await_args_list == [call(where={"team_id": {"in": ["team-doomed"]}})]
 
-    assert mock_lock_tx.query_raw.await_args_list == [call(ANY, ["team-doomed"])]
-    assert mock_lock_tx.execute_raw.await_args_list == [call(ANY, "team-doomed"), call(ANY, ["team-doomed"])]
+    assert mock_lock_tx.query_raw.await_args_list == [call(ANY, "team-doomed"), call(ANY, ["team-doomed"])]
+    assert mock_lock_tx.execute_raw.await_args_list == [call(ANY, ["team-doomed"])]
 
     assert fresh_cache.get_cache(key=AuthObject.team("team-doomed")) is None
     assert fresh_cache.get_cache(key=AuthObject.team_alias("doomed-team")) is None
@@ -9491,10 +9488,13 @@ async def test_delete_validated_team_rows_records_the_roster_the_lock_read_and_w
     mock_prisma_client.db.tx = MagicMock(return_value=mock_tx_cm)
     tx = _wire_team_delete_tx(mock_prisma_client, locked_teams=(read_under_lock,))
     tx.query_raw = AsyncMock(
-        return_value=[
-            {"user_id": "member-1", "teams": ["team-kept", "team-doomed"]},
-            {"user_id": "late-member", "teams": ["team-doomed"]},
-            {"user_id": "stray-user", "teams": ["team-doomed"]},
+        side_effect=[
+            [],
+            [
+                {"user_id": "member-1", "teams": ["team-kept", "team-doomed"]},
+                {"user_id": "late-member", "teams": ["team-doomed"]},
+                {"user_id": "stray-user", "teams": ["team-doomed"]},
+            ],
         ]
     )
 
@@ -9821,7 +9821,7 @@ async def test_delete_team_failing_locked_sweep_rolls_back_the_delete_and_leaves
     _wire_team_delete_tx(mock_prisma_client)
     # the advisory lock is taken, then the locked post-delete user sweep blows up
     mock_prisma_client.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=ConnectionError("db went away")
+        side_effect=[[], ConnectionError("db went away")]
     )
 
     fresh_cache = UserApiKeyCache()
@@ -19857,7 +19857,7 @@ async def test_upsert_budget_and_membership_clears_own_model_max_budget_to_empty
     tx.litellm_teammembership.update = AsyncMock()
 
     await upsert_budget_and_membership(
-        tx,
+        DirectClient(tx),
         team_id="team-1",
         user_id="user-1",
         existing_budget_id="member-b",
@@ -19889,7 +19889,7 @@ async def test_upsert_budget_and_membership_clone_keeps_shared_default_model_max
     tx.litellm_teammembership.upsert = AsyncMock()
 
     await upsert_budget_and_membership(
-        tx,
+        DirectClient(tx),
         team_id="team-1",
         user_id="user-1",
         existing_budget_id="default-b",

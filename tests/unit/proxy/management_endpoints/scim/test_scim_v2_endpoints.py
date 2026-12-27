@@ -14,7 +14,6 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient, ConnectError
 from pytest_mock import MockerFixture
 
-from litellm.redis.stores.auth_cache import AuthObject
 import litellm.proxy.management_endpoints.scim.scim_v2 as scim_v2_module
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
@@ -64,7 +63,6 @@ from litellm.proxy.management_endpoints.scim.scim_v2 import (
     user_api_key_auth,
 )
 from litellm.proxy.management_endpoints.team_endpoints import DeletedTeams
-from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.bulk_user_creation import BULK_NEW_USER_CONCURRENCY
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
@@ -75,6 +73,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     TeamGone,
 )
 from litellm.proxy.utils import handle_exception_on_proxy
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_ENTERPRISE_USER_SCHEMA,
     SCIM_MANAGED_TEAM_METADATA_KEY,
@@ -91,7 +90,7 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIMUserName,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
-from tests.unit.row_transactions import DirectClient
+from tests.unit.row_transactions import TEAM_ADVISORY_LOCK_SQL, DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 

@@ -213,4 +213,23 @@ impl InvitationLinkRepository {
             })
             .await
     }
+    pub async fn remove_user_invitations(
+        &self,
+        user_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_InvitationLink"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_user_invitations(db, user_ids).await,
+                )
+            })
+            .await
+    }
 }

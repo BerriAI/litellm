@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import directory_values, rust_database
-from litellm.repositories.row_values import encode_fields
+from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
@@ -736,3 +736,80 @@ class UserRowsRepository:
 
     async def strip_deleted_teams(self, team_ids: Sequence[str]) -> int:
         return await self._repository.strip_deleted_teams(list(team_ids))
+
+    async def missing_team(
+        self, user_ids: Sequence[str], team_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.missing_team(
+            list(user_ids), team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def append_team_if_missing(self, user_ids: Sequence[str], team_id: str) -> int:
+        return await self._repository.append_team_if_missing(list(user_ids), team_id)
+
+    async def detach_team(self, team_id: str, user_ids: Sequence[str]) -> int:
+        return await self._repository.detach_team(team_id, list(user_ids))
+
+    async def delete_rows_by_user_id_in(self, user_ids: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_user_id_in(list(user_ids))
+
+    async def users_by_ids_or_exact_emails(
+        self, user_ids: Sequence[str], emails: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.users_by_ids_or_exact_emails(
+            list(user_ids), list(emails), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def users_by_exact_emails(
+        self, emails: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.users_by_exact_emails(
+            list(emails), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def lock_new_user_ids(self, user_ids: Sequence[str]) -> None:
+        await self._repository.lock_new_user_ids(list(user_ids))
+
+    async def set_teams(self, user_id: str, teams: Sequence[str]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.set_teams(user_id, list(teams))
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def create_users(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.create_users(
+            encode_records(
+                rows,
+                (
+                    "user_id",
+                    "user_email",
+                    "user_alias",
+                    "user_role",
+                    "team_id",
+                    "max_budget",
+                    "spend",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "sso_user_id",
+                    "object_permission_id",
+                    "teams",
+                    "model_max_budget",
+                ),
+                ("metadata", "model_max_budget"),
+            )
+        )

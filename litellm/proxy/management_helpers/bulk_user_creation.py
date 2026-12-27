@@ -59,7 +59,6 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     resolve_key_allowed_ips,
 )
 from litellm.proxy.management_endpoints.organization_endpoints import organization_member_add
-from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     set_object_permission,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared with /user/new; result validated below
@@ -69,7 +68,7 @@ from litellm.proxy.management_helpers.utils import (
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -83,9 +82,6 @@ from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyReq
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 if TYPE_CHECKING:
-    from prisma import Prisma
-    from prisma import models as prisma_models
-
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
 BULK_NEW_USER_CONCURRENCY: Final = 10
@@ -294,10 +290,6 @@ def _partition_rows(
     )
 
 
-def _user_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_UserTable]":
-    return UserRepository(prisma_client).table
-
-
 async def _existing_user_conflicts(
     prisma_client: PrismaClient, pending: Sequence[_PendingUser]
 ) -> tuple[frozenset[str], frozenset[str]]:
@@ -306,10 +298,10 @@ async def _existing_user_conflicts(
     emails: Final = sorted(frozenset(user.request.user_email for user in pending if user.request.user_email))
     if not user_ids:
         return frozenset(), frozenset()
-    table: Final = _user_table(prisma_client)
-    email_filter: Final = {"user_email": {"in": emails, "mode": "insensitive"}}
     id_rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(user_ids)
-    email_rows: Final = await table.find_many(where=email_filter) if emails else ()
+    email_rows: Final = (
+        await database_rows.UserRowsRepository(prisma_client).records_by_emails(emails) if emails else ()
+    )
     return (
         frozenset(row.user_id for row in id_rows),
         frozenset(lowered for row in email_rows if (lowered := _normalized_email(row.user_email)) is not None),
@@ -473,16 +465,17 @@ async def _insert_users(
     """Insert every row in one statement. If that fails, retry rows one at a time so the error lands on its row."""
     if not prepared:
         return (), ()
-    table: Final = _user_table(prisma_client)
     payloads: Final = tuple(_user_create_payload(user) for user in prepared)
     try:
-        await table.create_many(data=payloads)
+        await database_rows.UserRowsRepository(prisma_client).create_users(payloads)
         return tuple(prepared), ()
     except Exception as exc:  # noqa: BLE001  # fall back to per-row inserts so the failing row can be identified
         verbose_proxy_logger.warning("/user/bulk_new: create_many failed, retrying rows individually", exc_info=True)
         outcome_unknown: Final = PrismaDBExceptionHandler.is_database_infrastructure_error(exc)
     requested: Final = frozenset(payload["user_id"] for payload in payloads)
-    landed_rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(list(requested))
+    landed_rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(
+        list(requested), use_writer=True
+    )
     landed: Final = frozenset(row.user_id for row in landed_rows)
     # create_many is one INSERT: after a lost response the full set is ours, any partial set belongs to another request
     if outcome_unknown and landed == requested:
@@ -490,7 +483,11 @@ async def _insert_users(
     taken: Final = tuple(user for user in prepared if user.row.user_id in landed)
     retried: Final = tuple(user for user in prepared if user.row.user_id not in landed)
     outcomes: Final = await _bounded(
-        BULK_NEW_USER_CONCURRENCY, tuple(table.create(data=_user_create_payload(user)) for user in retried)
+        BULK_NEW_USER_CONCURRENCY,
+        tuple(
+            database_rows.UserRowsRepository(prisma_client).create_user_record(_user_create_payload(user))
+            for user in retried
+        ),
     )
     failed: Final = MappingProxyType(
         {
@@ -545,14 +542,6 @@ class _MembershipData(TypedDict):
     budget_id: ReadOnly[str | None]
 
 
-class _RosterData(TypedDict):
-    members_with_roles: ReadOnly[str]
-
-
-class _TeamsData(TypedDict):
-    teams: ReadOnly[tuple[str, ...]]
-
-
 def _default_member_budget_id(team: LiteLLM_TeamTable) -> str | None:
     metadata: Final = (
         _JSON_OBJECT.validate_python(
@@ -565,14 +554,6 @@ def _default_member_budget_id(team: LiteLLM_TeamTable) -> str | None:
     return budget_id if isinstance(budget_id, str) else None
 
 
-def _team_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamTable]":
-    return tx.litellm_teamtable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
-def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamMembership]":
-    return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
 async def _write_team_roster(
     prisma_client: PrismaClient,
     team: LiteLLM_TeamTable,
@@ -582,8 +563,8 @@ async def _write_team_roster(
 ) -> _TeamWrite:
     """Add every new member to one team under its advisory lock: one roster rewrite and one membership insert."""
     try:
-        async with prisma_client.tx() as tx:
-            await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team.team_id)
+        async with database_transactions.transaction(prisma_client) as tx:
+            await database_rows.TeamMembershipRowsRepository(tx).lock_team(team.team_id)
             roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team.team_id)
             if roster is None:
                 raise ValueError(f"Team id={team.team_id} does not exist")
@@ -604,25 +585,25 @@ async def _write_team_roster(
                         allowed_models=team.default_team_member_models or None,
                         budget_duration=None,
                         default_team_budget_id=default_budget_id,
-                        tx=tx,  # pyright: ignore[reportArgumentType]  # MemberWriteTx lags the generated Prisma signatures, same as /team/member_add
+                        tx=tx,
                     )
                     for member in new_members
                 ]
             )
-            await _membership_tx_db(tx).create_many(
-                data=tuple(
-                    _MembershipData(team_id=team.team_id, user_id=member.user_id, budget_id=budget_id)
-                    for member, budget_id in zip(new_members, budget_ids, strict=True)
-                ),
-                skip_duplicates=True,
+            await database_rows.TeamMembershipRowsRepository(tx).add_missing_memberships(
+                tuple(
+                    (
+                        _MembershipData(team_id=team.team_id, user_id=member.user_id, budget_id=budget_id)
+                        for member, budget_id in zip(new_members, budget_ids, strict=True)
+                    )
+                )
             )
             after: Final = (
                 *roster,
                 *(Member(user_id=m.user_id, user_email=m.user_email, role=m.role) for m in new_members),
             )
-            await _team_tx_db(tx).update(
-                where={"team_id": team.team_id},
-                data=_RosterData(members_with_roles=json.dumps(tuple(member.model_dump() for member in after))),
+            await database_rows.TeamRowsRepository(tx).replace_roster(
+                team.team_id, json.dumps(tuple(member.model_dump() for member in after))
             )
         return _TeamWrite(
             team_id=team.team_id,
@@ -645,12 +626,8 @@ async def _detach_failed_teams(
     prisma_client: PrismaClient, created: Sequence[_PreparedUser], writes: Mapping[str, _TeamWrite]
 ) -> None:
     """Users are inserted with `teams` already set; drop the teams whose roster write did not take them."""
-    table: Final = _user_table(prisma_client)
     updates: Final = tuple(
-        table.update(
-            where={"user_id": user.row.user_id},
-            data=_TeamsData(teams=landed),
-        )
+        database_rows.UserRowsRepository(prisma_client).set_teams(user.row.user_id, landed)
         for user in created
         if (landed := _row_teams(user, writes)[0]) != tuple(team.team_id for team in user.pending.teams)
     )
@@ -771,7 +748,9 @@ async def _write_audit_logs(
     if not created:
         return
     created_ids: Final = sorted(user.row.user_id for user in created)
-    rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(created_ids)
+    rows: Final = await database_rows.UserRowsRepository(prisma_client).records_by_user_id_in(
+        created_ids, use_writer=True
+    )
     outcomes: Final = await _bounded(
         BULK_NEW_USER_CONCURRENCY,
         tuple(

@@ -125,6 +125,8 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
 
 
 _SOURCE: Final = Path(__file__).resolve().parents[2] / "litellm/rust/crates/repositories/src"
+TEAM_ADVISORY_LOCK_SQL: Final = (_SOURCE / "team_membership/queries/lock_team.sql").read_text().strip()
+USER_IDS_ADVISORY_LOCK_SQL: Final = (_SOURCE / "user/queries/lock_new_user_ids.sql").read_text().strip()
 _IDS: Final = MappingProxyType(
     {
         "litellm_customerorganizationtable": "customer_org_id",
@@ -394,7 +396,8 @@ _STATEMENTS: Final = MappingProxyType(
         "prune_crossings": ("organization_budget_email", "client", True),
         "reserve_crossings": ("organization_budget_email", "client", False),
         "creation_times": ("tag", "client", False),
-        "lock_team": ("team_membership", "client", True),
+        "roster_under_advisory_lock": ("team", "client", False),
+        "detach_team": ("user", "client", True),
         "lock_deleted_team_members": ("user", "client", False),
         "strip_deleted_teams": ("user", "client", True),
         "apply_member_charges": ("team_membership", "client", True),
@@ -789,6 +792,32 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             "search_tools_values": "litellm_searchtoolstable",
         }
         return [vars(item) for item in await getattr(client.db, delegates[name]).find_many()]
+    if (table, name) in (("litellm_teammembership", "lock_team"), ("litellm_usertable", "lock_new_user_ids")):
+        sql: Final = TEAM_ADVISORY_LOCK_SQL if name == "lock_team" else USER_IDS_ADVISORY_LOCK_SQL
+        return await _target(client, "client", use_writer).query_raw(sql, *args)
+    if name in ("remove_keys_for_users", "remove_keys_for_team_users"):
+        from prisma.models import LiteLLM_VerificationToken
+
+        from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
+        from litellm.repositories.rows.key_lookup import RemovedKey
+
+        deletion: Final = (
+            (_SOURCE / "key_lookup" / "queries" / f"{name}.sql")
+            .read_text()
+            .split("AS (", 1)[1]
+            .split("RETURNING *", 1)[0]
+            .strip()
+        )
+        removed: Final = await client.db.query_raw(deletion + " RETURNING *", *args, model=LiteLLM_VerificationToken)
+        claims: Final = JWTKeyMappingRepository(client)
+
+        async def with_claims(key: object) -> RemovedKey:
+            links: Final = await claims.mapped_claims([key.token])
+            return RemovedKey(
+                key, tuple((link.jwt_claim_name, link.jwt_claim_value, link.jwt_issuer) for link in links)
+            )
+
+        return tuple([await with_claims(key) for key in removed])
     if name in ("lock_roster_users", "set_scim_roles", "lock_all_users"):
         return await _statement(_target(client, "client", use_writer), "user", name, args, name == "set_scim_roles")
     if name in ("sorted_user_ids", "sorted_team_ids", "admin_teams_and_keys"):
@@ -1278,6 +1307,51 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         )
     if name in ("archive_teams", "archive_keys"):
         return await rows.create_many(data=args[0])
+    if name == "replace_roster":
+        return await rows.update(where={"team_id": args[0]}, data={"members_with_roles": args[1]})
+    if name in ("missing_team", "append_team_if_missing"):
+        users: Final = args[0]
+        user_match: Final = users[0] if len(users) == 1 and name == "append_team_if_missing" else {"in": users}
+        where: Final = {"user_id": user_match, "NOT": {"teams": {"has": args[1]}}}
+        if name == "missing_team":
+            return await rows.find_many(where=where)
+        return await rows.update_many(where=where, data={"teams": {"push": [args[1]]}})
+    if name in ("create_users", "create_member_budgets"):
+        return await rows.create_many(data=args[0])
+    if name in ("team_user_keys", "delete_team_user_keys", "remove_team_memberships"):
+        criteria: Final = {"team_id": args[0], "user_id": {"in": args[1]}}
+        return (
+            await rows.find_many(where=criteria) if name == "team_user_keys" else await rows.delete_many(where=criteria)
+        )
+    if name == "remove_user_invitations":
+        return await rows.delete_many(
+            where={"OR": tuple({field: {"in": args[0]}} for field in ("user_id", "created_by", "updated_by"))}
+        )
+    if name == "users_by_ids_or_exact_emails":
+        return await rows.find_many(where={"OR": ({"user_id": {"in": args[0]}}, {"user_email": {"in": args[1]}})})
+    if name == "users_by_exact_emails":
+        return await rows.find_many(where={"user_email": {"in": args[0]}})
+    if name == "set_teams":
+        return await rows.update(
+            where={"user_id": args[0]}, data={"teams": args[1] if isinstance(args[1], tuple) else {"set": args[1]}}
+        )
+    if name == "shared_budget_ids":
+        owners: Final = await rows.find_many(where={"budget_id": {"in": args[0]}})
+        return tuple(key for key in args[0] if sum(1 for row in owners if row.budget_id == key) > 1)
+    if table == "litellm_teammembership" and name in ("link_budget", "unlink_budget", "insert_membership"):
+        key: Final = {"user_id": args[0], "team_id": args[1]}
+        pair: Final = {"user_id_team_id": key}
+        if name == "unlink_budget":
+            await rows.update(where=pair, data={"litellm_budget_table": {"disconnect": True}})
+            return 1
+        if name == "link_budget":
+            link: Final = {"litellm_budget_table": {"connect": {"budget_id": args[2]}}}
+            await rows.upsert(where=pair, data={"create": {**key, **link}, "update": link})
+            return 1
+        new_row: Final = {**key, **({"budget_id": args[2]} if args[2] is not None else {})}
+        return await rows.upsert(
+            where=pair, data={"create": new_row, "update": {}}, include={"litellm_budget_table": True}
+        )
     if name == "patch_all_users":
         return await rows.update_many(where={}, data=args[0])
     if name in ("patch_user_windows", "set_member_windows"):

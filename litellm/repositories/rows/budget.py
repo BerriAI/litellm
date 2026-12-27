@@ -339,3 +339,8 @@ class BudgetRowsRepository:
         return await self._repository.set_member_windows(
             list(budget_ids), encode_fields(changes, ("budget_duration", "budget_reset_at"))
         )
+
+    async def create_member_budgets(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.create_member_budgets(
+            encode_records(rows, ("budget_id", "allowed_models", "created_by", "updated_by"))
+        )

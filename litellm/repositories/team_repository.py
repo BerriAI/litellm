@@ -24,7 +24,6 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
 
@@ -122,7 +121,9 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
         return LiteLLM_TeamTable.model_validate(data)
 
-    async def get_members_with_roles_locked(self, tx: "Prisma", team_id: str) -> list[Member] | None:
+    async def get_members_with_roles_locked(
+        self, tx: database_transactions.QueryTransaction, team_id: str
+    ) -> list[Member] | None:
         """Return the team's members_with_roles. The caller must already hold
         ``TEAM_ADVISORY_LOCK_SQL`` for this team_id on ``tx`` before calling this.
 
@@ -137,10 +138,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         here can deadlock with them. The advisory lock cannot, since those endpoints
         never take it.
         """
-        rows: Final = await tx.query_raw(
-            'SELECT members_with_roles FROM "LiteLLM_TeamTable" WHERE team_id = $1',
-            team_id,
-        )
+        rows: Final = await database_rows.TeamRowsRepository(tx).roster_under_advisory_lock(team_id)
         if not rows:
             return None
         raw_value: Final = _RAW_COLUMN.validate_python(rows[0]["members_with_roles"])

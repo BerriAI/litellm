@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TeamMembership\" (user_id, team_id, budget_id)\nVALUES ($1, $2, $3)\nON CONFLICT (user_id, team_id) DO UPDATE SET budget_id = EXCLUDED.budget_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3d139b479a260a5ee98b9a6c6d8c1c30843babc50da0d7671d4fc5719967f01"
+}

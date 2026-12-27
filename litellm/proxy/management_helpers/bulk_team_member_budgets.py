@@ -7,7 +7,7 @@ cap never moves another member's.
 """
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -33,13 +33,12 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.bulk_user_deletion import (
     _duplicate_member_indexes,  # pyright: ignore[reportPrivateUsage]  # same duplicate rule as members/bulk_delete
-    _eq_filter,  # pyright: ignore[reportPrivateUsage]  # same prisma filter shape as members/bulk_delete
-    _in_filter,  # pyright: ignore[reportPrivateUsage]  # same prisma filter shape as members/bulk_delete
-    _team_users_filter,  # pyright: ignore[reportPrivateUsage]  # same prisma filter shape as members/bulk_delete
     forbidden,
     team_not_found,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.team_endpoints import (
@@ -49,22 +48,10 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 )
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
-    from litellm.repositories.prisma_protocols import TableActions
 
-_BATCH_TX_TIMEOUT: Final = timedelta(seconds=60)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
-_WITH_BUDGET: Final = MappingProxyType({"litellm_budget_table": True})
-
-
-def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamMembership]":
-    return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
-
-
-def _budget_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_BudgetTable]":
-    return tx.litellm_budgettable  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
 def _roster_user_id(member: TeamMemberBudgetPatch, roster: Sequence[Member]) -> str | None:
@@ -79,13 +66,12 @@ def _team_default_budget_id(team: LiteLLM_TeamTable) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
-async def _shared_budget_ids(tx: "Prisma", budget_ids: frozenset[str]) -> frozenset[str]:
+async def _shared_budget_ids(tx: database_transactions.QueryTransaction, budget_ids: frozenset[str]) -> frozenset[str]:
     """The rows in ``budget_ids`` more than one membership points at, counted across every
     team so a row shared with another team is protected too."""
     if not budget_ids:
         return frozenset()
-    rows: Final = await _membership_tx_db(tx).find_many(where=_in_filter("budget_id", budget_ids))
-    return frozenset(budget_id for budget_id in budget_ids if sum(1 for row in rows if row.budget_id == budget_id) > 1)
+    return frozenset(await database_rows.TeamMembershipRowsRepository(tx).shared_budget_ids(sorted(budget_ids)))
 
 
 class _AuditedMemberBudget(LiteLLMBaseModel):
@@ -205,10 +191,11 @@ async def bulk_update_team_member_budgets(
 
     user_ids: Final = sorted(user_id for _, user_id in applied)
     default_budget_id: Final = _team_default_budget_id(team)
-    team_members_filter: Final = _team_users_filter(team_id, user_ids)
 
-    async with prisma_client.tx(timeout=_BATCH_TX_TIMEOUT) as tx:
-        memberships: Final = await _membership_tx_db(tx).find_many(where=team_members_filter, include=_WITH_BUDGET)
+    async with database_transactions.transaction(prisma_client, timeout_ms=60_000) as tx:
+        memberships: Final = await database_rows.TeamMembershipRowsRepository(tx).memberships_by_team_and_users(
+            [team_id], user_ids
+        )
         budget_id_of: Final = MappingProxyType({m.user_id: m.budget_id for m in memberships})
         shared: Final = await _shared_budget_ids(
             tx, frozenset(budget_id for budget_id in budget_id_of.values() if budget_id is not None)
@@ -224,9 +211,11 @@ async def bulk_update_team_member_budgets(
                 team_default_budget_id=default_budget_id,
                 shared_budget_ids=shared,
             )
-        written: Final = await _membership_tx_db(tx).find_many(where=team_members_filter, include=_WITH_BUDGET)
+        written: Final = await database_rows.TeamMembershipRowsRepository(tx).memberships_by_team_and_users(
+            [team_id], user_ids
+        )
         team_default: Final = (
-            await _budget_tx_db(tx).find_unique(where=_eq_filter("budget_id", default_budget_id))
+            await database_rows.BudgetRowsRepository(tx).record_by_budget_id(default_budget_id)
             if default_budget_id is not None
             else None
         )

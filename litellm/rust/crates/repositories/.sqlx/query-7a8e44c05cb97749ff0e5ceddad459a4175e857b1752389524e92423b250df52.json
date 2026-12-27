@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET teams = array_append(teams, $2), updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE user_id = ANY($1::text[]) AND NOT (teams @> ARRAY[$2]::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a8e44c05cb97749ff0e5ceddad459a4175e857b1752389524e92423b250df52"
+}

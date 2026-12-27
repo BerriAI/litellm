@@ -1104,6 +1104,60 @@ pub(super) async fn key_counts_by_team_id(
     )
 }
 
+pub(super) async fn team_user_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/team_user_keys.sql",
+        team_id,
+        user_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_team_user_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/delete_team_user_keys.sql",
+        team_id,
+        user_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn remove_keys_for_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/remove_keys_for_users.sql", user_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn remove_keys_for_team_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/remove_keys_for_team_users.sql",
+        team_id,
+        user_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

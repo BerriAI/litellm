@@ -117,3 +117,38 @@ class TeamMembershipRowsRepository:
 
     async def delete_rows_by_team_id_in(self, team_ids: Sequence[str]) -> int:
         return await self._repository.delete_rows_by_team_id_in(list(team_ids))
+
+    async def remove_team_memberships(self, team_id: str, user_ids: Sequence[str]) -> int:
+        return await self._repository.remove_team_memberships(team_id, list(user_ids))
+
+    async def delete_rows_by_user_id_in(self, user_ids: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_user_id_in(list(user_ids))
+
+    async def records_by_user_id_in(
+        self, user_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamMembership]":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.records_by_user_id_in(
+            list(user_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamMembership.model_validate_json(row) for row in stored]
+
+    async def link_budget(self, user_id: str, team_id: str, budget_id: str) -> int:
+        return await self._repository.link_budget(user_id, team_id, budget_id)
+
+    async def unlink_budget(self, user_id: str, team_id: str) -> int:
+        return await self._repository.unlink_budget(user_id, team_id)
+
+    async def shared_budget_ids(self, budget_ids: Sequence[str], *, use_writer: bool = False) -> Sequence[str]:
+        return await self._repository.shared_budget_ids(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def insert_membership(
+        self, user_id: str, team_id: str, budget_id: str | None
+    ) -> "LiteLLM_TeamMembership | None":
+        from prisma.models import LiteLLM_TeamMembership
+
+        stored: Final = await self._repository.insert_membership(user_id, team_id, budget_id)
+        return rust_database.decode(LiteLLM_TeamMembership, stored)

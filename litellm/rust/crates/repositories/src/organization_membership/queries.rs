@@ -187,6 +187,19 @@ pub(super) async fn insert_membership(
     .await?)
 }
 
+pub(super) async fn delete_rows_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/organization_membership/queries/delete_rows_by_user_id_in.sql",
+        user_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

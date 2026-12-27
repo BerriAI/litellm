@@ -1594,8 +1594,8 @@ async def test_commit_spend_updates_to_db_writes_team_member_spend_in_one_roster
         ),
     )
 
-    _lock_timeout_call, lock_call, spend_call = mock_transaction.execute_raw.await_args_list
-    assert lock_call.args[1] == team_id
+    _lock_timeout_call, spend_call = mock_transaction.execute_raw.await_args_list
+    assert [call.args[1] for call in mock_transaction.query_raw.await_args_list] == [team_id]
     assert json.loads(spend_call.args[1]) == [{"user_id": user_id, "team_id": team_id, "cost": response_cost}]
 
 
@@ -1628,7 +1628,8 @@ async def test_commit_spend_updates_to_db_orders_team_member_rows_by_team_then_u
         ),
     )
 
-    _lock_timeout_call, *lock_calls, spend_call = mock_transaction.execute_raw.await_args_list
+    _lock_timeout_call, spend_call = mock_transaction.execute_raw.await_args_list
+    lock_calls: Final = mock_transaction.query_raw.await_args_list
     _statement, members = spend_call.args
     assert [lock_call.args[1] for lock_call in lock_calls] == ["eng", "eng-b", "eng2"]
     assert [(row["team_id"], row["user_id"], row["cost"]) for row in json.loads(members)] == [

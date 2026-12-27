@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserTable\" AS r (\"user_id\", \"user_email\", \"user_alias\", \"user_role\", \"team_id\", \"max_budget\", \"spend\", \"models\", \"metadata\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"budget_duration\", \"budget_reset_at\", \"allowed_cache_controls\", \"sso_user_id\", \"object_permission_id\", \"teams\", \"model_max_budget\", \"updated_at\")\nSELECT v.\"user_id\",\n        v.\"user_email\",\n        v.\"user_alias\",\n        v.\"user_role\",\n        v.\"team_id\",\n        v.\"max_budget\",\n        CASE WHEN batch.item ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        v.\"models\",\n        CASE WHEN batch.item ? 'metadata' THEN (batch.item ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"max_parallel_requests\",\n        v.\"tpm_limit\",\n        v.\"rpm_limit\",\n        v.\"budget_duration\",\n        v.\"budget_reset_at\",\n        CASE WHEN batch.item ? 'allowed_cache_controls' THEN v.\"allowed_cache_controls\" ELSE '{}' END,\n        v.\"sso_user_id\",\n        v.\"object_permission_id\",\n        CASE WHEN batch.item ? 'teams' THEN v.\"teams\" ELSE '{}' END,\n        CASE WHEN batch.item ? 'model_max_budget' THEN (batch.item ->> 'model_max_budget')::jsonb ELSE '{}'::jsonb END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_array_elements($1::jsonb) AS batch(item)\nCROSS JOIN LATERAL jsonb_populate_record(NULL::\"LiteLLM_UserTable\", batch.item) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a38d626c9590698b7e772cfe1d807d6fe7bf8607cab939d18bb0577854d11e9"
+}

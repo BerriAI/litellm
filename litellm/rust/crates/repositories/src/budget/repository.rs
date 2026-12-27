@@ -679,6 +679,25 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn create_member_budgets(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("create_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_member_budgets(db, rows).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

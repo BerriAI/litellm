@@ -13,7 +13,6 @@ import litellm.proxy.common_utils.cache_invalidation_pubsub as pubsub_module
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.management_helpers.access_group_team_sync import USER_IDS_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterDelta,
@@ -24,11 +23,12 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     new_team_request_with_defaults,
     sync_team_roster,
 )
-from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores, install_rust_auth_stores
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import CacheInvalidation
+from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
+from tests.unit.row_transactions import USER_IDS_ADVISORY_LOCK_SQL
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
