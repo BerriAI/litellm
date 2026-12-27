@@ -872,12 +872,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
         custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        targets_google: Final = _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
         endpoint_messages: Final = (
-            list(messages_with_file_parts_as_image_urls(messages))
-            if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
-            else messages
+            list(messages_with_file_parts_as_image_urls(messages)) if targets_google else messages
         )
-        raw_transformed_messages: Final = self._transform_messages(
+        downloaded_messages: Final = self._transform_messages(
             messages=list(
                 self._prompt_cache_breakpoints_as_cache_control(
                     model,
@@ -887,6 +886,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
                 )
             ),
             model=model,
+        )
+        raw_transformed_messages: Final = (
+            list(messages_with_file_parts_as_image_urls(downloaded_messages)) if targets_google else downloaded_messages
         )
         cleaned_messages: Final = (
             [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]

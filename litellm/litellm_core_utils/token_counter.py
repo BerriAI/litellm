@@ -2331,16 +2331,21 @@ def inline_pdf_token_deltas(
     count_function: Final = _get_count_function(model, custom_tokenizer)
     counted_pricing: Final = pdf_page_pricing(model)
     asked: Final = tuple(dict.fromkeys(pdf_pricings))
-    occurrences: Final = tuple(_inline_pdf_data_urls(messages))
+    occurrences: Final[tuple[tuple[str, PdfDocumentPricing], ...]] = tuple(
+        (data_url, _file_pdf_pricing(counted_pricing, detail)) for data_url, detail in _inline_pdfs(messages)
+    )
+    counted_pricings: Final[tuple[PdfDocumentPricing, ...]] = tuple(
+        dict.fromkeys(counted for _, counted in occurrences)
+    )
     prices: Final = MappingProxyType(
         {
-            data_url: _inline_pdf_prices(data_url, count_function, (counted_pricing, *asked))
-            for data_url in dict.fromkeys(occurrences)
+            data_url: _inline_pdf_prices(data_url, count_function, (*counted_pricings, *asked))
+            for data_url in dict.fromkeys(data_url for data_url, _ in occurrences)
         }
     )
     return MappingProxyType(
         {
-            pricing: sum(prices[data_url][pricing] - prices[data_url][counted_pricing] for data_url in occurrences)
+            pricing: sum(prices[data_url][pricing] - prices[data_url][counted] for data_url, counted in occurrences)
             for pricing in asked
         }
     )
@@ -2408,11 +2413,15 @@ def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
 
 
-def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
-    """Each inline PDF the message counter prices, once per occurrence, read through the content the counter reads.
-    A container inside itself is skipped, and the same document repeated elsewhere counts every time."""
-    data_urls: Final = map(_inline_pdf_data_url, _counted_blocks(messages))
-    return (data_url for data_url in data_urls if data_url is not None)
+def _inline_pdfs(messages: object) -> Iterator[tuple[str, str | None]]:
+    """Each inline PDF the message counter prices with its file part's detail, once per occurrence, read through the
+    content the counter reads. A container inside itself is skipped, and the same document repeated elsewhere counts
+    every time."""
+    return (
+        (data_url, gemini_file_detail(block) if block.get("type") == "file" else None)
+        for block, data_url in ((block, _inline_pdf_data_url(block)) for block in _counted_blocks(messages))
+        if data_url is not None
+    )
 
 
 def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
