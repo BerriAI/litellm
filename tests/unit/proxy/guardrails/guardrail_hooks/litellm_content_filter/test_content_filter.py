@@ -2098,3 +2098,37 @@ async def test_category_keyword_is_blocked_as_written_and_after_an_escaped_line_
         )
 
     assert exc_info.value.detail["category"] == "harm_toxic_abuse"
+
+
+@pytest.mark.parametrize("text", ["the secret plan", "Notes:\\nsecret plan"])
+@pytest.mark.asyncio
+async def test_blocking_pattern_that_consumes_no_characters_still_blocks(text: str) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-lookahead",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"(?=\bsecret)", name="secret_word", action=ContentFilterAction.BLOCK
+            )
+        ],
+    )
+
+    with pytest.raises(HTTPException):
+        await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request")
+
+
+@pytest.mark.asyncio
+async def test_keyword_blocked_as_written_wins_over_one_masked_only_after_an_escaped_line_break() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-mask-then-block",
+        categories=[
+            ContentFilterCategoryConfig(category="bias_gender", enabled=True, action="MASK"),
+            ContentFilterCategoryConfig(category="harmful_illegal_weapons", enabled=True, action="BLOCK"),
+        ],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["Notes:\\nwomen; make a bomb"]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["category"] == "harmful_illegal_weapons"

@@ -1084,9 +1084,10 @@ class ContentFilterGuardrail(CustomGuardrail):
         self, text: str, view: str, pattern_entry: CompiledPatternEntry
     ) -> Sequence[tuple[int, int]]:
         spans: Final = (
-            _without_edge_escapes(span, text, view) for span in self._find_pattern_spans_in_view(view, pattern_entry)
+            (span, _without_edge_escapes(span, text, view))
+            for span in self._find_pattern_spans_in_view(view, pattern_entry)
         )
-        return [(start, end) for start, end in spans if start < end]
+        return [trimmed for span, trimmed in spans if trimmed[0] < trimmed[1] or span[0] == span[1]]
 
     def _find_pattern_spans_in_view(self, text: str, pattern_entry: CompiledPatternEntry) -> Sequence[tuple[int, int]]:
         regex: Final[Pattern[str]] = pattern_entry["regex"]
@@ -1332,7 +1333,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         return None
 
     def _check_category_keywords(
-        self, text: str, exceptions: list[str]
+        self, text: str, exceptions: list[str], absent: frozenset[str] = frozenset()
     ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
@@ -1340,39 +1341,66 @@ class ContentFilterGuardrail(CustomGuardrail):
         Args:
             text: Text to check
             exceptions: List of exception phrases to ignore
+            absent: Keywords already known not to match the text
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
         """
-        # Exceptions take precedence over always-block keywords too.
-        views: Final = tuple(
-            view
-            for view in (scan_view.lower() for scan_view in _scan_views(text))
-            if not any(exception in view for exception in exceptions)
-        )
-        if not views:
-            verbose_proxy_logger.debug("Exception phrase found, skipping category keyword check")
-            return None
+        text_lower: Final = text.lower()
 
+        # Check exceptions first — they take precedence over always-block keywords too.
+        for exception in exceptions:
+            if exception in text_lower:
+                verbose_proxy_logger.debug("Exception phrase '%s' found, skipping category keyword check", exception)
+                return None
+
+        # Always-block keywords are checked after exceptions.
         for keyword, (
             category,
             severity,
             action,
         ) in self.always_block_category_keywords.items():
-            if self._view_matching_keyword(keyword, views) is not None:
+            if keyword in absent:
+                continue
+            keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
+            if " " in keyword:
+                keyword_found = bool(re.search(keyword_pattern_str, text_lower))
+            else:
+                keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
+                keyword_found = bool(re.search(keyword_pattern, text_lower))
+            if keyword_found:
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
+        # Check category keywords
         for keyword, (category, severity, action) in self.category_keywords.items():
-            matched_view = self._view_matching_keyword(keyword, views)
-            if matched_view is not None:
+            if keyword in absent:
+                continue
+            # Convert asterisks (*) in keywords to regex wildcards
+            # Asterisks are used in the source data to obfuscate profanity (e.g., "fu*c*k" -> "fuck")
+            # We treat * as a wildcard matching zero or one character
+            keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
+
+            # Use word boundary matching for single words to avoid false positives
+            # (e.g., "men" should not match "recommend")
+            # For multi-word phrases, use substring matching
+            if " " in keyword:
+                # Multi-word phrase - use substring matching with wildcards
+                keyword_pattern = keyword_pattern_str
+                keyword_found = bool(re.search(keyword_pattern, text_lower))
+            else:
+                # Single word - use word boundary matching to match whole words only
+                keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
+                keyword_found = bool(re.search(keyword_pattern, text_lower))
+
+            if keyword_found:
                 # Check if this keyword has exceptions
                 category_obj = self.loaded_categories.get(category)
                 if category_obj:
                     # Check category-specific exceptions
                     exception_found = False
                     for exception in category_obj.exceptions:
-                        if exception in matched_view:
+                        if exception in text_lower:
                             verbose_proxy_logger.debug(
                                 "Category exception '%s' found for keyword '%s', skipping", exception, keyword
                             )
@@ -1387,18 +1415,23 @@ class ContentFilterGuardrail(CustomGuardrail):
                 return (keyword, category, severity, action)
         return None
 
-    def _view_matching_keyword(self, keyword: str, views: Sequence[str]) -> str | None:
+    def _category_keywords_absent_from(self, unescaped: str) -> frozenset[str]:
         """
-        The first view the keyword matches, where the last view is the one with escaped line breaks as whitespace.
+        The category keywords that match no view of a text, found by scanning only its unescaped view.
 
-        That last view holds every match of the earlier ones unless the keyword can match an escaped line break
-        as written, so most keywords scan the text once. A single word matches whole words only, so "men" does
-        not match "recommend", and "*" matches zero or one character, as in "fu*c*k".
+        A keyword that cannot match an escaped line break as written matches the text as written only where it
+        also matches the unescaped view, so one scan of that view rules it out of both.
         """
+        unescaped_lower: Final = unescaped.lower()
+        return frozenset(
+            keyword
+            for keyword in itertools.chain(self.always_block_category_keywords, self.category_keywords)
+            if not _matches_escaped_break_as_written(keyword) and not self._keyword_in(keyword, unescaped_lower)
+        )
+
+    def _keyword_in(self, keyword: str, text_lower: str) -> bool:
         keyword_pattern: Final = self._keyword_to_regex_pattern(keyword)
-        pattern: Final = keyword_pattern if " " in keyword else r"\b" + keyword_pattern + r"\b"
-        scanned: Final = views if _matches_escaped_break_as_written(keyword) else views[-1:]
-        return next((view for view in scanned if re.search(pattern, view)), None)
+        return bool(re.search(keyword_pattern if " " in keyword else r"\b" + keyword_pattern + r"\b", text_lower))
 
     def _check_blocked_words(self, text: str) -> tuple[str, ContentFilterAction, str | None] | None:
         """
@@ -1716,7 +1749,13 @@ class ContentFilterGuardrail(CustomGuardrail):
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, all_exceptions)
+        absent_keywords: Final[frozenset[str]] = (
+            self._category_keywords_absent_from(views[-1]) if len(views) > 1 else frozenset()
+        )
+        category_keyword_match: Final = next(
+            filter(None, (self._check_category_keywords(view, all_exceptions, absent_keywords) for view in views)),
+            None,
+        )
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
