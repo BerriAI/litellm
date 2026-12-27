@@ -5610,7 +5610,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "the single-team DB fallback (caller's only team membership) "
             "instead of raising. With team_id_upsert on, a caller without exactly "
             "one team membership gets a 401 when the claimed team, or the "
-            "team_id_default team when the token has no claim, cannot be created. "
+            "team_id_default team when the token has no claim, cannot be created, "
+            "unless the caller's user role is proxy admin. "
             "Default False preserves strict claim-based authorization."
         ),
     )
