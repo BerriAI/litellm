@@ -1353,5 +1353,87 @@ def test_a_left_out_search_result_is_stubbed_with_text_the_model_can_read_back()
     )
 
     sent: Final = _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
-    assert list(result["cache"].values()) == [finding]
-    assert sent == stub_tool_result_text(finding, next(iter(result["cache"])))
+    read_back: Final = f"Bridge works\nhttps://example.com/bridge\n{finding}"
+    assert list(result["cache"].values()) == [read_back]
+    assert sent == stub_tool_result_text(read_back, next(iter(result["cache"])))
+
+
+def test_a_search_result_clear_of_the_context_window_keeps_its_source_link() -> None:
+    search_call, search_result = _tool_exchange(
+        "toolu_search",
+        "search",
+        [
+            {
+                "type": "search_result",
+                "source": "https://example.com/bridge",
+                "title": "Bridge works",
+                "content": [{"type": "text", "text": "The harbour bridge closes for repairs on 14 March.\n" * 300}],
+                "citations": {"enabled": True},
+            }
+        ],
+    )
+    chatter: Final = [
+        {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Ferry timetable row {turn}.\n" * 40}
+        for turn in range(1, 9)
+    ]
+    messages: Final = [
+        {"role": "user", "content": "Search for the bridge works."},
+        search_call,
+        search_result,
+        *chatter,
+        {"role": "user", "content": "Which page says when the bridge closes? Give the link."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        stub_attachments_past_tokens=100_000,
+    )
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][2] == search_result
+
+
+def test_an_opening_request_kept_whole_leaves_room_for_a_later_user_note() -> None:
+    opening: Final = {"role": "user", "content": "Project brief for the whole session.\n" + "Keep every table tidy.\n" * 900}
+    exchanges: Final = [
+        message
+        for call in range(12)
+        for message in (
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{call}",
+                        "name": "write_rows",
+                        "input": {"rows": f"{call} 48213 77120 90411 " * 40},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": f"toolu_{call}", "content": f"Wrote table {call}.\n" * 60}
+                ],
+            },
+        )
+    ]
+    note: Final = {"role": "user", "content": "Note for later: the deploy ticket number for Halcyon is 731904."}
+    messages: Final = [
+        opening,
+        *exchanges,
+        {"role": "assistant", "content": "Stage one is done."},
+        note,
+        {"role": "assistant", "content": "All stages are done."},
+        {"role": "user", "content": "What is the deploy ticket number for Halcyon?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=10_000, target=7_000)
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][0] == opening
+    assert note in result["messages"]
