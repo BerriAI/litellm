@@ -4699,14 +4699,14 @@ async def test_cached_async_text_completion_stream_keeps_cache_headers_and_logs_
 def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entry: Final = {
+    entry_with_unreadable_usage: Final = {
         "object": "list",
         "model": "text-embedding-3-small",
         "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
-        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        "usage": "not a usage object",
     }
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
-    cache.cache = _StoreHoldingOneEmbeddingEntry(entry)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(entry_with_unreadable_usage)
     monkeypatch.setattr(litellm, "cache", cache)
     logging_obj: Final = LiteLLMLogging(
         model="text-embedding-3-small",
@@ -4719,20 +4719,14 @@ def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original
     )
     handler: Final = LLMCachingHandler(original_function=embedding, request_kwargs={}, start_time=datetime.now())
 
-    def conversion_that_fails(**kwargs: object) -> None:
-        raise ValueError("unreadable cache entry")
-
-    handler._convert_cached_result_to_model_response = conversion_that_fails  # type: ignore[method-assign]
-    call_kwargs: Final = {"model": "text-embedding-3-small", "input": ["hello"], "caching": True}
-
-    with pytest.raises(ValueError, match="unreadable cache entry"):
+    with pytest.raises(Exception, match="Invalid response object"):
         handler.sync_get_cache(
             model="text-embedding-3-small",
             original_function=embedding,
             logging_obj=logging_obj,
             start_time=datetime.now(),
             call_type="embedding",
-            kwargs=call_kwargs,
+            kwargs={"model": "text-embedding-3-small", "input": ["hello"], "caching": True},
         )
 
-    assert logging_obj.model_call_details["original_response"] == str(entry)
+    assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)
