@@ -45,7 +45,9 @@ _BETA_HEADERS_CONFIG: dict[str, object] | None = None
 _BETA_HEADERS_CONFIG_LOCK: Final = threading.Lock()
 _BETA_HEADERS_CONFIG_LOADER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-beta-headers-config")
 _BACKGROUND_LOAD_IN_FLIGHT: Final = threading.Lock()
-_LOADING_FORBIDDEN: Final[ContextVar[bool]] = ContextVar("litellm_beta_headers_config_loading_forbidden", default=False)
+_UNLOADED_CONFIG_READ: Final[ContextVar[threading.Event | None]] = ContextVar(
+    "litellm_beta_headers_unloaded_config_read", default=None
+)
 
 BetaHeadersConfig: TypeAlias = Mapping[str, str | Mapping[str, str | None]]
 _BETA_HEADERS_CONFIG_ADAPTER: Final = TypeAdapter(BetaHeadersConfig)
@@ -198,8 +200,11 @@ def _load_beta_headers_config() -> dict:
     if _BETA_HEADERS_CONFIG is not None:
         return _BETA_HEADERS_CONFIG
 
-    if _LOADING_FORBIDDEN.get():
-        raise BetaHeadersConfigNotLoadedError
+    unloaded_config_read: Final = _UNLOADED_CONFIG_READ.get()
+    if unloaded_config_read is not None:
+        # The caller is on the event loop: report the read instead of fetching, and hand back a config it discards
+        unloaded_config_read.set()
+        return GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
 
     with _BETA_HEADERS_CONFIG_LOCK:
         if _BETA_HEADERS_CONFIG is not None:
@@ -213,10 +218,6 @@ def _load_beta_headers_config() -> dict:
         return _BETA_HEADERS_CONFIG
 
 
-class BetaHeadersConfigNotLoadedError(Exception):
-    pass
-
-
 async def aload_beta_headers_config() -> None:
     if _BETA_HEADERS_CONFIG is None:
         await asyncio.get_running_loop().run_in_executor(_BETA_HEADERS_CONFIG_LOADER, _load_beta_headers_config)
@@ -225,15 +226,16 @@ async def aload_beta_headers_config() -> None:
 async def abuild_with_beta_headers_config(build: Callable[[], _BuiltT]) -> _BuiltT:
     """Run `build` on the event loop. When it reads a config that is not loaded yet, load the config on the loader
     thread and run `build` again, so the fetch never blocks the loop and a `build` that reads nothing never waits"""
-    token: Final = _LOADING_FORBIDDEN.set(True)
+    unloaded_config_read: Final = threading.Event()
+    token: Final = _UNLOADED_CONFIG_READ.set(unloaded_config_read)
     try:
-        return build()
-    except BetaHeadersConfigNotLoadedError:
-        _LOADING_FORBIDDEN.set(False)
-        await aload_beta_headers_config()
-        return build()
+        built: Final = build()
     finally:
-        _LOADING_FORBIDDEN.reset(token)
+        _UNLOADED_CONFIG_READ.reset(token)
+    if not unloaded_config_read.is_set():
+        return built
+    await aload_beta_headers_config()
+    return build()
 
 
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
