@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'expires', to_char(r.\"expires\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'aliases', r.\"aliases\"::text,\n    'config', r.\"config\"::text,\n    'permissions', r.\"permissions\"::text,\n    'metadata', r.\"metadata\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_cache_controls', COALESCE(to_jsonb(r.\"allowed_cache_controls\"), '[]'::jsonb),\n    'allowed_routes', COALESCE(to_jsonb(r.\"allowed_routes\"), '[]'::jsonb),\n    'allowed_ips', COALESCE(to_jsonb(r.\"allowed_ips\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'budget_fallbacks', r.\"budget_fallbacks\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'settings_updated_at', to_char(r.\"settings_updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'last_active', to_char(r.\"last_active\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'last_rotation_at', to_char(r.\"last_rotation_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'key_rotation_at', to_char(r.\"key_rotation_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'deleted_at', to_char(r.\"deleted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_DeletedVerificationToken\" AS r\nCROSS JOIN (\n    SELECT $1::text AS session_team,\n           $2::text AS user_id,\n           $3::text AS organization_id,\n           $4::text AS exclude_team_id,\n           $5::text[] AS admin_team_ids,\n           $6::text[] AS member_team_ids,\n           $7::boolean AS include_created_by_keys,\n           $8::boolean AS user_substring,\n           $9::text AS team_id,\n           $10::text AS project_id,\n           $11::text AS access_group_id,\n           $12::text AS agent_id,\n           $13::text AS key_hash,\n           $14::text AS key_alias,\n           $15::boolean AS alias_substring,\n           $16::text AS search,\n           $17::text AS expires_filter,\n           $18::text AS status,\n           $19::timestamptz AS checked_at\n) AS f\nWHERE r.team_id IS DISTINCT FROM f.session_team\n  AND (\n      (\n          (f.user_id IS NOT NULL OR f.organization_id IS NOT NULL OR f.exclude_team_id IS NOT NULL\n           OR (cardinality(f.admin_team_ids) = 0 AND COALESCE(cardinality(f.member_team_ids), 0) = 0))\n          AND (f.user_id IS NULL OR CASE WHEN f.user_substring THEN r.user_id ILIKE '%' || f.user_id || '%'\n                                        ELSE r.user_id = f.user_id END)\n          AND (f.organization_id IS NULL OR r.organization_id = f.organization_id)\n          AND (f.exclude_team_id IS NULL OR r.team_id <> f.exclude_team_id)\n      )\n      OR (f.include_created_by_keys AND r.created_by = f.user_id\n          AND (f.member_team_ids IS NULL OR r.team_id IS NULL OR r.team_id = ANY(f.member_team_ids)))\n      OR r.team_id = ANY(f.admin_team_ids)\n      OR (r.user_id IS NULL AND r.team_id = ANY(f.member_team_ids))\n  )\n  AND (f.team_id IS NULL OR r.team_id = f.team_id)\n  AND (f.project_id IS NULL OR r.project_id = f.project_id)\n  AND (f.agent_id IS NULL OR r.agent_id = f.agent_id)\n  AND (f.access_group_id IS NULL OR f.access_group_id = ANY(r.access_group_ids))\n  AND (f.key_hash IS NULL OR r.token = f.key_hash)\n  AND (f.key_alias IS NULL OR CASE WHEN f.alias_substring THEN r.key_alias ILIKE '%' || f.key_alias || '%'\n                                  ELSE r.key_alias = f.key_alias END)\n  AND (f.search IS NULL OR r.token = f.search OR r.key_alias ILIKE '%' || f.search || '%')\n  AND CASE f.status WHEN 'revoked' THEN r.blocked IS TRUE\n                    WHEN 'expired' THEN r.blocked IS NOT TRUE AND r.expires < (f.checked_at AT TIME ZONE 'UTC')\n                    WHEN 'active' THEN r.blocked IS NOT TRUE AND (r.expires IS NULL OR r.expires >= (f.checked_at AT TIME ZONE 'UTC'))\n                    ELSE TRUE END\n  AND CASE f.expires_filter WHEN 'expired' THEN r.expires < (f.checked_at AT TIME ZONE 'UTC')\n                            WHEN 'active' THEN r.expires IS NULL OR r.expires >= (f.checked_at AT TIME ZONE 'UTC')\n                            ELSE TRUE END\nORDER BY\n    CASE $20::text WHEN 'token' THEN r.token WHEN 'key_alias' THEN r.key_alias END ASC,\n    CASE $20::text WHEN '-token' THEN r.token WHEN '-key_alias' THEN r.key_alias END DESC,\n    CASE $20::text WHEN 'user_id' THEN NULLIF(r.user_id, '') END ASC,\n    CASE $20::text WHEN '-user_id' THEN NULLIF(r.user_id, '') END DESC NULLS LAST,\n    CASE $20::text WHEN 'spend' THEN r.spend WHEN 'max_budget' THEN r.max_budget WHEN 'total_spend' THEN r.total_spend END ASC,\n    CASE $20::text WHEN '-spend' THEN r.spend WHEN '-max_budget' THEN r.max_budget WHEN '-total_spend' THEN r.total_spend END DESC,\n    CASE $20::text WHEN 'created_at' THEN r.created_at WHEN 'updated_at' THEN r.updated_at END ASC,\n    CASE $20::text WHEN '-created_at' THEN r.created_at WHEN '-updated_at' THEN r.updated_at END DESC,\n    CASE $20::text WHEN 'expires' THEN r.expires WHEN 'last_active' THEN r.last_active WHEN 'budget_reset_at' THEN r.budget_reset_at END ASC,\n    CASE $20::text WHEN '-expires' THEN r.expires WHEN '-last_active' THEN r.last_active WHEN '-budget_reset_at' THEN r.budget_reset_at END DESC NULLS LAST,\n    CASE $20::text WHEN 'tpm_limit' THEN r.tpm_limit WHEN 'rpm_limit' THEN r.rpm_limit END ASC,\n    CASE $20::text WHEN '-tpm_limit' THEN r.tpm_limit WHEN '-rpm_limit' THEN r.rpm_limit END DESC NULLS LAST,\n    CASE WHEN $20 = 'default' THEN r.created_at END DESC,\n    CASE WHEN $20 = 'default' THEN r.token END DESC,\n    r.token ASC,\n    r.id ASC\nLIMIT $21 OFFSET $22\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Bool",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e32a997ec9f4e493b2b65414ffb826900ed14cce40b315b2f9a45f44946d2071"
+}

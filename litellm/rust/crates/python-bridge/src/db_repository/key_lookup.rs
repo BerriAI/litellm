@@ -2104,7 +2104,7 @@ impl RustKeyLookupRepository {
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
-        let filters = super::json_document("filters", filters)?;
+        let filters = super::key_list_filters(&filters)?;
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
@@ -2125,7 +2125,7 @@ impl RustKeyLookupRepository {
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
-        let filters = super::json_document("filters", filters)?;
+        let filters = super::key_list_filters(&filters)?;
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {

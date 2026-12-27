@@ -369,3 +369,26 @@ pub struct PassthroughPageParams<'a> {
     pub ascending: bool,
     pub take: i64,
 }
+
+#[derive(serde::Deserialize)]
+pub struct KeyListFilters {
+    pub session_team: String,
+    pub user_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub exclude_team_id: Option<String>,
+    pub admin_team_ids: Vec<String>,
+    pub member_team_ids: Option<Vec<String>>,
+    pub include_created_by_keys: bool,
+    pub user_substring: bool,
+    pub team_id: Option<String>,
+    pub project_id: Option<String>,
+    pub access_group_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub key_hash: Option<String>,
+    pub key_alias: Option<String>,
+    pub alias_substring: bool,
+    pub search: Option<String>,
+    pub expires_filter: Option<String>,
+    pub status: Option<String>,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+}

@@ -283,6 +283,11 @@ fn json_document(column: &str, text: String) -> pyo3::PyResult<Box<serde_json::v
     })
 }
 
+fn key_list_filters(text: &str) -> pyo3::PyResult<litellm_repositories::KeyListFilters> {
+    serde_json::from_str(text)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid key list filters"))
+}
+
 fn read_side(use_writer: bool, prefer_writer: bool) -> litellm_repositories::Side {
     if prefer_writer && !use_writer {
         litellm_repositories::Side::PreferWriter

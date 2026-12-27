@@ -700,6 +700,53 @@ async def test_key_status_excludes_revoked_keys_from_live_status_but_expiration_
 
 
 @pytest.mark.asyncio
+async def test_archived_key_pages_keep_grants_and_exact_filters_in_both_results_and_totals(writer: str) -> None:
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+    from litellm.models.verification_token import LiteLLM_DeletedVerificationToken
+    from litellm.proxy.management_endpoints.key_management_endpoints import list_key_helper
+
+    write_rows(
+        """INSERT INTO "LiteLLM_DeletedVerificationToken" (id, token, key_alias, team_id, user_id, created_by)
+           VALUES ('old', 'same', 'target', 'left', 'other', 'owner'),
+                  ('new', 'same', 'target', 'current', 'other', 'owner'),
+                  ('unrelated', 'different', 'target', 'current', 'other', 'owner'),
+                  ('renamed', 'same', 'another', 'current', 'other', 'owner'),
+                  ('session', 'same', 'target', %s, 'owner', 'owner')""",
+        (UI_SESSION_TOKEN_TEAM_ID,),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+
+        async def page(members: list[str] | None, number: int = 1) -> tuple[list[str | None], int]:
+            result: Final = await list_key_helper(
+                prisma_client=client,
+                page=number,
+                size=1,
+                user_id="owner",
+                team_id=None,
+                organization_id=None,
+                key_alias="target",
+                key_hash="same",
+                member_team_ids=members,
+                include_created_by_keys=True,
+                status="deleted",
+                return_full_object=True,
+                sort_by="token",
+                sort_order="asc",
+            )
+            ids: Final = [key.id for key in result["keys"] if isinstance(key, LiteLLM_DeletedVerificationToken)]
+            assert len(ids) == len(result["keys"])
+            return ids, result["total_count"]
+
+        assert await page(None) == (["new"], 2)
+        assert await page(None, 2) == (["old"], 2)
+        assert await page([]) == ([], 0)
+        assert await page(["current"]) == (["new"], 1)
+        assert await page(["left"]) == (["old"], 1)
+        assert await page(["left"], 2) == ([], 1)
+
+
+@pytest.mark.asyncio
 async def test_alias_queries_deny_missing_identity_and_do_not_leak_session_tokens(key_directory: str) -> None:
     from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 

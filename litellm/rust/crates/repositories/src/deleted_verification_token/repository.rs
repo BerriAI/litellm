@@ -110,7 +110,7 @@ impl DeletedVerificationTokenRepository {
     }
     pub async fn listed_deleted_keys(
         &self,
-        filters: &serde_json::value::RawValue,
+        filters: &crate::KeyListFilters,
         ordering: &str,
         take: i64,
         skip: i64,
@@ -133,7 +133,7 @@ impl DeletedVerificationTokenRepository {
 
     pub async fn count_listed_deleted_keys(
         &self,
-        filters: &serde_json::value::RawValue,
+        filters: &crate::KeyListFilters,
         side: crate::Side,
     ) -> Result<i64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {

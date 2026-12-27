@@ -1,11 +1,26 @@
 SELECT COUNT(*) AS "count!"
 FROM "LiteLLM_DeletedVerificationToken" AS r
-CROSS JOIN jsonb_to_record($1::jsonb) AS f(
-    session_team text, user_id text, organization_id text, exclude_team_id text,
-    admin_team_ids text[], member_team_ids text[], include_created_by_keys boolean, user_substring boolean,
-    team_id text, project_id text, access_group_id text, agent_id text, key_hash text, key_alias text,
-    alias_substring boolean, search text, expires_filter text, status text, checked_at timestamptz
-)
+CROSS JOIN (
+    SELECT $1::text AS session_team,
+           $2::text AS user_id,
+           $3::text AS organization_id,
+           $4::text AS exclude_team_id,
+           $5::text[] AS admin_team_ids,
+           $6::text[] AS member_team_ids,
+           $7::boolean AS include_created_by_keys,
+           $8::boolean AS user_substring,
+           $9::text AS team_id,
+           $10::text AS project_id,
+           $11::text AS access_group_id,
+           $12::text AS agent_id,
+           $13::text AS key_hash,
+           $14::text AS key_alias,
+           $15::boolean AS alias_substring,
+           $16::text AS search,
+           $17::text AS expires_filter,
+           $18::text AS status,
+           $19::timestamptz AS checked_at
+) AS f
 WHERE r.team_id IS DISTINCT FROM f.session_team
   AND (
       (

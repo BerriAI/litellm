@@ -61,14 +61,32 @@ pub(super) async fn archive_keys(
 
 pub(super) async fn listed_deleted_keys(
     executor: impl sqlx::PgExecutor<'_>,
-    filters: &serde_json::value::RawValue,
+    filters: &crate::KeyListFilters,
     ordering: &str,
     take: i64,
     skip: i64,
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/deleted_verification_token/queries/listed_deleted_keys.sql",
-        sqlx::types::Json(filters) as _,
+        &filters.session_team,
+        filters.user_id.as_deref(),
+        filters.organization_id.as_deref(),
+        filters.exclude_team_id.as_deref(),
+        &filters.admin_team_ids,
+        filters.member_team_ids.as_deref(),
+        filters.include_created_by_keys,
+        filters.user_substring,
+        filters.team_id.as_deref(),
+        filters.project_id.as_deref(),
+        filters.access_group_id.as_deref(),
+        filters.agent_id.as_deref(),
+        filters.key_hash.as_deref(),
+        filters.key_alias.as_deref(),
+        filters.alias_substring,
+        filters.search.as_deref(),
+        filters.expires_filter.as_deref(),
+        filters.status.as_deref(),
+        filters.checked_at,
         ordering,
         take,
         skip
@@ -79,11 +97,29 @@ pub(super) async fn listed_deleted_keys(
 
 pub(super) async fn count_listed_deleted_keys(
     executor: impl sqlx::PgExecutor<'_>,
-    filters: &serde_json::value::RawValue,
+    filters: &crate::KeyListFilters,
 ) -> Result<i64, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/deleted_verification_token/queries/count_listed_deleted_keys.sql",
-        sqlx::types::Json(filters) as _
+        &filters.session_team,
+        filters.user_id.as_deref(),
+        filters.organization_id.as_deref(),
+        filters.exclude_team_id.as_deref(),
+        &filters.admin_team_ids,
+        filters.member_team_ids.as_deref(),
+        filters.include_created_by_keys,
+        filters.user_substring,
+        filters.team_id.as_deref(),
+        filters.project_id.as_deref(),
+        filters.access_group_id.as_deref(),
+        filters.agent_id.as_deref(),
+        filters.key_hash.as_deref(),
+        filters.key_alias.as_deref(),
+        filters.alias_substring,
+        filters.search.as_deref(),
+        filters.expires_filter.as_deref(),
+        filters.status.as_deref(),
+        filters.checked_at
     )
     .fetch_one(executor)
     .await?)
