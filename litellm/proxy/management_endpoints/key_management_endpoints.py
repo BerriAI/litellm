@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
+_KeyRowT = TypeVar("_KeyRowT")
 
 
 class _UserRowLike(Protocol):
@@ -5904,8 +5905,6 @@ async def delete_key_fn(
         ## only allow user to delete keys they own
         verbose_proxy_logger.debug("user_api_key_dict.user_role: %s", user_api_key_dict.user_role)
 
-        num_keys_to_be_deleted = 0
-        deleted_keys = []
         if data.keys:
             number_deleted_keys, _keys_being_deleted = await delete_verification_tokens(
                 tokens=data.keys,
@@ -5913,8 +5912,8 @@ async def delete_key_fn(
                 user_api_key_dict=user_api_key_dict,
                 litellm_changed_by=litellm_changed_by,
             )
-            num_keys_to_be_deleted = len(data.keys)
-            deleted_keys = data.keys
+            deleted_tokens: Final = {key.token for key in _keys_being_deleted}
+            deleted_keys = [key for key in data.keys if hash_token_if_needed(token=key) in deleted_tokens]
         elif data.key_aliases:
             number_deleted_keys, _keys_being_deleted = await delete_key_aliases(
                 key_aliases=data.key_aliases,
@@ -5923,8 +5922,8 @@ async def delete_key_fn(
                 user_api_key_dict=user_api_key_dict,
                 litellm_changed_by=litellm_changed_by,
             )
-            num_keys_to_be_deleted = len(data.key_aliases)
-            deleted_keys = data.key_aliases
+            deleted_aliases: Final = {key.key_alias for key in _keys_being_deleted}
+            deleted_keys = [alias for alias in data.key_aliases if alias in deleted_aliases]
         else:
             raise ValueError("Invalid request type")
 
@@ -5936,16 +5935,6 @@ async def delete_key_fn(
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         verbose_proxy_logger.debug("/key/delete - deleted_keys=%s", number_deleted_keys)
-
-        try:
-            assert num_keys_to_be_deleted == len(deleted_keys)
-        except Exception:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": f"Not all keys passed in were deleted. This probably means you don't have access to delete all the keys passed in. Keys passed in={num_keys_to_be_deleted}, Deleted keys ={number_deleted_keys}"
-                },
-            )
 
         asyncio.create_task(
             KeyManagementEventHooks.async_key_deleted_hook(
@@ -8330,31 +8319,6 @@ def _get_member_team_ids_from_objects(
     ]
 
 
-async def get_admin_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """Get all team IDs where the user is an admin."""
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_admin_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
-async def get_member_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """
-    Get all team IDs where the user is a member (any role, including admin).
-
-    Used to determine which teams' service accounts (keys with user_id=NULL)
-    a regular team member can see.
-    """
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_member_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
 VALID_EXPIRES_FILTER_VALUES: Final = frozenset({"active", "expired"})
 
 KeyStatus = Literal["active", "expired", "revoked", "deleted"]
@@ -8745,12 +8709,41 @@ def _validate_sort_params(
 
     direction: Final = sort_order.lower()
     nullable_sort_columns: Final = ("user_id", "expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
-    if sort_by not in (*nullable_sort_columns, "total_spend"):
+    if sort_by == "token":
         return {sort_by: direction}
     return [
         {sort_by: {"sort": direction, "nulls": "last"}} if sort_by in nullable_sort_columns else {sort_by: direction},
         {"token": "asc"},
     ]
+
+
+async def _find_keys_page(
+    table: TableActions[_KeyRowT],
+    *,
+    sort_by: str | None,
+    where: Mapping[str, object],
+    skip: int,
+    take: int,
+    order: Mapping[str, object] | Sequence[Mapping[str, object]],
+    ownerless_order: Sequence[Mapping[str, object]],
+    include: Mapping[str, object] | None = None,
+) -> Sequence[_KeyRowT]:
+    """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
+    if sort_by != "user_id":
+        return await table.find_many(where=where, skip=skip, take=take, order=order, include=include)
+    owned_where: Final = {"AND": [where, {"user_id": {"not": ""}}]}  # SQL `<> ''` also drops NULL
+    owned: Final = await table.find_many(where=owned_where, skip=skip, take=take, order=order, include=include)
+    if len(owned) == take:
+        return owned
+    owned_count: Final = await table.count(where=owned_where)
+    ownerless: Final = await table.find_many(
+        where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
+        skip=max(skip - owned_count, 0),
+        take=take - len(owned),
+        order=ownerless_order,
+        include=include,
+    )
+    return (*owned, *ownerless)
 
 
 def _build_expires_where_clause(expires_filter: str, now: datetime) -> dict[str, object]:
@@ -9001,21 +8994,26 @@ async def list_key_helper(
 
     # Fetch keys with pagination
     if use_deleted_table:
-        keys = await DeletedVerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            DeletedVerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,
-            order=(
-                order_by
-                if order_by
-                else [
-                    {"created_at": "desc"},
-                    {"token": "desc"},  # fallback sort
-                ]
-            ),
+            order=[
+                *(
+                    ([order_by] if isinstance(order_by, Mapping) else order_by)
+                    if order_by
+                    else [{"created_at": "desc"}, {"token": "desc"}]
+                ),
+                {"id": "asc"},
+            ],
+            ownerless_order=[{"token": "asc"}, {"id": "asc"}],
         )
     else:
-        keys = await VerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            VerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,
@@ -9027,6 +9025,7 @@ async def list_key_helper(
                     {"token": "desc"},  # fallback sort
                 ]
             ),
+            ownerless_order=[{"token": "asc"}],
             include={"object_permission": True, "litellm_budget_table": True},
         )
 

@@ -1,4 +1,4 @@
-"""What `mcp.server.limits.update` and `mcp.server.metadata.update` may change on a saved MCP server."""
+"""What the permissions to edit an MCP server may change on a saved one."""
 
 import os
 import uuid
@@ -8,6 +8,7 @@ from typing import Final
 
 import psycopg
 import pytest
+from integration._support.auth_profiles import bearer_profile, stored_profiles
 from integration._support.client import Gateway, Scenario, eventually, object_value
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
@@ -21,6 +22,9 @@ ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
+CONNECTION: Final = "mcp.server.connection.update"
+CONFIG: Final = "mcp.server.config.read"
+ACCOUNT_SECRET: Final = "zq-account"
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 CHANGED_MEANWHILE: Final = {
     "detail": {"error": "This server changed while you were editing it. Reload it and try again."}
@@ -136,7 +140,6 @@ def test_each_permission_saves_its_own_fields_and_nothing_else(
         ((METADATA,), {"rpm": 7, "description": "new"}, f"Missing: {LIMITS}"),
         ((LIMITS,), {"mcp_info": {"description": "new"}}, f"Missing: {METADATA}"),
         ((LIMITS,), {"mcp_info": {**INFO, "description": "new"}}, None),
-        ((LIMITS, METADATA), {"url": "https://elsewhere.example.com/mcp", "transport": "http"}, None),
         ((METADATA,), {"mcp_info": {**INFO, "mcp_server_cost_info": {"default_cost_per_query": 9}}}, None),
         ((METADATA,), {"mcp_info": INFO}, None),
     ],
@@ -160,6 +163,47 @@ def test_a_refused_edit_names_what_is_missing_and_writes_nothing(
     )
     assert (response.status_code, response.json()) == (403, expected)
     assert _row(server_id) == before
+
+
+@pytest.mark.parametrize(
+    "sent, named",
+    [
+        ({"url": "https://elsewhere.example.com/mcp", "transport": "http"}, "transport, url"),
+        ({"static_headers": {"X-Token": "new"}}, "static_headers"),
+        ({"credentials": {"audience": "new"}}, "credentials"),
+    ],
+    ids=str,
+)
+def test_what_only_an_admin_changes_is_refused_by_name(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], sent: dict[str, object], named: str
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    key: Final = _holder(scenario, LIMITS, METADATA, CONNECTION)
+    before: Final = _row(server_id)
+
+    response: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=key)
+
+    refusal: Final = f"Only a proxy admin can change {named}. No role includes it."
+    assert (response.status_code, response.json()) == (403, {"detail": {"error": refusal}})
+    assert _row(server_id) == before
+
+
+def test_the_connection_permission_changes_only_the_tools_and_settings_sent(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    before: Final = _row(server_id)
+    sent: Final = {"allowed_tools": ["search"], "instructions": "new", "timeout": 9}
+
+    response: Final = second.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=_holder(scenario, CONNECTION)
+    )
+
+    assert response.status_code == 202, response.text
+    assert "zq-" not in response.text
+    assert _changed(before, _row(server_id)) == set(sent)
 
 
 def test_the_edit_permissions_open_no_other_write(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
@@ -371,3 +415,102 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_the_role(
     assert response.status_code == 403, response.text
     assert "User is not a proxy admin" in response.text, response.text
     assert _row(server_id) == before
+
+
+def test_with_roles_off_a_role_holder_edits_nothing(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+    first, _ = two_proxies
+    server_id: Final = _server(first, scenario)
+    gateway: Final = scenario.gateway
+    people: Final = (
+        _person(scenario, LIMITS, METADATA, CONNECTION),
+        scenario.user(user_role="internal_user"),
+    )
+    keys: Final = tuple(signed_in(gateway, scenario, person) for person in people)
+    before: Final = _row(server_id)
+    sent: Final = {"server_id": server_id, "rpm": 7}
+
+    held, plain = (gateway.request("PUT", "/v1/mcp/server", sent, key=key) for key in keys)
+
+    assert (held.status_code, held.json()) == (plain.status_code, plain.json())
+    assert held.status_code == 403, held.text
+    assert _row(server_id) == before
+
+
+@pytest.mark.parametrize("sent", [{"allowed_tools": []}, {"timeout": 9}, {"instructions": "new"}], ids=str)
+def test_only_an_admin_changes_the_tools_or_settings_of_a_server_with_the_gateways_power(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], sent: dict[str, object]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    write_rows("UPDATE \"LiteLLM_MCPServerTable\" SET auth_type = 'aws_sigv4' WHERE server_id = %s", (server_id,))
+    key: Final = _holder(scenario, CONNECTION, LIMITS)
+    before: Final = _row(server_id)
+
+    refused: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=key)
+    unchanged: Final = _row(server_id)
+    limited: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7}, key=key)
+
+    assert (refused.status_code, refused.json()) == (403, ADMIN_ONLY), refused.text
+    assert unchanged == before
+    assert limited.status_code == 202, limited.text
+
+
+@pytest.mark.parametrize(
+    "accounts",
+    [
+        [bearer_profile("build", ACCOUNT_SECRET), bearer_profile("added", ACCOUNT_SECRET)],
+        [bearer_profile("build", "zq-changed")],
+        [],
+        None,
+    ],
+    ids=["add", "change", "remove", "null"],
+)
+def test_a_role_cannot_change_accounts(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], accounts: list[object] | None
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    key: Final = _holder(scenario, LIMITS, METADATA, CONNECTION, READ, CONFIG)
+    before: Final = (_row(server_id), stored_profiles(server_id))
+
+    response: Final = second.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7, "additional_auth": accounts}, key=key
+    )
+
+    refusal: Final = "Only a proxy admin can change additional_auth. No role includes it."
+    assert (response.status_code, response.json()) == (403, {"detail": {"error": refusal}}), response.text
+    assert (_row(server_id), stored_profiles(server_id)) == before
+
+
+def test_a_role_is_never_shown_accounts(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    key: Final = _holder(scenario, LIMITS, READ, CONFIG)
+
+    edited: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7}, key=key)
+    one: Final = second.request("GET", f"/v1/mcp/server/{server_id}", key=key)
+    every: Final = second.request("GET", "/v1/mcp/server", key=key)
+
+    assert (edited.status_code, one.status_code, every.status_code) == (202, 200, 200), edited.text + one.text
+    (listed,) = [entry for entry in every.json() if entry["server_id"] == server_id]
+    assert [view.get("additional_auth") for view in (edited.json(), one.json(), listed)] == [None, None, None]
+    assert ACCOUNT_SECRET not in edited.text + one.text + every.text
+
+
+def test_a_saved_account_keeps_a_servers_tools_for_an_admin(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    key: Final = _holder(scenario, CONNECTION)
+    sent: Final = {"server_id": server_id, "allowed_tools": ["search"]}
+
+    before: Final = second.request("PUT", "/v1/mcp/server", {**sent, "allowed_tools": []}, key=key)
+    saved: Final = first.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "additional_auth": [bearer_profile("build", ACCOUNT_SECRET)]}
+    )
+    after: Final = second.request("PUT", "/v1/mcp/server", sent, key=key)
+
+    assert (before.status_code, saved.status_code) == (202, 202), before.text + saved.text
+    assert (after.status_code, after.json()) == (403, ADMIN_ONLY), after.text
+    assert _row(server_id)["allowed_tools"] == []

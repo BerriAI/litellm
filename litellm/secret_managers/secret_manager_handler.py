@@ -17,7 +17,6 @@ from litellm._logging import print_verbose
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
-_SYNC_SECRET_MANAGER_LOCK: Final = threading.RLock()
 _GOOGLE_SECRET_MANAGER_LOCK: Final = threading.RLock()
 _LOOP_SYNC_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
@@ -218,14 +217,13 @@ def get_secret_from_manager(
             vault_primary_secret_name: Final = (
                 key_management_settings.primary_secret_name if key_management_settings is not None else None
             )
-            with _SYNC_SECRET_MANAGER_LOCK:
-                secret = (
-                    hashicorp_client.sync_read_secret(
-                        secret_name=secret_name, primary_secret_name=vault_primary_secret_name
-                    )
-                    if vault_primary_secret_name
-                    else hashicorp_client.sync_read_secret(secret_name=secret_name)
+            secret = (
+                hashicorp_client.sync_read_secret(
+                    secret_name=secret_name, primary_secret_name=vault_primary_secret_name
                 )
+                if vault_primary_secret_name
+                else hashicorp_client.sync_read_secret(secret_name=secret_name)
+            )
             if secret is None:
                 raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
         except Exception as e:
@@ -235,8 +233,7 @@ def get_secret_from_manager(
     elif manager_type == KeyManagementSystem.CYBERARK.value:
         try:
             cyberark_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
-            with _SYNC_SECRET_MANAGER_LOCK:
-                secret = cyberark_client.sync_read_secret(secret_name=secret_name)
+            secret = cyberark_client.sync_read_secret(secret_name=secret_name)
             if secret is None:
                 raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")
         except Exception as e:
@@ -281,7 +278,7 @@ async def async_get_secret_from_manager(
     non-blocking and key-compatible (AWS Secrets Manager v2, CustomSecretManager),
     and runs synchronous reads off the event loop. Per-loop locks keep waiting callers
     out of worker threads. Google Secret Manager and the Vault/CyberArk group use
-    separate per-loop and thread locks to serialize reads within each group.
+    separate per-loop locks to serialize async reads within each group.
     """
     manager_type: Final = resolve_secret_manager_type(client, key_manager)
     if manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:

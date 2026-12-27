@@ -50,6 +50,7 @@ TOOL: Final[Mapping[Outcome, str]] = {"success": "echo", "upstream_401": "deny"}
 USER_TOKEN: Final = "USER_TOKEN"
 CLIENT_REDIRECT: Final = "http://127.0.0.1:9/cb"
 SLACK: Final = timedelta(seconds=5)
+TOOLS_ROUTE: Final = "/v1/mcp/server/{server_id}/tools"
 
 
 def _tool_call(request: Request) -> Reply:
@@ -98,7 +99,9 @@ def _deny(params: JsonRpc) -> Reply:
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     """One owned proxy per module: every F credential is registered at runtime with a fresh core."""
-    with canary_rig(tmp_path_factory.mktemp("canary-mcp"), upstream=_tool_call) as value:
+    with canary_rig(
+        tmp_path_factory.mktemp("canary-mcp"), environment={"LITELLM_ENABLE_ROLES": "false"}, upstream=_tool_call
+    ) as value:
         yield value
 
 
@@ -359,10 +362,13 @@ def test_mcp_credential_reaches_only_its_peer(
                 "model_id": rig.model_id,
             },
             callers=wiring.caller.callers(rig),
+            expected_404s=frozenset({TOOLS_ROUTE}),
             own_headers=rig.own_headers,
             since=started,
         )
         record_route_sweep(report.routes, request.node.nodeid)
+        tools_path: Final = TOOLS_ROUTE.format(server_id=wiring.server_id)
+        assert report.routes.statuses[f"GET {tools_path} as admin"] == 404
         if tool_row is not None:
             assert_marker_seen(report, {"S2": f"GET /spend/logs?request_id={tool_row} as admin -> 200"})
             assert_marker_seen(

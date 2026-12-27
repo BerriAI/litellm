@@ -59,6 +59,7 @@ pub(crate) const MANAGED_MODEL_EXTRA_ROUTES: &[&str] = &[
     "/claude_code_gateway/v1/messages",
     "/claude_code_gateway/v1/messages/count_tokens",
     "/cursor/chat/completions",
+    "/v1beta/decisions",
 ];
 pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
     "/engines/{model:path}/chat/completions",

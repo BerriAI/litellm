@@ -4,8 +4,11 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm import Router, token_counter
+from litellm.caching.caching import DualCache
 from litellm.redis.stores.router_usage import UsageCounter
+from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
 from litellm.utils import get_utc_datetime
@@ -208,3 +211,24 @@ def test_usage_based_routing_v1_rejects_a_deployment_that_reached_its_recorded_r
     router: Final = _router_with_recorded_rpm(recorded=RPM_LIMIT, enable_pre_call_checks=enable_pre_call_checks)
     with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
         router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_usage_based_routing_v1_counts_no_tpm_or_rpm_for_a_response_cache_hit(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestTPMLoggingHandler(router_cache=cache)
+    kwargs: Final = {
+        "litellm_params": {"metadata": {"model_group": MODEL_GROUP}, "model_info": {"id": LOW_USAGE_DEPLOYMENT_ID}}
+    }
+    response: Final = litellm.ModelResponse(usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+    for logged_kwargs in (kwargs, {**kwargs, "cache_hit": True}, {**kwargs, "cache_hit": True}):
+        if sync_mode:
+            handler.log_success_event(logged_kwargs, response, 0.0, 1.0)
+        else:
+            await handler.async_log_success_event(logged_kwargs, response, 0.0, 1.0)
+
+    recorded: Final = {
+        key.split(":")[1]: value for key, value in cache.in_memory_cache.cache_dict.items() if key.startswith(MODEL_GROUP)
+    }
+    assert recorded == {"tpm": {LOW_USAGE_DEPLOYMENT_ID: 15}, "rpm": {LOW_USAGE_DEPLOYMENT_ID: 1}}

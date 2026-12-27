@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
+from litellm.llms.custom_httpx.stream_close import close_if_supported
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -101,7 +102,12 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError, Timeout
-from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
+from .core_helpers import (
+    finish_reason_cuts_generation_short,
+    map_finish_reason,
+    process_response_headers,
+    upstream_non_openai_attributes,
+)
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -165,7 +171,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value}
+    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value}
 )
 
 
@@ -270,6 +276,7 @@ def _keep_single_upstream_choice_extras(
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_PROVIDER_SPECIFIC_FIELDS: Final = TypeAdapter(dict[str, object])
 _CLOSING_CHOICE_INDEX: Final = 0
 _CLOSING_ONLY_FINISH_FIELDS: Final = frozenset(STREAM_FINISH_CHOICE_FIELDS) - frozenset(VLLM_FINISH_CHOICE_FIELDS)
 _NO_CHOICE_FIELDS_BY_INDEX: Final[Mapping[int, Mapping[str, object]]] = MappingProxyType({})
@@ -421,6 +428,16 @@ def _non_null_upstream_choice_fields(upstream_chunk: object, fields: Sequence[st
     return MappingProxyType(
         {field: upstream_extras[field] for field in fields if upstream_extras.get(field) is not None}
     )
+
+
+def _provider_specific_fields_sent(choice: StreamingChoices) -> Mapping[str, object] | None:
+    sent: Final[object] = getattr(choice, "provider_specific_fields", None)
+    if not sent:
+        return {}
+    try:
+        return _PROVIDER_SPECIFIC_FIELDS.validate_python(sent)
+    except ValidationError:
+        return None
 
 
 def _apply_choice_fields(choice: StreamingChoices, fields: Mapping[str, object]) -> None:
@@ -2829,13 +2846,23 @@ class CustomStreamWrapper:
             or self.received_finish_reasons.get(model_response.choices[0].index)
             or self.intermittent_finish_reason
         )
-        model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason or "stop"
-            if self._is_registered_custom_provider()
-            else map_finish_reason(_finish_reason or "stop"),
-            model_response.choices[0].index,
+        sent_finish_reason: Final = _finish_reason or "stop"
+        keeps_sent_finish_reason: Final = self._is_registered_custom_provider()
+        mapped_finish_reason: Final = (
+            sent_finish_reason if keeps_sent_finish_reason else map_finish_reason(sent_finish_reason)
+        )
+        model_response.choices[0].finish_reason = (
+            mapped_finish_reason
+            if not keeps_sent_finish_reason and finish_reason_cuts_generation_short(sent_finish_reason)
+            else self._normalize_tool_call_finish_reason(mapped_finish_reason, model_response.choices[0].index)
         )
         self._apply_finish_choice_fields(model_response.choices[0])
+        sent_provider_fields: Final = _provider_specific_fields_sent(model_response.choices[0])
+        if sent_finish_reason != mapped_finish_reason and sent_provider_fields is not None:
+            _apply_choice_fields(
+                model_response.choices[0],
+                {"provider_specific_fields": {**sent_provider_fields, "native_finish_reason": sent_finish_reason}},
+            )
         close_tag: Final = self._close_open_think_block()
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag
@@ -3020,7 +3047,14 @@ class CustomStreamWrapper:
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
-        self._check_max_streaming_duration()
+        try:
+            self._check_max_streaming_duration()
+        except litellm.Timeout:
+            try:
+                close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
+            except Exception as e:  # noqa: BLE001  # best-effort cleanup; the Timeout is what the caller must see
+                verbose_logger.debug("CustomStreamWrapper: error closing completion_stream after max duration: %s", e)
+            raise
         try:
             if self.completion_stream is None:
                 self.fetch_sync_stream()
@@ -3044,7 +3078,7 @@ class CustomStreamWrapper:
                     if response is None:
                         continue
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
@@ -3260,7 +3294,7 @@ class CustomStreamWrapper:
                         continue
 
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
@@ -3829,10 +3863,13 @@ def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDe
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reports_usage(chunk: ModelResponse | ModelResponseStream) -> bool:
+    return "usage" in chunk and chunk["usage"] is not None and not isinstance(chunk["usage"], UnreportedUsage)
+
+
 def _reported_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage | None:
-    if not any("usage" in chunk and chunk["usage"] is not None for chunk in chunks):
-        return None
-    return calculate_total_usage(chunks=chunks)
+    reporting_chunks: Final = tuple(filter(_reports_usage, chunks))
+    return calculate_total_usage(chunks=reporting_chunks) if reporting_chunks else None
 
 
 def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage:

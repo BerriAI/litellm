@@ -1,12 +1,7 @@
 import { z } from "zod";
+import type { components } from "@/lib/http/schema";
 
-export type EditableAgent = {
-  agent_id: string;
-  agent_name: string;
-  version: number;
-  agent_card_params: Record<string, unknown> | null;
-  litellm_params: Record<string, unknown> | null;
-};
+export type EditableAgent = components["schemas"]["EditableAgent"];
 
 export type Proposal = {
   resource_type: "agent";

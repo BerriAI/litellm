@@ -3041,9 +3041,103 @@ def test_finish_reason_sent_with_the_last_content_delta_reaches_the_caller_as_an
     assert streamed == [(" loop", None), (None, expected)]
 
 
+def _stream_ending_with_content_and_finish_reason(
+    logging_obj: Logging, upstream_finish_reason: object
+) -> CustomStreamWrapper:
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    return CustomStreamWrapper(
+        completion_stream=iter(
+            [
+                ModelResponseStream(
+                    id="chatcmpl-finish-with-content",
+                    created=1742056047,
+                    model="qwen",
+                    object="chat.completion.chunk",
+                    choices=[
+                        StreamingChoices.model_construct(
+                            index=0,
+                            delta=Delta(content=" loop", role="assistant"),
+                            finish_reason=upstream_finish_reason,
+                        )
+                    ],
+                )
+            ]
+        ),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+
 @pytest.mark.parametrize(
     ("upstream_finish_reason", "expected"),
-    [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],
+    [("repetition", {"native_finish_reason": "repetition"}), ("eos", {"native_finish_reason": "eos"}), ("stop", None)],
+)
+def test_rebuilt_response_keeps_the_backend_finish_reason_sent_with_the_last_content_delta(
+    logging_obj: Logging, upstream_finish_reason: str, expected: dict[str, str] | None
+) -> None:
+    chunks: Final = list(_stream_ending_with_content_and_finish_reason(logging_obj, upstream_finish_reason))
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+
+    assert (rebuilt.choices[0].finish_reason, getattr(rebuilt.choices[0], "provider_specific_fields", None)) == (
+        "stop",
+        expected,
+    )
+
+
+@pytest.mark.parametrize("upstream_finish_reason", [["stop"], {"reason": "stop"}], ids=["list", "dict"])
+def test_non_string_finish_reason_sent_with_the_last_content_delta_still_ends_the_stream(
+    logging_obj: Logging, upstream_finish_reason: object
+) -> None:
+    response: Final = _stream_ending_with_content_and_finish_reason(logging_obj, upstream_finish_reason)
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, "stop")]
+
+
+def test_non_dict_provider_fields_sent_with_a_backend_finish_reason_still_end_the_stream(logging_obj: Logging) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            [
+                ModelResponseStream(
+                    id="chatcmpl-finish-with-content",
+                    created=1742056047,
+                    model="qwen",
+                    object="chat.completion.chunk",
+                    choices=[
+                        StreamingChoices.model_construct(
+                            index=0,
+                            delta=Delta(content=" loop", role="assistant"),
+                            finish_reason="repetition",
+                            provider_specific_fields="looping",
+                        )
+                    ],
+                )
+            ]
+        ),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, "stop")]
+
+
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [
+        ("stop", "tool_calls"),
+        ("eos", "tool_calls"),
+        ("max_tokens", "length"),
+        pytest.param("repetition", "stop", id="unmapped-reason-leaves-the-cut-off-call-unreported"),
+        pytest.param("insufficient_system_resource", "stop", id="resource-failure-leaves-the-cut-off-call-unreported"),
+        pytest.param("network_error", "stop", id="network-failure-leaves-the-cut-off-call-unreported"),
+    ],
 )
 def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_an_openai_value(
     logging_obj: Logging, upstream_finish_reason: str, expected: str
@@ -13905,4 +13999,84 @@ def test_time_to_first_token_is_still_recorded_at_the_role_chunk_that_opens_a_st
             merge_reasoning=False,
         )
         == _KEEPALIVE_ARRIVAL_TIMES[0]
+    )
+
+
+_LATER_STREAM_FIRST_TOKEN_ARRIVED_AT: Final = _STREAM_ENDED_AT + datetime.timedelta(seconds=4)
+
+
+def _first_token_time_after_a_later_stream_of_the_same_request(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool, first_stream_missed_its_deadline: bool
+) -> datetime.datetime | None:
+    import litellm.litellm_core_utils.streaming_handler as streaming_handler
+
+    clock: Final = _ControlledClock()
+    monkeypatch.setattr(streaming_handler, "datetime", clock)
+    monkeypatch.setattr(litellm, "disable_streaming_logging", True)
+    logging_obj: Final = Logging(
+        model="claude-opus-5-6",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=_STREAM_STARTED_AT,
+        litellm_call_id="12345",
+        function_id="1245",
+    )
+
+    def later_stream() -> Iterator[ModelResponseStream]:
+        clock.current = _LATER_STREAM_FIRST_TOKEN_ARRIVED_AT
+        yield _stream_chunk({"content": "It is raining in Paris"})
+        yield _stream_chunk({}, finish_reason="stop")
+
+    first_stream: Final = _timed_first_token_stream(
+        clock, [_EMPTY_REASONING_KEEPALIVE, _EMPTY_REASONING_KEEPALIVE], {"content": "Let me check"}
+    )
+    for chunks in (first_stream, later_stream()):
+        if chunks is not first_stream and first_stream_missed_its_deadline:
+            logging_obj.clear_completion_start_time()
+
+        async def upstream(chunks: Iterator[ModelResponseStream] = chunks) -> AsyncIterator[ModelResponseStream]:
+            for chunk in chunks:
+                yield chunk
+
+        wrapper = CustomStreamWrapper(
+            completion_stream=chunks if sync_mode else upstream(),
+            model="claude-opus-5-6",
+            custom_llm_provider="anthropic",
+            logging_obj=logging_obj,
+        )
+        if sync_mode:
+            for _ in wrapper:
+                pass
+        else:
+
+            async def drain(wrapper: CustomStreamWrapper = wrapper) -> None:
+                async for _ in wrapper:
+                    pass
+
+            asyncio.run(drain())
+    return logging_obj.completion_start_time
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_stays_at_the_first_stream_when_a_later_stream_of_the_same_request_follows(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_after_a_later_stream_of_the_same_request(
+            monkeypatch, sync_mode=sync_mode, first_stream_missed_its_deadline=False
+        )
+        == _FIRST_TOKEN_ARRIVED_AT
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_moves_to_the_later_stream_once_the_first_stream_time_was_cleared(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_after_a_later_stream_of_the_same_request(
+            monkeypatch, sync_mode=sync_mode, first_stream_missed_its_deadline=True
+        )
+        == _LATER_STREAM_FIRST_TOKEN_ARRIVED_AT
     )
