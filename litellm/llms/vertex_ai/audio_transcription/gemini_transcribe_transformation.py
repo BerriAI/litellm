@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.utils import (
+    audio_bytes_duration_seconds,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
@@ -62,6 +63,9 @@ _KEYWORD_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS: Final = 1000
 # The vocabulary counts toward the model's input token limit, which the audio shares.
 _MAX_CUSTOM_VOCABULARY_CHARACTERS: Final = 10_000
+# Past this length Vertex drops passages from the transcript, or repeats itself until it runs out
+# of output, more often once customVocabulary is set, and its reply does not say so.
+_MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS: Final = 30 * 60
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -188,7 +192,9 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                     model,
                     optional_params.get("language"),
                     optional_params.get("timestamp_granularities"),
-                    optional_params.get("keywords"),
+                    None
+                    if _too_long_for_custom_vocabulary(processed_audio.file_content)
+                    else optional_params.get("keywords"),
                 )
             ),
         )
@@ -269,6 +275,15 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
     )
     sizes: Final = itertools.accumulate(len(term) for term in terms)
     return tuple(term for term, size in zip(terms, sizes) if size <= _MAX_CUSTOM_VOCABULARY_CHARACTERS)
+
+
+def _too_long_for_custom_vocabulary(audio: bytes) -> bool:
+    """Whether the audio is measured as longer than Vertex transcribes in full with a vocabulary.
+
+    Audio whose length cannot be read keeps its keywords.
+    """
+    duration: Final = audio_bytes_duration_seconds(audio)
+    return duration is not None and duration > _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS
 
 
 def _audio_transcription_config(
