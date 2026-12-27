@@ -343,25 +343,34 @@ class AlertRepository:
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
 
 
-def _history(alert: Alert, rows: tuple[_HistoryRow, ...]) -> tuple[_HistoryRow, ...]:
-    history: Final = tuple(row for row in rows if row.id == alert.id)
-    if alert.resource_type != "gateway" or alert.type != "reliability":
-        return history
-
-    # Older alerts have no source tag. Keep the usage series only when it
-    # alone reproduces the saved sample size and failure rate.
-    evidence: Final = alert.evidence
-    matches: Final = {
-        row.gateway_http
-        for row in history
-        if isinstance(evidence, MetricEvidence)
-        and row.date == alert.window_start.date()
+def _matches_evidence(rows: tuple[_HistoryRow, ...], day: Date, evidence: MetricEvidence) -> tuple[bool, bool]:
+    current: Final = any(
+        row.date == day
         and row.requests == evidence.sample_size
         and row.requests > 0
         and min(1.0, row.failed / row.requests) == evidence.value
-    }
-    use_http: Final = matches != {False}
-    return tuple(row for row in history if row.gateway_http == use_http)
+        for row in rows
+    )
+    prior: Final = tuple(row for row in rows if row.date is not None and row.date < day)
+    requests: Final = sum(row.requests for row in prior)
+    baseline: Final = requests > 0 and min(1.0, sum(row.failed for row in prior) / requests) == evidence.baseline
+    return current, baseline
+
+
+def _history(alert: Alert, rows: tuple[_HistoryRow, ...]) -> tuple[_HistoryRow, ...]:
+    history: Final = tuple(row for row in rows if row.id == alert.id)
+    evidence: Final = alert.evidence
+    if alert.resource_type != "gateway" or alert.type != "reliability" or not isinstance(evidence, MetricEvidence):
+        return history
+
+    # Stored alerts have no source tag. Match the observed day first, then
+    # the weighted baseline if both days match or late writes changed them.
+    usage: Final = tuple(row for row in history if not row.gateway_http)
+    http: Final = tuple(row for row in history if row.gateway_http)
+    day: Final = alert.window_start.date()
+    if not any(row.requests for row in http):
+        return usage
+    return usage if _matches_evidence(usage, day, evidence) > _matches_evidence(http, day, evidence) else http
 
 
 def _view(alert: Alert, rows: tuple[_HistoryRow, ...]) -> AlertView:

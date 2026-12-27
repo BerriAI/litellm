@@ -209,9 +209,21 @@ async def test_gateway_excludes_redirects_from_both_counts(fixture: Fixture, gat
 
 
 @pytest.mark.asyncio
-async def test_previous_gateway_alert_keeps_matching_usage_history(fixture: Fixture, gateway: Gateway) -> None:
-    _seed("model", fixture.prefix, STEADY, Day(failed=750))
-    _seed_http(fixture.prefix, successes=1000, failures=0)
+@pytest.mark.parametrize(
+    ("usage_requests", "http_failures"),
+    [(1000, 0), (1000, 750), (1001, 0), (1001, None)],
+    ids=["unique", "same-rate", "late-write", "no-http"],
+)
+async def test_previous_gateway_alert_keeps_matching_usage_history(
+    fixture: Fixture, gateway: Gateway, usage_requests: int, http_failures: int | None
+) -> None:
+    _seed("model", fixture.prefix, STEADY, Day(requests=usage_requests, failed=750))
+    if http_failures is not None:
+        _seed_http(fixture.prefix, successes=1000 - http_failures, failures=http_failures)
+        write_rows(
+            'UPDATE "LiteLLM_DailyGatewayRequests" SET failed_requests=0 WHERE route=%s AND date < %s',
+            (fixture.prefix, DAY.isoformat()),
+        )
     end: Final = datetime(2026, 1, 9, tzinfo=timezone.utc)
     saved: Final = await fixture.alerts.record(
         AlertDetection(
@@ -226,7 +238,7 @@ async def test_previous_gateway_alert_keeps_matching_usage_history(fixture: Fixt
     (alert,) = _gateway_reliability(gateway)
     assert alert.evidence == saved.evidence
     assert alert.history is not None
-    assert tuple(point.value for point in alert.history) == (0.01,) * 7 + (0.75,)
+    assert tuple(point.value for point in alert.history) == (0.01,) * 7 + (750 / usage_requests,)
 
 
 @pytest.mark.asyncio
