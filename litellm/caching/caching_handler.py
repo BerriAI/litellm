@@ -785,16 +785,22 @@ class LLMCachingHandler:
                         custom_llm_provider=custom_llm_provider,
                         entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
                     )
-                    converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=stored_response,
-                        call_type=call_type,
-                        kwargs=kwargs,
-                        logging_obj=logging_obj,
-                        model=model,
-                        custom_llm_provider=kwargs.get("custom_llm_provider", None),
-                        args=args,
-                        stored_model_prefix=_stored_model_prefix(cached_result),
-                    )
+                    try:
+                        converted_result: Final = self._convert_cached_result_to_model_response(
+                            cached_result=stored_response,
+                            call_type=call_type,
+                            kwargs=kwargs,
+                            logging_obj=logging_obj,
+                            model=model,
+                            custom_llm_provider=kwargs.get("custom_llm_provider", None),
+                            args=args,
+                            stored_model_prefix=_stored_model_prefix(cached_result),
+                        )
+                    except Exception:
+                        logging_obj.model_call_details["original_response"] = str(  # rebind-ok: failure callbacks
+                            stored_response
+                        )
+                        raise
                     logging_obj.model_call_details["original_response"] = str(  # rebind-ok: callbacks read it later
                         converted_result
                     )
