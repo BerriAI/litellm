@@ -694,3 +694,35 @@ def test_systemone_documents_are_flagged_as_unscannable(call_type: str) -> None:
     attachments = find_request_attachments(data, call_type, False, False)
 
     assert attachments.unscannable == ("document", "document")
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "https://example.com/photo.png",
+        "data:image/webp;base64,UklGRg==",
+        "data:image/gif;base64,R0lGODlh",
+        f"data:image/png;base64,{PNG_B64}",
+    ],
+)
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+def test_decisions_input_images_are_left_to_the_model_while_a_pdf_beside_them_is_flagged(
+    call_type: str, image_url: str
+) -> None:
+    data = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "is this a receipt"},
+                    {"type": "input_image", "image_url": image_url},
+                    {"type": "input_file", "file_url": "https://example.com/a.pdf"},
+                ],
+            }
+        ],
+    }
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.images == ()
+    assert attachments.unscannable == ("input_file",)
