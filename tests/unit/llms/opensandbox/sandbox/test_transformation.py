@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from typing import Final
 
 import httpx
 import pytest
@@ -7,6 +8,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.opensandbox.sandbox import transformation as opensandbox_transformation
 from litellm.llms.opensandbox.sandbox.transformation import OpenSandboxSandboxConfig
 
 API_BASE = "https://sandbox.test/v1"
@@ -40,7 +42,10 @@ def _sandbox_api(created: object, polled: Sequence[object] = ()) -> tuple[AsyncH
         pytest.param({"id": 123, "status": {"state": "Running"}}, "123", id="numeric-id"),
     ],
 )
-async def test_acreate_sandbox_builds_the_handle_from_a_running_create_response(created: object, expected_id: str):
+async def test_acreate_sandbox_builds_the_handle_from_a_running_create_response(
+    created: object, expected_id: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(opensandbox_transformation.time, "time", lambda: 1_000.0)
     client, requested = _sandbox_api(created)
 
     handle = await OpenSandboxSandboxConfig().acreate_sandbox(api_key="osb_key", api_base=API_BASE, client=client)
@@ -53,8 +58,32 @@ async def test_acreate_sandbox_builds_the_handle_from_a_running_create_response(
         "execd_endpoint": "execd.local:44772",
         "execd_headers": {"X-EXECD-ACCESS-TOKEN": "execd-token"},
         "use_server_proxy": False,
+        "expires_at": 1_300.0,
     }
     assert requested == ["POST /v1/sandboxes", f"GET /v1/sandboxes/{expected_id}/endpoints/44772"]
+
+
+@pytest.mark.asyncio
+async def test_acreate_sandbox_counts_the_requested_lifetime_from_before_the_readiness_wait(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock: Final = [1_000.0]
+    monkeypatch.setattr(opensandbox_transformation.time, "time", lambda: clock[0])
+
+    def respond_ten_seconds_later(request: httpx.Request) -> httpx.Response:
+        clock[0] += 10
+        if request.method == "POST":
+            return httpx.Response(202, json=PENDING)
+        return httpx.Response(200, json=EXECD_ENDPOINT if "/endpoints/" in request.url.path else RUNNING)
+
+    handle: Final = await OpenSandboxSandboxConfig().acreate_sandbox(
+        api_key="osb_key",
+        api_base=API_BASE,
+        timeout=45,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond_ten_seconds_later)),
+    )
+
+    assert handle.hidden_params["expires_at"] == 1_045.0
 
 
 @pytest.mark.asyncio

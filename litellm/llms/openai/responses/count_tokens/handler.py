@@ -37,6 +37,7 @@ class OpenAICountTokensHandler(OpenAICountTokensConfig):
         tools: Sequence[Mapping[str, object]] | None = None,
         instructions: str | None = None,
         text: Mapping[str, object] | None = None,
+        reasoning: Mapping[str, object] | None = None,
     ) -> object:
         """
         Handle a token counting request to OpenAI's Responses API.
@@ -52,13 +53,16 @@ class OpenAICountTokensHandler(OpenAICountTokensConfig):
 
             verbose_logger.debug("Processing OpenAI CountTokens request for model: %s", model)
 
-            request_body: Final = self.transform_request_to_count_tokens(
-                model=model,
-                input=input,
-                tools=tools,
-                instructions=instructions,
-                text=text,
-            )
+            request_body: Final = {
+                **self.transform_request_to_count_tokens(
+                    model=model,
+                    input=input,
+                    tools=tools,
+                    instructions=instructions,
+                    text=text,
+                ),
+                **({} if reasoning is None else {"reasoning": dict(reasoning)}),
+            }
         except ValueError as e:
             verbose_logger.error("Error in CountTokens handler: %s", e)
             raise OpenAIError(status_code=500, message=f"CountTokens processing error: {e}")
