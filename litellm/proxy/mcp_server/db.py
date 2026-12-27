@@ -1531,6 +1531,7 @@ async def update_mcp_server(
     audit: ServerChange | None = None,
     accounts: AccountsWrite | None = None,
     check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None = None,
+    discovered_issuer: str | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
@@ -1540,6 +1541,9 @@ async def update_mcp_server(
 
     ``check(stored, saved)`` runs once the write is final and raises to stop it. ``saved`` is the row as
     this write would leave it.
+
+    ``discovered_issuer`` is the issuer discovery found for a server whose row stores none. The server's
+    client was registered with it, so it stands in for the stored issuer when deciding whether the client is kept.
     """
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -1570,7 +1574,9 @@ async def update_mcp_server(
     # A url change re-points the server at a potentially different upstream, so any discovered or
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
-    old_issuer: Final = _blank_to_none(getattr(existing, "issuer", None)) if existing else None
+    old_issuer: Final = (
+        (_blank_to_none(getattr(existing, "issuer", None)) or _blank_to_none(discovered_issuer)) if existing else None
+    )
     issuer_changed: Final = bool(
         issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
     )
