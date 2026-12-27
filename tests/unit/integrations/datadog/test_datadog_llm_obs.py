@@ -1469,6 +1469,75 @@ async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_
     assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
 
 
+def _live_flushers(*loops: asyncio.AbstractEventLoop) -> int:
+    return sum(
+        1
+        for loop in loops
+        for task in asyncio.all_tasks(loop)
+        if getattr(task.get_coro(), "__name__", "") == "periodic_flush"
+    )
+
+
+def test_app_alternating_between_two_event_loops_keeps_one_periodic_flusher(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+) -> None:
+    logger_built_without_event_loop.flush_interval = 3600
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    first: Final = asyncio.new_event_loop()
+    second: Final = asyncio.new_event_loop()
+    try:
+        for loop in (first, second, first, second, first, second):
+            loop.run_until_complete(
+                logger_built_without_event_loop.async_log_success_event(
+                    build_payload(), None, start, start + timedelta(seconds=2)
+                )
+            )
+        for loop in (first, second, first, second):
+            loop.run_until_complete(asyncio.sleep(0))
+
+        assert _live_flushers(first, second) == 1, "each loop switch must not leave another flusher behind"
+        assert len(logger_built_without_event_loop.log_queue) == 6
+    finally:
+        for loop in (first, second):
+            for task in asyncio.all_tasks(loop):
+                _ = task.cancel()
+            loop.run_until_complete(asyncio.sleep(0))
+            loop.close()
+
+
+def test_second_event_loop_logging_while_the_first_still_runs_adds_no_flusher(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+) -> None:
+    logger_built_without_event_loop.flush_interval = 3600
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    first: Final = asyncio.new_event_loop()
+    second: Final = asyncio.new_event_loop()
+    first_thread: Final = threading.Thread(target=first.run_forever)
+    first_thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(
+            logger_built_without_event_loop.async_log_success_event(
+                build_payload(), None, start, start + timedelta(seconds=2)
+            ),
+            first,
+        ).result(timeout=30)
+        second.run_until_complete(
+            logger_built_without_event_loop.async_log_success_event(
+                build_payload(), None, start, start + timedelta(seconds=2)
+            )
+        )
+
+        assert (_live_flushers(first), _live_flushers(second)) == (1, 0)
+    finally:
+        _ = first.call_soon_threadsafe(first.stop)
+        first_thread.join(timeout=30)
+        for loop in (first, second):
+            for task in asyncio.all_tasks(loop):
+                _ = task.cancel()
+            loop.run_until_complete(asyncio.sleep(0))
+            loop.close()
+
+
 def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
     logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
 ) -> None:

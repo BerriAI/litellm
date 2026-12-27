@@ -7,9 +7,11 @@ API Reference: https://docs.datadoghq.com/llm_observability/setup/api/?tab=examp
 """
 
 import asyncio
+import contextlib
 import json
 import math
 import os
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
@@ -559,6 +561,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
             self._periodic_flush_task: asyncio.Task[None] | None = None
+            self._periodic_flush_guard: Final = threading.Lock()
             self._async_queued_sync_calls: Final = _RememberedCalls()
             self._sync_sent_calls: Final = _RememberedCalls()
 
@@ -621,8 +624,14 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             loop: Final = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task: Final = self._periodic_flush_task
-        if task is None or task.done() or task.get_loop() is not loop:
+        with self._periodic_flush_guard:
+            task: Final = self._periodic_flush_task
+            if task is not None and not task.done():
+                task_loop: Final = task.get_loop()
+                if task_loop is loop or task_loop.is_running():
+                    return
+                with contextlib.suppress(RuntimeError):
+                    _ = task_loop.call_soon_threadsafe(task.cancel)
             self._periodic_flush_task = loop.create_task(self.periodic_flush())
 
     def _intake_request(self, spans: Sequence[LLMObsPayload]) -> tuple[str, Mapping[str, str]]:
