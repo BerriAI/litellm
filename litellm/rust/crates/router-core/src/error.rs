@@ -467,6 +467,12 @@ pub struct FailedPod {
     pub siblings: Arc<[String]>,
 }
 
+const UNSUPPORTED_OPENROUTER_REQUEST: [&str; 3] = [
+    "No endpoints found that support tool use",
+    "No endpoints found that support image input",
+    "No endpoints found that can handle the requested parameters",
+];
+
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("the deployment call failed with {kind}")]
@@ -574,6 +580,18 @@ impl AttemptError {
                 .detail
                 .as_deref()
                 .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
+    }
+
+    /// OpenRouter has no provider of the model for what the request asks, which another deployment
+    /// may serve. `is_unsupported_openrouter_request` in `cooldown_handlers.py` reads the same
+    /// messages.
+    pub fn is_unsupported_openrouter_request(&self) -> bool {
+        self.status == Some(404)
+            && self.detail.as_deref().is_some_and(|detail| {
+                UNSUPPORTED_OPENROUTER_REQUEST
+                    .iter()
+                    .any(|message| detail.contains(message))
+            })
     }
 
     pub fn is_retried_refusal(&self) -> bool {

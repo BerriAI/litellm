@@ -43,6 +43,7 @@ from litellm.router_utils.cooldown_handlers import (
     is_failure_outside_selected_deployment,
     is_response_lookup_not_found,
     is_stream_stall,
+    is_unsupported_openrouter_request,
     mark_advisor_orchestration_failure,
     set_cooldown_deployments,
     should_cooldown_based_on_allowed_fails_policy,
@@ -54,6 +55,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import (
 )
 from litellm.types.router import (
     AllowedFailsPolicy,
+    Deployment,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
     RouterRateLimitError,
@@ -167,7 +169,9 @@ def _ctx_double(
     ctx.settings.return_value.allowed_fails_policy = None
     ctx.settings.return_value.allowed_fails_for.return_value = None
     ctx.health.return_value.store = store if store is not None else DualCache(in_memory_cache=InMemoryCache())
-    ctx.health.return_value.cooldowns = CooldownCache(RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+    ctx.health.return_value.cooldowns = CooldownCache(
+        RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+    )
     return ctx
 
 
@@ -457,7 +461,9 @@ class TestShouldCooldownBasedOnDeploymentPolicy:
 class TestShouldCooldownBasedOnAllowedFailsPolicy:
     def _make_router(self, cooldown_time: float = 60.0, store: RouterCooldowns | None = None) -> MagicMock:
         ctx: Final = _ctx_double(cooldown_time=cooldown_time, allowed_fails=0)
-        ctx.health.return_value.cooldowns = CooldownCache(store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+        ctx.health.return_value.cooldowns = CooldownCache(
+            store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+        )
         return ctx
 
     def test_cooldown_time_override_zero_is_not_falsy(self):
@@ -928,8 +934,6 @@ class TestCooldownCacheTTLCorrection:
         assert result == ([("deployment", value)] if active else [])
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestSingleDeploymentModelGroupProtection:
     def test_generic_allowed_fails_does_not_bypass_single_deployment_protection(self):
@@ -1179,8 +1183,6 @@ class TestCallerScopedOAuthAuthFailureCooldown:
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestPerUserCopilotAuthFailureCooldown:
     @staticmethod
@@ -1263,10 +1265,6 @@ class TestPerUserCopilotAuthFailureCooldown:
             )
         assert get_deployment_failures_for_current_minute(RoutingContext(router), model_id) == 1
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
-
-
-
-
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -2719,7 +2717,10 @@ async def _status_of_a_failed_messages_call(router: Router) -> int:
 @pytest.mark.parametrize(
     ("error", "statuses"),
     (
-        ({"type": "not_found_error", "message": "denied", "litellm_error_type": "team_model_access_denied"}, [404, 404]),
+        (
+            {"type": "not_found_error", "message": "denied", "litellm_error_type": "team_model_access_denied"},
+            [404, 404],
+        ),
         ({"type": "not_found_error", "message": "model: claude-opus-5-5"}, [404, 429]),
     ),
     ids=("upstream-litellm-proxy-denied-the-model", "provider-does-not-serve-the-model"),
@@ -3502,3 +3503,277 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+NO_TOOL_USE: Final = (
+    "No endpoints found that support tool use. To learn more about provider routing, "
+    "visit: https://openrouter.ai/docs/provider-routing"
+)
+NO_IMAGE_INPUT: Final = "No endpoints found that support image input"
+NO_REQUESTED_PARAMETERS: Final = "No endpoints found that can handle the requested parameters."
+ABOUT_THE_MODEL: Final = (
+    "No endpoints found for example/retired-model.",
+    "No endpoints found matching your data policy.",
+    "No allowed providers are available for the selected model.",
+)
+TOOLS: Final = {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]}
+LOGPROBS: Final = {"logprobs": True, "extra_body": {"provider": {"require_parameters": True}}}
+OK: Final = {
+    "id": "gen-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "example/model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _openrouter_404(message: str) -> httpx.Response:
+    return httpx.Response(404, json={"error": {"message": message, "code": 404}})
+
+
+def _openrouter(request: httpx.Request) -> httpx.Response:
+    """Model `basic` supports neither tools nor logprobs, and `full` supports both."""
+    body: Final = json.loads(request.content)
+    if body["model"] == "example/basic":
+        if body.get("tools"):
+            return _openrouter_404(NO_TOOL_USE)
+        if body.get("logprobs") and (body.get("provider") or {}).get("require_parameters"):
+            return _openrouter_404(NO_REQUESTED_PARAMETERS)
+    return httpx.Response(200, json=OK)
+
+
+def _openrouter_deployment(
+    model_name: str, model: str, deployment_id: str, params: Mapping[str, object] | None = None
+) -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": f"openrouter/example/{model}",
+            "api_key": "k",
+            "api_base": "https://openrouter.test/api/v1",
+            **(params or {}),
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+async def _served_by(router: Router, model: str, params: Mapping[str, object], times: int) -> list[str]:
+    async def one() -> str:
+        try:
+            response = await router.acompletion(model=model, messages=[{"role": "user", "content": "hi"}], **params)
+        except litellm.NotFoundError as error:
+            return type(error).__name__
+        return response._hidden_params["model_id"]
+
+    return [await one() for _ in range(times)]
+
+
+async def _cooling(router: Router) -> list[str]:
+    return await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None)
+
+
+@pytest.fixture
+def openrouter(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    return respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(side_effect=_openrouter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported", (TOOLS, LOGPROBS))
+async def test_a_request_one_openrouter_model_does_not_support_is_served_by_its_sibling(
+    openrouter: respx.Route, unsupported: Mapping[str, object]
+) -> None:
+    router: Final = Router(
+        model_list=[_openrouter_deployment("g", "basic", "basic"), _openrouter_deployment("g", "full", "full")]
+    )
+
+    assert await _served_by(router, "g", unsupported, 20) == ["full"] * 20
+    assert openrouter.call_count > 20
+    assert await _cooling(router) == []
+    assert set(await _served_by(router, "g", {}, 20)) == {"basic", "full"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported", (TOOLS, LOGPROBS))
+@pytest.mark.parametrize("ids", (("a",), ("a", "b"), ("a", "b", "c", "d", "e")))
+@pytest.mark.parametrize("weighted_failover", (False, True))
+async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
+    openrouter: respx.Route, ids: tuple[str, ...], unsupported: Mapping[str, object], weighted_failover: bool
+) -> None:
+    router: Final = Router(
+        model_list=[_openrouter_deployment("g", "basic", each) for each in ids],
+        enable_weighted_failover=weighted_failover,
+    )
+
+    assert await _served_by(router, "g", unsupported, 3) == ["NotFoundError"] * 3
+    assert openrouter.call_count == 3 * len(ids)
+    ctx: Final = RoutingContext(router)
+    assert [get_deployment_failures_for_current_minute(ctx, each) for each in ids] == [0] * len(ids)
+    assert await _cooling(router) == []
+    assert set(await _served_by(router, "g", {}, 5)) <= set(ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", ({}, {"temperature": 0.7, "max_tokens": 5}))
+@pytest.mark.parametrize("pinned", (TOOLS, LOGPROBS))
+async def test_a_deployment_whose_own_config_openrouter_refuses_cools_down(
+    openrouter: respx.Route, pinned: Mapping[str, object], sent: Mapping[str, object]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("g", "basic", "misconfigured", pinned),
+            _openrouter_deployment("g", "full", "full"),
+        ],
+        cooldown_time=60,
+    )
+
+    assert await _served_by(router, "g", sent, 20) == ["full"] * 20
+    assert await _cooling(router) == ["misconfigured"]
+    assert openrouter.call_count == 21
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_whole_group_refuses_goes_to_its_fallback(openrouter: respx.Route) -> None:
+    router: Final = Router(
+        model_list=[_openrouter_deployment("g", "basic", "basic"), _openrouter_deployment("backup", "full", "full")],
+        fallbacks=[{"g": ["backup"]}],
+    )
+
+    assert await _served_by(router, "g", TOOLS, 5) == ["full"] * 5
+    assert await _served_by(router, "g", {}, 5) == ["basic"] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "cooled"),
+    [(NO_IMAGE_INPUT, []), *((message, ["backup-dep"]) for message in ABOUT_THE_MODEL)],
+)
+async def test_a_fallback_deployment_cools_down_only_for_a_404_that_is_not_about_the_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str, cooled: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(
+        side_effect=lambda request: (
+            httpx.Response(500, json={"error": {"message": "down", "code": 500}})
+            if json.loads(request.content)["model"] == "example/primary"
+            else _openrouter_404(message)
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("primary", "primary", "primary-dep"),
+            _openrouter_deployment("backup", "backup", "backup-dep"),
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.APIError, match="down"):
+        await _complete_like_the_proxy(router, "primary")
+
+    assert await _cooling(router) == cooled
+
+
+def _sse(*chunks: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
+    )
+
+
+def _openrouter_chunk(delta: Mapping[str, object], finish_reason: str | None = None) -> Mapping[str, object]:
+    choice: Final = {"index": 0, "delta": delta, "finish_reason": finish_reason}
+    return {"id": "gen-1", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [choice]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", ({"num_retries": 1}, {"num_retries": 1, "enable_weighted_failover": True}))
+async def test_a_stream_that_breaks_after_a_refusal_is_retried_on_the_deployment_left(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    answers: Final = {
+        "example/basic": _openrouter_404(NO_TOOL_USE),
+        "example/breaks": _sse(
+            _openrouter_chunk({"role": "assistant", "content": ""}), {"error": {"message": "gone", "code": 500}}
+        ),
+        "example/full": _sse(_openrouter_chunk({"content": "served"}), _openrouter_chunk({}, "stop")),
+    }
+    route: Final = respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(
+        side_effect=lambda request: answers[json.loads(request.content)["model"]]
+    )
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("g", "basic", "basic", {"weight": 10**9}),
+            _openrouter_deployment("g", "breaks", "breaks", {"weight": 10**4}),
+            _openrouter_deployment("g", "full", "full", {"weight": 1}),
+        ],
+        allowed_fails=0,
+        cooldown_time=60,
+        **settings,
+    )
+
+    stream: Final = await router.aanthropic_messages(
+        model="g",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        stream=True,
+        tools=[{"name": "f", "input_schema": {"type": "object"}}],
+    )
+    text: Final = "".join([chunk.decode() if isinstance(chunk, bytes) else str(chunk) async for chunk in stream])
+
+    assert "served" in text
+    assert "event: error" not in text
+    asked: Final = [json.loads(call.request.content)["model"] for call in route.calls]
+    assert asked == ["example/basic", "example/breaks", "example/full"]
+
+
+REQUIRE_PARAMETERS: Final = {"provider": {"require_parameters": True}}
+
+
+@pytest.mark.parametrize(
+    ("message", "sent", "configured", "expected"),
+    [
+        (NO_TOOL_USE, TOOLS, {}, True),
+        (NO_TOOL_USE, {"extra_body": TOOLS}, {}, True),
+        (NO_TOOL_USE, TOOLS, TOOLS, False),
+        (NO_TOOL_USE, {}, TOOLS, False),
+        (NO_TOOL_USE, {}, {"extra_body": TOOLS}, False),
+        (NO_IMAGE_INPUT, {}, {}, True),
+        (NO_REQUESTED_PARAMETERS, {"logprobs": True}, {"extra_body": REQUIRE_PARAMETERS}, True),
+        (NO_REQUESTED_PARAMETERS, {"extra_body": {"top_k": 1}}, {"extra_body": REQUIRE_PARAMETERS}, True),
+        (NO_REQUESTED_PARAMETERS, REQUIRE_PARAMETERS, {"logprobs": True}, True),
+        (NO_REQUESTED_PARAMETERS, {"extra_body": REQUIRE_PARAMETERS}, {"logprobs": True}, True),
+        (NO_REQUESTED_PARAMETERS, {}, LOGPROBS, False),
+        (NO_REQUESTED_PARAMETERS, {"logprobs": True}, LOGPROBS, False),
+        (NO_REQUESTED_PARAMETERS, {"temperature": 0}, {"extra_body": REQUIRE_PARAMETERS}, True),
+        (NO_REQUESTED_PARAMETERS, {"temperature": 0}, LOGPROBS, False),
+        (NO_REQUESTED_PARAMETERS, REQUIRE_PARAMETERS, LOGPROBS, False),
+        (NO_REQUESTED_PARAMETERS, {"max_tokens": 5, "stream": True, "user": "u"}, LOGPROBS, False),
+        *((message, TOOLS, {}, False) for message in ABOUT_THE_MODEL),
+    ],
+)
+def test_is_unsupported_openrouter_request(
+    message: str, sent: Mapping[str, object], configured: Mapping[str, object], expected: bool
+) -> None:
+    deployment: Final = Deployment(**_openrouter_deployment("g", "basic", "a", configured))
+    error: Final = litellm.NotFoundError(message=message, llm_provider="openrouter", model="example/basic")
+
+    assert is_unsupported_openrouter_request(deployment, {}, sent, error) is expected
+
+
+def test_router_defaults_count_as_the_deployments_own_config() -> None:
+    deployment: Final = Deployment(**_openrouter_deployment("g", "basic", "a"))
+    error: Final = litellm.NotFoundError(message=NO_TOOL_USE, llm_provider="openrouter", model="example/basic")
+
+    assert not is_unsupported_openrouter_request(deployment, TOOLS, TOOLS, error)
+
+
+def test_only_a_404_is_about_an_unsupported_openrouter_request() -> None:
+    deployment: Final = Deployment(**_openrouter_deployment("g", "basic", "a"))
+    error: Final = litellm.NotFoundError(message=NO_TOOL_USE, llm_provider="openrouter", model="example/basic")
+    error.status_code = 503
+
+    assert not is_unsupported_openrouter_request(deployment, {}, TOOLS, error)

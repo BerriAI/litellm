@@ -24,6 +24,8 @@ from litellm.constants import (
     DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS,
     DEFAULT_FAILURE_THRESHOLD_PERCENT,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    OPENAI_CHAT_COMPLETION_PARAMS,
+    OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
 from litellm.exceptions import (
@@ -1015,6 +1017,71 @@ def is_caller_credential_failure(
         return False
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
     return any(call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent)
+
+
+_NO_TOOL_USE: Final = "No endpoints found that support tool use"
+_NO_IMAGE_INPUT: Final = "No endpoints found that support image input"
+_NO_REQUESTED_PARAMETERS: Final = "No endpoints found that can handle the requested parameters"
+_TOOL_PARAMS: Final = frozenset({"tools", "functions"})
+# Left out: what plain requests carry too, which does not tell who asked for the unsupported parameter.
+_OPENROUTER_CHECKED_PARAMS: Final = (
+    frozenset(OPENAI_CHAT_COMPLETION_PARAMS)
+    - OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
+    - {"max_tokens", "max_completion_tokens", "stream", "stream_options", "user"}
+) | {
+    "include_reasoning",
+    "min_p",
+    "reasoning",
+    "repetition_penalty",
+    "structured_outputs",
+    "text",
+    "top_a",
+    "top_k",
+}
+
+
+def is_unsupported_openrouter_request(
+    deployment: Deployment | None,
+    router_defaults: Mapping[str, object],
+    sent: Mapping[str, object],
+    exception: object,
+) -> bool:
+    """Whether OpenRouter has no provider for what the caller ``sent``, so other requests still work. What the
+    deployment's own config sets fails every request, which is the deployment's fault."""
+    if deployment is None or getattr(exception, "status_code", None) != 404:
+        return False
+    message: Final = str(exception)
+    if _NO_IMAGE_INPUT in message:
+        return True
+    requested: Final = _with_extra_body(sent)
+    configured: Final = tuple(
+        _with_extra_body(source) for source in _configured_by_precedence(deployment, router_defaults)
+    )
+    if _NO_TOOL_USE in message:
+        return _only_caller_sets(_TOOL_PARAMS, requested, configured)
+    if _NO_REQUESTED_PARAMETERS in message:
+        return _only_caller_sets(_OPENROUTER_CHECKED_PARAMS, requested, configured) or (
+            _requires_parameters(requested) and not any(_requires_parameters(source) for source in configured)
+        )
+    return False
+
+
+def _with_extra_body(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {**(as_str_mapping(params.get("extra_body")) or {}), **params}
+
+
+def _only_caller_sets(
+    names: Collection[str], requested: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> bool:
+    return _sets_any(names, requested) and not any(_sets_any(names, source) for source in configured)
+
+
+def _sets_any(names: Collection[str], params: Mapping[str, object]) -> bool:
+    return any(params.get(name) is not None for name in names)
+
+
+def _requires_parameters(params: Mapping[str, object]) -> bool:
+    return bool((as_str_mapping(params.get("provider")) or {}).get("require_parameters"))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
