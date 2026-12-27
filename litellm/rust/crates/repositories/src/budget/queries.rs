@@ -129,17 +129,6 @@ pub(super) async fn lock_templates(
     Ok(())
 }
 
-pub(super) async fn lock_window_limits(
-    executor: impl sqlx::PgExecutor<'_>,
-    budget_id: &str,
-) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-    Ok(
-        sqlx::query_file_scalar!("src/budget/queries/lock_window_limits.sql", budget_id)
-            .fetch_all(executor)
-            .await?,
-    )
-}
-
 pub(super) async fn unsupported_references(
     executor: impl sqlx::PgExecutor<'_>,
     budget_id: &str,

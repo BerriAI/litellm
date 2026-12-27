@@ -38,6 +38,7 @@ from litellm.proxy.management_helpers.customer_budget_usage import customer_budg
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions
+from litellm.repositories.budget_limits_repository import decode_window_limits
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     Budget,
@@ -797,7 +798,7 @@ class CustomerHierarchyStore:
             await validate_budget_windows_update(self.db, budget_id)
         patch: Final = _VALUES.validate_python(budget.model_dump(exclude_unset=True))
         if "budget_limits" in patch:
-            await self.budgets.lock_window_limits(budget_id)
+            decode_window_limits(await self.budgets.lock_budget_window_settings(budget_id))
         stored: Final = await self.budgets.record_by_budget_id(budget_id)
         current: Final = _StoredWindow.model_validate(stored, from_attributes=True) if stored is not None else None
         await self.budgets.change_values(

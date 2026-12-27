@@ -60,10 +60,6 @@ class BudgetRowsRepository:
     async def lock_templates(self, customer_org_id: str) -> None:
         await self._repository.lock_templates(customer_org_id)
 
-    async def lock_window_limits(self, budget_id: str) -> Sequence[Mapping[str, object]]:
-        stored: Final = await self._repository.lock_window_limits(budget_id)
-        return rust_database.raw_rows(stored)
-
     async def unsupported_references(self, budget_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.unsupported_references(budget_id)
         return rust_database.raw_rows(stored)

@@ -29,15 +29,10 @@ async def connected_prisma(database_url: str | None = None) -> AsyncIterator[Pri
 
 @asynccontextmanager
 async def connected_proxy_prisma(database_url: str | None = None) -> AsyncIterator[PrismaClient]:
-    client: Final = PrismaClient(
-        database_url=database_url or os.environ["DATABASE_URL"],
-        proxy_logging_obj=ProxyLogging(UserApiKeyCache()),
-    )
-    await client.connect()
-    try:
+    writer: Final = database_url or os.environ["DATABASE_URL"]
+    reader: Final = os.getenv("DATABASE_URL_READ_REPLICA") if database_url is None else None
+    async with connected_proxy_database(writer, reader, writer_connections=0) as client:
         yield client
-    finally:
-        await client.disconnect()
 
 
 @asynccontextmanager

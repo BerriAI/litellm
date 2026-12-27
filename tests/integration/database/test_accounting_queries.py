@@ -12,7 +12,7 @@ from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction, flush_to
 from litellm.repositories import rows, transactions
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database import read_rows, write_rows
-from tests.integration._support.prisma_clients import connected_proxy_database
+from tests.integration._support.prisma_clients import connected_proxy_database, connected_proxy_prisma
 
 
 @pytest.fixture(scope="module")
@@ -519,7 +519,7 @@ def shadowed_database() -> Iterator[str]:
                BEGIN
                  EXECUTE 'CREATE SCHEMA ' || quote_ident(current_user);
                  FOREACH relation IN ARRAY ARRAY['LiteLLM_Config','LiteLLM_ManagedFileTable','LiteLLM_DailyGuardrailMetrics',
-                     'LiteLLM_UserTable','LiteLLM_TeamTable','LiteLLM_VerificationToken']
+                     'LiteLLM_UserTable','LiteLLM_TeamTable','LiteLLM_VerificationToken','LiteLLM_BudgetTable']
                  LOOP
                    EXECUTE 'CREATE TABLE ' || quote_ident(current_user) || '.' || quote_ident(relation)
                         || ' (LIKE public.' || quote_ident(relation) || ' INCLUDING ALL)';
@@ -529,6 +529,60 @@ def shadowed_database() -> Iterator[str]:
             database_url=url,
         )
         yield url
+
+
+@pytest.mark.asyncio
+async def test_customer_budget_update_validates_the_limits_it_locked_before_replacing_them(
+    shadowed_database: str,
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarchyStore
+    from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
+
+    budget_id: Final = uuid.uuid4().hex
+    write_rows(
+        """INSERT INTO public."LiteLLM_BudgetTable" (budget_id, max_budget, budget_limits, created_by, updated_by)
+           VALUES (%s, 7, '[]', 'owner', 'owner')""",
+        (budget_id,),
+        database_url=shadowed_database,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, budget_limits, created_by, updated_by)
+           VALUES (%s, 3, '{}', 'owner', 'owner')""",
+        (budget_id,),
+        database_url=shadowed_database,
+    )
+    async with connected_proxy_prisma(shadowed_database) as reference:
+        model: Final = await reference.db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+        assert model is not None and model.max_budget == 7
+        assert await reference.db.query_raw(
+            'SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = $1', budget_id
+        ) == [{"max_budget": 3}]
+    patch: Final = Budget(max_budget=12, budget_limits=None)
+    async with connected_proxy_database(shadowed_database) as client:
+        with pytest.raises(ValidationError):
+            async with transactions.transaction(client) as tx:
+                store: Final = CustomerHierarchyStore(tx, datetime.now(timezone.utc), premium_user=True)
+                await store.update_budget(budget_id, patch, "editor")
+        assert read_rows(
+            'SELECT max_budget, updated_by FROM public."LiteLLM_BudgetTable" WHERE budget_id = %s',
+            (budget_id,),
+            database_url=shadowed_database,
+        ) == [{"max_budget": 7, "updated_by": "owner"}]
+        write_rows(
+            """UPDATE "LiteLLM_BudgetTable" SET budget_limits = '[]' WHERE budget_id = %s""",
+            (budget_id,),
+            database_url=shadowed_database,
+        )
+        async with transactions.transaction(client) as retry:
+            retried: Final = CustomerHierarchyStore(retry, datetime.now(timezone.utc), premium_user=True)
+            assert await retried.update_budget(budget_id, patch, "editor") == budget_id
+    assert read_rows(
+        'SELECT max_budget, updated_by FROM public."LiteLLM_BudgetTable" WHERE budget_id = %s',
+        (budget_id,),
+        database_url=shadowed_database,
+    ) == [{"max_budget": 12, "updated_by": "editor"}]
 
 
 @pytest.mark.asyncio

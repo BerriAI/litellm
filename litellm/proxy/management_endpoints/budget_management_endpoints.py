@@ -133,7 +133,7 @@ async def _write_budget_update(
             # Match the reset cascade's membership-first lock order.
             await budgets.lock_rollover_memberships(budget_id)
             await budgets.clear_membership_rollover(budget_id)
-        current: Final = decode_window_limits(await budgets.lock_window_limits(budget_id))
+        current: Final = decode_window_limits(await budgets.lock_budget_window_settings(budget_id))
         duration: Final = data.get("budget_duration")
         stored: Final = await budgets.record_by_budget_id(budget_id) if changes_rollover else None
         if stored is not None and changes_rollover:
