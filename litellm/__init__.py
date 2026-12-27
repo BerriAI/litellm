@@ -2052,6 +2052,9 @@ if TYPE_CHECKING:
     from .llms.vercel_ai_gateway.decisions.transformation import (
         VercelAIGatewayDecisionsConfig as VercelAIGatewayDecisionsConfig,
     )
+    from .llms.opencode.decisions.transformation import (
+        OpenCodeGoDecisionsConfig as OpenCodeGoDecisionsConfig,
+    )
     from .llms.nvidia_nim.rerank.transformation import (
         NvidiaNimRerankConfig as NvidiaNimRerankConfig,
     )
