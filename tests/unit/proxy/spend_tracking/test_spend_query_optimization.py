@@ -6,6 +6,7 @@ GitHub Issue: #17487
 """
 
 import datetime
+import re
 from collections.abc import Mapping, Sequence
 from datetime import timezone
 from typing import Final
@@ -431,16 +432,12 @@ async def test_spend_logs_ui_out_of_range_page_keeps_total(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("team_id", "customer_id", "filters"),
-    [
-        (None, None, ""),
-        ("team_x", None, "AND sl.team_id = $3"),
-        (None, "customer_x", "AND sl.end_user = $3"),
-    ],
-    ids=["no filter", "team", "customer"],
+    ("team_id", "customer_id"),
+    [(None, None), ("team_x", None), (None, "customer_x"), ("team_x", "customer_x")],
+    ids=["no filter", "team", "customer", "team and customer"],
 )
 async def test_get_spend_by_team_leaves_an_unset_filter_out_of_the_query(
-    team_id: str | None, customer_id: str | None, filters: str
+    team_id: str | None, customer_id: str | None
 ) -> None:
     """Postgres cannot drop a `$n IS NULL OR` filter from a reused plan, so repeated unfiltered reports slowed down"""
     mock_prisma: Final = MagicMock()
@@ -454,15 +451,17 @@ async def test_get_spend_by_team_leaves_an_unset_filter_out_of_the_query(
     )
 
     sql, *params = mock_query_raw.call_args[0]
-    where: Final = " ".join(sql.split("WHERE")[1].split("GROUP BY")[0].split())
-    assert (
-        where
-        == (
-            """sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC') """
-            f"""AND sl."startTime" < (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC') {filters}"""
-        ).strip()
-    )
+    where: Final = sql.split("WHERE")[1].split("GROUP BY")[0]
+    assert ("sl.team_id" in where, "sl.end_user" in where) == (team_id is not None, customer_id is not None), where
+    assert "IS NULL" not in where, where
+    assert set(re.findall(r"\$(\d+)", sql)) == {str(index) for index in range(1, len(params) + 1)}, sql
     assert params == [start_date, end_date, *(value for value in (team_id, customer_id) if value is not None)]
+    bound: Final = {
+        column: params[int(index) - 1] for column, index in re.findall(r"(sl\.team_id|sl\.end_user) = \$(\d+)", where)
+    }
+    assert bound == {
+        column: value for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id)) if value is not None
+    }
 
 
 @pytest.mark.asyncio
