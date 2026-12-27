@@ -53,10 +53,14 @@ async def test_reader_keeps_its_snapshot_across_a_concurrent_claim_and_refuses_w
         work: Final = await claim(store)
         assert work is not None
         assert await snapshot.db.held() is None
-    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+
+    async def write_in_snapshot() -> None:
         async with store.transaction(read=True) as reader:
             assert reader.get(source.source_id).scan_id == work.scan_id
             await reader.db.schedule(reader.now, source.source_id)
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        await write_in_snapshot()
     assert await saved(store, source.source_id) == work.record
 
 
@@ -67,10 +71,14 @@ async def test_unacknowledged_commit_is_bounded_and_not_replayed(store: Store, d
     updated: Final = before.due + timedelta(days=1)
     async with Pooler(store.connection()[0], Stall(1, "reply" if delivered else "commit")) as pooler:
         isolated: Final = replace(store, connection=pooler.connection)
-        with pytest.raises(psycopg.OperationalError):
-            async with asyncio.timeout(5):
-                async with isolated.transaction(limit=2) as tx:
-                    await tx.db.schedule(updated, source.source_id)
+
+        async def save() -> None:
+            async with isolated.transaction(limit=2) as tx:
+                await tx.db.schedule(updated, source.source_id)
+
+        async with asyncio.timeout(5):
+            with pytest.raises(psycopg.OperationalError):
+                await save()
         assert pooler.stalled.is_set() and pooler.connections == 1
     assert (await saved(store, source.source_id)).due == (updated if delivered else before.due)
 
