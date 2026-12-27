@@ -966,7 +966,7 @@ def _parse_list_limit(query_params: Mapping[str, str] | None) -> tuple[int, int]
     except (TypeError, ValueError):
         raw_limit = 20
     # Fetch one extra to cheaply detect has_more.
-    return raw_limit, min(raw_limit, 100) + 1
+    return raw_limit, max(0, min(raw_limit, 100) + 1)
 
 
 async def _list_cursor(

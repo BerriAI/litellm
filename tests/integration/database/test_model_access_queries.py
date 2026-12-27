@@ -137,6 +137,11 @@ async def test_paging_keeps_the_owner_and_provider_scope_in_both_directions_even
             assert result["first_id"] is not None
             return result["first_id"], result["has_more"]
 
+        if resource == "files":
+            negative: Final = await list_passthrough_ids_from_db(
+                "openai", "/openai/v1/files", auth, client, {"limit": "-2"}
+            )
+            assert negative is not None and negative["data"] == [] and negative["has_more"] is True
         first, more = await page()
         second, done = await page(after=first)
         assert more and not done and {first, second} == {mine, shared}
