@@ -43,6 +43,7 @@ from litellm.proxy.guardrails.content_filter_data import (
     DATA_ROOTS,
     find_category_file,
 )
+from litellm.proxy.guardrails.text_files import read_text_file
 from litellm.types.utils import (
     CallTypes,
     Delta,
@@ -914,8 +915,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     @staticmethod
     def _read_category_yaml(file_path: str) -> CategoryFileData:
-        with open(file_path, "r") as f:
-            return yaml.safe_load(f)
+        return yaml.safe_load(read_text_file(file_path))
 
     def _load_category_file_json(self, file_path: str) -> CategoryConfig:
         """
@@ -924,8 +924,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Each entry has: id, match (pipe-separated phrases), tags, severity (1-4).
         Severity mapping: 4,3 -> high; 2 -> medium; 1 -> low.
         """
-        with open(file_path, "r") as f:
-            decoded: Final = _DECODED_ARGUMENTS.validate_python(json.load(f))
+        decoded: Final = _DECODED_ARGUMENTS.validate_python(json.loads(read_text_file(file_path)))
         entries: Final = _JSON_ENTRIES.validate_python(decoded) if isinstance(decoded, list) else [decoded]
         # Derive category name from filename (e.g. harm_toxic_abuse.json -> harm_toxic_abuse)
         category_name: Final = os.path.splitext(os.path.basename(file_path))[0]
@@ -1033,8 +1032,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         ```
         """
         try:
-            with open(file_path, "r") as f:
-                data: Final = _DECODED_ARGUMENTS.validate_python(yaml.safe_load(f))
+            data: Final = _DECODED_ARGUMENTS.validate_python(yaml.safe_load(read_text_file(file_path)))
 
             if not isinstance(data, dict) or "blocked_words" not in data:
                 raise ValueError("Invalid format: file must contain 'blocked_words' key with list of words")

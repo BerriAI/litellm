@@ -1,4 +1,5 @@
 import json
+import locale
 import socket
 import types
 import sys
@@ -4280,6 +4281,22 @@ async def test_get_category_yaml_reports_json_file_type():
     result = await get_category_yaml("harm_toxic_abuse", roots=DATA_ROOTS)
     assert result["file_type"] == "json"
     json.loads(result["yaml_content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+async def test_get_category_yaml_shows_a_copied_category_whether_saved_as_utf8_or_in_the_locale_code_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, encoding: str
+):
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+    categories = tmp_path / "legacy" / "categories"
+    categories.mkdir(parents=True)
+    content = 'category_name: "secrets_fr"\nalways_block_keywords:\n  - keyword: "très secret"\n'
+    (categories / "secrets_fr.yaml").write_text(content, encoding=encoding)
+
+    result = await get_category_yaml("secrets_fr", roots=(*DATA_ROOTS, str(tmp_path / "legacy")))
+
+    assert result["yaml_content"] == content
 
 
 @pytest.mark.asyncio

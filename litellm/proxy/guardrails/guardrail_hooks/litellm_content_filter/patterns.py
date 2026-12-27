@@ -18,6 +18,7 @@ from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.proxy.guardrails.content_filter_data import DATA_ROOTS, category_dirs
+from litellm.proxy.guardrails.text_files import read_text_file
 
 
 @with_config(ConfigDict(extra="allow", strict=True, hide_input_in_errors=True))
@@ -55,7 +56,7 @@ _PATTERN_EXTRAS: Final = TypeAdapter(_PatternExtraConfig)
 def _load_patterns_from_json() -> _PatternsFile:
     """Load pattern definitions from patterns.json file"""
     json_path: Final = os.path.join(os.path.dirname(__file__), "patterns.json")
-    with open(json_path, "r") as f:
+    with open(json_path, "rb") as f:
         return _PATTERNS_FILE.validate_python(json.load(f))
 
 
@@ -170,8 +171,7 @@ def _category_entry(categories_dir: str, filename: str) -> dict[str, str] | None
     category_file_path: Final = os.path.join(categories_dir, filename)
     if filename.endswith((".yaml", ".yml")):
         try:
-            with open(category_file_path, "r") as f:
-                category_data: Final[_CategoryFileSummary] = yaml.safe_load(f)
+            category_data: Final[_CategoryFileSummary] = yaml.safe_load(read_text_file(category_file_path))
         except Exception as e:
             from litellm._logging import verbose_proxy_logger
 

@@ -90,6 +90,7 @@ from litellm.proxy.guardrails.role_rules import (
     guardrail_for_role,
     patch_needs,
 )
+from litellm.proxy.guardrails.text_files import read_text_file
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
 from litellm.proxy.management.roles.authorize import may, opened_by_role, require, role_route
 from litellm.proxy.management.roles.permissions import Permission
@@ -2074,8 +2075,7 @@ async def get_category_yaml(category_name: str, roots: tuple[str, ...] = Depends
 
     try:
         # Read and return the raw content
-        with open(category_file_path, "r") as f:
-            content: Final = f.read()
+        content: Final = read_text_file(category_file_path)
 
         return {
             "category_name": category_name,

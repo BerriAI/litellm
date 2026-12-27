@@ -10,8 +10,10 @@ Tests 40 different sentences to validate the conditional matching logic:
 
 import importlib
 import json
+import locale
 import os
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -2027,3 +2029,26 @@ async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_match
     )
 
     assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]
+
+
+async def _blocked_keyword_in(blocked_words_file: Path, text: str) -> str:
+    guardrail: Final = ContentFilterGuardrail(guardrail_name="cf-words", blocked_words_file=str(blocked_words_file))
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request")
+    return exc_info.value.detail["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252"])
+async def test_blocked_words_file_keyword_is_enforced_whether_saved_as_utf8_or_in_the_locale_code_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, encoding: str
+) -> None:
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+    blocked_words_file: Final = tmp_path / "blocked_words.yaml"
+    blocked_words_file.write_text(
+        'blocked_words:\n  - keyword: "très secret"\n    action: "BLOCK"\n', encoding=encoding
+    )
+
+    assert await _blocked_keyword_in(blocked_words_file, "c'est très secret") == (
+        "Content blocked: keyword 'très secret' detected"
+    )
