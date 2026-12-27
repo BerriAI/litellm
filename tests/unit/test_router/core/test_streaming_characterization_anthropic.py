@@ -22,6 +22,7 @@ from litellm.caching.caching import DualCache
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
@@ -1212,7 +1213,7 @@ async def test_a_context_window_fallback_that_sends_an_error_frame_before_conten
         messages=MESSAGES,
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="fallback-error-frame",
         function_id="fallback-error-frame",
         dynamic_async_success_callbacks=[recorder],
@@ -1233,7 +1234,7 @@ async def test_a_context_window_fallback_that_sends_an_error_frame_before_conten
             request_body={"model": "claude-sonnet-5", "stream": True},
             litellm_logging_obj=fallback_logging,
             endpoint_type=EndpointType.ANTHROPIC,
-            start_time=datetime.now(),
+            start_time=datetime(2026, 1, 1),
             passthrough_success_handler_obj=MagicMock(),
             url_route="/v1/messages",
         )
@@ -1244,11 +1245,7 @@ async def test_a_context_window_fallback_that_sends_an_error_frame_before_conten
     stream = await open_stream(core)
     with pytest.raises(litellm.InternalServerError, match="Overloaded"):
         await anext(aiter(stream))
-    for _ in range(300):
-        if recorder.outcomes:
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
     assert recorder.outcomes == ["failure"]
 
 
