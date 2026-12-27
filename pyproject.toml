@@ -396,6 +396,8 @@ exclude = [
     "litellm/deploy/**",
     "litellm/ui",
     "litellm/ui/**",
+    # Too long for pip on Windows without long path support. Only prefetch data, the router falls back to index.txt
+    "litellm/proxy/_experimental/out/control-plane/*/__next.!*",
     "litellm/vscode-extension",
     "litellm/vscode-extension/**",
     "litellm/proxy/discovery_endpoints/skill_scanner_adapter",

@@ -1,6 +1,13 @@
+import re
 import zipfile
+from pathlib import Path
 
 import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 from tests.windows_tests.check_windows_wheel_install import (
     MAX_DIRECTORY_PATH,
@@ -82,3 +89,23 @@ def test_lengths_only_fails_on_an_overlong_path(tmp_path, monkeypatch):
     _dist_with(tmp_path, "a" * (FILE_BUDGET + 1))
     monkeypatch.chdir(tmp_path)
     assert main(["--lengths-only"]) == 1
+
+
+def _excluded_from_the_wheel(entry):
+    excludes = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["tool"]["maturin"]["exclude"]
+    globs = [e for e in excludes if isinstance(e, str)]
+    as_regex = (re.escape(g).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") for g in globs)
+    return any(re.fullmatch(pattern, entry) for pattern in as_regex)
+
+
+@pytest.mark.parametrize("section", ["fleet-models", "fleet-teams", "fleet-usage", "dataplanes", "roles", "audit"])
+def test_wheel_leaves_out_the_admin_ui_prefetch_files_that_overflowed_store_python(tmp_path, section):
+    """All six shipped in v1.115.1, when #60755 put the Admin UI export back in the wheel."""
+    out = "litellm/proxy/_experimental/out/control-plane"
+    prefetch = f"{out}/{section}/__next.!KGRhc2hib2FyZCk.control-plane.$d$section.__PAGE__.txt"
+    page = [f"{out}/{section}/index.html", f"{out}/{section}/index.txt", f"{out}/{section}/__next._tree.txt"]
+    shipped = [entry for entry in [prefetch, *page] if not _excluded_from_the_wheel(entry)]
+
+    assert shipped == page, "the wheel must keep the page and drop only its overlong prefetch file"
+    assert overlong_install_paths(_wheel(tmp_path, *shipped)) == []
+    assert overlong_install_paths(_wheel(tmp_path, prefetch)) == [prefetch]
