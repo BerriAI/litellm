@@ -321,6 +321,9 @@ _STORES: Final = MappingProxyType(
             "litellm_customerteamtable",
             MappingProxyType(
                 {
+                    "budget_alert_details": _Read(
+                        "find_unique", ("customer_team_id",), include=("budget", "budget_override", "parent_org")
+                    ),
                     "record_by_customer_team_id_with_budget": _Read(
                         "find_unique", ("customer_team_id",), include=("budget",)
                     ),
@@ -498,6 +501,9 @@ _STORES: Final = MappingProxyType(
             "litellm_customermembertable",
             MappingProxyType(
                 {
+                    "budget_alert_details": _Read(
+                        "find_unique", ("customer_member_id",), include=("budget", "budget_override", "parent_org")
+                    ),
                     "records_by_customer_member_id_in": _Read("find_many", ("customer_member_id.in",)),
                     "count_budgets_in": _Read("count", ("budget_id.in",)),
                     "records_by_budget_id": _Read("find_many", ("budget_id",)),

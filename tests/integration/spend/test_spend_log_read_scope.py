@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from integration._support.client import Gateway, delete_key_if_present, eventually, object_value, string_value
 from integration._support.database import read_rows
+from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import owned_proxy_process
 from prisma import Prisma
 from psycopg import sql
@@ -25,11 +26,13 @@ from pydantic import TypeAdapter
 from litellm.proxy.auth.authorization import AllRows, OwnedRows, ReadScope
 from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.spend_tracking.spend_management_endpoints import (
-    _spend_log_payload_query,
+    _query_spend_log_payload,
+    _read_grants,
     _SpendLogWindow,
     read_scope_sql,
 )
-from litellm.proxy.utils import query_raw_within_statement_timeout
+from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
+from litellm.repositories.rows import SpendLogRowsRepository
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +123,7 @@ def _seed_alias_rows(
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def spend_database() -> AsyncIterator[Prisma]:
+async def spend_database() -> AsyncIterator[PrismaClient]:
     schema: Final = f"integration_spend_scope_{uuid.uuid4().hex}"
     url: Final = os.environ["DATABASE_URL"]
     parsed: Final = urlsplit(url)
@@ -136,12 +139,8 @@ async def spend_database() -> AsyncIterator[Prisma]:
                 )
             )
             _seed_rows(setup, schema, ROWS, "scope-session", datetime(2026, 1, 1, tzinfo=timezone.utc))
-            database: Final = Prisma(datasource={"url": scoped_url})
-            await database.connect()
-            try:
+            async with connected_proxy_database(scoped_url) as database:
                 yield database
-            finally:
-                await database.disconnect()
         finally:
             setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
@@ -163,7 +162,7 @@ async def spend_database() -> AsyncIterator[Prisma]:
     ],
 )
 async def test_ownership_sql_selects_allowed_rows_and_intersects_filters(
-    spend_database: Prisma,
+    spend_database: PrismaClient,
     scope: ReadScope,
     user_filter: str | None,
     expected: tuple[str, ...],
@@ -178,7 +177,7 @@ async def test_ownership_sql_selects_allowed_rows_and_intersects_filters(
     clause, scope_params = read_scope_sql(scope, len(window_params) + 1)
     filter_sql: Final = f' AND "user" = ${len(window_params) + len(scope_params) + 1}' if user_filter else ""
     params: Final = window_params + scope_params + ((user_filter,) if user_filter else ())
-    result: Final = await spend_database.query_raw(
+    result: Final = await spend_database.writer_db.query_raw(
         f'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE {window_sql}{clause or "TRUE"}{filter_sql} '
         "ORDER BY request_id",
         *params,
@@ -198,13 +197,12 @@ async def test_ownership_sql_selects_allowed_rows_and_intersects_filters(
     ],
 )
 async def test_payload_sql_filters_foreign_collisions(
-    spend_database: Prisma,
+    spend_database: PrismaClient,
     id_column: Literal["request_id", "litellm_call_id"],
     scope: ReadScope,
     expected: tuple[str, ...],
 ) -> None:
-    query, params = _spend_log_payload_query(id_column, "foreign", scope, _SpendLogWindow())
-    result: Final = await spend_database.query_raw(query, *params)
+    result: Final = await _query_spend_log_payload(spend_database, id_column, "foreign", scope, _SpendLogWindow())
     assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == expected
 
 
@@ -223,15 +221,35 @@ SEEDED_AT: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     ],
 )
 async def test_payload_sql_by_call_id_keeps_to_the_window(
-    spend_database: Prisma, scope: ReadScope, window: _SpendLogWindow, expected: tuple[str, ...]
+    spend_database: PrismaClient, scope: ReadScope, window: _SpendLogWindow, expected: tuple[str, ...]
 ) -> None:
-    query, params = _spend_log_payload_query("litellm_call_id", "foreign", scope, window)
-    result: Final = await spend_database.query_raw(query, *params)
+    result: Final = await _query_spend_log_payload(spend_database, "litellm_call_id", "foreign", scope, window)
     assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == expected
 
 
-async def _drop_call_id_indexes(spend_database: Prisma) -> None:
-    await spend_database.execute_raw(
+@pytest.mark.asyncio
+async def test_session_totals_and_model_names_share_the_organization_filter(spend_database: PrismaClient) -> None:
+    await spend_database.writer_db.execute_raw(
+        """
+        UPDATE "LiteLLM_SpendLogs"
+        SET api_key = 'shared', model = request_id, spend = CASE WHEN request_id = 'own' THEN 1 ELSE 10 END,
+            organization_id = CASE WHEN request_id = 'own' THEN 'mine' WHEN request_id = 'foreign' THEN 'other' END
+        """
+    )
+    repository: Final = SpendLogRowsRepository(spend_database)
+    rows: Final = await repository.session_totals(["scope-session"], ["shared"], 64, 10, ["mine"])
+    assert len(rows) == 1
+    assert rows[0]["session_total_spend"] == 1
+    assert rows[0]["session_total_count"] == 1
+    assert rows[0]["session_models"] == ["own"]
+    assert not await repository.session_totals(["scope-session"], ["shared"], 64, 10, [])
+    all_rows: Final = await repository.session_totals(["scope-session"], ["shared"], 64, 10, None)
+    assert all_rows[0]["session_total_count"] == len(ROWS)
+    assert all_rows[0]["session_models"] == sorted(row.request_id for row in ROWS)
+
+
+async def _drop_call_id_indexes(spend_database: PrismaClient) -> None:
+    await spend_database.writer_db.execute_raw(
         """
         DO $$
         DECLARE index_name text;
@@ -249,10 +267,13 @@ async def _drop_call_id_indexes(spend_database: Prisma) -> None:
     )
 
 
-async def _plan_without_seq_scans(spend_database: Prisma, query: str, params: tuple[object, ...]) -> str:
-    async with spend_database.tx() as transaction:
+async def _plan_without_seq_scans(spend_database: PrismaClient, query: str, params: tuple[object, ...]) -> str:
+    async with spend_database.writer_db.tx() as transaction:
         await transaction.execute_raw("SET LOCAL enable_seqscan = off")
-        return json.dumps(await transaction.query_raw(f"EXPLAIN (FORMAT JSON) {query}", *params))
+        await transaction.execute_raw(f"PREPARE spend_lookup AS {query}")
+        arguments: Final = sql.SQL(", ").join(sql.Literal(list(p) if isinstance(p, tuple) else p) for p in params)
+        explain: Final = sql.SQL("EXPLAIN (FORMAT JSON) EXECUTE spend_lookup({})").format(arguments)
+        return json.dumps(await transaction.query_raw(explain.as_string()))
 
 
 @pytest.mark.asyncio
@@ -265,14 +286,18 @@ async def _plan_without_seq_scans(spend_database: Prisma, query: str, params: tu
     ],
 )
 async def test_payload_sql_reads_through_an_index_without_the_call_id_index(
-    spend_database: Prisma,
+    spend_database: PrismaClient,
     scope: ReadScope,
     id_column: Literal["request_id", "litellm_call_id"],
     lookup_id: str,
     window: _SpendLogWindow,
 ) -> None:
     await _drop_call_id_indexes(spend_database)
-    query, params = _spend_log_payload_query(id_column, lookup_id, scope, window)
+    file: Final = "payload_by_request.sql" if id_column == "request_id" else "payload_by_call.sql"
+    directory: Final = Path(__file__).resolve().parents[3] / "litellm/rust/crates/repositories/src/spend_log/queries"
+    query: Final = (directory / file).read_text(encoding="utf-8")
+    bounds: Final = () if id_column == "request_id" else (window.start, window.end)
+    params: Final = (lookup_id, *bounds, *_read_grants(scope))
     plan: Final = await _plan_without_seq_scans(spend_database, query, params)
     assert "Seq Scan" not in plan, plan
     assert "Index Cond" in plan, plan

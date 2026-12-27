@@ -6,9 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import product
-from typing import Final, Protocol, runtime_checkable
+from typing import Final, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -19,18 +19,17 @@ from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend
 from litellm.proxy.management_helpers.app_groups import AppGroupStore
 from litellm.proxy.management_helpers.apps import AppStore, app_scope_identity
 from litellm.proxy.management_helpers.customer_hierarchy import (
-    PrismaRecord,
     customer_row_reset_at,
     effective_member_budget,
     related_budget,
     utc_now,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from litellm.types.integrations.customer_budget import (
     AppBudgetScope,
     CustomerBudgetEvent,
     CustomerBudgetEventType,
-    CustomerBudgetScope,
 )
 from litellm.types.integrations.slack_alerting import SlackAlertingArgsEnum
 from litellm.types.proxy.auth.customer_hierarchy import app_budget_limits
@@ -40,13 +39,6 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget, 
 
 class CustomerBudgetClaims(Protocol):
     async def async_increment_cache(self, *, key: str, value: float, ttl: float) -> float | None: ...
-
-
-@runtime_checkable
-class _CustomerBudgetTable(Protocol):
-    async def find_unique(
-        self, *, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> PrismaRecord | None: ...
 
 
 class _CustomerRow(BaseModel):
@@ -64,38 +56,17 @@ class _CustomerRow(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class _Level:
-    scope: CustomerBudgetScope
+    scope: Literal["customer_org", "customer_team", "customer_member"]
     transactions: str
-    id_column: str
-    table: str
-    include: Mapping[str, object]
 
 
 _LEVELS: Final = (
-    _Level(
-        "customer_org",
-        "customer_org_list_transactions",
-        "customer_org_id",
-        "litellm_customerorganizationtable",
-        {"budget": True},
-    ),
-    _Level(
-        "customer_team",
-        "customer_team_list_transactions",
-        "customer_team_id",
-        "litellm_customerteamtable",
-        {"budget": True, "budget_override": True, "parent_org": True},
-    ),
-    _Level(
-        "customer_member",
-        "customer_member_list_transactions",
-        "customer_member_id",
-        "litellm_customermembertable",
-        {"budget": True, "budget_override": True, "parent_org": True},
-    ),
+    _Level("customer_org", "customer_org_list_transactions"),
+    _Level("customer_team", "customer_team_list_transactions"),
+    _Level("customer_member", "customer_member_list_transactions"),
 )
+
 _CHARGES: Final = TypeAdapter(Mapping[str, float])
-_TABLE: Final = TypeAdapter(InstanceOf[_CustomerBudgetTable])
 _APP_SCOPES: Final[tuple[AppBudgetScope, ...]] = (
     "app",
     "app_customer_org",
@@ -145,12 +116,27 @@ def _events(level: _Level, entity_id: str, row: _CustomerRow, now: datetime) -> 
     )
 
 
+async def _customer_details(level: _Level, entity_id: str, database: object) -> BaseModel | None:
+    match level.scope:
+        case "customer_org":
+            return await database_rows.CustomerOrganizationRowsRepository(
+                database
+            ).record_by_customer_org_id_with_budget(entity_id, use_writer=True)
+        case "customer_team":
+            return await database_rows.CustomerTeamRowsRepository(database).budget_alert_details(
+                entity_id, use_writer=True
+            )
+        case "customer_member":
+            return await database_rows.CustomerMemberRowsRepository(database).budget_alert_details(
+                entity_id, use_writer=True
+            )
+
+
 async def _detect_customer_events(
     level: _Level, entity_id: str, database: object, cache: CustomerBudgetClaims, now: datetime
 ) -> None:
     try:
-        table: Final = _TABLE.validate_python(getattr(getattr(database, "writer_db", database), level.table))
-        record: Final = await table.find_unique(where={level.id_column: entity_id}, include=level.include)
+        record: Final = await _customer_details(level, entity_id, database)
         if record is None:
             return
         for event in _events(level, entity_id, _CustomerRow.model_validate(record.model_dump()), now):

@@ -297,38 +297,30 @@ def make_ui_spend_logs_mock_prisma(
                     len(filtered),
                 )
             if "mcp_tool_call_count" in sql_query:
-
-                def scoped_rows(query: str) -> list[dict[str, object]]:
-                    organization = re.search(r"organization_id = ANY\(\$(\d+)::text\[\]\)", query)
-                    return [
-                        row
-                        for row in mock_spend_logs
-                        if row.get("session_id") in params[0]
-                        and row.get("api_key") in params[1]
-                        and (
-                            organization is None or row.get("organization_id") in params[int(organization.group(1)) - 1]
-                        )
-                    ]
-
-                totals_sql, models_sql = sql_query.split("LEFT JOIN LATERAL", 1)
+                organizations: Final = params[4]
+                scoped: Final = tuple(
+                    row
+                    for row in mock_spend_logs
+                    if row.get("session_id") in params[0]
+                    and row.get("api_key") in params[1]
+                    and (organizations is None or row.get("organization_id") in organizations)
+                )
 
                 def session_totals(session_id: object, api_key: object) -> dict[str, object]:
                     group: Final = tuple(
-                        row
-                        for row in scoped_rows(totals_sql)
-                        if (row["session_id"], row["api_key"]) == (session_id, api_key)
+                        row for row in scoped if (row["session_id"], row["api_key"]) == (session_id, api_key)
                     )
                     return {
                         "session_id": session_id,
                         "api_key": api_key,
                         "session_total_count": len(group),
                         "session_total_spend": sum(row.get("spend", 0) for row in group),
-                        "session_models": sorted({row["model"] for row in scoped_rows(models_sql) if row.get("model")}),
+                        "session_models": sorted({row["model"] for row in scoped if row.get("model")}),
                     }
 
                 return [
                     session_totals(session_id, api_key)
-                    for session_id, api_key in {(row["session_id"], row["api_key"]) for row in scoped_rows(totals_sql)}
+                    for session_id, api_key in {(row["session_id"], row["api_key"]) for row in scoped}
                 ]
             if 'SELECT DISTINCT "user", team_id' in sql_query:
                 return _emulate_spend_log_owner_lookup(mock_spend_logs, sql_query, params)
@@ -2486,13 +2478,9 @@ async def test_ui_view_session_spend_logs_pagination(client, monkeypatch):
             assert kwargs.get("where") == {"session_id": "session-123"}
             return len(mock_spend_logs)
 
-        async def query_raw(self, sql_query, session_id, page_size, skip):
-            # Endpoint uses raw SQL for pagination - verify params
-            assert session_id == "session-123"
-            assert page_size == 1
-            assert skip == 1  # page=2, page_size=1
-            assert 'ORDER BY "startTime" DESC' in sql_query
-            assert '"user" = $4' not in sql_query
+        async def query_raw(self, sql_query, session_id, page_size, skip, unrestricted, owner, teams):
+            assert (session_id, page_size, skip) == ("session-123", 1, 1)
+            assert unrestricted
             return [mock_spend_logs[0]]
 
     class MockPrismaClient:
@@ -2584,11 +2572,11 @@ async def test_ui_view_session_spend_logs_includes_permitted_team_logs(client, m
             }
             return 1
 
-        async def query_raw(self, sql_query, session_id, page_size, skip, scoped_user, team_ids):
+        async def query_raw(self, sql_query, session_id, page_size, skip, unrestricted, scoped_user, team_ids):
             assert session_id == "session-123"
+            assert not unrestricted
             assert scoped_user == "user-1"
             assert tuple(team_ids) == ("team-9",)
-            assert '("user" = $4 OR team_id = ANY($5::text[]))' in sql_query
             return [
                 {
                     "id": "log2",
@@ -4676,9 +4664,11 @@ def _tag_query_prisma_client(assert_query_raw):
 @pytest.mark.asyncio
 async def test_view_spend_tags_scopes_internal_user_to_own_and_team_logs(client, monkeypatch):
     def assert_query_raw(sql_query, params):
-        assert '("user" = $1 OR team_id = ANY($2::text[]))' in sql_query
-        assert params[0] == "user-1"
-        assert tuple(params[1]) == ("team-9",)
+        unrestricted, owner, teams, start, end = params
+        assert not unrestricted
+        assert owner == "user-1"
+        assert tuple(teams) == ("team-9",)
+        assert start is end is None
         return [{"individual_request_tag": "own-tag", "log_count": 1, "total_spend": 0.01}]
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _tag_query_prisma_client(assert_query_raw))
@@ -4702,14 +4692,10 @@ async def test_view_spend_tags_scopes_internal_user_to_own_and_team_logs(client,
 @pytest.mark.asyncio
 async def test_view_spend_tags_admin_sees_unscoped_aggregates_with_date_filter(client, monkeypatch):
     def assert_query_raw(sql_query, params):
-        assert '"user"' not in sql_query
-        assert "team_id" not in sql_query
-        assert '"startTime" >= ($1' in sql_query
-        assert "$2::timestamptz + INTERVAL '1 day'" in sql_query
-        assert params == (
-            datetime.datetime(2024, 1, 1, tzinfo=timezone.utc),
-            datetime.datetime(2024, 1, 31, tzinfo=timezone.utc),
-        ), "dates must be bound as UTC datetimes so the window is session-timezone independent"
+        unrestricted, _, _, start, end = params
+        assert unrestricted
+        assert start == datetime.datetime(2024, 1, 1, tzinfo=timezone.utc)
+        assert end == datetime.datetime(2024, 1, 31, tzinfo=timezone.utc)
         return [{"individual_request_tag": "any-tag", "log_count": 2, "total_spend": 0.05}]
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _tag_query_prisma_client(assert_query_raw))
@@ -4754,8 +4740,8 @@ async def test_view_spend_tags_rejects_malformed_dates_with_400(client, monkeypa
 @pytest.mark.asyncio
 async def test_view_spend_tags_key_without_user_id_gets_no_rows(client, monkeypatch):
     def assert_query_raw(sql_query, params):
-        assert "WHERE FALSE" in sql_query
-        assert params == ()
+        unrestricted, owner, teams, _, _ = params
+        assert not unrestricted and owner is None and not teams
         return []
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _tag_query_prisma_client(assert_query_raw))
@@ -4863,7 +4849,6 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
     """
     Tests the /spend/logs endpoint with both start_date and end_date,
     ensuring it returns summarized data and not an empty list.
-    This test specifically validates the fix for dates being passed as ISO strings.
     """
     from datetime import datetime, timedelta, timezone
 
@@ -4879,10 +4864,9 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
 
     class MockDB:
         async def query_raw(self, sql_query, *params):
-            assert isinstance(params[0], str)
-            assert isinstance(params[1], str)
-            assert "T" in params[0]
-            assert "T" in params[1]
+            start, end, *_ = params
+            assert start.tzinfo == end.tzinfo == timezone.utc
+            assert start < end
             return mock_summarized_response
 
     class MockPrismaClient:
@@ -4976,17 +4960,14 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
 
         assert response.status_code == 200
         data = response.json()
-        sql = mock_prisma_client.db.captured_sql
-        assert "date_trunc('day'" in sql
-        assert "GROUP BY" in sql
-        assert "find_many" not in sql
-        assert not hasattr(mock_prisma_client.db, "group_by")
-        assert mock_prisma_client.db.captured_params == (
-            "2024-01-01T00:00:00+00:00",
-            "2024-01-03T23:59:59.999999+00:00",
-            "hashed::sk-abc",
+        start, end, key, request, user, orgs = mock_prisma_client.db.captured_params
+        assert start.isoformat() == "2024-01-01T00:00:00+00:00"
+        assert end.isoformat() == "2024-01-03T23:59:59.999999+00:00"
+        assert (key, request, user, orgs) == (
+            next(k for k in data[0] if k.startswith("hashed::")),
             "req-123",
             "u1",
+            None,
         )
         assert len(data) == 3
         assert data[0]["startTime"] == "2024-01-01"
@@ -5079,11 +5060,10 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
 
         assert response.status_code == 200
         data = response.json()
-        assert mock_prisma_client.db.captured_params == (
-            "2024-01-01T00:00:00+00:00",
-            "2024-01-01T23:59:59.999999+00:00",
-            "plain-key",
-        )
+        start, end, key, request, user, orgs = mock_prisma_client.db.captured_params
+        assert start.isoformat() == "2024-01-01T00:00:00+00:00"
+        assert end.isoformat() == "2024-01-01T23:59:59.999999+00:00"
+        assert (key, request, user, orgs) == ("plain-key", None, None, None)
         assert data == [
             {
                 "startTime": "2024-01-01",
@@ -8701,11 +8681,7 @@ class _FakeRawQuery(Protocol):
 
 def _started_at_or_after(row: Mapping[str, object], start: object) -> bool:
     started: Final = row.get("startTime")
-    return (
-        isinstance(started, datetime.datetime)
-        and isinstance(start, str)
-        and started >= datetime.datetime.fromisoformat(start)
-    )
+    return isinstance(started, datetime.datetime) and isinstance(start, datetime.datetime) and started >= start
 
 
 class _SpendLogsWithoutCallIdIndex:
@@ -8727,7 +8703,7 @@ class _SpendLogsWithoutCallIdIndex:
         by_call_id: Final = "litellm_call_id" in where
         if by_call_id and not statement_timeout_set:
             raise AssertionError("unbounded full scan of LiteLLM_SpendLogs")
-        if by_call_id and '"startTime"' not in where:
+        if by_call_id and params[1] is None and params[2] is None:
             raise statement_timeout_error()
         matches: Final = (
             [row for row in self.rows if row["litellm_call_id"] == params[0] and _started_at_or_after(row, params[1])]

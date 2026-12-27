@@ -2909,6 +2909,7 @@ class RustCustomerMemberRepository:
     def affected_members_page(
         self, cursor: str | None, teams: bool, identities: list[str], take: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def budget_alert_details(self, customer_member_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
 class RustCustomerOrganizationRepository:
@@ -2964,6 +2965,12 @@ class RustDailyTeamSpendRepository:
     def team_keys_in_window(
         self, teams: list[str], first: str, last: str, take: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def delete_deployment_day(self, day: str, api_key: str, model: str) -> Future[int]: ...
+    def prune_unpriced_deployments(
+        self, day: str, api_key: str, cutoff: datetime, model_ids: list[str]
+    ) -> Future[int]: ...
+    def insert_deployment_charges(self, day: str, api_key: str, model: str, charges: str) -> Future[int]: ...
+    def upsert_deployment_charges(self, day: str, api_key: str, model: str, charges: str) -> Future[int]: ...
 
 @final
 class RustDeletedTeamRepository:
@@ -3509,6 +3516,7 @@ class RustCustomerTeamRepository:
     def customer_reset_page(
         self, budget_ids: list[str], now: datetime, cursor: str, take: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def budget_alert_details(self, customer_team_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
 class RustAppCustomerOrgRepository:
@@ -4647,6 +4655,63 @@ class RustSpendLogRepository:
         self, start: datetime, end: datetime, team_id: str, customer_id: str, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def disable_bitmap_scans(self) -> Future[int]: ...
+    def owners_by_request(self, lookup_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def payload_by_request(
+        self, lookup_id: str, scope: tuple[bool, str | None, list[str]], *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def owners_by_call(
+        self, lookup_id: str, start: datetime | None, end: datetime | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def payload_by_call(
+        self,
+        lookup_id: str,
+        window: tuple[datetime | None, datetime | None],
+        scope: tuple[bool, str | None, list[str]],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def tag_breakdown(
+        self,
+        scope: tuple[bool, str | None, list[str]],
+        window: tuple[datetime | None, datetime | None],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def session_logs(
+        self,
+        session_id: str,
+        page: tuple[int, int],
+        scope: tuple[bool, str | None, list[str]],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def daily_summary(
+        self,
+        window: tuple[datetime, datetime],
+        filters: tuple[str | None, str | None, str | None, list[str] | None],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def session_totals(
+        self,
+        session_ids: list[str],
+        api_keys: list[str],
+        display: tuple[int, int],
+        organizations: list[str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def legacy_logs(
+        self,
+        window: tuple[datetime | None, datetime | None],
+        filters: tuple[str | None, str | None, str | None, list[str] | None],
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def count_session_logs(
+        self, session_id: str, scope: tuple[bool, str | None, list[str]], *, use_writer: bool = False
+    ) -> Future[int]: ...
 
 @final
 class RustTagRepository:

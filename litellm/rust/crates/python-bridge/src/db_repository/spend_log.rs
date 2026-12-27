@@ -1502,4 +1502,335 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (lookup_id, *, use_writer=false))]
+    fn owners_by_request<'py>(
+        &self,
+        py: Python<'py>,
+        lookup_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .owners_by_request(&lookup_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (lookup_id, scope, *, use_writer=false))]
+    fn payload_by_request<'py>(
+        &self,
+        py: Python<'py>,
+        lookup_id: String,
+        scope: (bool, Option<String>, Vec<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (unrestricted, owner, teams) = scope;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .payload_by_request(
+                        litellm_repositories::PayloadByRequestParams {
+                            lookup_id: &lookup_id,
+                            unrestricted,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (lookup_id, start, end, *, use_writer=false))]
+    fn owners_by_call<'py>(
+        &self,
+        py: Python<'py>,
+        lookup_id: String,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .owners_by_call(&lookup_id, start, end, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (lookup_id, window, scope, *, use_writer=false))]
+    fn payload_by_call<'py>(
+        &self,
+        py: Python<'py>,
+        lookup_id: String,
+        window: (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        scope: (bool, Option<String>, Vec<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (unrestricted, owner, teams) = scope;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .payload_by_call(
+                        litellm_repositories::PayloadByCallParams {
+                            lookup_id: &lookup_id,
+                            start,
+                            end,
+                            unrestricted,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (scope, window, *, use_writer=false))]
+    fn tag_breakdown<'py>(
+        &self,
+        py: Python<'py>,
+        scope: (bool, Option<String>, Vec<String>),
+        window: (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (unrestricted, owner, teams) = scope;
+        let (start, end) = window;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .tag_breakdown(
+                        litellm_repositories::TagBreakdownParams {
+                            unrestricted,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                            start,
+                            end,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (session_id, page, scope, *, use_writer=false))]
+    fn session_logs<'py>(
+        &self,
+        py: Python<'py>,
+        session_id: String,
+        page: (i64, i64),
+        scope: (bool, Option<String>, Vec<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (take, skip) = page;
+        let (unrestricted, owner, teams) = scope;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .session_logs(
+                        litellm_repositories::SessionLogsParams {
+                            session_id: &session_id,
+                            take,
+                            skip,
+                            unrestricted,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (window, filters, *, use_writer=false))]
+    fn daily_summary<'py>(
+        &self,
+        py: Python<'py>,
+        window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        filters: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Vec<String>>,
+        ),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (api_key, request_id, user_id, organizations) = filters;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .daily_summary(
+                        litellm_repositories::DailySummaryParams {
+                            start,
+                            end,
+                            api_key: api_key.as_deref(),
+                            request_id: request_id.as_deref(),
+                            user_id: user_id.as_deref(),
+                            organizations: organizations.as_deref(),
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (session_ids, api_keys, display, organizations, *, use_writer=false))]
+    fn session_totals<'py>(
+        &self,
+        py: Python<'py>,
+        session_ids: Vec<String>,
+        api_keys: Vec<String>,
+        display: (i32, i32),
+        organizations: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (name_size, take) = display;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .session_totals(
+                        litellm_repositories::SessionTotalsParams {
+                            session_ids: &session_ids,
+                            api_keys: &api_keys,
+                            name_size,
+                            take,
+                            organizations: organizations.as_deref(),
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (window, filters, take, *, use_writer=false))]
+    fn legacy_logs<'py>(
+        &self,
+        py: Python<'py>,
+        window: (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        filters: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Vec<String>>,
+        ),
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (api_key, request_id, user_id, organizations) = filters;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_logs(
+                        litellm_repositories::LegacyLogsParams {
+                            start,
+                            end,
+                            api_key: api_key.as_deref(),
+                            request_id: request_id.as_deref(),
+                            user_id: user_id.as_deref(),
+                            organizations: organizations.as_deref(),
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (session_id, scope, *, use_writer=false))]
+    fn count_session_logs<'py>(
+        &self,
+        py: Python<'py>,
+        session_id: String,
+        scope: (bool, Option<String>, Vec<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (unrestricted, owner, teams) = scope;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_session_logs(
+                        litellm_repositories::CountSessionLogsParams {
+                            session_id: &session_id,
+                            unrestricted,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

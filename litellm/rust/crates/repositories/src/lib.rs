@@ -269,9 +269,17 @@ pub use spend_log::CacheActivityErrorsParams;
 pub use spend_log::CacheActivityGroupsParams;
 pub use spend_log::CacheKeyAliasOptionsParams;
 pub use spend_log::CacheModelOptionsParams;
+pub use spend_log::CountSessionLogsParams;
+pub use spend_log::DailySummaryParams;
+pub use spend_log::LegacyLogsParams;
+pub use spend_log::PayloadByCallParams;
+pub use spend_log::PayloadByRequestParams;
 pub use spend_log::PromptCachingRequestsParams;
 pub use spend_log::ReportForKeyParams;
 pub use spend_log::ReportForUserParams;
+pub use spend_log::SessionLogsParams;
+pub use spend_log::SessionTotalsParams;
+pub use spend_log::TagBreakdownParams;
 pub use spend_log::TeamSpendByUserParams;
 pub use spend_log::{
     JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,

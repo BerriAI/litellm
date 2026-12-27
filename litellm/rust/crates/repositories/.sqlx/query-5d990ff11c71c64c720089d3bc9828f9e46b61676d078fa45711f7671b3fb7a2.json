@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_DailyTeamSpend\"\nWHERE date = $1 AND api_key = $2\n  AND updated_at < ($3::timestamptz AT TIME ZONE 'UTC')\n  AND model = ANY($4::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5d990ff11c71c64c720089d3bc9828f9e46b61676d078fa45711f7671b3fb7a2"
+}

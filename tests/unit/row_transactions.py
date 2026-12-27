@@ -83,6 +83,10 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         return
     if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
         batch: Final = client.db.batch_()
+        if getattr_static(batch, "__aenter__", None) is not None:
+            async with batch as queued:
+                yield DirectClient(queued)
+            return
         yield DirectClient(batch)
         await batch.commit()
         return
@@ -208,6 +212,14 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "owners_by_request": ("spend_log", "client", False),
+        "payload_by_request": ("spend_log", "client", False),
+        "owners_by_call": ("spend_log", "client", False),
+        "payload_by_call": ("spend_log", "client", False),
+        "tag_breakdown": ("spend_log", "routed", False),
+        "session_logs": ("spend_log", "routed", False),
+        "daily_summary": ("spend_log", "routed", False),
+        "session_totals": ("spend_log", "client", False),
         "cache_activity_groups": ("spend_log", "client", False),
         "cache_activity_errors": ("spend_log", "client", False),
         "cache_key_alias_options": ("spend_log", "client", False),
@@ -640,6 +652,51 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if name in ("delete_deployment_day", "insert_deployment_charges", "upsert_deployment_charges"):
+        daily: Final = _target(client, "client", True).litellm_dailyteamspend
+        day, api_key, model, *batch = args
+        if not batch:
+            daily.delete_many(where={"date": day, "api_key": api_key, "model": model})
+            return 0
+        for charge in json.loads(batch[0]):
+            dimensions: Final = {
+                "team_id": charge["team_id"],
+                "date": day,
+                "api_key": api_key,
+                "model": model,
+                "custom_llm_provider": "",
+                "mcp_namespaced_tool_name": "",
+                "endpoint": "",
+            }
+            values: Final = {"ptu_flat_cost": charge["flat_cost"], "model_group": charge["model_name"]}
+            create: Final = {**dimensions, **values}
+            if name == "insert_deployment_charges":
+                daily.create(data=create)
+            else:
+                daily.upsert(where={"_".join(dimensions): dimensions}, data={"create": create, "update": values})
+        return 0
+    if name == "prune_unpriced_deployments":
+        day, api_key, cutoff, model_ids = args
+        return await client.db.litellm_dailyteamspend.delete_many(
+            where={"date": day, "api_key": api_key, "updated_at": {"lt": cutoff}, "model": {"in": model_ids}}
+        )
+    if name == "legacy_logs":
+        start, end, api_key, request_id, user_id, organizations, take = args
+        where: Final = {
+            **({"startTime": {"gte": start.isoformat(), "lte": end.isoformat()}} if start is not None else {}),
+            **({"api_key": api_key} if api_key is not None else {}),
+            **({"OR": ({"request_id": request_id}, {"litellm_call_id": request_id})} if request_id is not None else {}),
+            **({"user": user_id} if user_id is not None else {}),
+            **({"organization_id": {"in": list(organizations)}} if organizations is not None else {}),
+        }
+        return await client.db.litellm_spendlogs.find_many(where=where, order={"startTime": "desc"}, take=take)
+    if name == "count_session_logs":
+        session_id, unrestricted, owner, teams = args
+        grants: Final = (({"user": owner},) if owner is not None else ()) + (
+            ({"team_id": {"in": list(teams)}},) if teams else ()
+        )
+        scope: Final = {} if unrestricted else grants[0] if len(grants) == 1 else {"OR": list(grants)}
+        return await client.db.litellm_spendlogs.count(where={"session_id": session_id, **scope})
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":

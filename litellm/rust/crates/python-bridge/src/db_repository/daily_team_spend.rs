@@ -96,4 +96,91 @@ impl RustDailyTeamSpendRepository {
             })?,
         )
     }
+
+    fn delete_deployment_day<'py>(
+        &self,
+        py: Python<'py>,
+        day: String,
+        api_key: String,
+        model: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_deployment_day(&day, &api_key, &model)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn prune_unpriced_deployments<'py>(
+        &self,
+        py: Python<'py>,
+        day: String,
+        api_key: String,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        model_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .prune_unpriced_deployments(&day, &api_key, cutoff, &model_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn insert_deployment_charges<'py>(
+        &self,
+        py: Python<'py>,
+        day: String,
+        api_key: String,
+        model: String,
+        charges: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let charges = super::json_document("charges", charges)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_deployment_charges(&day, &api_key, &model, &charges)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn upsert_deployment_charges<'py>(
+        &self,
+        py: Python<'py>,
+        day: String,
+        api_key: String,
+        model: String,
+        charges: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let charges = super::json_document("charges", charges)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_deployment_charges(&day, &api_key, &model, &charges)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

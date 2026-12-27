@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_DailyTeamSpend\"\nWHERE date = $1 AND api_key = $2 AND model = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "217cb94cde157491b7a8acc7afab4daa727696a0f8795d422f7f9dcb55fa7b1b"
+}

@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, groupby
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
@@ -39,59 +39,17 @@ from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARG
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.repositories import transactions as database_transactions
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
 
 
-class _DailyTeamSpendRepository(PrismaTableRepository["prisma_models.LiteLLM_DailyTeamSpend"]):
-    table_name = "litellm_dailyteamspend"
-
-
-def _daily_team_spend_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_DailyTeamSpend]":
-    """The sentinel rows this rollup writes, reads back and prunes."""
-    return _DailyTeamSpendRepository(prisma_client).table
-
-
-class _SentinelBatchTable(Protocol):
-    def create(self, *, data: Mapping[str, object]) -> None: ...
-
-    def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
-
-    def delete_many(self, *, where: Mapping[str, object]) -> None: ...
-
-
-class _SentinelBatch(Protocol):
-    @property
-    def litellm_dailyteamspend(self) -> _SentinelBatchTable: ...
-
-
-class _SentinelBatchManager(Protocol):
-    async def __aenter__(self) -> _SentinelBatch: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
-
-
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
-
-
-def _sentinel_batch(prisma_client: "PrismaClient") -> _SentinelBatchManager:
-    batch: Final[_SentinelBatchManager] = prisma_client.db.batch_()
-    return batch
 
 
 _HOURS_PER_DAY: Final = 24
@@ -304,73 +262,25 @@ def _deployment_days(charges: tuple[_PTUCharge, ...], date_str: str) -> tuple[_D
     )
 
 
-def _deployment_day_rows_filter(deployment_day: _DeploymentDay) -> "Mapping[str, object]":
-    """Every sentinel row of the deployment day, whichever team it bills, as a plain dict for the
-    same reason as ``_prune_filter``."""
-    return {
-        "date": deployment_day.date_str,
-        "api_key": PTU_SENTINEL_API_KEY,
-        "model": deployment_day.model_id,
-    }
-
-
-def _sentinel_row(charge: _PTUCharge, date_str: str) -> "Mapping[str, object]":
-    return {
-        "team_id": charge.team_id,
-        "date": date_str,
-        "api_key": PTU_SENTINEL_API_KEY,
-        "model": charge.model_id,
-        "model_group": charge.model_name,
-        "custom_llm_provider": "",
-        "mcp_namespaced_tool_name": "",
-        "endpoint": "",
-        "ptu_flat_cost": charge.flat_cost,
-    }
-
-
-def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _DeploymentDay) -> None:
-    """Queue the replacement of one deployment day's sentinel-api_key rows on LiteLLM_DailyTeamSpend:
-    the day's rows go, then one row per charged team is upserted. While an older release's
-    wider unique key is in place the seven column upsert has no matching constraint, so the
-    rows are created instead, which the delete just before makes equivalent.
-
-    Both land in the day's one transaction, so rerunning a priced day after its shares moved
-    bills it to the new holders alone, whether or not the run may prune. The delete is scoped
-    by the day and deployment rather than by the teams no longer charged, since a share map
-    names any number of teams and a negated team list would be an unbounded ``NOT IN``.
-
-    ``model`` holds the deployment id because it is part of the table's unique key and a
-    rename must not move the row. ``model_group`` carries the operator-facing name, which
-    is outside the key and is what the usage views display.
-    """
-    now: Final = datetime.now(timezone.utc)
-    table.delete_many(where=_deployment_day_rows_filter(deployment_day))
+async def _replace_deployment_day(prisma_client: "PrismaClient", deployment_day: _DeploymentDay) -> None:
     wide_key: Final = bool(destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend"))
-    for charge in deployment_day.charges:
-        if wide_key:
-            table.create(data=_sentinel_row(charge, deployment_day.date_str))
-        else:
-            table.upsert(
-                where={
-                    "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
-                        "team_id": charge.team_id,
-                        "date": deployment_day.date_str,
-                        "api_key": PTU_SENTINEL_API_KEY,
-                        "model": charge.model_id,
-                        "custom_llm_provider": "",
-                        "mcp_namespaced_tool_name": "",
-                        "endpoint": "",
-                    }
-                },
-                data={
-                    "create": _sentinel_row(charge, deployment_day.date_str),
-                    "update": {
-                        "model_group": charge.model_name,
-                        "ptu_flat_cost": charge.flat_cost,
-                        "updated_at": now,
-                    },
-                },
-            )
+    charges: Final = (
+        deployment_day.charges
+        if wide_key
+        else tuple({charge.team_id: charge for charge in deployment_day.charges}.values())
+    )
+    payload: Final = json.dumps(
+        tuple(
+            {"team_id": charge.team_id, "model_name": charge.model_name, "flat_cost": charge.flat_cost}
+            for charge in charges
+        ),
+        allow_nan=False,
+    )
+    async with database_transactions.transaction(prisma_client, timeout_ms=30000) as tx:
+        repository: Final = database_rows.DailyTeamSpendRowsRepository(tx)
+        await repository.delete_deployment_day(deployment_day.date_str, PTU_SENTINEL_API_KEY, deployment_day.model_id)
+        write: Final = repository.insert_deployment_charges if wide_key else repository.upsert_deployment_charges
+        await write(deployment_day.date_str, PTU_SENTINEL_API_KEY, deployment_day.model_id, payload)
 
 
 async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deployment_day: _DeploymentDay) -> bool:
@@ -384,8 +294,7 @@ async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deploy
     teams: Final = ",".join(charge.team_id for charge in deployment_day.charges)
     for attempt in range(1, _UPSERT_ATTEMPTS + 1):
         try:
-            async with _sentinel_batch(prisma_client) as batch:
-                _queue_deployment_day(batch.litellm_dailyteamspend, deployment_day)
+            await _replace_deployment_day(prisma_client, deployment_day)
             return True
         except Exception as exc:  # noqa: BLE001  # one bad deployment day must not stop the batch
             await destructive_migration_runner.refresh_after_key_mismatch(exc, prisma_client)
@@ -843,20 +752,6 @@ async def _deliver_alert(alert: "Callable[[str], Awaitable[None]] | None", messa
         verbose_proxy_logger.error("PTU rollup: could not deliver the failed-charge alert: %s", exc)
 
 
-def _prune_filter(*, date_str: str, cutoff: datetime, chunk: "tuple[str, ...]") -> "Mapping[str, object]":
-    """One delete statement's predicate, bounded to the deployments in ``chunk``.
-
-    Returns a plain dict because the query builder serialises the mapping it is handed and
-    rejects a read-only view of one.
-    """
-    return {
-        "date": date_str,
-        "api_key": PTU_SENTINEL_API_KEY,
-        "updated_at": {"lt": cutoff},
-        "model": {"in": chunk},
-    }
-
-
 async def _prune_unrefreshed_sentinel_rows(
     prisma_client: "PrismaClient",
     *,
@@ -881,18 +776,16 @@ async def _prune_unrefreshed_sentinel_rows(
     this host cannot account for it. A deployment the router refused to register is in that
     same bucket as one that was removed, because neither reaches the scan.
 
-    The ids go out in chunks, because each is one bind variable and the server rejects a
-    statement carrying more than 32767 of them, which a proxy holding that many
-    deployments would otherwise hit every night with no handler above here.
+    Bound the number of model IDs per delete so a large cleanup releases its locks between chunks.
     """
     cutoff: Final = run_started - timedelta(seconds=PTU_PRUNE_SKEW_GRACE_SECONDS)
     ordered: Final = tuple(sorted(scanned_ids))
     chunks: Final = tuple(
         ordered[start : start + _PRUNE_ID_CHUNK_SIZE] for start in range(0, len(ordered), _PRUNE_ID_CHUNK_SIZE)
     )
-    filters: Final = tuple(_prune_filter(date_str=date_str, cutoff=cutoff, chunk=chunk) for chunk in chunks)
+    repository: Final = database_rows.DailyTeamSpendRowsRepository(prisma_client)
     deletions: Final = tuple(
-        [await _daily_team_spend_table(prisma_client).delete_many(where=where) for where in filters]
+        [await repository.prune_unpriced_deployments(date_str, PTU_SENTINEL_API_KEY, cutoff, chunk) for chunk in chunks]
     )
     deleted: Final = sum(deletions)
     if deleted:

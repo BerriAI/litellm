@@ -368,6 +368,18 @@ pub(super) async fn affected_members_page(
     .await?)
 }
 
+pub(super) async fn budget_alert_details(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_member_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_member/queries/budget_alert_details.sql",
+        customer_member_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

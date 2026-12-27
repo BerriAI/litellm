@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    to_char(date_trunc('day', \"startTime\"), 'YYYY-MM-DD') AS day,\n    api_key,\n    \"user\",\n    model,\n    SUM(spend) AS spend\nFROM \"LiteLLM_SpendLogs\"\nWHERE \"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC') AND \"startTime\" <= ($2::timestamptz AT TIME ZONE 'UTC')\nAND ($3::text IS NULL OR api_key = $3)\n  AND ($4::text IS NULL OR request_id = $4)\n  AND ($5::text IS NULL OR \"user\" = $5)\n  AND ($6::text[] IS NULL OR organization_id = ANY($6))\nGROUP BY 1, 2, 3, 4\nORDER BY 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "42a34c4c56bdfda1cad4dae90ab099028ac91abbb894f42de7b7730be789e314"
+}

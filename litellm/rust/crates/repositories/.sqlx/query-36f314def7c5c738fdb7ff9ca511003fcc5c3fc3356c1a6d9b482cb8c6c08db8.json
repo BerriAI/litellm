@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT request_id, messages, response, proxy_server_request, metadata, \"user\", team_id\nFROM \"LiteLLM_SpendLogs\"\nWHERE request_id = $1::text\n  AND ($2::boolean OR \"user\" = $3::text OR team_id = ANY($4::text[]))\nLIMIT 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "36f314def7c5c738fdb7ff9ca511003fcc5c3fc3356c1a6d9b482cb8c6c08db8"
+}

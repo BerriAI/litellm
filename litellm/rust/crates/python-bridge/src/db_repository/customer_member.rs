@@ -635,4 +635,24 @@ impl RustCustomerMemberRepository {
             })?,
         )
     }
+    #[pyo3(signature = (customer_member_id, *, use_writer=false))]
+    fn budget_alert_details<'py>(
+        &self,
+        py: Python<'py>,
+        customer_member_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .budget_alert_details(&customer_member_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

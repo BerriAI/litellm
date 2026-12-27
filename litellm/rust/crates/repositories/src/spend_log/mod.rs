@@ -20,3 +20,19 @@ pub use repository::TeamSpendByUserParams;
 pub use repository::ReportForKeyParams;
 
 pub use repository::ReportForUserParams;
+
+pub use repository::PayloadByRequestParams;
+
+pub use repository::PayloadByCallParams;
+
+pub use repository::TagBreakdownParams;
+
+pub use repository::SessionLogsParams;
+
+pub use repository::DailySummaryParams;
+
+pub use repository::SessionTotalsParams;
+
+pub use repository::LegacyLogsParams;
+
+pub use repository::CountSessionLogsParams;

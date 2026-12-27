@@ -950,6 +950,223 @@ pub(super) async fn disable_bitmap_scans(
     )
 }
 
+pub(super) async fn owners_by_request(
+    executor: impl sqlx::PgExecutor<'_>,
+    lookup_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/owners_by_request.sql", lookup_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn payload_by_request(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::PayloadByRequestParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::PayloadByRequestParams {
+        lookup_id,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/payload_by_request.sql",
+        lookup_id,
+        unrestricted,
+        owner,
+        teams
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn owners_by_call(
+    executor: impl sqlx::PgExecutor<'_>,
+    lookup_id: &str,
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    end: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/owners_by_call.sql",
+        lookup_id,
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn payload_by_call(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::PayloadByCallParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::PayloadByCallParams {
+        lookup_id,
+        start,
+        end,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/payload_by_call.sql",
+        lookup_id,
+        start,
+        end,
+        unrestricted,
+        owner,
+        teams
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn tag_breakdown(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::TagBreakdownParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::TagBreakdownParams {
+        unrestricted,
+        owner,
+        teams,
+        start,
+        end,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/tag_breakdown.sql",
+        unrestricted,
+        owner,
+        teams,
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn session_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SessionLogsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SessionLogsParams {
+        session_id,
+        take,
+        skip,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/session_logs.sql",
+        session_id,
+        take,
+        skip,
+        unrestricted,
+        owner,
+        teams
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn daily_summary(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::DailySummaryParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::DailySummaryParams {
+        start,
+        end,
+        api_key,
+        request_id,
+        user_id,
+        organizations,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/daily_summary.sql",
+        start,
+        end,
+        api_key,
+        request_id,
+        user_id,
+        organizations
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn session_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SessionTotalsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SessionTotalsParams {
+        session_ids,
+        api_keys,
+        name_size,
+        take,
+        organizations,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/session_totals.sql",
+        session_ids,
+        api_keys,
+        name_size,
+        take,
+        organizations
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn legacy_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::LegacyLogsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::LegacyLogsParams {
+        start,
+        end,
+        api_key,
+        request_id,
+        user_id,
+        organizations,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/legacy_logs.sql",
+        start,
+        end,
+        api_key,
+        request_id,
+        user_id,
+        organizations,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_session_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CountSessionLogsParams<'_>,
+) -> Result<i64, litellm_db::Error> {
+    let super::CountSessionLogsParams {
+        session_id,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/count_session_logs.sql",
+        session_id,
+        unrestricted,
+        owner,
+        teams
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

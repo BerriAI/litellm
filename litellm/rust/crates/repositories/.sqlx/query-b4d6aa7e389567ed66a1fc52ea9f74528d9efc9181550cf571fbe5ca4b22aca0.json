@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\" FROM \"LiteLLM_SpendLogs\"\nWHERE session_id = $1 AND ($2::boolean OR \"user\" = $3::text OR team_id = ANY($4::text[]))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b4d6aa7e389567ed66a1fc52ea9f74528d9efc9181550cf571fbe5ca4b22aca0"
+}

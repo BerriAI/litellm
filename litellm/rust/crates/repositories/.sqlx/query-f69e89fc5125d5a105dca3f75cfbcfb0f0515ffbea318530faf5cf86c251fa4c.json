@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT s.*, COALESCE(m.session_models, ARRAY[]::text[]) AS session_models\nFROM (\n    SELECT session_id, api_key,\n           COUNT(*)::int AS session_total_count,\n           COALESCE(SUM(spend), 0)::double precision AS session_total_spend,\n           COALESCE(SUM(\n               COALESCE(\n                   request_duration_ms,\n                   (EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000)::INTEGER\n               )\n           ), 0)::bigint AS session_total_duration_ms,\n           COUNT(*) FILTER (\n               WHERE call_type IN ('call_mcp_tool', 'list_mcp_tools')\n           )::int AS mcp_tool_call_count,\n           COALESCE(SUM(spend) FILTER (\n               WHERE call_type IN ('call_mcp_tool', 'list_mcp_tools')\n           ), 0)::double precision AS mcp_tool_call_spend,\n           COUNT(*) FILTER (WHERE LOWER(cache_hit) = 'true')::int AS session_cache_hit_count,\n           COUNT(*) FILTER (\n               WHERE call_type NOT IN ('call_mcp_tool', 'list_mcp_tools') AND call_type != 'asend_message'\n           )::int AS session_llm_count,\n           COUNT(*) FILTER (WHERE call_type = 'asend_message')::int AS session_agent_count,\n           COALESCE(SUM(prompt_tokens), 0)::bigint AS session_total_prompt_tokens,\n           COALESCE(SUM(completion_tokens), 0)::bigint AS session_total_completion_tokens,\n           COALESCE(SUM(total_tokens), 0)::bigint AS session_total_tokens\n    FROM \"LiteLLM_SpendLogs\"\n    WHERE session_id = ANY($1::text[])\n      AND api_key = ANY($2::text[])\n      AND ($5::text[] IS NULL OR organization_id = ANY($5))\n    GROUP BY session_id, api_key\n) s\nLEFT JOIN LATERAL (\n    SELECT ARRAY_AGG(d.model ORDER BY d.model) AS session_models\n    FROM (\n        SELECT DISTINCT LEFT(model, $3::int) AS model\n        FROM \"LiteLLM_SpendLogs\"\n        WHERE session_id = s.session_id\n          AND api_key = s.api_key\n          AND ($5::text[] IS NULL OR organization_id = ANY($5))\n          AND model IS NOT NULL AND model <> ''\n        ORDER BY 1\n        LIMIT $4::int\n    ) d\n) m ON TRUE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f69e89fc5125d5a105dca3f75cfbcfb0f0515ffbea318530faf5cf86c251fa4c"
+}

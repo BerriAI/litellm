@@ -267,3 +267,13 @@ class CustomerMemberRowsRepository:
             cursor, teams, list(identities), take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_CustomerMemberTable.model_validate_json(row) for row in stored]
+
+    async def budget_alert_details(
+        self, customer_member_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_CustomerMemberTable | None":
+        from prisma.models import LiteLLM_CustomerMemberTable
+
+        stored: Final = await self._repository.budget_alert_details(
+            customer_member_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_CustomerMemberTable, stored)

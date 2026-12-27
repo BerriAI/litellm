@@ -597,4 +597,23 @@ impl CustomerMemberRepository {
             })
             .await
     }
+    pub async fn budget_alert_details(
+        &self,
+        customer_member_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_CustomerMemberTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::budget_alert_details(db, customer_member_id).await
+                    })
+            })
+            .await
+    }
 }

@@ -58,6 +58,80 @@ pub(super) async fn team_keys_in_window(
     .await?)
 }
 
+pub(super) async fn delete_deployment_day(
+    executor: impl sqlx::PgExecutor<'_>,
+    day: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/delete_deployment_day.sql",
+        day,
+        api_key,
+        model
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn prune_unpriced_deployments(
+    executor: impl sqlx::PgExecutor<'_>,
+    day: &str,
+    api_key: &str,
+    cutoff: chrono::DateTime<chrono::Utc>,
+    model_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/prune_unpriced_deployments.sql",
+        day,
+        api_key,
+        cutoff,
+        model_ids
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn insert_deployment_charges(
+    executor: impl sqlx::PgExecutor<'_>,
+    day: &str,
+    api_key: &str,
+    model: &str,
+    charges: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/insert_deployment_charges.sql",
+        day,
+        api_key,
+        model,
+        sqlx::types::Json(charges) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn upsert_deployment_charges(
+    executor: impl sqlx::PgExecutor<'_>,
+    day: &str,
+    api_key: &str,
+    model: &str,
+    charges: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/upsert_deployment_charges.sql",
+        day,
+        api_key,
+        model,
+        sqlx::types::Json(charges) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

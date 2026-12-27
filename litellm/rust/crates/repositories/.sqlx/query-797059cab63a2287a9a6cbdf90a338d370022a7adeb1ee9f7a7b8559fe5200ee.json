@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DailyTeamSpend\" (\n    id, team_id, date, api_key, model, model_group, custom_llm_provider,\n    mcp_namespaced_tool_name, endpoint, ptu_flat_cost, created_at, updated_at\n)\nSELECT gen_random_uuid()::text, charge.team_id, $1, $2, $3, charge.model_name,\n       '', '', '', charge.flat_cost,\n       date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC',\n       date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($4::jsonb) AS charge(team_id text, model_name text, flat_cost double precision)\nON CONFLICT (team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint)\nDO UPDATE SET model_group = EXCLUDED.model_group,\n              ptu_flat_cost = EXCLUDED.ptu_flat_cost,\n              updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "797059cab63a2287a9a6cbdf90a338d370022a7adeb1ee9f7a7b8559fe5200ee"
+}

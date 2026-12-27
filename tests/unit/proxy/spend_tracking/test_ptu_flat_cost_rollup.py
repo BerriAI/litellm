@@ -11,7 +11,6 @@ import pytest
 import litellm.proxy.spend_tracking.ptu_flat_cost_rollup as ptu_rollup
 from litellm.constants import PTU_ROLLUP_MAX_BACKFILL_DAYS, PTU_SENTINEL_API_KEY
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
-from litellm.types.router import ModelInfo
 from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     PTUModel,
     _active_hours_on_day,
@@ -21,6 +20,7 @@ from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     run_ptu_flat_cost_rollup,
     run_scheduled_ptu_rollup,
 )
+from litellm.types.router import ModelInfo
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -2228,18 +2228,6 @@ async def test_a_router_left_on_the_proxy_module_is_not_scanned(monkeypatch):
     assert loaded.scanned_ids == frozenset()
 
 
-def test_the_prune_filter_is_a_plain_dict():
-    """The query builder serialises the mapping it is handed and rejects a read-only view of
-    one, which the in-memory table in these tests accepts happily. Only a live run caught it."""
-    chunk = ("dep-a", "dep-b")
-    predicate = ptu_rollup._prune_filter(date_str=DAY.isoformat(), cutoff=datetime.now(timezone.utc), chunk=chunk)
-
-    assert type(predicate) is dict
-    assert type(predicate["updated_at"]) is dict
-    assert type(predicate["model"]) is dict
-    assert predicate["model"]["in"] == chunk
-
-
 @pytest.mark.asyncio
 async def test_a_run_that_scanned_nothing_issues_no_delete_statements():
     """The window where a master-key rotation wipes and recreates the model table. A run that
@@ -2330,7 +2318,8 @@ async def test_a_shared_deployment_with_a_closed_window_is_reported_lapsed_once(
     alert.assert_awaited_once()
 
 
-def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.asyncio
+async def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch: pytest.MonkeyPatch):
     """The seven column upsert has no matching constraint under the nine column key, so the day is deleted and created."""
     from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 
@@ -2340,7 +2329,10 @@ def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live
         team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
     )
 
-    ptu_rollup._queue_deployment_day(batch, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,)))
+    client: Final = types.SimpleNamespace(db=types.SimpleNamespace(batch_=lambda: batch))
+    await ptu_rollup._replace_deployment_day(
+        client, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,))
+    )
 
     assert batch._queued == [({"date": "2026-12-01", "api_key": PTU_SENTINEL_API_KEY, "model": "m1"}, None)]
     assert batch.created == [

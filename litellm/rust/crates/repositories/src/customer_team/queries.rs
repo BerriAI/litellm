@@ -253,3 +253,15 @@ pub(super) async fn customer_reset_page(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn budget_alert_details(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_team/queries/budget_alert_details.sql",
+        customer_team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}

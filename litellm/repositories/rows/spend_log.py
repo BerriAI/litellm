@@ -223,7 +223,7 @@ class SpendLogRowsRepository:
             selection,
             use_writer=rust_database.read_from_writer(use_writer),
         )
-        return rust_database.raw_rows(stored, float_columns=("spend"), timestamp_columns=("start_time", "end_time"))
+        return rust_database.raw_rows(stored, float_columns=("spend",), timestamp_columns=("start_time", "end_time"))
 
     async def team_spend_by_user(
         self,
@@ -566,3 +566,160 @@ class SpendLogRowsRepository:
 
     async def disable_bitmap_scans(self) -> int:
         return await self._repository.disable_bitmap_scans()
+
+    async def owners_by_request(self, lookup_id: str, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owners_by_request(
+            lookup_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def payload_by_request(
+        self, lookup_id: str, unrestricted: bool, owner: str | None, teams: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.payload_by_request(
+            lookup_id, (unrestricted, owner, list(teams)), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def owners_by_call(
+        self, lookup_id: str, start: datetime | None, end: datetime | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owners_by_call(
+            lookup_id,
+            rust_database.utc(start) if start is not None else None,
+            rust_database.utc(end) if end is not None else None,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def payload_by_call(
+        self,
+        lookup_id: str,
+        start: datetime | None,
+        end: datetime | None,
+        unrestricted: bool,
+        owner: str | None,
+        teams: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.payload_by_call(
+            lookup_id,
+            (
+                rust_database.utc(start) if start is not None else None,
+                rust_database.utc(end) if end is not None else None,
+            ),
+            (unrestricted, owner, list(teams)),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def tag_breakdown(
+        self,
+        unrestricted: bool,
+        owner: str | None,
+        teams: Sequence[str],
+        start: datetime | None,
+        end: datetime | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.tag_breakdown(
+            (unrestricted, owner, list(teams)),
+            (
+                rust_database.utc(start) if start is not None else None,
+                rust_database.utc(end) if end is not None else None,
+            ),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def session_logs(
+        self,
+        session_id: str,
+        take: int,
+        skip: int,
+        unrestricted: bool,
+        owner: str | None,
+        teams: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.session_logs(
+            session_id,
+            (take, skip),
+            (unrestricted, owner, list(teams)),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("startTime", "endTime", "completionStartTime"), float_columns=("spend",)
+        )
+
+    async def daily_summary(
+        self,
+        start: datetime,
+        end: datetime,
+        api_key: str | None,
+        request_id: str | None,
+        user_id: str | None,
+        organizations: Sequence[str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.daily_summary(
+            (rust_database.utc(start), rust_database.utc(end)),
+            (api_key, request_id, user_id, list(organizations) if organizations is not None else None),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def session_totals(
+        self,
+        session_ids: Sequence[str],
+        api_keys: Sequence[str],
+        name_size: int,
+        take: int,
+        organizations: Sequence[str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.session_totals(
+            list(session_ids),
+            list(api_keys),
+            (name_size, take),
+            list(organizations) if organizations is not None else None,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("session_total_spend", "mcp_tool_call_spend"))
+
+    async def legacy_logs(
+        self,
+        start: datetime | None,
+        end: datetime | None,
+        api_key: str | None,
+        request_id: str | None,
+        user_id: str | None,
+        organizations: Sequence[str] | None,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_SpendLogs]":
+        from prisma.models import LiteLLM_SpendLogs
+
+        stored: Final = await self._repository.legacy_logs(
+            (
+                rust_database.utc(start) if start is not None else None,
+                rust_database.utc(end) if end is not None else None,
+            ),
+            (api_key, request_id, user_id, list(organizations) if organizations is not None else None),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_SpendLogs.model_validate_json(row) for row in stored]
+
+    async def count_session_logs(
+        self, session_id: str, unrestricted: bool, owner: str | None, teams: Sequence[str], *, use_writer: bool = False
+    ) -> int:
+        return await self._repository.count_session_logs(
+            session_id, (unrestricted, owner, list(teams)), use_writer=rust_database.read_from_writer(use_writer)
+        )

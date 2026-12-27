@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT DISTINCT \"user\", team_id\nFROM \"LiteLLM_SpendLogs\"\nWHERE litellm_call_id = $1::text\n  AND ($2::timestamptz IS NULL OR \"startTime\" >= ($2 AT TIME ZONE 'UTC'))\n  AND ($3::timestamptz IS NULL OR \"startTime\" <= ($3 AT TIME ZONE 'UTC'))\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "79da8f0757edefd76edcbb7f7b308fecb92f1ca963cf4cc5700bcd11edde5bd8"
+}

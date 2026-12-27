@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import uuid
 from collections.abc import Iterator, Mapping
@@ -22,7 +23,7 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, write_rows
-from integration._support.prisma_clients import connected_proxy_prisma
+from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
@@ -312,7 +313,7 @@ def test_with_attribution_off_team_activity_reports_no_ptu_hours(ledger: _Ledger
 async def _rollup(day: date) -> None:
     from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import run_ptu_flat_cost_rollup
 
-    async with connected_proxy_prisma() as prisma:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as prisma:
         await run_ptu_flat_cost_rollup(prisma, target_date=day)
 
 

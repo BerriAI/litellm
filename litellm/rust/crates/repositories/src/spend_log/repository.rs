@@ -1432,6 +1432,215 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn owners_by_request(
+        &self,
+        lookup_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::owners_by_request(db, lookup_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn payload_by_request(
+        &self,
+        input: PayloadByRequestParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::payload_by_request(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn owners_by_call(
+        &self,
+        lookup_id: &str,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::owners_by_call(db, lookup_id, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn payload_by_call(
+        &self,
+        input: PayloadByCallParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::payload_by_call(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn tag_breakdown(
+        &self,
+        input: TagBreakdownParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::tag_breakdown(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn session_logs(
+        &self,
+        input: SessionLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::session_logs(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn daily_summary(
+        &self,
+        input: DailySummaryParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::daily_summary(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn session_totals(
+        &self,
+        input: SessionTotalsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::session_totals(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn legacy_logs(
+        &self,
+        input: LegacyLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::legacy_logs(db, input).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_session_logs(
+        &self,
+        input: CountSessionLogsParams<'_>,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_session_logs(db, input).await
+                    })
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -2003,4 +2212,79 @@ pub struct ReportForUserParams<'a> {
     pub user_id: &'a str,
     pub team_id: Option<&'a str>,
     pub customer_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PayloadByRequestParams<'a> {
+    pub lookup_id: &'a str,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct PayloadByCallParams<'a> {
+    pub lookup_id: &'a str,
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    pub end: Option<chrono::DateTime<chrono::Utc>>,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct TagBreakdownParams<'a> {
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    pub end: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SessionLogsParams<'a> {
+    pub session_id: &'a str,
+    pub take: i64,
+    pub skip: i64,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct DailySummaryParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub api_key: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub user_id: Option<&'a str>,
+    pub organizations: Option<&'a [String]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SessionTotalsParams<'a> {
+    pub session_ids: &'a [String],
+    pub api_keys: &'a [String],
+    pub name_size: i32,
+    pub take: i32,
+    pub organizations: Option<&'a [String]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct LegacyLogsParams<'a> {
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    pub end: Option<chrono::DateTime<chrono::Utc>>,
+    pub api_key: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub user_id: Option<&'a str>,
+    pub organizations: Option<&'a [String]>,
+    pub take: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct CountSessionLogsParams<'a> {
+    pub session_id: &'a str,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
 }
