@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Final, NamedTuple, TypedDict
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
 from typing_extensions import ReadOnly
 
+from litellm import repositories
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
@@ -103,7 +103,7 @@ class _UserTable(PrismaTableRepository["prisma_models.LiteLLM_UserTable"]):
 
 
 async def _insert_or_read(
-    users: database_rows.UserRowsRepository, user_id: str, data: Mapping[str, object]
+    users: "repositories.rows.UserRowsRepository", user_id: str, data: Mapping[str, object]
 ) -> "prisma_models.LiteLLM_UserTable":
     return await insert_or_read(
         lambda: users.insert_user_if_new(data), lambda: users.record_by_user_id(user_id, use_writer=True)
@@ -128,7 +128,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_ids(self, ids: Iterable[str]) -> list[LiteLLM_UserTable]:
         rows: Final = await fetch_in_chunks(
             ids,
-            lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(
+            lambda chunk: repositories.rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(
                 chunk, use_writer=self._use_writer
             ),
         )
@@ -137,7 +137,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_sso_ids(self, ids: Iterable[str]) -> list[LiteLLM_UserTable]:
         rows: Final = await fetch_in_chunks(
             ids,
-            lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_sso_user_id_in(
+            lambda chunk: repositories.rows.UserRowsRepository(self.prisma_client).records_by_sso_user_id_in(
                 chunk, use_writer=self._use_writer
             ),
         )
@@ -156,7 +156,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         )
 
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
-        users: Final = database_rows.UserRowsRepository(self.prisma_client)
+        users: Final = repositories.rows.UserRowsRepository(self.prisma_client)
         if id_field == "user_id":
             return self._to_model(await users.record_by_user_id(id_value, use_writer=self._use_writer))
         if id_field == "sso_user_id":
@@ -279,7 +279,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         unique: Final = sorted(frozenset(user_emails))
         pages: Final = tuple(
             [
-                await database_rows.UserRowsRepository(self.prisma_client).records_by_emails(
+                await repositories.rows.UserRowsRepository(self.prisma_client).records_by_emails(
                     unique[start : start + IN_LIST_CHUNK_SIZE], use_writer=self._use_writer
                 )
                 for start in range(0, len(unique), IN_LIST_CHUNK_SIZE)
@@ -290,7 +290,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in an organization."""
         return self._to_model_list(
-            await database_rows.UserRowsRepository(self.prisma_client).records_by_organization_id(
+            await repositories.rows.UserRowsRepository(self.prisma_client).records_by_organization_id(
                 organization_id, use_writer=self._use_writer
             )
         )
@@ -298,7 +298,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in a team."""
         return self._to_model_list(
-            await database_rows.UserRowsRepository(self.prisma_client).records_by_teams_has(
+            await repositories.rows.UserRowsRepository(self.prisma_client).records_by_teams_has(
                 team_id, use_writer=self._use_writer
             )
         )
@@ -307,7 +307,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         self, tx: database_transactions.QueryTransaction
     ) -> tuple[SCIMPlaceholder, ...]:
         """Users with no SSO id and no virtual keys whose id is another user's SSO id or email."""
-        rows: Final = await database_rows.UserRowsRepository(tx).shadowing_placeholders()
+        rows: Final = await repositories.rows.UserRowsRepository(tx).shadowing_placeholders()
         return _PLACEHOLDER_ROWS_ADAPTER.validate_python(rows)
 
     async def count_billable_users(self) -> int:
@@ -318,13 +318,15 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         null, or true all count, so seats are counted as total users minus
         the deactivated ones.
         """
-        return await database_rows.UserRowsRepository(self.prisma_client).billable_users(use_writer=self._use_writer)
+        return await repositories.rows.UserRowsRepository(self.prisma_client).billable_users(
+            use_writer=self._use_writer
+        )
 
     async def upsert_user(
         self, data: Mapping[str, object], *, allow_existing: bool = True
     ) -> "prisma_models.LiteLLM_UserTable | None":
         """Return the user row, or None when a new free SSO user would exceed capacity."""
-        users: Final = database_rows.UserRowsRepository(self.prisma_client)
+        users: Final = repositories.rows.UserRowsRepository(self.prisma_client)
         scope: Final = _FREE_SSO_CREATION.get()
         user_id: Final = data["user_id"]
         if not isinstance(user_id, str):
@@ -336,7 +338,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             return await _insert_or_read(users, user_id, data)
 
         async with database_transactions.transaction(self.prisma_client, mode="read_committed") as transaction:
-            locked: Final = database_rows.UserRowsRepository(transaction)
+            locked: Final = repositories.rows.UserRowsRepository(transaction)
             await locked.lock_free_sso_seats()
             existing: Final = await locked.record_by_user_id(user_id)
             if existing is not None:
@@ -406,7 +408,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        stored: Final = await database_rows.UserRowsRepository(self.prisma_client).create_user_record(data)
+        stored: Final = await repositories.rows.UserRowsRepository(self.prisma_client).create_user_record(data)
         model: Final = self._to_model(stored)
         assert model is not None
         return model
@@ -474,16 +476,18 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
 
         if not data:
             return self._to_model(
-                await database_rows.UserRowsRepository(self.prisma_client).record_by_user_id(user_id, use_writer=True)
+                await repositories.rows.UserRowsRepository(self.prisma_client).record_by_user_id(
+                    user_id, use_writer=True
+                )
             )
-        return self._to_model(await database_rows.UserRowsRepository(self.prisma_client).update_user(user_id, data))
+        return self._to_model(await repositories.rows.UserRowsRepository(self.prisma_client).update_user(user_id, data))
 
     async def delete_user(self, user_id: str) -> LiteLLM_UserTable | None:
         """Delete a user."""
-        return self._to_model(await database_rows.UserRowsRepository(self.prisma_client).delete_by_user_id(user_id))
+        return self._to_model(await repositories.rows.UserRowsRepository(self.prisma_client).delete_by_user_id(user_id))
 
     async def update_spend(self, user_id: str, spend: float) -> LiteLLM_UserTable | None:
         """Update user spend."""
         return self._to_model(
-            await database_rows.UserRowsRepository(self.prisma_client).update_user(user_id, {"spend": spend})
+            await repositories.rows.UserRowsRepository(self.prisma_client).update_user(user_id, {"spend": spend})
         )

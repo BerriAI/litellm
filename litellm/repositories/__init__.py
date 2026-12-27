@@ -2,6 +2,10 @@
 Repository classes for database operations.
 """
 
+from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.autorouter_session_repository import AutoRouterSessionRepository
 from litellm.repositories.budget_repository import BudgetRepository
@@ -87,6 +91,16 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+
+if TYPE_CHECKING:
+    from . import rows as rows
+else:
+
+    def __getattr__(name: str) -> ModuleType:
+        if name == "rows":
+            return import_module("litellm.repositories.rows")
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AccessGroupRepository",

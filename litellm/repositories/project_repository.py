@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+from litellm import repositories
 from litellm.models.project import LiteLLM_ProjectTable
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -36,7 +36,7 @@ class _RawQueries(Protocol):
 async def project_model_spend(database: _RawQueries, project_id: str) -> Mapping[str, float]:
     """Spend per model across every key the project owns or owned, from the daily spend rollup."""
     rows: Final = _MODEL_SPEND_ROWS.validate_python(
-        await database_rows.ProjectRowsRepository(database).project_model_spend(project_id)
+        await repositories.rows.ProjectRowsRepository(database).project_model_spend(project_id)
     )
     return {row.model: row.spend for row in rows}
 
@@ -67,19 +67,21 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
         if id_field != "project_id":
             raise ValueError(f"Unknown unique field {id_field!r}")
         return self._to_model(
-            await database_rows.ProjectRowsRepository(self.prisma_client).record_by_project_id(project_id)
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).record_by_project_id(project_id)
         )
 
     async def find_by_alias(self, project_alias: str) -> LiteLLM_ProjectTable | None:
         """Find a project by alias."""
         return self._to_model(
-            await database_rows.ProjectRowsRepository(self.prisma_client).first_record_by_project_alias(project_alias)
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).first_record_by_project_alias(
+                project_alias
+            )
         )
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_ProjectTable]:
         """Find all projects belonging to a team."""
         return self._to_model_list(
-            await database_rows.ProjectRowsRepository(self.prisma_client).records_by_team_id(team_id)
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).records_by_team_id(team_id)
         )
 
     async def update_project(
@@ -121,17 +123,19 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
             data["object_permission_id"] = object_permission_id
 
         return self._to_model(
-            await database_rows.ProjectRowsRepository(self.prisma_client).update_project(project_id, data)
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).update_project(project_id, data)
         )
 
     async def delete_project(self, project_id: str) -> LiteLLM_ProjectTable | None:
         """Delete a project."""
         return self._to_model(
-            await database_rows.ProjectRowsRepository(self.prisma_client).delete_by_project_id(project_id)
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).delete_by_project_id(project_id)
         )
 
     async def update_spend(self, project_id: str, spend: float) -> LiteLLM_ProjectTable | None:
         """Update project spend."""
         return self._to_model(
-            await database_rows.ProjectRowsRepository(self.prisma_client).update_project(project_id, {"spend": spend})
+            await repositories.rows.ProjectRowsRepository(self.prisma_client).update_project(
+                project_id, {"spend": spend}
+            )
         )

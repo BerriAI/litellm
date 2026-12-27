@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
+from litellm import repositories
 from litellm.models.budget import LiteLLM_BudgetTable
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -65,7 +65,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
         if id_field != "budget_id":
             raise ValueError("A budget can only be looked up by budget_id")
         return self._to_model(
-            await database_rows.BudgetRowsRepository(self._prisma_client).record_by_budget_id(budget_id)
+            await repositories.rows.BudgetRowsRepository(self._prisma_client).record_by_budget_id(budget_id)
         )
 
     async def find_end_user_default(self, budget_id: str) -> LiteLLM_BudgetTable | BudgetWithWindows | None:
@@ -124,7 +124,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
         if allowed_models is not None:
             data["allowed_models"] = allowed_models
 
-        record: Final = await database_rows.BudgetRowsRepository(self._prisma_client).insert_values(
+        record: Final = await repositories.rows.BudgetRowsRepository(self._prisma_client).insert_values(
             {**data, "created_by": created_by, "updated_by": created_by}
         )
         model: Final = self._to_model(record)
@@ -163,7 +163,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
         if allowed_models is not None:
             data["allowed_models"] = allowed_models
 
-        record: Final = await database_rows.BudgetRowsRepository(self._prisma_client).change_values(
+        record: Final = await repositories.rows.BudgetRowsRepository(self._prisma_client).change_values(
             budget_id, {**data, "updated_by": updated_by}
         )
         return self._to_model(record)
@@ -175,7 +175,7 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
         recreating the tier opens a new window even when no advance ran. Read
         on the writer, so a lagging replica cannot show a tier another sweep
         already advanced as still due."""
-        rows: Final = await database_rows.BudgetRowsRepository(self._prisma_client).due_tier_windows(
+        rows: Final = await repositories.rows.BudgetRowsRepository(self._prisma_client).due_tier_windows(
             budget_ids, due_before, use_writer=True
         )
         return MappingProxyType({row.budget_id: _window_name(row) for row in rows})
@@ -183,5 +183,5 @@ class BudgetRepository(BaseRepository[LiteLLM_BudgetTable]):
     async def delete_budget(self, budget_id: str) -> LiteLLM_BudgetTable | None:
         """Delete a budget record."""
         return self._to_model(
-            await database_rows.BudgetRowsRepository(self._prisma_client).delete_by_budget_id(budget_id)
+            await repositories.rows.BudgetRowsRepository(self._prisma_client).delete_by_budget_id(budget_id)
         )

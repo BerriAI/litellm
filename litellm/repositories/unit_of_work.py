@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from math import isfinite, ulp
 from typing import Final, Literal, TypeAlias
 
-from litellm.repositories import rows as database_rows
+from litellm import repositories
 from litellm.repositories import transactions
 from litellm.repositories.rust_database import utc
 
@@ -237,11 +237,11 @@ async def spend_reset_unit_of_work(client: object) -> AsyncGenerator[SpendResetU
     yield batch
     async with transactions.transaction(client, timeout_ms=30000) as tx:
         for keys, guarded_keys in _reset_pages(batch.keys.rows):
-            await database_rows.KeyLookupRowsRepository(tx).reset_spend_page(keys, guarded_keys)
+            await repositories.rows.KeyLookupRowsRepository(tx).reset_spend_page(keys, guarded_keys)
         for users, guarded_users in _reset_pages(batch.users.rows):
-            await database_rows.UserRowsRepository(tx).reset_spend_page(users, guarded_users)
+            await repositories.rows.UserRowsRepository(tx).reset_spend_page(users, guarded_users)
         for teams, guarded_teams in _reset_pages(batch.teams.rows):
-            await database_rows.TeamRowsRepository(tx).reset_spend_page(teams, guarded_teams)
+            await repositories.rows.TeamRowsRepository(tx).reset_spend_page(teams, guarded_teams)
 
 
 @asynccontextmanager
@@ -251,13 +251,13 @@ async def budget_cascade_unit_of_work(
     batch: Final = BudgetCascadeUnitOfWork(tuple(budget_ids))
     yield batch
     async with transactions.transaction(client, timeout_ms=30000) as tx:
-        organizations: Final = database_rows.OrganizationRowsRepository(tx)
-        team_memberships: Final = database_rows.TeamMembershipRowsRepository(tx)
-        keys: Final = database_rows.KeyLookupRowsRepository(tx)
-        projects: Final = database_rows.ProjectRowsRepository(tx)
-        tags: Final = database_rows.TagRowsRepository(tx)
-        model_access_groups: Final = database_rows.ModelAccessGroupBudgetRowsRepository(tx)
-        customer_organizations: Final = database_rows.CustomerOrganizationRowsRepository(tx)
+        organizations: Final = repositories.rows.OrganizationRowsRepository(tx)
+        team_memberships: Final = repositories.rows.TeamMembershipRowsRepository(tx)
+        keys: Final = repositories.rows.KeyLookupRowsRepository(tx)
+        projects: Final = repositories.rows.ProjectRowsRepository(tx)
+        tags: Final = repositories.rows.TagRowsRepository(tx)
+        model_access_groups: Final = repositories.rows.ModelAccessGroupBudgetRowsRepository(tx)
+        customer_organizations: Final = repositories.rows.CustomerOrganizationRowsRepository(tx)
         await organizations.lock_reset_rows(batch.budget_ids)
         await team_memberships.lock_reset_rows(batch.budget_ids)
         await keys.lock_reset_rows(batch.budget_ids)
@@ -281,7 +281,7 @@ async def budget_cascade_unit_of_work(
         if batch.customer_organizations.rows:
             await customer_organizations.reset_linked_spend(_encode(batch.customer_organizations.rows))
 
-        budgets: Final = database_rows.BudgetRowsRepository(tx)
+        budgets: Final = repositories.rows.BudgetRowsRepository(tx)
         if batch.budgets.windows:
             await budgets.advance_reset_windows(_encode(batch.budgets.windows))
         for window in batch.budgets.credit_windows:
@@ -299,9 +299,9 @@ async def customer_spend_reset_unit_of_work(
     yield batch
     async with transactions.transaction(client, timeout_ms=30000) as tx:
         if table == "litellm_customerteamtable":
-            await database_rows.CustomerTeamRowsRepository(tx).reset_window_spend(_encode(batch.rows))
+            await repositories.rows.CustomerTeamRowsRepository(tx).reset_window_spend(_encode(batch.rows))
         else:
-            await database_rows.CustomerMemberRowsRepository(tx).reset_window_spend(_encode(batch.rows))
+            await repositories.rows.CustomerMemberRowsRepository(tx).reset_window_spend(_encode(batch.rows))
 
 
 @asynccontextmanager
@@ -309,4 +309,4 @@ async def enduser_spend_reset_unit_of_work(client: object) -> AsyncGenerator[Win
     batch: Final = WindowedSpendResetWrites()
     yield batch
     async with transactions.transaction(client, timeout_ms=30000) as tx:
-        await database_rows.EndUserRowsRepository(tx).reset_window_spend(_encode(batch.rows))
+        await repositories.rows.EndUserRowsRepository(tx).reset_window_spend(_encode(batch.rows))

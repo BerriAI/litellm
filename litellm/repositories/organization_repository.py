@@ -5,8 +5,8 @@ Organization repository for database operations on LiteLLM_OrganizationTable.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from litellm import repositories
 from litellm.models.organization import LiteLLM_OrganizationTable
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -39,7 +39,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         if id_field != "organization_id":
             raise ValueError(f"Unknown unique field {id_field!r}")
         return self._to_model(
-            await database_rows.OrganizationRowsRepository(self.prisma_client).record_by_organization_id(
+            await repositories.rows.OrganizationRowsRepository(self.prisma_client).record_by_organization_id(
                 organization_id
             )
         )
@@ -63,13 +63,13 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
     async def find_by_alias(self, organization_alias: str) -> LiteLLM_OrganizationTable | None:
         """Find an organization by alias."""
         return self._to_model(
-            await database_rows.OrganizationRowsRepository(self.prisma_client).first_record_by_organization_alias(
+            await repositories.rows.OrganizationRowsRepository(self.prisma_client).first_record_by_organization_alias(
                 organization_alias
             )
         )
 
     async def for_email_delivery(self, organization_id: str) -> "prisma_models.LiteLLM_OrganizationTable | None":
-        return await database_rows.OrganizationRowsRepository(self._prisma_client).record_by_organization_id(
+        return await repositories.rows.OrganizationRowsRepository(self._prisma_client).record_by_organization_id(
             organization_id, use_writer=True
         )
 
@@ -99,7 +99,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        stored: Final = await database_rows.OrganizationRowsRepository(self.prisma_client).create_organization(data)
+        stored: Final = await repositories.rows.OrganizationRowsRepository(self.prisma_client).create_organization(data)
         model: Final = self._to_model(stored)
         assert model is not None
         return model
@@ -128,7 +128,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
             data["object_permission_id"] = object_permission_id
 
         return self._to_model(
-            await database_rows.OrganizationRowsRepository(self.prisma_client).update_organization(
+            await repositories.rows.OrganizationRowsRepository(self.prisma_client).update_organization(
                 organization_id, data
             )
         )
@@ -136,13 +136,13 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
     async def delete_organization(self, organization_id: str) -> LiteLLM_OrganizationTable | None:
         """Delete an organization."""
         return self._to_model(
-            await database_rows.OrganizationRowsRepository(self.prisma_client).delete_organization(organization_id)
+            await repositories.rows.OrganizationRowsRepository(self.prisma_client).delete_organization(organization_id)
         )
 
     async def update_spend(self, organization_id: str, spend: float) -> LiteLLM_OrganizationTable | None:
         """Update organization spend."""
         return self._to_model(
-            await database_rows.OrganizationRowsRepository(self.prisma_client).update_organization(
+            await repositories.rows.OrganizationRowsRepository(self.prisma_client).update_organization(
                 organization_id, {"spend": spend}
             )
         )

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import repositories
 from litellm.models.model import LiteLLM_ProxyModelTable
-from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -94,24 +94,24 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         if id_field != "model_id":
             raise ValueError(f"Unknown unique field {id_field!r}")
         return self._to_model(
-            await database_rows.ProxyModelRowsRepository(self.prisma_client).record_by_model_id(model_id)
+            await repositories.rows.ProxyModelRowsRepository(self.prisma_client).record_by_model_id(model_id)
         )
 
     async def find_by_name(self, model_name: str) -> list[LiteLLM_ProxyModelTable]:
         """Find models by name."""
-        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_name(
+        records: Final = await repositories.rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_name(
             model_name
         )
         return self._to_model_list(records)
 
     async def find_all(self) -> list[LiteLLM_ProxyModelTable]:
         """Find all models."""
-        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records()
+        records: Final = await repositories.rows.ProxyModelRowsRepository(self._prisma_client).records()
         return self._to_model_list(records)
 
     async def find_all_except(self, model_id: str) -> Sequence[LiteLLM_ProxyModelTable]:
         """Find every model except the row currently being updated."""
-        records: Final = await database_rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_id_not(
+        records: Final = await repositories.rows.ProxyModelRowsRepository(self._prisma_client).records_by_model_id_not(
             model_id
         )
         return tuple(self._to_model_list(records))
@@ -150,7 +150,7 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         if model_info is not None:
             data["model_info"] = json.dumps(model_info)
 
-        record: Final = await database_rows.ProxyModelRowsRepository(self.prisma_client).insert_deployment(data)
+        record: Final = await repositories.rows.ProxyModelRowsRepository(self.prisma_client).insert_deployment(data)
         model: Final = self._to_model(record)
         assert model is not None
         return model
@@ -176,7 +176,7 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         if blocked is not None:
             data["blocked"] = blocked
 
-        record: Final = await database_rows.ProxyModelRowsRepository(self.prisma_client).change_deployment(
+        record: Final = await repositories.rows.ProxyModelRowsRepository(self.prisma_client).change_deployment(
             model_id, data
         )
         return self._to_model(record)
@@ -184,7 +184,7 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
     async def delete_model(self, model_id: str) -> LiteLLM_ProxyModelTable | None:
         """Delete a model."""
         return self._to_model(
-            await database_rows.ProxyModelRowsRepository(self.prisma_client).delete_by_model_id(model_id)
+            await repositories.rows.ProxyModelRowsRepository(self.prisma_client).delete_by_model_id(model_id)
         )
 
     async def block_model(self, model_id: str, updated_by: str) -> LiteLLM_ProxyModelTable | None:

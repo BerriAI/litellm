@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm import repositories
 from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, FallbackRulesEditor, SavedFallbackRule
-from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
@@ -109,7 +109,7 @@ class ConfigRepository:
 
     async def get_param(self, param_name: str) -> ConfigParam | None:
         """Get a config parameter from the database."""
-        record: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
+        record: Final = await repositories.rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
             param_name, use_writer=self._use_writer
         )
         if record is None:
@@ -122,7 +122,7 @@ class ConfigRepository:
     async def set_param(self, param_name: str, param_value: object) -> ConfigParam:
         """Set a config parameter in the database."""
         value_json: Final = json.dumps(param_value) if not isinstance(param_value, str) else param_value
-        await database_rows.ConfigRowsRepository(self._prisma_client).upsert_setting(param_name, value_json)
+        await repositories.rows.ConfigRowsRepository(self._prisma_client).upsert_setting(param_name, value_json)
         return ConfigParam(param_name=param_name, param_value=param_value)
 
     async def model_deprecations_enabled(self) -> bool:
@@ -140,12 +140,12 @@ class ConfigRepository:
         await self.set_param("prompt_cache_alerts_enabled", enabled)
 
     async def set_param_if_revision(self, param_name: str, param_value: object, revision: int) -> bool:
-        repository: Final = database_rows.ConfigRowsRepository(self.prisma_client)
+        repository: Final = repositories.rows.ConfigRowsRepository(self.prisma_client)
         change: Final = repository.initialize_revision if revision == 0 else repository.change_revision
         return bool(await change(param_name, json.dumps(param_value), revision))
 
     async def saved_rules(self, fallback_key: str) -> Sequence[SavedFallbackRule] | None:
-        row: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
+        row: Final = await repositories.rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
             ROUTER_SETTINGS_PARAM, use_writer=self._use_writer
         )
         if row is None:
@@ -158,7 +158,7 @@ class ConfigRepository:
     async def edit_rules(self, fallback_key: str, edit: FallbackRulesEditor) -> FallbackRulesEdit:
         param_name: Final = ROUTER_SETTINGS_PARAM
         async with database_transactions.transaction(self.prisma_client) as transaction:
-            settings: Final = database_rows.ConfigRowsRepository(transaction)
+            settings: Final = repositories.rows.ConfigRowsRepository(transaction)
             await settings.lock_config_param(param_name)
             row: Final = await settings.record_by_param_name(param_name)
             value, result = _edited_router_settings(None if row is None else row.param_value, fallback_key, edit)
@@ -171,7 +171,7 @@ class ConfigRepository:
         land. ``edit`` is given its value, None while it is not set, and returns the value to save, or None to
         save nothing, with what to answer."""
         async with database_transactions.transaction(self.prisma_client) as transaction:
-            settings: Final = database_rows.ConfigRowsRepository(transaction)
+            settings: Final = repositories.rows.ConfigRowsRepository(transaction)
             await settings.lock_config_param(param_name)
             row: Final = await settings.record_by_param_name(param_name)
             stored: Final = None if row is None else row.param_value
@@ -183,4 +183,4 @@ class ConfigRepository:
 
     async def delete_params_older_than(self, prefix: str, before: datetime) -> int:
         """Expire operational config records using the timestamp written by revision claims."""
-        return await database_rows.ConfigRowsRepository(self.prisma_client).delete_stale_params(prefix, before)
+        return await repositories.rows.ConfigRowsRepository(self.prisma_client).delete_stale_params(prefix, before)

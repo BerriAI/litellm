@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
 
+from litellm import repositories
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.verification_token import (
     LiteLLM_VerificationToken,
 )
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import (
     BaseRepository,
@@ -110,7 +110,8 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def find_by_tokens(self, tokens: Iterable[str]) -> list[LiteLLM_VerificationToken]:
         rows: Final = await fetch_in_chunks(
-            tokens, lambda chunk: database_rows.KeyLookupRowsRepository(self.prisma_client).records_by_token_in(chunk)
+            tokens,
+            lambda chunk: repositories.rows.KeyLookupRowsRepository(self.prisma_client).records_by_token_in(chunk),
         )
         return self._to_model_list(rows)
 
@@ -133,7 +134,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         return LiteLLM_VerificationToken.model_validate(data)
 
     async def find_by_id(self, token: str, id_field: str = "token") -> LiteLLM_VerificationToken | None:
-        repository: Final = database_rows.KeyLookupRowsRepository(self.prisma_client)
+        repository: Final = repositories.rows.KeyLookupRowsRepository(self.prisma_client)
         if id_field == "key_id":
             return self._to_model(await repository.record_by_key_id(token))
         if id_field != "token":
@@ -142,7 +143,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def find_by_alias(self, key_alias: str) -> LiteLLM_VerificationToken | None:
         """Find a token by key alias."""
-        records: Final[Sequence[PrismaVerificationToken]] = await database_rows.KeyLookupRowsRepository(
+        records: Final[Sequence[PrismaVerificationToken]] = await repositories.rows.KeyLookupRowsRepository(
             self._prisma_client
         ).records_by_key_alias(key_alias)
         if records:
@@ -179,7 +180,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_VerificationToken]:
         """Find all tokens belonging to a team."""
-        records: Final[Sequence[PrismaVerificationToken]] = await database_rows.KeyLookupRowsRepository(
+        records: Final[Sequence[PrismaVerificationToken]] = await repositories.rows.KeyLookupRowsRepository(
             self._prisma_client
         ).records_by_team_id(team_id)
         return self._to_model_list(records)
@@ -216,5 +217,5 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
     async def update_spend(self, token: str, spend: float) -> LiteLLM_VerificationToken | None:
         """Update token spend."""
         return self._to_model(
-            await database_rows.KeyLookupRowsRepository(self.prisma_client).update_spend_by_token(token, spend)
+            await repositories.rows.KeyLookupRowsRepository(self.prisma_client).update_spend_by_token(token, spend)
         )

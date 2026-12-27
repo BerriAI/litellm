@@ -4,8 +4,8 @@ Repository for the auto-router per-session rollup (LiteLLM_AutoRouterSession).
 
 from typing import TYPE_CHECKING, Final
 
+from litellm import repositories
 from litellm.models.autorouter_session import LiteLLM_AutoRouterSession
-from litellm.repositories import rows as database_rows
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -33,7 +33,7 @@ class AutoRouterSessionRepository(BaseRepository[LiteLLM_AutoRouterSession]):
         The key is the row's own partition, not a filter over a wider read: the spend writer keyed the
         row under the caller's api_key, so a key can only ever see what it wrote itself.
         """
-        record: Final = await database_rows.AutoRouterSessionRowsRepository(
+        record: Final = await repositories.rows.AutoRouterSessionRowsRepository(
             self._prisma_client
         ).first_record_by_api_key_and_session_id_by_last_turn_at_desc(api_key, session_id)
         return self._to_model(record)

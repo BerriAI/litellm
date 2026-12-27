@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
+from litellm import repositories
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database, transactions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustSpendLogRepository
@@ -75,7 +75,7 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
     ) -> int:
         legacy: Final = tuple(row for row in rows if "accounting_payload" not in row)
         legacy_count: Final = (
-            await database_rows.SpendLogRowsRepository(self._connected_client()).insert_spend_log_rows(legacy, True)
+            await repositories.rows.SpendLogRowsRepository(self._connected_client()).insert_spend_log_rows(legacy, True)
             if legacy
             else 0
         )
@@ -106,7 +106,7 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
             }
             for row in rows
         )
-        writer: Final = database_rows.SpendLogRowsRepository(transaction)
+        writer: Final = repositories.rows.SpendLogRowsRepository(transaction)
         accepted_ids: Final = frozenset(
             await writer.insert_spend_log_deliveries(safe_dumps(payloads, non_finite_as_null=True))
         )
@@ -142,17 +142,17 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         if not cost_row_ids:
             return frozenset()
         return frozenset(
-            await database_rows.SpendLogRowsRepository(transaction).spend_log_jobs_charged_by_legacy(cost_row_ids)
+            await repositories.rows.SpendLogRowsRepository(transaction).spend_log_jobs_charged_by_legacy(cost_row_ids)
         )
 
     async def take_over_zero_cost_log(self, request_id: str, call_type: str, row: Mapping[str, object]) -> int:
-        return await database_rows.SpendLogRowsRepository(self._connected_client()).take_over_zero_cost_log(
+        return await repositories.rows.SpendLogRowsRepository(self._connected_client()).take_over_zero_cost_log(
             request_id, call_type, row
         )
 
     async def has_delivery(self, delivery_id: str) -> bool:
 
-        rows: Final = await database_rows.SpendLogDeliveryRowsRepository(self._connected_client()).has_delivery(
+        rows: Final = await repositories.rows.SpendLogDeliveryRowsRepository(self._connected_client()).has_delivery(
             delivery_id
         )
         return bool(rows)

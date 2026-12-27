@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
 
+from litellm import repositories
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member, TeamRoster
-from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import (
@@ -87,7 +87,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def find_by_ids(self, ids: Iterable[str]) -> list[LiteLLM_TeamTable]:
         rows: Final = await fetch_in_chunks(
-            ids, lambda chunk: database_rows.TeamRowsRepository(self.prisma_client).records_by_team_id_in(chunk)
+            ids, lambda chunk: repositories.rows.TeamRowsRepository(self.prisma_client).records_by_team_id_in(chunk)
         )
         return self._to_model_list(rows)
 
@@ -120,7 +120,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         here can deadlock with them. The advisory lock cannot, since those endpoints
         never take it.
         """
-        rows: Final = await database_rows.TeamRowsRepository(tx).roster_under_advisory_lock(team_id)
+        rows: Final = await repositories.rows.TeamRowsRepository(tx).roster_under_advisory_lock(team_id)
         if not rows:
             return None
         raw_value: Final = _RAW_COLUMN.validate_python(rows[0]["members_with_roles"])
@@ -130,7 +130,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         return _MEMBERS_WITH_ROLES_ADAPTER.validate_python(parsed)
 
     async def find_by_id(self, team_id: str, id_field: str = "team_id") -> LiteLLM_TeamTable | None:
-        repository: Final = database_rows.TeamRowsRepository(self.prisma_client)
+        repository: Final = repositories.rows.TeamRowsRepository(self.prisma_client)
         if id_field == "model_id":
             return self._to_model(await repository.record_by_linked_model(int(team_id), use_writer=self._use_writer))
         if id_field != "team_id":
@@ -153,7 +153,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def find_by_alias(self, team_alias: str) -> LiteLLM_TeamTable | None:
         """Find a team by alias."""
-        records: Final = await database_rows.TeamRowsRepository(self._prisma_client).records_by_team_alias(
+        records: Final = await repositories.rows.TeamRowsRepository(self._prisma_client).records_by_team_alias(
             team_alias, use_writer=self._use_writer
         )
         if records:
@@ -216,7 +216,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        stored: Final = await database_rows.TeamRowsRepository(self.prisma_client).create_team_record(data)
+        stored: Final = await repositories.rows.TeamRowsRepository(self.prisma_client).create_team_record(data)
         model: Final = self._to_model(stored)
         assert model is not None
         return model
@@ -275,9 +275,11 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
         if not data:
             return self._to_model(
-                await database_rows.TeamRowsRepository(self.prisma_client).record_by_team_id(team_id, use_writer=True)
+                await repositories.rows.TeamRowsRepository(self.prisma_client).record_by_team_id(
+                    team_id, use_writer=True
+                )
             )
-        return self._to_model(await database_rows.TeamRowsRepository(self.prisma_client).update_team(team_id, data))
+        return self._to_model(await repositories.rows.TeamRowsRepository(self.prisma_client).update_team(team_id, data))
 
     async def delete_team(
         self,
@@ -288,7 +290,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     ) -> LiteLLM_TeamTable | None:
         """Archive the deleted version and roll the deletion back if the archive fails."""
         async with database_transactions.transaction(self.prisma_client) as tx:
-            team: Final = self._to_model(await database_rows.TeamRowsRepository(tx).delete_by_team_id(team_id))
+            team: Final = self._to_model(await repositories.rows.TeamRowsRepository(tx).delete_by_team_id(team_id))
             if team is None:
                 return None
             archive_data: Final = {
@@ -298,7 +300,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
                 "litellm_changed_by": litellm_changed_by,
                 "deleted_at": datetime.now(timezone.utc),
             }
-            await database_rows.DeletedTeamRowsRepository(tx).archive_team(archive_data)
+            await repositories.rows.DeletedTeamRowsRepository(tx).archive_team(archive_data)
         return team
 
     def _build_archive_data(self, team: LiteLLM_TeamTable) -> dict[str, object]:
@@ -350,16 +352,16 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     async def update_spend(self, team_id: str, spend: float) -> LiteLLM_TeamTable | None:
         """Update team spend."""
         return self._to_model(
-            await database_rows.TeamRowsRepository(self.prisma_client).update_team(team_id, {"spend": spend})
+            await repositories.rows.TeamRowsRepository(self.prisma_client).update_team(team_id, {"spend": spend})
         )
 
     async def add_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
         """Add a member to a team using atomic array push operation."""
         return self._to_model(
-            await database_rows.TeamRowsRepository(self.prisma_client).append_member(team_id, user_id)
+            await repositories.rows.TeamRowsRepository(self.prisma_client).append_member(team_id, user_id)
         )
 
     async def remove_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
         return self._to_model(
-            await database_rows.TeamRowsRepository(self.prisma_client).remove_member(team_id, user_id)
+            await repositories.rows.TeamRowsRepository(self.prisma_client).remove_member(team_id, user_id)
         )

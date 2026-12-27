@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm import repositories
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
@@ -38,7 +39,6 @@ from litellm.litellm_core_utils.tool_fields import (
     with_tool_calls_named_as_declared,
 )
 from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
-from litellm.repositories import rows as database_rows
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -766,13 +766,13 @@ _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
 
 async def _spend_logs_along(
-    logs: database_rows.SpendLogRowsRepository, request_ids: Sequence[str], path: tuple[str, ...]
+    logs: "repositories.rows.SpendLogRowsRepository", request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
     return _in_path_order(await logs.owned_turns_on_path(list(request_ids), list(path)), path)
 
 
 async def _with_session_turns_before(
-    logs: database_rows.SpendLogRowsRepository, spend_logs: Sequence[Mapping[str, object]]
+    logs: "repositories.rows.SpendLogRowsRepository", spend_logs: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
     in_hand: Final = frozenset(spend_log.get("request_id") for spend_log in spend_logs)
     first: Final = spend_logs[0].get("request_id")
@@ -783,7 +783,7 @@ async def _with_session_turns_before(
 
 
 async def _with_turns_before_missed_lookups(
-    logs: database_rows.SpendLogRowsRepository,
+    logs: "repositories.rows.SpendLogRowsRepository",
     request_ids: Sequence[str],
     path: tuple[str, ...],
     spend_logs: Sequence[Mapping[str, object]],
@@ -1259,7 +1259,7 @@ class ResponsesSessionHandler:
         if prisma_client is None:
             return []
 
-        logs: Final = database_rows.SpendLogRowsRepository(prisma_client)
+        logs: Final = repositories.rows.SpendLogRowsRepository(prisma_client)
         max_attempts: Final = 1 if disable_spend_logs else RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS
         for attempt in range(max_attempts):
             if attempt:
