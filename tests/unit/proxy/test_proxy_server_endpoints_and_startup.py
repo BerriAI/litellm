@@ -1519,15 +1519,27 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
             "/team-a/config",
             {"from": "config"},
         ),
+        (
+            {"id": "config-route", "path": "/team-a/decide", "target": "https://team-a-copied.example/decide"},
+            "/team-a/decide",
+            {"from": "saved"},
+        ),
     ],
-    ids=["an old copy of the saved route", "a config route that only shares its id"],
+    ids=[
+        "an old copy of the saved route",
+        "a config route that only shares its id",
+        "a config route at the saved route's path",
+    ],
 )
-async def test_a_saved_pass_through_overrides_only_the_config_file_entry_at_its_id_and_path(
+async def test_a_saved_pass_through_overrides_the_config_file_entry_at_its_path(
     monkeypatch: pytest.MonkeyPatch, config_entry: dict[str, str], requested_path: str, expected: dict[str, str]
 ) -> None:
     import respx
 
-    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _registered_pass_through_routes,
+        initialize_pass_through_endpoints,
+    )
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -1551,6 +1563,7 @@ async def test_a_saved_pass_through_overrides_only_the_config_file_entry_at_its_
         with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
             upstream.post(config_entry["target"]).respond(200, json={"from": "config"})
             upstream.post(saved["target"]).respond(200, json={"from": "saved"})
+            await initialize_pass_through_endpoints(pass_through_endpoints=[config_entry])
             await worker_config.reload_pass_through_endpoints_from_db()
             answer: Final = client.post(requested_path, json={}).json()
     finally:

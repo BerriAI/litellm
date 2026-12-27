@@ -5202,19 +5202,16 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    saved_routes: Final = frozenset(
-        route for route in map(_id_and_path, pass_through_endpoints) if route[0] is not None
-    )
+    saved_paths: Final = frozenset(map(_endpoint_path, pass_through_endpoints)) - {None}
     return pass_through_endpoints + [
-        endpoint for endpoint in config_pass_through_endpoints if _id_and_path(endpoint) not in saved_routes
+        endpoint for endpoint in config_pass_through_endpoints if endpoint.get("path") not in saved_paths
     ]
 
 
-def _id_and_path(endpoint: object) -> tuple[object, object]:
+def _endpoint_path(endpoint: object) -> object:
     if isinstance(endpoint, PassThroughGenericEndpoint):
-        return (endpoint.id, endpoint.path)
-    fields: Final = as_str_mapping(endpoint) or {}
-    return (fields.get("id"), fields.get("path"))
+        return endpoint.path
+    return (as_str_mapping(endpoint) or {}).get("path")
 
 
 async def _register_pass_through_endpoint(
