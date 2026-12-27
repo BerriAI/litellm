@@ -2287,6 +2287,7 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm_params[key] = {
                 **existing,
                 "client_disconnected": True,
+                "status": "failure",
                 "error_information": dict(_CLIENT_DISCONNECTED_ERROR_INFORMATION),
             }
 

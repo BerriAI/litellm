@@ -8164,7 +8164,9 @@ class TestStreamingClientDisconnectLogging:
 
         assert recorded is True
         assert request_data["metadata"]["client_disconnected"] is True
+        assert request_data["metadata"]["status"] == "failure"
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
+        assert mock_logging_obj.model_call_details["litellm_params"]["metadata"]["status"] == "failure"
         assert (
             mock_logging_obj.model_call_details["litellm_params"]["metadata"]["error_information"]["error_code"]
             == "499"
@@ -8265,6 +8267,7 @@ class TestStreamingClientDisconnectLogging:
         logged: Final = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
         assert recorded is True
         assert logged["client_disconnected"] is True
+        assert logged["status"] == "failure"
         assert logged["error_information"]["error_class"] == "ClientDisconnected"
         assert logged.get("tags") == tags_before
         assert get_litellm_metadata_from_kwargs(request_data)["error_information"]["error_code"] == "499"

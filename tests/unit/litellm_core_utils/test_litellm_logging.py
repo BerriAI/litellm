@@ -11391,6 +11391,27 @@ def test_get_error_information_for_logging_payload_client_disconnect():
     assert error_str is None
 
 
+def test_record_client_disconnect_marks_the_logged_metadata_as_a_failure():
+    obj: Final = Logging(
+        model="disconnect-status-test",
+        messages=[],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="disconnect-status",
+        function_id="test",
+    )
+    obj.model_call_details["litellm_params"] = {"metadata": {"tags": ["chat"]}}
+
+    obj.record_client_disconnect()
+
+    metadata: Final = obj.model_call_details["litellm_params"]["metadata"]
+    assert metadata["client_disconnected"] is True
+    assert metadata["status"] == "failure"
+    assert metadata["error_information"]["error_class"] == "ClientDisconnected"
+    assert metadata["tags"] == ["chat"]
+
+
 def test_get_error_information_proxy_exception_preserves_message():
     """ProxyException keeps its text in ``.message`` (str() was empty pre-fix),
     so error_information must still surface the message and code."""
