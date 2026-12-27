@@ -1937,7 +1937,7 @@ async def _update_single_user_helper(
 
     if "metadata" in non_default_values:
         non_default_values["metadata"] = keep_stored_scim_marker(
-            user_api_key_dict, non_default_values["metadata"], existing_metadata
+            user_api_key_dict, non_default_values["metadata"], attribute_or_none(existing_user_row, "metadata")
         )
 
     non_default_values = prepare_metadata_fields(
