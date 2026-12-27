@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ import pytest
 from botocore.credentials import RefreshableCredentials
 from botocore.exceptions import TokenRetrievalError, UnauthorizedSSOTokenError
 
+from litellm import anthropic_beta_headers_manager
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensHandler
 from litellm.llms.bedrock.count_tokens.transformation import BedrockCountTokensConfig
@@ -57,6 +59,51 @@ async def test_handle_count_tokens_request_signs_off_the_event_loop(monkeypatch)
     assert result == {"input_tokens": 7}
     assert client.post.call_args.kwargs["headers"]["Authorization"].startswith("AWS4-HMAC-SHA256")
     assert probe.served_during_refresh is True
+
+
+@pytest.mark.asyncio
+async def test_handle_count_tokens_request_fetches_the_beta_settings_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A count that needs a beta flag is the first reader of the remote beta settings on a fresh worker. Fetching
+    them on the loop froze every other request for the fetch timeout when GitHub traffic was dropped."""
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATESTACCESSKEY")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
+    loop_thread_id: Final = threading.get_ident()
+    fetch_thread_ids: Final[list[int]] = []
+
+    def record_fetch_thread(url: str, timeout: float) -> httpx.Response:
+        fetch_thread_ids.append(threading.get_ident())
+        raise httpx.ConnectTimeout("timed out", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(anthropic_beta_headers_manager.httpx, "get", record_fetch_thread)
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    client.post = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"inputTokens": 7},
+            request=httpx.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/"),
+        )
+    )
+
+    result = await BedrockCountTokensHandler().handle_count_tokens_request(
+        request_data={
+            "model": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "messages": [{"role": "user", "content": "hi"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        },
+        litellm_params={"aws_region_name": "us-west-2"},
+        resolved_model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        client=client,
+    )
+
+    assert result == {"input_tokens": 7}
+    assert len(fetch_thread_ids) == 1, "the count never read the remote beta settings, so this proves nothing"
+    assert fetch_thread_ids[0] != loop_thread_id, "the beta settings were fetched on the event loop thread"
 
 
 def _count_tokens_in_us_west_2(request: httpx.Request) -> httpx.Response:
