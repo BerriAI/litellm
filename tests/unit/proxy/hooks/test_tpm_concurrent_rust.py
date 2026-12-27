@@ -58,7 +58,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
 from litellm.types.router import GenericLiteLLMParams, RouterGeneralSettings
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import CredentialItem, ModelResponse, Usage
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
 )
@@ -1243,7 +1243,12 @@ async def test_generate_content_naming_a_deployment_reserves_the_candidates_that
     assert await _reserved_output_candidates(router, deployment_id, {}) == returned_candidates
 
 
-async def _reserved_chat_choices(router: Router, model: str) -> int:
+async def _reserved_chat_choices(
+    router: Router,
+    model: str,
+    request_fields: Mapping[str, object] = MappingProxyType({}),
+    team_id: str | None = None,
+) -> int:
     cache: Final = DualCache()
     handler: Final = RateLimitHandler(
         internal_usage_cache=InternalUsageCache(cache),
@@ -1252,9 +1257,9 @@ async def _reserved_chat_choices(router: Router, model: str) -> int:
     messages: Final = [{"role": "user", "content": "Hello"}]
     input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": model, "messages": messages}, "acompletion")
     await handler.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-chat-routes"), tpm_limit=1_000_000),
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-chat-routes"), tpm_limit=1_000_000, team_id=team_id),
         cache=cache,
-        data={"model": model, "messages": messages, "max_tokens": 50, "n": 3},
+        data={"model": model, "messages": messages, **request_fields, "max_tokens": 50, "n": 3},
         call_type="acompletion",
     )
     stash: Final = get_request_stash()
@@ -1370,6 +1375,209 @@ async def test_chat_n_keeps_every_choice_for_a_name_the_proxy_serves_outside_its
     model_list: Sequence[Mapping[str, object]], router_settings: Mapping[str, object], model: str
 ) -> None:
     assert await _reserved_chat_choices(Router(model_list=[*model_list], **router_settings), model) == 3
+
+
+_STRICT_CLAUDE_AND_GPT: Final = (
+    {"model_name": "claude-strict", **_CLAUDE},
+    {"model_name": "claude-backup", **_CLAUDE},
+    {"model_name": "openai-group", **_OPENAI},
+)
+_TEAM_CLAUDE: Final = {
+    "model_name": "team-claude",
+    **_CLAUDE,
+    "model_info": {"id": "team-claude-id", "team_id": "team-1", "team_public_model_name": "claude-public"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_list", "router_settings", "model", "request_fields", "team_id", "returned_choices"),
+    [
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {"fallbacks": [{"claude-strict": ["openai-group"]}], "model_group_alias": {"alias-strict": "claude-strict"}},
+            "alias-strict",
+            {},
+            None,
+            3,
+            id="alias-to-a-group-that-falls-back",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {"model_group_alias": {"alias-strict": "claude-strict"}},
+            "alias-strict",
+            {},
+            None,
+            1,
+            id="alias-to-a-group-without-fallbacks",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {
+                "fallbacks": [{"claude-strict": ["alias-backup"]}, {"claude-backup": ["openai-group"]}],
+                "model_group_alias": {"alias-backup": "claude-backup"},
+            },
+            "claude-strict",
+            {},
+            None,
+            3,
+            id="fallback-to-an-alias-with-its-own-chain",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {},
+            "claude-strict",
+            {
+                "router_settings_override": {
+                    "fallbacks": [{"claude-strict": ["key-alias"]}],
+                    "model_group_alias": {"key-alias": "openai-group"},
+                }
+            },
+            None,
+            3,
+            id="fallback-to-a-key-settings-alias",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {},
+            "claude-strict",
+            {
+                "router_settings_override": {
+                    "fallbacks": [{"claude-strict": ["key-alias"]}],
+                    "model_group_alias": {"key-alias": "claude-backup"},
+                }
+            },
+            None,
+            1,
+            id="fallback-to-a-key-settings-alias-for-claude",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {"default_litellm_params": {"fallbacks": ["openai/gpt-5.5"]}},
+            "claude-strict",
+            {},
+            None,
+            3,
+            id="router-defaults-fall-back",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {"default_litellm_params": {"prompt_id": "house-prompt"}},
+            "claude-strict",
+            {},
+            None,
+            3,
+            id="router-defaults-name-a-prompt",
+        ),
+        pytest.param(
+            ({"model_name": "claude-strict", "litellm_params": {**_CLAUDE["litellm_params"], "prompt_id": "p"}},),
+            {},
+            "claude-strict",
+            {},
+            None,
+            3,
+            id="deployment-names-a-prompt",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT, {}, "claude-strict", {"prompt_id": "house-prompt"}, None, 3, id="request-names-a-prompt"
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {},
+            "claude-strict",
+            {"litellm_session_id": "session-1"},
+            None,
+            3,
+            id="session-a-guardrail-can-pin-elsewhere",
+        ),
+        pytest.param(
+            _STRICT_CLAUDE_AND_GPT,
+            {},
+            "claude-strict",
+            {"metadata": {"session_id": "session-1"}},
+            None,
+            3,
+            id="session-in-metadata",
+        ),
+        pytest.param(
+            (_TEAM_CLAUDE, {"model_name": "openai-group", **_OPENAI}),
+            {"fallbacks": [{"team-claude": ["openai-group"]}]},
+            "claude-public",
+            {},
+            "team-1",
+            3,
+            id="team-model-that-falls-back",
+        ),
+        pytest.param(
+            (_TEAM_CLAUDE, {"model_name": "openai-group", **_OPENAI}),
+            {},
+            "claude-public",
+            {},
+            "team-1",
+            1,
+            id="team-model-without-fallbacks",
+        ),
+    ],
+)
+async def test_chat_n_keeps_every_choice_a_rerouted_call_can_return(
+    model_list: Sequence[Mapping[str, object]],
+    router_settings: Mapping[str, object],
+    model: str,
+    request_fields: Mapping[str, object],
+    team_id: str | None,
+    returned_choices: int,
+) -> None:
+    router: Final = Router(model_list=[*model_list], **router_settings)
+
+    assert await _reserved_chat_choices(router, model, request_fields, team_id) == returned_choices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "model_alias_map", "credentials", "returned_choices"),
+    [
+        pytest.param({"model": "anthropic/claude-haiku-5-5"}, {}, [], 1, id="plain-claude"),
+        pytest.param(
+            {"model": "anthropic/claude-haiku-5-5"},
+            {"anthropic/claude-haiku-5-5": "openai/gpt-5.5"},
+            [],
+            3,
+            id="model-alias-map-rewrites-the-deployment",
+        ),
+        pytest.param(
+            {"model": "claude-haiku-5-5", "litellm_credential_name": "openai-credential"},
+            {},
+            [
+                CredentialItem(
+                    credential_name="openai-credential",
+                    credential_values={"custom_llm_provider": "openai"},
+                    credential_info={},
+                )
+            ],
+            3,
+            id="credential-sets-the-provider",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-haiku-5-5", "litellm_credential_name": "missing-credential"},
+            {},
+            [],
+            3,
+            id="credential-the-sdk-cannot-load",
+        ),
+    ],
+)
+async def test_chat_n_judges_each_deployment_as_the_sdk_will_call_it(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, object],
+    model_alias_map: Mapping[str, str],
+    credentials: Sequence[CredentialItem],
+    returned_choices: int,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    monkeypatch.setattr(litellm, "credential_list", list(credentials))
+    router: Final = Router(model_list=[{"model_name": "claude-group", "litellm_params": dict(deployment_params)}])
+
+    assert await _reserved_chat_choices(router, "claude-group") == returned_choices
 
 
 @pytest.mark.asyncio
