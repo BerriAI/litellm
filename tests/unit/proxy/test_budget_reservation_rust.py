@@ -57,7 +57,7 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import (
     resp_store,
 )
 
-pytestmark = pytest.mark.usefixtures("native_budgets_on")
+pytestmark = pytest.mark.usefixtures("row_stores", "native_budgets_on")
 
 
 @pytest.fixture()

@@ -50,6 +50,8 @@ from litellm.types.utils import CallTypesLiteral, StandardLoggingGuardrailInform
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])

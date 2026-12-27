@@ -10,6 +10,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES
 from tests.unit.proxy.management.roles.fake_database import FakeDatabase, problem
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ROLES: Final = "/management/v1/roles"
 
 

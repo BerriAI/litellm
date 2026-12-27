@@ -4,13 +4,13 @@ import pytest
 
 from litellm.proxy.mcp_server.db import approve_mcp_server, reject_mcp_server
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _prisma_client_returning(team_record: object) -> MagicMock:
     prisma_client = MagicMock()
     prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_record)
     return prisma_client
-
-
 
 
 def _prisma_client_with_missing_mcp_server_row() -> MagicMock:

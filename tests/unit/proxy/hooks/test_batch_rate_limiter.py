@@ -43,6 +43,8 @@ from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.types.llms.openai import ChatCompletionUserMessage, LiteLLMBatchCreateRequest
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _Clock:
     def __init__(self, start: datetime):

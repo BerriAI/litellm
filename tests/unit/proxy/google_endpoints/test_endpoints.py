@@ -30,6 +30,8 @@ from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.parametrize(
     ("system_key", "schema_key"),

@@ -11,6 +11,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.container_endpoints import endpoints, ownership
 from litellm.types.containers.main import ContainerListResponse, ContainerObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PROXY_SERVER_STUB = SimpleNamespace(
     general_settings={},
     prisma_client=None,

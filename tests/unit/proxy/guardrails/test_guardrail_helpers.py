@@ -11,6 +11,8 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 DB_ROWS: Final = MappingProxyType({"valid": "active", "also-valid": "active", "submitted": "pending_review"})
 
 

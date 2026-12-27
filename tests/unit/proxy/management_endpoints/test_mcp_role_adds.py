@@ -10,6 +10,8 @@ from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.role_writes import check_role_adds, check_role_tests
 from litellm.proxy.mcp_server.utils import compute_short_server_prefix
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 CREATE: Final = Permission.MCP_SERVER_CREATE
 CONNECTION: Final = Permission.MCP_SERVER_CONNECTION_UPDATE
 ADMIN_ONLY: Final = "Only a proxy admin can do this. No role includes it."

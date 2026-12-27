@@ -36,6 +36,8 @@ from litellm.types.utils import CallTypesLiteral
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.spend_tracking.native_budgets_golden.golden import NATIVE_BUDGETS_PROXY_PATH, Golden
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 API_KEY: Final = "sk-native-path"
 TOKEN: Final = hash_token(API_KEY)
 KEY_COUNTER: Final = f"spend:key:{TOKEN}"

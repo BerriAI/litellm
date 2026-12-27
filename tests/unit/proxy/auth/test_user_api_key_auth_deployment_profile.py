@@ -41,6 +41,8 @@ from tests.unit.proxy.rust_auth_stores import (
     install_rust_auth_stores,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 JWKS_URL: Final = "https://idp.invalid/keys"
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 YEAR_2100: Final = 4102444800

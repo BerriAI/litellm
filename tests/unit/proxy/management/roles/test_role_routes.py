@@ -24,6 +24,8 @@ from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, 
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.mcp_server.catalog import catalog_operation
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 TESTER_ROW: Final = {"role_id": "tester", "permissions": ["guardrail.test"]}
 TEST_ROUTE: Final = "/guardrails/test_custom_code"
 

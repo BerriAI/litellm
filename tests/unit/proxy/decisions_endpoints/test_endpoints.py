@@ -49,6 +49,8 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if sys.version_info >= (3, 14):
     from compression import zstd
 else:
@@ -3354,7 +3356,11 @@ def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_wa
         "model": "pplx-decider-v1-27b",
         "state": _GOOGLE_STATE,
         "questions": {
-            "damaged": {"type": "noul", "instructions": "Is the item damaged?", "criteria": {"true": "Broken", "false": "Intact"}},
+            "damaged": {
+                "type": "noul",
+                "instructions": "Is the item damaged?",
+                "criteria": {"true": "Broken", "false": "Intact"},
+            },
             "action": _GOOGLE_CHOICE_QUESTION,
             "severity": _GOOGLE_QUESTIONS["severity"],
         },
@@ -3439,7 +3445,12 @@ _EMAIL_QUESTIONS: Final[Mapping[str, object]] = {
         (
             "billing@acme.example",
             {
-                "input": [{"type": "text", "text": _MASKED_EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2]],
+                "input": [
+                    {"type": "text", "text": _MASKED_EMAIL_STATE},
+                    _GOOGLE_INPUT[1],
+                    _PDF_BLOCK,
+                    _GOOGLE_INPUT[2],
+                ],
                 "questions": {
                     **_GOOGLE_QUESTIONS,
                     "action": {
@@ -3667,7 +3678,11 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
-    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], unsupported_block], "questions": _GOOGLE_QUESTIONS}
+    request: Final = {
+        "model": "decider",
+        "input": [_GOOGLE_INPUT[0], unsupported_block],
+        "questions": _GOOGLE_QUESTIONS,
+    }
 
     rejected: Final = client.post("/v1beta/decisions", json=request)
 

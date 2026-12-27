@@ -13,6 +13,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED, Denied, decide
 from litellm.proxy.management.roles.permissions import Permission
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 MINE: Final = "/management/v1/users/me/permissions"
 EVERY_PERMISSION: Final = sorted(permission.value for permission in Permission)
 

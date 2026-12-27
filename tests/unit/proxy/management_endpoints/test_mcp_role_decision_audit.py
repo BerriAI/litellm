@@ -20,6 +20,8 @@ from litellm.proxy.management_endpoints.mcp_management_endpoints import (
 from litellm.proxy.management_helpers import audit_logs
 from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 NOW: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 

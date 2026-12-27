@@ -14,6 +14,8 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY, permissions_from_roles
 from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permission
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 VIEWER_ROW: Final = {"role_id": "mcp-viewer", "permissions": None}
 
 
@@ -23,9 +25,11 @@ def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _refused(code: str) -> Exception:
-    from prisma.errors import RawQueryError
+    from litellm.repositories.transactions import QueryFailure
 
-    return RawQueryError({"user_facing_error": {"message": "secret detail", "meta": {"code": code}}})
+    error: Final = QueryFailure("secret detail")
+    error.sqlstate = code
+    return error
 
 
 @dataclass(slots=True)

@@ -11,6 +11,8 @@ import litellm
 from litellm.proxy._types import NewUserRequest, NewUserResponse, UserAPIKeyAuth
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class FakeUserTable:
     def __init__(self, rows: List[Dict[str, Any]]):

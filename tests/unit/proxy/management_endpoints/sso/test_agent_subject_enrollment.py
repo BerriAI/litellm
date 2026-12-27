@@ -10,6 +10,8 @@ from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import (
     microsoft_interactive_subject,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 TENANT: Final = "11111111-1111-4111-8111-111111111111"
 OID: Final = "22222222-2222-4222-8222-222222222222"
 
