@@ -5677,6 +5677,20 @@ async def test_a_charged_failure_row_carries_the_tier_the_provider_served_over_t
     assert rows[0].cost > 0
 
 
+@pytest.mark.parametrize(("cache_hit", "is_charged"), ((True, False), (False, True)))
+def test_a_refused_stream_served_from_the_cache_is_logged_with_its_usage_at_no_cost(
+    cache_hit: bool, is_charged: bool
+) -> None:
+    logging_obj: Final = _openai_logging_obj("refused-cached-stream", stream=True, call_type="atext_completion")
+    logging_obj.caching_details = {"cache_hit": cache_hit}
+    usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+    logging_obj.record_assembled_response_for_failure(ModelResponse(model="gpt-5.6", usage=usage))
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert (logging_obj.model_call_details["response_cost"] > 0) is is_charged
+
+
 def test_a_billed_failure_is_surcharged_from_the_binding_the_proxy_stamped_beside_litellm_params() -> None:
     from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_row_with_customer_surcharge
