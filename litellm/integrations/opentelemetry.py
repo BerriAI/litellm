@@ -3173,8 +3173,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         transformed: Final = []
         is_token_array: Final = isinstance(messages, list) and bool(messages) and isinstance(messages[0], int)
-        for msg in [messages] if is_token_array else messages:
-            msg_fields = msg if has_attributes(msg, _SupportsGetWithDefault, "get") else {"content": str(msg)}
+        for entry in [messages] if is_token_array else messages:
+            msg = entry if has_attributes(entry, _SupportsGetWithDefault, "get") else {"content": str(entry)}
+            msg_fields = msg
             role = msg_fields.get("role", "user")
             content = msg_fields.get("content", "")
             parts = []
