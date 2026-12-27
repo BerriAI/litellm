@@ -5,6 +5,7 @@ from typing import Final
 from litellm.proxy.management_helpers.apps import AppStore, app_budget_selection
 from litellm.proxy.management_helpers.customer_hierarchy import BudgetGroupScope, PrismaRecord
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.types.proxy.management_endpoints.app_groups import (
     AppGroup,
@@ -17,10 +18,6 @@ from litellm.types.proxy.management_endpoints.app_groups import (
 from litellm.types.proxy.management_endpoints.apps import App, AppCreate, AppFailure, AppPatch
 
 
-class AppGroupRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_appgrouptable"
-
-
 class AppGroupOrganizationRepository(PrismaTableRepository[PrismaRecord]):
     table_name = "litellm_appgroupcustomerorgtable"
 
@@ -28,8 +25,8 @@ class AppGroupOrganizationRepository(PrismaTableRepository[PrismaRecord]):
 class AppGroupStore:
     def __init__(self, apps: AppStore) -> None:
         self.apps: Final = apps
-        self.groups: Final = AppGroupRepository(apps).table
-        self.organizations: Final = AppGroupOrganizationRepository(apps).table
+        self.groups: Final = database_rows.AppGroupRowsRepository(apps.db)
+        self.organizations: Final = database_rows.AppGroupCustomerOrgRowsRepository(apps.db)
 
     async def response(self, row: PrismaRecord) -> AppGroup:
         group: Final = AppGroup.model_validate(row.model_dump())
@@ -37,7 +34,7 @@ class AppGroupStore:
 
     async def get(self, app_group_id: str) -> AppGroup | AppFailure:
         async def read() -> PrismaRecord | None:
-            return await self.groups.find_unique(where={"app_group_id": app_group_id})
+            return await self.groups.record_by_app_group_id(app_group_id)
 
         row: Final = await self.apps.cached_row(AuthObject.customer_app("app_group", app_group_id), read)
         return (
@@ -47,7 +44,7 @@ class AppGroupStore:
         )
 
     async def list(self, offset: int, limit: int) -> tuple[AppGroup, ...]:
-        rows: Final = await self.groups.find_many(skip=offset, take=limit, order={"app_group_id": "asc"})
+        rows: Final = await self.groups.page(offset, limit)
         return tuple(await asyncio.gather(*(self.response(row) for row in rows)))
 
     async def validate_budget(self, data: AppGroupBudgetPut, scope: BudgetGroupScope) -> AppFailure | None:
@@ -72,7 +69,7 @@ class AppGroupStore:
         if "apps" not in data.model_fields_set:
             return None
         selected: Final = frozenset((app.resource_type, app.resource_id) for app in data.apps)
-        current: Final = await self.apps.apps.find_many(where={"app_group_id": group_id})
+        current: Final = await self.apps.apps.records_by_app_group_id(group_id)
         for app in (App.model_validate(row.model_dump()) for row in current):
             if (app.resource_type, app.resource_id) in selected:
                 continue
@@ -132,9 +129,9 @@ class AppGroupStore:
         failure: Final = await self.validate_budget(data, BudgetGroupScope.APP_GROUP)
         if failure is not None:
             return failure
-        if await self.groups.find_unique(where={"name": data.name}) is not None:
+        if await self.groups.record_by_name(data.name) is not None:
             return AppFailure(409, "An app group with this name already exists.")
-        row: Final = await self.groups.create(data={**await self.fields(data, None, actor), "created_by": actor})
+        row: Final = await self.groups.insert_values({**await self.fields(data, None, actor), "created_by": actor})
         created: Final = await self.response(row)
         assigned: Final = await self.replace_apps(created.app_group_id, data, actor)
         return assigned if assigned is not None else created
@@ -153,12 +150,10 @@ class AppGroupStore:
         if (
             data.name is not None
             and data.name != current.name
-            and await self.groups.find_unique(where={"name": data.name}) is not None
+            and await self.groups.record_by_name(data.name) is not None
         ):
             return AppFailure(409, "An app group with this name already exists.")
-        row: Final = await self.groups.update(
-            where={"app_group_id": app_group_id}, data=await self.fields(data, current.budget_id, actor)
-        )
+        row: Final = await self.groups.change_values(app_group_id, await self.fields(data, current.budget_id, actor))
         if row is None:
             return AppFailure(404, "App group not found.")
         updated: Final = await self.response(row)
@@ -175,13 +170,16 @@ class AppGroupStore:
         identity: Final = {"app_group_id": app_group_id, "customer_org_id": customer_org_id}
 
         async def read() -> PrismaRecord:
-            existing: Final = await self.organizations.find_unique(where={"app_group_id_customer_org_id": identity})
+            existing: Final = await self.organizations.association(app_group_id, customer_org_id)
             if existing is not None:
                 return existing
-            return await self.organizations.upsert(
-                where={"app_group_id_customer_org_id": identity},
-                data={"create": identity, "update": {}},
+            inserted: Final = await self.organizations.insert_association(identity)
+            winner: Final = inserted or await self.organizations.association(
+                app_group_id, customer_org_id, use_writer=True
             )
+            if winner is None:
+                raise LookupError("App group association was removed during creation")
+            return winner
 
         row: Final = await self.apps.cached_row(
             AuthObject.customer_app_association("group_organization", app_group_id, customer_org_id), read
@@ -189,9 +187,7 @@ class AppGroupStore:
         return await self.organization_response(AppGroupOrganization.model_validate(row.values))
 
     async def list_organizations(self, app_group_id: str, offset: int, limit: int) -> tuple[AppGroupOrganization, ...]:
-        rows: Final = await self.organizations.find_many(
-            where={"app_group_id": app_group_id}, skip=offset, take=limit, order={"customer_org_id": "asc"}
-        )
+        rows: Final = await self.organizations.page(app_group_id, offset, limit)
         return tuple(await asyncio.gather(*(self.organization_response(row) for row in rows)))
 
     async def put_organization(
@@ -204,16 +200,14 @@ class AppGroupStore:
         failure: Final = await self.validate_budget(data, BudgetGroupScope.APP_ORGANIZATION)
         if failure is not None:
             return failure
-        if await self.apps.customers.organizations.find_unique(where={"customer_org_id": customer_org_id}) is None:
+        if await self.apps.customers.organizations.record_by_customer_org_id(customer_org_id) is None:
             return AppFailure(404, "Customer organization not found.")
         current: Final = await self.organization(app_group_id, customer_org_id)
         selected: Final = await self.apps.linked_budget_id(
             current.budget_id, app_budget_selection(data), actor, BudgetGroupScope.APP_ORGANIZATION
         )
-        identity: Final = {"app_group_id": app_group_id, "customer_org_id": customer_org_id}
-        row: Final = await self.organizations.update(
-            where={"app_group_id_customer_org_id": identity}, data={"budget_id": selected}
-        )
+
+        row: Final = await self.organizations.change_budget(app_group_id, customer_org_id, {"budget_id": selected})
         if row is None:
             return AppFailure(404, "App group customer organization not found.")
         self.apps.customers.auth_cache_keys += (

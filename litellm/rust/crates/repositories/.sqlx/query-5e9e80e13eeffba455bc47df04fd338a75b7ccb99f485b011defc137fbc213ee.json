@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_Config\" AS r (\"param_name\", \"param_value\")\nSELECT v.\"param_name\",\n        ($1::jsonb ->> 'param_value')::jsonb\nFROM jsonb_populate_record(NULL::\"LiteLLM_Config\", $1::jsonb) AS v\nON CONFLICT (\"param_name\") DO UPDATE\nSET (\"last_run_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'last_run_at' THEN v.\"last_run_at\" ELSE r.\"last_run_at\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_Config\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'param_value', r.\"param_value\"::text,\n    'last_run_at', to_char(r.\"last_run_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5e9e80e13eeffba455bc47df04fd338a75b7ccb99f485b011defc137fbc213ee"
+}

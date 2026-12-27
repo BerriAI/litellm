@@ -1,17 +1,17 @@
 from datetime import datetime, time, timezone
-from typing import Final, cast
+from typing import Final
 
 import pytest
-from prisma.models import LiteLLM_BudgetWindowSpend
 
 from litellm.models.budget import BudgetLimit
-
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 from litellm.proxy.management_helpers.customer_budget_usage import customer_budget_usage
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget, CustomerMember
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 NOW: Final = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
 SETTINGS: Final = BudgetResetSettings(timezone="America/Los_Angeles", reset_time_of_day=time(9))
@@ -49,25 +49,37 @@ async def test_recorded_usage_matches_enforced_windows_and_keeps_shared_members_
     assert counters[0].window_start == datetime(2026, 11, 1, 17, tzinfo=timezone.utc)
     database.litellm_budgetwindowspend.rows = {
         "monthly": Record(
-            entity_type="customer_member", entity_id="member-a", window_duration="1mo",
-            window_start=counters[0].window_start, spend=8,
+            entity_type="customer_member",
+            entity_id="member-a",
+            window_duration="1mo",
+            window_start=counters[0].window_start,
+            spend=8,
         ),
         "yearly": Record(
-            entity_type="customer_member", entity_id="member-a", window_duration="12mo",
-            window_start=counters[1].window_start, spend=62,
+            entity_type="customer_member",
+            entity_id="member-a",
+            window_duration="12mo",
+            window_start=counters[1].window_start,
+            spend=62,
         ),
         "another-scope": Record(
-            entity_type="customer_team", entity_id="member-b", window_duration="1mo",
-            window_start=counters[0].window_start, spend=999,
+            entity_type="customer_team",
+            entity_id="member-b",
+            window_duration="1mo",
+            window_start=counters[0].window_start,
+            spend=999,
         ),
         "expired": Record(
-            entity_type="customer_member", entity_id="member-b", window_duration="1mo",
-            window_start=datetime(2026, 10, 1, 16, tzinfo=timezone.utc), spend=100,
+            entity_type="customer_member",
+            entity_id="member-b",
+            window_duration="1mo",
+            window_start=datetime(2026, 10, 1, 16, tzinfo=timezone.utc),
+            spend=100,
         ),
     }
     result: Final = await customer_budget_usage(
         (first, second),
-        cast(TableActions[LiteLLM_BudgetWindowSpend], database.litellm_budgetwindowspend),
+        database_rows.BudgetWindowSpendRowsRepository(database),
         NOW,
         SETTINGS,
     )
@@ -90,19 +102,32 @@ async def test_fractional_reset_keeps_recorded_customer_window_spend(
     reset: Final = datetime(2026, 11, 15, 5, 48, 2, microsecond, tzinfo=timezone.utc)
     stored_start: Final = datetime(year, month, 15, 5, 48, 2, microsecond // 1000 * 1000, tzinfo=timezone.utc)
     entity: Final = member("fractional").model_copy(
-        update={"effective_budget": Budget(budget_limits=(BudgetLimit(
-            budget_duration=duration, max_budget=10, reset_at=reset,
-        ),))}
+        update={
+            "effective_budget": Budget(
+                budget_limits=(
+                    BudgetLimit(
+                        budget_duration=duration,
+                        max_budget=10,
+                        reset_at=reset,
+                    ),
+                )
+            )
+        }
     )
     database.litellm_budgetwindowspend.rows = {
         "window": Record(
-            entity_type="customer_member", entity_id="fractional", window_duration=duration,
-            window_start=stored_start, spend=10,
+            entity_type="customer_member",
+            entity_id="fractional",
+            window_duration=duration,
+            window_start=stored_start,
+            spend=10,
         )
     }
 
     result: Final = await customer_budget_usage(
-        (entity,), cast(TableActions[LiteLLM_BudgetWindowSpend], database.litellm_budgetwindowspend), NOW,
+        (entity,),
+        database_rows.BudgetWindowSpendRowsRepository(database),
+        NOW,
         BudgetResetSettings(),
     )
 

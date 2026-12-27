@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_CustomerBudgetIncreaseRequest\" AS r\nWHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR customer_member_id = $2)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "561476af0834d3b1d96f19dbe07e9ab4ab5a861fc9dbc8d92c022995110ee6bb"
+}

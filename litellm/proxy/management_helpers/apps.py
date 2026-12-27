@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -7,7 +8,6 @@ from typing import (
     Final,
     Literal,
     TypeVar,
-    cast,  # noqa: TID251  # Prisma proxies implement the generated client surface
 )
 from uuid import uuid4
 
@@ -33,8 +33,8 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     utc_datetime,
 )
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeKey
 from litellm.types.proxy.management_endpoints.app_groups import AppGroup, AppGroupBudgetPut, AppGroupOrganization
@@ -55,14 +55,7 @@ from litellm.types.proxy.management_endpoints.apps import (
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget, MemberPatch
 
 if TYPE_CHECKING:
-    from prisma import Prisma
-
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-
-
-@dataclass(frozen=True, slots=True)
-class _Connection:
-    db: object
 
 
 class _DefinitionState(AppDefinition):
@@ -109,32 +102,12 @@ AppAssociation = TypeVar("AppAssociation", AppOrganization, AppMember)
 CachedModel = TypeVar("CachedModel", bound=BaseModel)
 
 
-class AppRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_apptable"
-
-
 class AppCustomerOrganizationRepository(PrismaTableRepository[PrismaRecord]):
     table_name = "litellm_appcustomerorgtable"
 
 
 class AppCustomerMemberRepository(PrismaTableRepository[PrismaRecord]):
     table_name = "litellm_appcustomermembertable"
-
-
-class _ConfigRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_config"
-
-
-class _TeamRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_teamtable"
-
-
-class _ProjectRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_projecttable"
-
-
-class _KeyRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_verificationtoken"
 
 
 def app_scope_id(app_id: str, customer_id: str) -> str:
@@ -242,20 +215,19 @@ class AppStore:
         *,
         cache_reads: bool = True,
     ) -> None:
-        self.db: Final = cast("Prisma", db)  # cast-ok: Prisma wrappers share the generated client API
+        self.db: Final = db
         self.now: Final = now or datetime.now(timezone.utc)
         self.cache: Final = cache
         self.cache_reads: Final = cache_reads
         self._definition_cache_dirty = False
         self._dirty_cache_keys: tuple[str, ...] = ()
-        connection: Final = _Connection(db)
-        self.apps: Final = AppRepository(connection).table
-        self.organizations: Final = AppCustomerOrganizationRepository(connection).table
-        self.members: Final = AppCustomerMemberRepository(connection).table
-        self.config: Final = _ConfigRepository(connection).table
-        self.teams: Final = _TeamRepository(connection).table
-        self.projects: Final = _ProjectRepository(connection).table
-        self.keys: Final = _KeyRepository(connection).table
+        self.apps: Final = database_rows.AppRowsRepository(db)
+        self.organizations: Final = database_rows.AppCustomerOrgRowsRepository(db)
+        self.members: Final = database_rows.AppCustomerMemberRowsRepository(db)
+        self.config: Final = database_rows.ConfigRowsRepository(db)
+        self.teams: Final = database_rows.TeamRowsRepository(db)
+        self.projects: Final = database_rows.ProjectRowsRepository(db)
+        self.keys: Final = database_rows.KeyLookupRowsRepository(db)
         self.customers: Final = CustomerHierarchyStore(self.db, self.now, premium_user=True)
 
     @with_service_target(AUTH_OBJECTS_TARGET)
@@ -312,7 +284,7 @@ class AppStore:
         return await self._read_definition()
 
     async def _read_definition(self) -> AppDefinition:
-        row: Final = await self.config.find_unique(where={"param_name": _DEFINITION_PARAM})
+        row: Final = await self.config.record_by_param_name(_DEFINITION_PARAM)
         state: Final = self.definition_state(row)
         return AppDefinition(
             resource_type=state.resource_type,
@@ -328,22 +300,13 @@ class AppStore:
             await evict_and_broadcast((_DEFINITION.key,), self.cache)
 
     async def lock_definition(self) -> _DefinitionState:
-        from prisma import Json
 
-        row: Final = await self.config.upsert(
-            where={"param_name": _DEFINITION_PARAM},
-            data={
-                "create": {
-                    "param_name": _DEFINITION_PARAM,
-                    "param_value": Json({"resource_type": None}),
-                },
-                "update": {"last_run_at": self.now},
-            },
+        row: Final = await self.config.lock_app_definition(
+            {"param_name": _DEFINITION_PARAM, "param_value": {"resource_type": None}}, {"last_run_at": self.now}
         )
         return self.definition_state(row)
 
     async def put_definition(self, data: AppDefinition) -> AppDefinition | AppFailure:
-        from prisma import Json
 
         current: Final = await self.lock_definition()
         without_app: Final = (
@@ -352,30 +315,38 @@ class AppStore:
             else current.auto_create_customers_without_app
         )
         stored: Final = AppDefinition(resource_type=data.resource_type, auto_create_customers_without_app=without_app)
-        if data.resource_type != current.resource_type and (
-            current.locked or await self.apps.count(where={"resource_type": {"not": None}})
-        ):
+        if data.resource_type != current.resource_type and (current.locked or await self.apps.bound_count()):
             return AppFailure(
                 409,
                 "The app resource definition cannot change after a resource has been configured.",
             )
         if stored == AppDefinition.model_validate(current.model_dump(exclude={"locked"})):
             return stored
-        await self.config.update(
-            where={"param_name": _DEFINITION_PARAM},
-            data={"param_value": Json({**stored.model_dump(mode="json"), "locked": current.locked})},
+        await self.config.update_param_value_by_param_name(
+            _DEFINITION_PARAM, json.dumps({**stored.model_dump(mode="json"), "locked": current.locked})
         )
         self._definition_cache_dirty = True
         return stored
 
-    def resource_table(self, resource_type: AppResourceType) -> tuple[TableActions[PrismaRecord], str]:
+    async def resource_row(self, resource_type: AppResourceType, resource_id: str) -> PrismaRecord | None:
         match resource_type:
             case AppResourceType.TEAM:
-                return self.teams, "team_id"
+                return await self.teams.record_by_team_id(resource_id)
             case AppResourceType.PROJECT:
-                return self.projects, "project_id"
+                return await self.projects.record_by_project_id(resource_id)
             case AppResourceType.VIRTUAL_KEY:
-                return self.keys, "key_id"
+                return await self.keys.record_by_key_id(resource_id)
+
+    def resource_table(
+        self, resource_type: AppResourceType
+    ) -> database_rows.TeamRowsRepository | database_rows.ProjectRowsRepository | database_rows.KeyLookupRowsRepository:
+        match resource_type:
+            case AppResourceType.TEAM:
+                return self.teams
+            case AppResourceType.PROJECT:
+                return self.projects
+            case AppResourceType.VIRTUAL_KEY:
+                return self.keys
 
     async def resource_response(self, resource_type: AppResourceType, row: PrismaRecord) -> AppResource | None:
         record: Final = _ResourceRecord.model_validate(row.model_dump())
@@ -405,9 +376,11 @@ class AppStore:
     async def ensure_key_id(self, record: _ResourceRecord) -> str | None:
         if record.key_id is not None:
             return record.key_id
+        if record.token is None:
+            return None
         candidate: Final = str(uuid4())
-        await self.keys.update_many(where={"token": record.token, "key_id": None}, data={"key_id": candidate})
-        persisted: Final = await self.keys.find_unique(where={"token": record.token})
+        await self.keys.assign_missing_key_id(record.token, candidate)
+        persisted: Final = await self.keys.record_by_token(record.token, use_writer=True)
         return _ResourceRecord.model_validate(persisted.model_dump()).key_id if persisted is not None else None
 
     async def key_resource_id(self, token_hash: str | None) -> str | None:
@@ -415,7 +388,7 @@ class AppStore:
             return None
 
         async def read() -> _CachedRow:
-            row: Final = await self.keys.find_unique(where={"token": token_hash})
+            row: Final = await self.keys.record_by_token(token_hash)
             key_id: Final = (
                 await self.ensure_key_id(_ResourceRecord.model_validate(row.model_dump())) if row is not None else None
             )
@@ -425,8 +398,7 @@ class AppStore:
         return _ResourceRecord.model_validate(cached.values).key_id if cached.values is not None else None
 
     async def resource(self, resource_type: AppResourceType, resource_id: str) -> AppResource | AppFailure:
-        table, identity = self.resource_table(resource_type)
-        row: Final = await table.find_unique(where={identity: resource_id})
+        row: Final = await self.resource_row(resource_type, resource_id)
         resource: Final = await self.resource_response(resource_type, row) if row is not None else None
         return resource if resource is not None else AppFailure(404, "App resource not found.")
 
@@ -437,16 +409,11 @@ class AppStore:
         selected: Final = resource_type or definition.resource_type
         if selected is None:
             return ()
-        table, identity = self.resource_table(selected)
-        order: Final = "token" if selected == AppResourceType.VIRTUAL_KEY else identity
-        rows: Final = await table.find_many(skip=offset, take=limit, order={order: "asc"})
+        rows: Final = await self.resource_table(selected).app_resource_page(offset, limit)
         resolved: Final = await asyncio.gather(*(self.resource_response(selected, row) for row in rows))
         resources: Final = tuple(resource for resource in resolved if resource is not None)
-        bindings: Final = await find_many_in(
-            self.apps,
-            "resource_id",
-            (resource.resource_id for resource in resources),
-            where={"resource_type": selected.value},
+        bindings: Final = await fetch_in_chunks(
+            (resource.resource_id for resource in resources), lambda chunk: self.apps.bindings(selected.value, chunk)
         )
         apps: Final = {
             app.resource_id: app.app_id for app in (App.model_validate(row.model_dump()) for row in bindings)
@@ -461,7 +428,7 @@ class AppStore:
             return _AssociationBudget(None, None)
 
         async def read() -> PrismaRecord | None:
-            return await self.customers.budgets.find_unique(where={"budget_id": budget_id})
+            return await self.customers.budgets.record_by_budget_id(budget_id)
 
         row: Final = await self.cached_row(AuthObject.customer_app_budget(budget_id), read)
         return _AssociationBudget(related_budget(row.values), related_budget(row.values, self.now))
@@ -509,11 +476,11 @@ class AppStore:
         return None
 
     async def validate_settings(self, data: AppPatch | AppCreate) -> AppFailure | None:
-        if data.app_group_id is not None:
-            from litellm.proxy.management_helpers.app_groups import AppGroupRepository
-
-            if await AppGroupRepository(self).table.find_unique(where={"app_group_id": data.app_group_id}) is None:
-                return AppFailure(404, "App group not found.")
+        if (
+            data.app_group_id is not None
+            and await database_rows.AppGroupRowsRepository(self.db).record_by_app_group_id(data.app_group_id) is None
+        ):
+            return AppFailure(404, "App group not found.")
         if isinstance(data, AppCreate) or data.budget_id is not None or data.default_tier_budget_id is not None:
             await self.customers.lock_customer_identities()
         if not await self.valid_profile(data.default_tier_budget_id):
@@ -523,7 +490,7 @@ class AppStore:
         return await self.validate_member_profile(data.default_customer_member_budget_id)
 
     async def get(self, app_id: str) -> App | AppFailure:
-        row: Final = await self.apps.find_unique(where={"app_id": app_id})
+        row: Final = await self.apps.record_by_app_id(app_id)
         if row is None or not row.model_dump().get("resource_id"):
             return AppFailure(404, "App not found.")
         return await self.response(row)
@@ -547,14 +514,7 @@ class AppStore:
         self, resource_type: AppResourceType, resource_id: str, resource_alias: str | None = None
     ) -> App | None:
         async def read() -> PrismaRecord | None:
-            row: Final = await self.apps.find_unique(
-                where={
-                    "resource_type_resource_id": {
-                        "resource_type": resource_type.value,
-                        "resource_id": resource_id,
-                    }
-                }
-            )
+            row: Final = await self.apps.binding(resource_type.value, resource_id)
             if row is None:
                 return None
             app: Final = App.model_validate(row.model_dump())
@@ -575,20 +535,12 @@ class AppStore:
         definition: Final = await self.definition()
         if definition.resource_type is None:
             return ()
-        rows: Final = await self.apps.find_many(
-            where={
-                "resource_type": definition.resource_type.value,
-                # bounded-ok: the apps granted to one caller through object permissions, one id per app
-                **({} if app_ids is None else {"app_id": {"in": sorted(app_ids)}}),
-            },
-            skip=offset,
-            take=limit,
-            order={"app_id": "asc"},
+        rows: Final = await self.apps.visible_page(
+            definition.resource_type.value, sorted(app_ids) if app_ids is not None else None, offset, limit
         )
         return tuple(await asyncio.gather(*(self.response(row) for row in rows)))
 
     async def create(self, data: AppCreate, actor: str) -> App | AppFailure:
-        from prisma import Json
 
         definition: Final = await self.lock_definition()
         if definition.resource_type is None:
@@ -612,30 +564,24 @@ class AppStore:
             "resource_type": definition.resource_type.value,
             "resource_id": data.resource_id,
         }
-        row: Final = await self.apps.upsert(
-            where={"resource_type_resource_id": identity},
-            data={
-                "create": {
-                    **identity,
-                    "alias": f"{definition.resource_type.value}:{data.resource_id}",
-                    "created_by": actor,
-                    **values,
-                },
-                "update": {},
-            },
+        inserted: Final = await self.apps.insert_binding(
+            {**identity, "alias": f"{definition.resource_type.value}:{data.resource_id}", "created_by": actor, **values}
         )
+        row: Final = inserted or await self.apps.binding(
+            definition.resource_type.value, data.resource_id, use_writer=True
+        )
+        if row is None:
+            return AppFailure(404, "App not found.")
         self._dirty_cache_keys += (AuthObject.customer_app(definition.resource_type.value, data.resource_id).key,)
-        await self.config.update(
-            where={"param_name": _DEFINITION_PARAM},
-            data={
-                "param_value": Json(
-                    {
-                        "resource_type": definition.resource_type.value,
-                        "locked": True,
-                        "auto_create_customers_without_app": definition.auto_create_customers_without_app,
-                    }
-                )
-            },
+        await self.config.update_param_value_by_param_name(
+            _DEFINITION_PARAM,
+            json.dumps(
+                {
+                    "resource_type": definition.resource_type.value,
+                    "locked": True,
+                    "auto_create_customers_without_app": definition.auto_create_customers_without_app,
+                }
+            ),
         )
         return await self.response(row)
 
@@ -719,7 +665,7 @@ class AppStore:
         failure: Final = await self.validate_settings(data)
         if failure is not None:
             return failure
-        row: Final = await self.apps.update(where={"app_id": app_id}, data=await self.fields(data, actor, app))
+        row: Final = await self.apps.change_values(app_id, await self.fields(data, actor, app))
         if row is None:
             return AppFailure(404, "App not found.")
         updated: Final = await self.response(row)
@@ -732,22 +678,17 @@ class AppStore:
         return updated
 
     async def find_organization(self, app: App, customer_org_id: str) -> AppOrganization | None:
-        row: Final = await self.organizations.find_unique(
-            where={"app_id_customer_org_id": {"app_id": app.app_id, "customer_org_id": customer_org_id}},
-        )
+        row: Final = await self.organizations.association(app.app_id, customer_org_id)
         return await self.organization_response(app, row) if row is not None else None
 
     async def organization(self, app: App, customer_org_id: str) -> AppOrganization:
         identity: Final = {"app_id": app.app_id, "customer_org_id": customer_org_id}
 
         async def read() -> PrismaRecord:
-            existing: Final = await self.organizations.find_unique(where={"app_id_customer_org_id": identity})
+            existing: Final = await self.organizations.association(app.app_id, customer_org_id)
             if existing is not None:
                 return existing
-            return await self.organizations.upsert(
-                where={"app_id_customer_org_id": identity},
-                data={"create": identity, "update": {"app_id": app.app_id}},
-            )
+            return await self.organizations.save_association(identity, {})
 
         row: Final = await self.cached_row(
             AuthObject.customer_app_association("organization", app.app_id, customer_org_id), read
@@ -830,16 +771,12 @@ class AppStore:
                 422,
                 "The profile must be an existing customer organization budget group.",
             )
-        if await self.customers.organizations.find_unique(where={"customer_org_id": customer_org_id}) is None:
+        if await self.customers.organizations.record_by_customer_org_id(customer_org_id) is None:
             return AppFailure(404, "Customer organization not found.")
         await self.customers.lock_organization(customer_org_id)
-        await self.db.query_raw(
-            'SELECT app_id FROM "LiteLLM_AppCustomerOrgTable" WHERE app_id = $1 AND customer_org_id = $2 FOR UPDATE',
-            app_id,
-            customer_org_id,
-        )
+        await self.organizations.lock_association(app_id, customer_org_id)
         identity: Final = {"app_id": app_id, "customer_org_id": customer_org_id}
-        previous: Final = await self.organizations.find_unique(where={"app_id_customer_org_id": identity})
+        previous: Final = await self.organizations.association(app_id, customer_org_id)
         original: Final = AppOrganization.model_validate(previous.model_dump()) if previous is not None else None
         current: Final = _association_base(original, data)
         current_id: Final = (current.budget_id or current.tier_budget_id) if current else None
@@ -865,10 +802,7 @@ class AppStore:
             **override.fields(),
             "customer_member_budget_id": member,
         }
-        row: Final = await self.organizations.upsert(
-            where={"app_id_customer_org_id": identity},
-            data={"create": {**identity, **fields}, "update": fields},
-        )
+        row: Final = await self.organizations.save_association({**identity, **fields}, fields)
         self._dirty_cache_keys += (AuthObject.customer_app_association("organization", app_id, customer_org_id).key,)
         if original is not None:
             await self.customers.delete_released_budget(original.budget_id or original.tier_budget_id, base_id)
@@ -883,13 +817,10 @@ class AppStore:
         }
 
         async def read() -> PrismaRecord:
-            existing: Final = await self.members.find_unique(where={"app_id_customer_member_id": identity})
+            existing: Final = await self.members.association(app.app_id, customer_member_id)
             if existing is not None:
                 return existing
-            return await self.members.upsert(
-                where={"app_id_customer_member_id": identity},
-                data={"create": identity, "update": {"app_id": app.app_id}},
-            )
+            return await self.members.save_association(identity, {})
 
         row: Final = await self.cached_row(
             AuthObject.customer_app_association("member", app.app_id, customer_member_id), read
@@ -936,19 +867,12 @@ class AppStore:
         app: Final = await self.get(app_id)
         if isinstance(app, AppFailure):
             return app
-        customer: Final = await self.customers.members.find_unique(where={"customer_member_id": customer_member_id})
+        customer: Final = await self.customers.members.record_by_customer_member_id(customer_member_id)
         if customer is None:
             return AppFailure(404, "Customer member not found.")
         parent: Final = _PARENT_ORG_ID.validate_python(customer.model_dump()["parent_org_id"])
         organization: Final = await self.find_organization(app, parent)
-        row: Final = await self.members.find_unique(
-            where={
-                "app_id_customer_member_id": {
-                    "app_id": app_id,
-                    "customer_member_id": customer_member_id,
-                }
-            },
-        )
+        row: Final = await self.members.association(app_id, customer_member_id)
         if known_to_app_only and row is None and organization is None:
             return AppFailure(404, "Customer member not found.")
         member: Final = (
@@ -971,18 +895,14 @@ class AppStore:
         invalid_member: Final = await self.validate_member_profile(data.budget_id)
         if invalid_member is not None:
             return invalid_member
-        customer: Final = await self.customers.members.find_unique(where={"customer_member_id": customer_member_id})
+        customer: Final = await self.customers.members.record_by_customer_member_id(customer_member_id)
         if customer is None:
             return AppFailure(404, "Customer member not found.")
         parent: Final = _PARENT_ORG_ID.validate_python(customer.model_dump()["parent_org_id"])
         await self.customers.lock_organization(parent)
-        await self.db.query_raw(
-            'SELECT app_id FROM "LiteLLM_AppCustomerMemberTable" WHERE app_id = $1 AND customer_member_id = $2 FOR UPDATE',
-            app_id,
-            customer_member_id,
-        )
+        await self.members.lock_association(app_id, customer_member_id)
         identity: Final = {"app_id": app_id, "customer_member_id": customer_member_id}
-        previous: Final = await self.members.find_unique(where={"app_id_customer_member_id": identity})
+        previous: Final = await self.members.association(app_id, customer_member_id)
         original: Final = AppMember.model_validate(previous.model_dump()) if previous is not None else None
         current: Final = _association_base(original, data)
         organization: Final = await self.organization(app, parent)
@@ -996,13 +916,7 @@ class AppStore:
         )
         override: Final = await self.association_override(current, data, actor)
         fields: Final = {"budget_id": base_id, **override.fields()}
-        await self.members.upsert(
-            where={"app_id_customer_member_id": identity},
-            data={
-                "create": {**identity, **fields},
-                "update": fields,
-            },
-        )
+        await self.members.save_association({**identity, **fields}, fields)
         self._dirty_cache_keys += (AuthObject.customer_app_association("member", app_id, customer_member_id).key,)
         if original is not None:
             await self.customers.delete_released_budget(original.budget_id, base_id)

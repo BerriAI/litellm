@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_CustomerMemberTable\" AS r (\"customer_member_id\", \"alias\", \"parent_org_id\", \"parent_team_ids\", \"budget_id\", \"budget_override_id\", \"budget_override_expires_at\", \"created_by\", \"updated_by\", \"updated_at\")\nSELECT CASE WHEN $1::jsonb ? 'customer_member_id' THEN v.\"customer_member_id\" ELSE gen_random_uuid()::text END,\n        v.\"alias\",\n        v.\"parent_org_id\",\n        CASE WHEN $1::jsonb ? 'parent_team_ids' THEN v.\"parent_team_ids\" ELSE '{}' END,\n        v.\"budget_id\",\n        v.\"budget_override_id\",\n        v.\"budget_override_expires_at\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_CustomerMemberTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'parent_team_ids', COALESCE(to_jsonb(r.\"parent_team_ids\"), '[]'::jsonb),\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a9dcd8e4763870f23d85c0c4ab485b1487426fba85d449102ebea5833060a3f6"
+}

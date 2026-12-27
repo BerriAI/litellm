@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\" SET key_id = $2, updated_at = (now() AT TIME ZONE 'UTC') WHERE token = $1 AND key_id IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c3e49245ad4a07926332a1958ff57d9ed2d3dee49466393ad32e16900a77071"
+}

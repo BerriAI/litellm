@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT parent_org_id AS customer_org_id, COUNT(customer_member_id) AS member_count FROM \"LiteLLM_CustomerMemberTable\" WHERE parent_org_id = ANY($1::text[]) GROUP BY parent_org_id\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "781ab7578a8555a9a717080b0667d65305ebc001c6667ad720d9709f191c4d76"
+}

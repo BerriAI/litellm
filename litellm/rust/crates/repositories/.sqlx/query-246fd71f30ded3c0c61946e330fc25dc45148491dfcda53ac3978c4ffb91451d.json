@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_CustomerOrganizationTable\" AS r (\"budget_template_ids\", \"budget_id\", \"customer_org_id\", \"alias\", \"default_budget_template_id\", \"created_by\", \"updated_by\", \"updated_at\")\nSELECT CASE WHEN $1::jsonb ? 'budget_template_ids' THEN v.\"budget_template_ids\" ELSE '{}' END,\n        v.\"budget_id\",\n        CASE WHEN $1::jsonb ? 'customer_org_id' THEN v.\"customer_org_id\" ELSE gen_random_uuid()::text END,\n        v.\"alias\",\n        v.\"default_budget_template_id\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_CustomerOrganizationTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'budget_template_ids', COALESCE(to_jsonb(r.\"budget_template_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "246fd71f30ded3c0c61946e330fc25dc45148491dfcda53ac3978c4ffb91451d"
+}

@@ -3,11 +3,15 @@ from .adaptive_router_state import AdaptiveRouterStateRowsRepository as Adaptive
 from .agent import AgentRowsRepository as AgentRowsRepository
 from .alert import AlertRowsRepository as AlertRowsRepository
 from .app import AppRowsRepository as AppRowsRepository
+from .app_customer_member import AppCustomerMemberRowsRepository as AppCustomerMemberRowsRepository
+from .app_customer_org import AppCustomerOrgRowsRepository as AppCustomerOrgRowsRepository
 from .app_group import AppGroupRowsRepository as AppGroupRowsRepository
+from .app_group_customer_org import AppGroupCustomerOrgRowsRepository as AppGroupCustomerOrgRowsRepository
 from .artifact import ArtifactRowsRepository as ArtifactRowsRepository
 from .audit_log import AuditLogRowsRepository as AuditLogRowsRepository
 from .auto_router_session import AutoRouterSessionRowsRepository as AutoRouterSessionRowsRepository
 from .budget import BudgetRowsRepository as BudgetRowsRepository
+from .budget_window_spend import BudgetWindowSpendRowsRepository as BudgetWindowSpendRowsRepository
 from .cache_config import CacheConfigRowsRepository as CacheConfigRowsRepository
 from .claude_code_plugin import ClaudeCodePluginRowsRepository as ClaudeCodePluginRowsRepository
 from .claude_code_plugin_download import (
@@ -15,8 +19,12 @@ from .claude_code_plugin_download import (
 )
 from .config import ConfigRowsRepository as ConfigRowsRepository
 from .config_overrides import ConfigOverridesRowsRepository as ConfigOverridesRowsRepository
+from .customer_budget_increase_request import (
+    CustomerBudgetIncreaseRequestRowsRepository as CustomerBudgetIncreaseRequestRowsRepository,
+)
 from .customer_member import CustomerMemberRowsRepository as CustomerMemberRowsRepository
 from .customer_organization import CustomerOrganizationRowsRepository as CustomerOrganizationRowsRepository
+from .customer_team import CustomerTeamRowsRepository as CustomerTeamRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
 from .deleted_verification_token import DeletedVerificationTokenRowsRepository as DeletedVerificationTokenRowsRepository

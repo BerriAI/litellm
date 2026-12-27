@@ -1,0 +1,36 @@
+INSERT INTO "LiteLLM_BudgetTable" AS r ("rollover_max_budget", "budget_id", "name", "max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "tpd_limit", "model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_duration", "budget_limits", "cap_policy", "budget_reset_at", "budget_reset_count", "allowed_models", "temp_budget_increase", "temp_budget_expiry", "created_by", "updated_by", "updated_at")
+SELECT v."rollover_max_budget",
+        CASE WHEN $1::jsonb ? 'budget_id' THEN v."budget_id" ELSE gen_random_uuid()::text END,
+        v."name",
+        v."max_budget",
+        v."soft_budget",
+        v."max_parallel_requests",
+        v."tpm_limit",
+        v."rpm_limit",
+        v."tpd_limit",
+        ($1::jsonb ->> 'model_max_budget')::jsonb,
+        ($1::jsonb ->> 'model_tpm_limit')::jsonb,
+        ($1::jsonb ->> 'model_rpm_limit')::jsonb,
+        v."budget_duration",
+        ($1::jsonb ->> 'budget_limits')::jsonb,
+        v."cap_policy",
+        v."budget_reset_at",
+        CASE WHEN $1::jsonb ? 'budget_reset_count' THEN v."budget_reset_count" ELSE 0 END,
+        CASE WHEN $1::jsonb ? 'allowed_models' THEN v."allowed_models" ELSE '{}' END,
+        v."temp_budget_increase",
+        v."temp_budget_expiry",
+        v."created_by",
+        v."updated_by",
+        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')
+FROM jsonb_populate_record(NULL::"LiteLLM_BudgetTable", $1::jsonb) AS v
+RETURNING to_jsonb(r) || jsonb_build_object(
+    'model_max_budget', r."model_max_budget"::text,
+    'model_tpm_limit', r."model_tpm_limit"::text,
+    'model_rpm_limit', r."model_rpm_limit"::text,
+    'budget_limits', r."budget_limits"::text,
+    'budget_reset_at', to_char(r."budget_reset_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'),
+    'allowed_models', COALESCE(to_jsonb(r."allowed_models"), '[]'::jsonb),
+    'temp_budget_expiry', to_char(r."temp_budget_expiry", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'),
+    'created_at', to_char(r."created_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'),
+    'updated_at', to_char(r."updated_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"')
+) AS "row!: crate::RawJson"

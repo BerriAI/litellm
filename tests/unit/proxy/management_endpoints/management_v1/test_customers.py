@@ -28,6 +28,8 @@ from tests.unit.proxy.management_helpers.test_customer_hierarchy import (
     Table,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 MID_MONTH: Final = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
 
 if TYPE_CHECKING:

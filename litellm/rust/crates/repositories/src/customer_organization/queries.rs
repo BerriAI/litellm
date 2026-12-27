@@ -34,6 +34,281 @@ pub(super) async fn records_by_budget_id(
     .await?)
 }
 
+pub(super) async fn record_by_customer_org_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/record_by_customer_org_id.sql",
+        customer_org_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_customer_org_id_with_apps(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/record_by_customer_org_id_with_apps.sql",
+        customer_org_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_customer_org_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/delete_by_customer_org_id.sql",
+        customer_org_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn count_records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/customer_organization/queries/count_records.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_alias_take(
+    executor: impl sqlx::PgExecutor<'_>,
+    alias: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/records_by_alias_take.sql",
+        alias,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_budget_template_ids_has_some(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_template_ids_has_some: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/records_by_budget_template_ids_has_some.sql",
+        budget_template_ids_has_some
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_budget_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/records_by_budget_id_in.sql",
+        budget_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn conflicting_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    alias: &str,
+    excluded: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/conflicting_alias.sql",
+        alias,
+        excluded
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn matching_count(
+    executor: impl sqlx::PgExecutor<'_>,
+    pattern: &str,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/matching_count.sql",
+        pattern
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn matching_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    pattern: &str,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/matching_page.sql",
+        pattern,
+        skip,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn limit_capacity_lock_wait(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/customer_organization/queries/limit_capacity_lock_wait.sql")
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_capacity(
+    executor: impl sqlx::PgExecutor<'_>,
+    lock_key: i64,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/customer_organization/queries/lock_capacity.sql",
+        lock_key
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_scoped_capacity(
+    executor: impl sqlx::PgExecutor<'_>,
+    scope: &str,
+    lock_key: i64,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/customer_organization/queries/lock_scoped_capacity.sql",
+        scope,
+        lock_key
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn capacity_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_limit: i64,
+    member_limit: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/capacity_counts.sql",
+        team_limit,
+        member_limit
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn member_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/member_counts.sql",
+        organization_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn lock_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/customer_organization/queries/lock_organization.sql",
+        customer_org_id
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_member_parent(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_member_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/customer_organization/queries/lock_member_parent.sql",
+        customer_member_id
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_identities(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/customer_organization/queries/lock_identities.sql")
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_team_parent(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_team_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/customer_organization/queries/lock_team_parent.sql",
+        customer_team_id
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn insert_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/insert_values.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/change_values.sql",
+        customer_org_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_customer_org_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_organization/queries/records_by_customer_org_id_in.sql",
+        customer_org_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -24,6 +24,8 @@ from tests.unit.proxy.management_helpers.test_apps import (
 )
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def client(
     role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
@@ -75,8 +77,8 @@ def test_member_presets_link_fork_and_inherit_without_changing_shared_policy(
     method: str, suffix: str, field: str
 ) -> None:
     http, store = client()
-    asyncio.run(store.customers.organizations.create({"customer_org_id": "org"}))
-    asyncio.run(store.customers.members.create({"customer_member_id": "member", "parent_org_id": "org"}))
+    asyncio.run(store.customers.organizations.insert_values({"customer_org_id": "org"}))
+    asyncio.run(store.customers.members.insert_values({"customer_member_id": "member", "parent_org_id": "org"}))
     assert http.put("/management/v1/apps/definition", json={"resource_type": "team"}).status_code == 200
     group: Final = asyncio.run(profile(store, "Member Standard", 100, BudgetGroupScope.APP_MEMBER))
     policy: Final = Budget(
@@ -192,10 +194,10 @@ def test_a_grantee_cannot_change_an_app_they_can_read(route: str) -> None:
 
 def test_a_grantee_reads_only_customer_members_known_to_their_app() -> None:
     admin, store = client()
-    asyncio.run(store.customers.organizations.create({"customer_org_id": "org-a"}))
-    asyncio.run(store.customers.organizations.create({"customer_org_id": "org-b"}))
-    asyncio.run(store.customers.members.create({"customer_member_id": "ours", "parent_org_id": "org-a"}))
-    asyncio.run(store.customers.members.create({"customer_member_id": "theirs", "parent_org_id": "org-b"}))
+    asyncio.run(store.customers.organizations.insert_values({"customer_org_id": "org-a"}))
+    asyncio.run(store.customers.organizations.insert_values({"customer_org_id": "org-b"}))
+    asyncio.run(store.customers.members.insert_values({"customer_member_id": "ours", "parent_org_id": "org-a"}))
+    asyncio.run(store.customers.members.insert_values({"customer_member_id": "theirs", "parent_org_id": "org-b"}))
     assert admin.put("/management/v1/apps/definition", json={"resource_type": "team"}).status_code == 200
     chat: Final = admin.post("/management/v1/apps", json={"resource_id": "chat"}).json()["app_id"]
     assert admin.put(f"/management/v1/apps/{chat}/customer_organizations/org-a", json={}).status_code == 200
@@ -259,7 +261,8 @@ def test_choose_definition_discover_and_configure_existing_resource() -> None:
     again: Final = http.post("/management/v1/apps", json={"resource_id": "chat"})
     assert again.status_code == 201 and again.json()["app_id"] == app_id
     assert http.put("/management/v1/apps/definition", json={"resource_type": "project"}).status_code == 409
-    asyncio.run(store.apps.delete(where={"app_id": app_id}))
+    assert isinstance(store.db, AppDatabase)
+    asyncio.run(store.db.litellm_apptable.delete(where={"app_id": app_id}))
     assert http.get(f"/management/v1/apps/{app_id}").status_code == 404
     assert http.put("/management/v1/apps/definition", json={"resource_type": None}).status_code == 409
 
@@ -301,8 +304,9 @@ def model_client(
     cache.set_cache(AuthObject.team("chat"), team, model_type=LiteLLM_TeamTableCachedObj)
     cache.set_cache(AuthObject.project("project"), project, model_type=LiteLLM_ProjectTableCachedObj)
     cache.set_cache(AuthObject.virtual_key("token-a"), key, model_type=UserAPIKeyAuth)
-    asyncio.run(store.keys.update(where={"token": "token-a"}, data={"key_id": "key-id"}))
-    asyncio.run(store.projects.update(where={"project_id": "project"}, data={"team_id": "chat"}))
+    assert isinstance(store.db, AppDatabase)
+    asyncio.run(store.db.litellm_verificationtoken.update(where={"token": "token-a"}, data={"key_id": "key-id"}))
+    asyncio.run(store.db.litellm_projecttable.update(where={"project_id": "project"}, data={"team_id": "chat"}))
     router_models: Final = [
         {"model_name": name, "litellm_params": {"model": "openai/test-model", "api_key": "test"}}
         for name in ("alpha", "beta", "other")
@@ -438,9 +442,9 @@ def test_list_and_get_apps_return_saved_budgets_and_period_usage() -> None:
 
 def test_customer_and_member_budget_endpoints_keep_apps_independent() -> None:
     http, store = client()
-    asyncio.run(store.customers.organizations.create({"customer_org_id": "org-a"}))
-    asyncio.run(store.customers.organizations.create({"customer_org_id": "org-b"}))
-    asyncio.run(store.customers.members.create({"customer_member_id": "member", "parent_org_id": "org-a"}))
+    asyncio.run(store.customers.organizations.insert_values({"customer_org_id": "org-a"}))
+    asyncio.run(store.customers.organizations.insert_values({"customer_org_id": "org-b"}))
+    asyncio.run(store.customers.members.insert_values({"customer_member_id": "member", "parent_org_id": "org-a"}))
     assert http.put("/management/v1/apps/definition", json={"resource_type": "team"}).status_code == 200
     chat: Final = http.post("/management/v1/apps", json={"resource_id": "chat"}).json()["app_id"]
     search: Final = http.post(

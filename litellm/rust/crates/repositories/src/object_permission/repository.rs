@@ -166,4 +166,24 @@ impl ObjectPermissionRepository {
             })
             .await
     }
+    pub async fn records_by_object_permission_id_in(
+        &self,
+        object_permission_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_object_permission_id_in(db, object_permission_id_in)
+                            .await
+                    })
+            })
+            .await
+    }
 }

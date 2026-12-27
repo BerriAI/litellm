@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BudgetTable\" AS r (\"rollover_max_budget\", \"budget_id\", \"name\", \"max_budget\", \"soft_budget\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"tpd_limit\", \"model_max_budget\", \"model_tpm_limit\", \"model_rpm_limit\", \"budget_duration\", \"budget_limits\", \"cap_policy\", \"budget_reset_at\", \"budget_reset_count\", \"allowed_models\", \"temp_budget_increase\", \"temp_budget_expiry\", \"created_by\", \"updated_by\", \"updated_at\")\nSELECT v.\"rollover_max_budget\",\n        CASE WHEN $1::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE gen_random_uuid()::text END,\n        v.\"name\",\n        v.\"max_budget\",\n        v.\"soft_budget\",\n        v.\"max_parallel_requests\",\n        v.\"tpm_limit\",\n        v.\"rpm_limit\",\n        v.\"tpd_limit\",\n        ($1::jsonb ->> 'model_max_budget')::jsonb,\n        ($1::jsonb ->> 'model_tpm_limit')::jsonb,\n        ($1::jsonb ->> 'model_rpm_limit')::jsonb,\n        v.\"budget_duration\",\n        ($1::jsonb ->> 'budget_limits')::jsonb,\n        v.\"cap_policy\",\n        v.\"budget_reset_at\",\n        CASE WHEN $1::jsonb ? 'budget_reset_count' THEN v.\"budget_reset_count\" ELSE 0 END,\n        CASE WHEN $1::jsonb ? 'allowed_models' THEN v.\"allowed_models\" ELSE '{}' END,\n        v.\"temp_budget_increase\",\n        v.\"temp_budget_expiry\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_BudgetTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'budget_limits', r.\"budget_limits\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_models', COALESCE(to_jsonb(r.\"allowed_models\"), '[]'::jsonb),\n    'temp_budget_expiry', to_char(r.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9242225e24a9064a8d0b58dd2ab1101d9a8771785c95e57e56636cedf5371892"
+}

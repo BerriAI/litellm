@@ -163,4 +163,257 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn lock_budget_group(&self, ids: &[String]) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_budget_group(db, ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_templates(&self, customer_org_id: &str) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_templates(db, customer_org_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_window_limits(
+        &self,
+        budget_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_window_limits(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn unsupported_references(
+        &self,
+        budget_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::unsupported_references(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn unlink_team_default(
+        &self,
+        budget_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::unlink_team_default(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_unused_budgets(
+        &self,
+        budget_ids: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_unused_budgets(db, budget_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_unattached_customer_budget(
+        &self,
+        budget_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_unattached_customer_budget(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn insert_values(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_values(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_values(
+        &self,
+        budget_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_values(db, budget_id, changes).await,
+                )
+            })
+            .await
+    }
+    pub async fn lock_rollover_memberships(
+        &self,
+        budget_id: &str,
+    ) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_rollover_memberships(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn clear_membership_rollover(
+        &self,
+        budget_id: &str,
+    ) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::clear_membership_rollover(db, budget_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_uncapped(
+        &self,
+        budget_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_uncapped(db, budget_id, changes).await,
+                )
+            })
+            .await
+    }
+    pub async fn count_unused_budgets(
+        &self,
+        budget_ids: &[String],
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_unused_budgets(db, budget_ids).await
+                    })
+            })
+            .await
+    }
 }

@@ -21,7 +21,7 @@ from litellm.proxy.mcp_server.db import (
 from litellm.proxy.mcp_server.toolset_db import get_mcp_toolset, get_mcp_toolset_by_name
 from litellm.proxy.moyai_endpoints import _MOYAI_NONCE_CONFIG_PREFIX, _claim_connect_nonce
 from litellm.proxy.proxy_server import TUNING_BASELINE_PARAM_NAME, ProxyStartupEvent
-from litellm.repositories import rust_database
+from litellm.repositories import transactions
 from litellm.repositories.rows import ConfigRowsRepository, McpServerOauthClientRowsRepository
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from tests.integration._support.agent_database import migrated_database
@@ -124,15 +124,17 @@ async def test_one_pod_claims_a_reload_and_stale_snapshots_cannot_overwrite_admi
 async def test_cross_repository_writes_roll_back_together_and_only_a_successful_exit_commits(writer: str) -> None:
     name: Final = uuid.uuid4().hex
     async with connected_proxy_database(writer) as client:
-        async with rust_database.transaction(client) as tx:
+        async with transactions.transaction(client) as tx:
             await ConfigRowsRepository(tx).upsert_setting(name, "1")
             assert await ConfigRowsRepository(client).record_by_param_name(name) is None
         observer: Final = ConfigRowsRepository(client)
         committed: Final = await observer.record_by_param_name(name)
         assert committed and committed.param_value == 1
+        legacy: Final = await client.db.litellm_config.find_unique(where={"param_name": name})
+        assert legacy and legacy.param_value == committed.param_value
 
         async def abort_changes() -> None:
-            async with rust_database.transaction(client) as pending:
+            async with transactions.transaction(client) as pending:
                 await ConfigRowsRepository(pending).upsert_setting(name, "2")
                 clients: Final = McpServerOauthClientRowsRepository(pending)
                 assert await clients.insert_if_absent(name, "{}")
@@ -143,7 +145,7 @@ async def test_cross_repository_writes_roll_back_together_and_only_a_successful_
             await abort_changes()
         assert await observer.record_by_param_name(name) == committed
         assert await McpServerOauthClientRowsRepository(client).record_by_server_id(name) is None
-        with pytest.raises(rust_database.QueryFailure):
+        with pytest.raises(transactions.QueryFailure):
             await ConfigRowsRepository(tx).record_by_param_name(name)
 
 
@@ -155,14 +157,14 @@ async def test_read_only_snapshot_keeps_the_first_version_and_refuses_a_write(wr
         original: Final = await changes.upsert_setting(key, "false")
 
         async def attempt_snapshot_write() -> None:
-            async with rust_database.transaction(client, mode="snapshot") as snapshot:
+            async with transactions.transaction(client, mode="snapshot") as snapshot:
                 reads: Final = ConfigRowsRepository(snapshot)
                 assert await reads.record_by_param_name(key) == original
                 await changes.upsert_setting(key, "true")
                 assert await reads.record_by_param_name(key) == original
                 await reads.delete_by_param_name(key)
 
-        with pytest.raises(rust_database.QueryFailure) as denied:
+        with pytest.raises(transactions.QueryFailure) as denied:
             await attempt_snapshot_write()
         assert denied.value.sqlstate == "25006"
         restored: Final = await changes.record_by_param_name(key)
@@ -175,12 +177,12 @@ async def test_an_expired_transaction_cannot_commit_even_when_no_query_is_in_fli
     async with connected_proxy_database(writer) as client:
 
         async def hold_until_released() -> None:
-            async with rust_database.transaction(client, timeout_ms=150) as tx:
+            async with transactions.transaction(client, timeout_ms=150) as tx:
                 await ConfigRowsRepository(tx).upsert_setting(key, "1")
                 competing: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "2"), 5)
                 assert competing and competing.param_value == 2
 
-        with pytest.raises(rust_database.QueryFailure) as expired:
+        with pytest.raises(transactions.QueryFailure) as expired:
             await hold_until_released()
         assert expired.value.transaction_expired
         current: Final = await ConfigRowsRepository(client).record_by_param_name(key)
@@ -199,11 +201,11 @@ async def test_a_late_constraint_error_keeps_the_original_sqlstate_and_rolls_bac
     async with connected_proxy_database(writer) as client:
 
         async def violate_constraint() -> None:
-            async with rust_database.transaction(client) as tx:
+            async with transactions.transaction(client) as tx:
                 await ConfigRowsRepository(tx).upsert_setting(key, "1")
                 await McpServerOauthClientRowsRepository(tx).insert_if_absent(key, "false")
 
-        with pytest.raises(rust_database.QueryFailure) as failure:
+        with pytest.raises(transactions.QueryFailure) as failure:
             await violate_constraint()
         assert failure.value.sqlstate == "23514"
         assert await ConfigRowsRepository(client).record_by_param_name(key) is None
@@ -217,7 +219,7 @@ async def test_cancelling_the_owner_releases_its_uncommitted_key(writer: str) ->
     async with connected_proxy_database(writer) as client:
 
         async def owner() -> None:
-            async with rust_database.transaction(client) as tx:
+            async with transactions.transaction(client) as tx:
                 await ConfigRowsRepository(tx).upsert_setting(key, "false")
                 held.set()
                 await asyncio.Event().wait()

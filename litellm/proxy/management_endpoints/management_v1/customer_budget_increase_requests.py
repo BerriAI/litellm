@@ -30,12 +30,11 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     ErrorCode,
     Failure,
     Page,
-    PrismaRecord,
 )
 from litellm.proxy.management_helpers.utils import (
     management_endpoint_wrapper,  # pyright: ignore[reportUnknownVariableType]  # legacy decorator is untyped
 )
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     Budget,
     BudgetIncreaseRejection,
@@ -61,14 +60,14 @@ _REQUEST: Final = TypeAdapter(BudgetIncreaseRequest)
 _REQUESTS: Final = TypeAdapter(tuple[BudgetIncreaseRequest, ...])
 
 
-def _requests_table(store: CustomerHierarchyStore) -> TableActions[PrismaRecord]:
-    return store.db.litellm_customerbudgetincreaserequest  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportAny]  # prisma tables are generated at build time
+def _requests_table(store: CustomerHierarchyStore) -> database_rows.CustomerBudgetIncreaseRequestRowsRepository:
+    return database_rows.CustomerBudgetIncreaseRequestRowsRepository(store.db)
 
 
 async def _in_transaction(
     hierarchy: CustomerHierarchy, operation: Callable[[CustomerHierarchyStore], Awaitable[T]]
 ) -> T:
-    """Every request-table read and write runs through the hierarchy's transaction, which also maps Prisma errors."""
+
     return resolve(await hierarchy.transaction(operation))
 
 
@@ -121,16 +120,14 @@ async def request_budget_increase(
         resolve(Failure(ErrorCode.EXPIRY_IN_PAST))
     pending_count: Final = await _in_transaction(
         hierarchy,
-        lambda store: _requests_table(store).count(
-            where={"customer_member_id": data.customer_member_id, "status": "pending_review"}
-        ),
+        lambda store: _requests_table(store).matching_count("pending_review", data.customer_member_id),
     )
     if pending_count > 0:
         resolve(Failure(ErrorCode.REQUEST_ALREADY_PENDING))
     row: Final = await _in_transaction(
         hierarchy,
-        lambda store: _requests_table(store).create(
-            data={
+        lambda store: _requests_table(store).submit(
+            {
                 "request_id": str(uuid4()),
                 "customer_member_id": data.customer_member_id,
                 "requested_max_budget": data.requested_max_budget,
@@ -157,17 +154,15 @@ async def list_budget_increase_requests(
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ListResponse[BudgetIncreaseRequest]:
     """The admin review queue. Proxy admins only."""
-    where: Final = {
-        **({"status": status} if status is not None else {}),
-        **({"customer_member_id": customer_member_id} if customer_member_id is not None else {}),
-    }
     rows: Final = await _in_transaction(
         hierarchy,
-        lambda store: _requests_table(store).find_many(
-            where=where, order=[{"submitted_at": "desc"}], skip=(page - 1) * page_size, take=page_size
+        lambda store: _requests_table(store).matching_page(
+            status, customer_member_id, (page - 1) * page_size, page_size
         ),
     )
-    total: Final = await _in_transaction(hierarchy, lambda store: _requests_table(store).count(where=where))
+    total: Final = await _in_transaction(
+        hierarchy, lambda store: _requests_table(store).matching_count(status, customer_member_id)
+    )
     return list_response(
         Page(data=_REQUESTS.validate_python(rows, from_attributes=True), total_count=total), request, page, page_size
     )
@@ -181,11 +176,8 @@ async def _claim(
     notes: str | None,
 ) -> BudgetIncreaseRequest:
     """Flip the request out of ``pending_review`` only if it is still there, so two reviewers cannot both win."""
-    claimed: Final = await _requests_table(store).update_many(
-        where={"request_id": request_id, "status": "pending_review"},
-        data={"status": status, "reviewed_by": actor, "reviewed_at": store.now, "review_notes": notes},
-    )
-    row: Final = await _requests_table(store).find_unique(where={"request_id": request_id})
+    claimed: Final = await _requests_table(store).claim_review(request_id, status, actor, store.now, notes)
+    row: Final = await _requests_table(store).record_by_request_id(request_id)
     if row is None:
         resolve(Failure(ErrorCode.NOT_FOUND))
     if claimed != 1:
@@ -206,9 +198,7 @@ async def _approve(store: CustomerHierarchyStore, request_id: str, actor: str) -
 @management_endpoint_wrapper
 async def get_budget_increase_request(request_id: str, actor: Admin, hierarchy: Hierarchy) -> BudgetIncreaseRequest:
     """One request. Proxy admins only."""
-    row: Final = await _in_transaction(
-        hierarchy, lambda store: _requests_table(store).find_unique(where={"request_id": request_id})
-    )
+    row: Final = await _in_transaction(hierarchy, lambda store: _requests_table(store).record_by_request_id(request_id))
     if row is None:
         resolve(Failure(ErrorCode.NOT_FOUND))
     return _REQUEST.validate_python(row, from_attributes=True)

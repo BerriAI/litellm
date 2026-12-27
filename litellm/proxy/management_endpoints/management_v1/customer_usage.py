@@ -1,8 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from enum import Enum
 from functools import partial
-from typing import Annotated, Final, Protocol
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import AfterValidator, TypeAdapter
@@ -27,15 +27,14 @@ from litellm.proxy.management_endpoints.management_v1.customers import (
 )
 from litellm.proxy.management_endpoints.team_endpoints import aggregated_date_range_error
 from litellm.proxy.management_helpers.app_access import granted_app_ids
-from litellm.proxy.management_helpers.app_groups import AppGroupRepository
-from litellm.proxy.management_helpers.apps import AppRepository
 from litellm.proxy.management_helpers.customer_hierarchy import ErrorCode, Failure, PrismaRecord
 from litellm.proxy.management_helpers.utils import (
     management_endpoint_wrapper,  # pyright: ignore[reportUnknownVariableType]  # legacy decorator is untyped
 )
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.prisma_protocols import DatabaseClient, TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
+from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.types.proxy.management_endpoints.common_daily_activity import SpendAnalyticsPaginatedResponse
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
@@ -44,17 +43,6 @@ class CustomerEntity(str, Enum):
     ORGANIZATION = "customer_org_id"
     TEAM = "customer_team_id"
     MEMBER = "customer_member_id"
-
-
-class CustomerMetadataDatabase(Protocol):
-    @property
-    def litellm_customerorganizationtable(self) -> TableActions[PrismaRecord]: ...
-
-    @property
-    def litellm_customerteamtable(self) -> TableActions[PrismaRecord]: ...
-
-    @property
-    def litellm_customermembertable(self) -> TableActions[PrismaRecord]: ...
 
 
 _TEXT: Final = TypeAdapter(str)
@@ -69,33 +57,31 @@ def get_customer_usage_prisma() -> PrismaClient:
     return prisma_client
 
 
-def metadata_table(prisma_client: PrismaClient, entity: CustomerEntity) -> TableActions[PrismaRecord]:
-    database: Final = require_attributes(prisma_client, DatabaseClient, "db").db
-    tables: Final = require_attributes(
-        database,
-        CustomerMetadataDatabase,
-        "litellm_customerorganizationtable",
-        "litellm_customerteamtable",
-        "litellm_customermembertable",
-    )
+def metadata_table(
+    prisma_client: PrismaClient, entity: CustomerEntity
+) -> Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]]:
     if entity is CustomerEntity.ORGANIZATION:
-        return tables.litellm_customerorganizationtable
+        return database_rows.CustomerOrganizationRowsRepository(prisma_client).records_by_customer_org_id_in
     if entity is CustomerEntity.TEAM:
-        return tables.litellm_customerteamtable
-    return tables.litellm_customermembertable
+        return database_rows.CustomerTeamRowsRepository(prisma_client).records_by_customer_team_id_in
+    return database_rows.CustomerMemberRowsRepository(prisma_client).records_by_customer_member_id_in
 
 
 async def page_aliases(
-    table: TableActions[PrismaRecord], entity: CustomerEntity, records: Sequence[DailySpendRecord]
+    table: Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]],
+    entity: CustomerEntity,
+    records: Sequence[DailySpendRecord],
 ) -> dict[str, dict[str, object]]:  # mutable-ok: get_daily_activity requires dictionary-returning metadata callbacks
     identifiers: Final = tuple(_OPTIONAL_TEXT.validate_python(getattr(row, entity.value, None)) for row in records)
     return await customer_aliases(table, entity, tuple(value for value in identifiers if value))
 
 
 async def customer_aliases(
-    table: TableActions[PrismaRecord], entity: CustomerEntity, identifiers: Sequence[str]
+    table: Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]],
+    entity: CustomerEntity,
+    identifiers: Sequence[str],
 ) -> dict[str, dict[str, object]]:  # mutable-ok: shared daily activity helper accepts dictionary-valued metadata
-    rows: Final = await find_many_in(table, entity.value, identifiers)
+    rows: Final = await fetch_in_chunks(identifiers, table)
     values: Final = tuple(row.model_dump() for row in rows)
     return {
         _TEXT.validate_python(row[entity.value]): {
@@ -108,7 +94,7 @@ async def customer_aliases(
 async def validate_app_filter(prisma_client: PrismaClient, app_id: str | None) -> None:
     if app_id is None:
         return
-    row: Final = await AppRepository(prisma_client).table.find_unique(where={"app_id": app_id})
+    row: Final = await database_rows.AppRowsRepository(prisma_client).record_by_app_id(app_id)
     if row is None or _OPTIONAL_TEXT.validate_python(row.model_dump().get("resource_id")) is None:
         raise HTTPException(status_code=404, detail="App not found.")
 
@@ -116,7 +102,7 @@ async def validate_app_filter(prisma_client: PrismaClient, app_id: str | None) -
 async def validate_group_filter(prisma_client: PrismaClient, app_group_id: str | None) -> None:
     if app_group_id is None:
         return
-    row: Final = await AppGroupRepository(prisma_client).table.find_unique(where={"app_group_id": app_group_id})
+    row: Final = await database_rows.AppGroupRowsRepository(prisma_client).record_by_app_group_id(app_group_id)
     if row is None:
         raise HTTPException(status_code=404, detail="App group not found.")
 

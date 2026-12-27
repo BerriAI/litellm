@@ -52,6 +52,10 @@ async def lock_budget_limits(
     rows: Final = await transaction.query_raw(
         f'SELECT budget_limits FROM "{table}" WHERE "{_ID_COLUMNS[table]}" = $1::text FOR UPDATE', row_id
     )
+    return decode_window_limits(rows)
+
+
+def decode_window_limits(rows: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...] | None:
     if not rows:
         return None
     raw: Final = rows[0]["budget_limits"]

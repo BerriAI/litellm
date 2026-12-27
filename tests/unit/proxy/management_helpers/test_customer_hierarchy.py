@@ -37,6 +37,8 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     TeamCreate,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from prisma import Prisma
 

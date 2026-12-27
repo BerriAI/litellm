@@ -420,6 +420,33 @@ pub(super) async fn update_rows_object_permission_id_by_token(
     .rows_affected())
 }
 
+pub(super) async fn app_resource_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/app_resource_page.sql", skip, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn assign_missing_key_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    key_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/assign_missing_key_id.sql",
+        token,
+        key_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

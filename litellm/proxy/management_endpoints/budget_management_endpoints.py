@@ -20,7 +20,6 @@ from typing import (
     Annotated,
     Final,
     Protocol,
-    cast,  # noqa: TID251  # generated Prisma transactions need a structural protocol boundary
 )
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -28,7 +27,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, require_attributes
 from litellm.models.budget import (
     BudgetLimit,
     active_rollover_credit,
@@ -57,7 +55,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 from litellm.proxy.management_helpers.customer_hierarchy import (
     BudgetGroupScope,
     Failure,
-    PrismaRecord,
     budget_group_ids,
     budget_limit_json,
     budget_row_values,
@@ -67,22 +64,19 @@ from litellm.proxy.management_helpers.utils import validate_budget_windows_updat
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
-from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, lock_budget_limits
+from litellm.repositories import transactions
+from litellm.repositories.budget_limits_repository import (
+    decode_window_limits,
+)
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
-from litellm.repositories.table_repositories import (
-    CustomerMemberRepository,
-    CustomerTeamRepository,
-)
+from litellm.repositories.prisma_protocols import TransactionDatabase
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
-_UNLINK_TEAM_MEMBER_BUDGET: Final = """UPDATE "LiteLLM_TeamTable" SET metadata = metadata - 'team_member_budget_id'
-WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id, team_alias"""
 
 
 class _UnlinkedTeam(BaseModel, frozen=True):
@@ -102,11 +96,6 @@ def _with_json_nulls(data: Mapping[str, object]) -> Mapping[str, object]:
         return "{}" if key == "model_max_budget" else Json(None) if key in _MODEL_LIMIT_COLUMNS else None
 
     return {key: cleared(key) if value is None else value for key, value in data.items()}
-
-
-class _BudgetUpdateTx(BudgetLimitsTransaction, Protocol):
-    @property
-    def litellm_budgettable(self) -> TableActions["prisma_models.LiteLLM_BudgetTable"]: ...
 
 
 def _stored_budget_limit(window: Mapping[str, object]) -> BudgetLimit | None:
@@ -135,32 +124,20 @@ async def _write_budget_update(
 ) -> "prisma_models.LiteLLM_BudgetTable | None":
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
     if not changes_rollover and "budget_limits" not in data:
-        return await BudgetRepository(prisma_client).table.update(where={"budget_id": budget_id}, data=data)
+        return await database_rows.BudgetRowsRepository(prisma_client).change_values(budget_id, data)
     if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
-        uncapped: Final = await BudgetRepository(prisma_client).table.update(
-            where={"budget_id": budget_id, "rollover_max_budget": None}, data=data
-        )
+        uncapped: Final = await database_rows.BudgetRowsRepository(prisma_client).change_uncapped(budget_id, data)
         if uncapped is not None:
             return uncapped
-    async with prisma_client.tx() as tx_ctx:
-        tx: Final = cast("_BudgetUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+    async with transactions.transaction(prisma_client) as tx:
+        budgets: Final = database_rows.BudgetRowsRepository(tx)
         if "rollover_max_budget" in data and data["rollover_max_budget"] is None:
             # Match the reset cascade's membership-first lock order.
-            await tx.query_raw(
-                'SELECT 1 AS locked FROM "LiteLLM_TeamMembership" WHERE budget_id = $1::text '
-                'ORDER BY team_id COLLATE "C", user_id COLLATE "C" FOR UPDATE',
-                budget_id,
-            )
-            await tx.execute_raw(
-                'UPDATE "LiteLLM_TeamMembership" SET rollover_credit = NULL'
-                " WHERE budget_id = $1 AND rollover_credit IS NOT NULL",
-                budget_id,
-            )
-        current: Final = await lock_budget_limits(tx, "LiteLLM_BudgetTable", budget_id)
+            await budgets.lock_rollover_memberships(budget_id)
+            await budgets.clear_membership_rollover(budget_id)
+        current: Final = decode_window_limits(await budgets.lock_window_limits(budget_id))
         duration: Final = data.get("budget_duration")
-        stored: Final = (
-            await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id}) if changes_rollover else None
-        )
+        stored: Final = await budgets.record_by_budget_id(budget_id) if changes_rollover else None
         if stored is not None and changes_rollover:
             validate_rollover_budget_patch(
                 data,
@@ -203,9 +180,7 @@ async def _write_budget_update(
         )
         if limits:
             await validate_budget_windows_update(tx, budget_id)
-        return await tx.litellm_budgettable.update(
-            where={"budget_id": budget_id}, data={**data, **window_data, **reset_data}
-        )
+        return await budgets.change_values(budget_id, {**data, **window_data, **reset_data})
 
 
 class _FieldWithDefault(Protocol):
@@ -395,18 +370,12 @@ async def update_budget(
         budget_obj.budget_limits if isinstance(budget_obj, BudgetWriteRequest) else None,
     )
     await evict_and_broadcast((AuthObject.customer_app_budget(budget_obj.budget_id).key,), user_api_key_cache)
-    members: Final = await CustomerMemberRepository(prisma_client).table.find_many(
-        where={
-            "OR": (
-                {"budget_id": budget_obj.budget_id},
-                {"budget_override_id": budget_obj.budget_id},
-                {"parent_org": {"is": {"budget_id": budget_obj.budget_id}}},
-            )
-        }
+    members: Final = await database_rows.CustomerMemberRowsRepository(prisma_client).affected_by_budget(
+        budget_obj.budget_id
     )
     await forget_customer_hierarchies(tuple(member.customer_member_id for member in members), user_api_key_cache)
-    teams: Final = await CustomerTeamRepository(prisma_client).table.find_many(
-        where={"OR": ({"budget_id": budget_obj.budget_id}, {"budget_override_id": budget_obj.budget_id})}
+    teams: Final = await database_rows.CustomerTeamRowsRepository(prisma_client).affected_by_budget(
+        budget_obj.budget_id
     )
     team_ids: Final = tuple(team.customer_team_id for team in teams)
     for offset in range(0, len(team_ids), IN_LIST_CHUNK_SIZE):
@@ -623,11 +592,9 @@ async def delete_budget(
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    config: Final = require_attributes(
-        attribute_or_none(prisma_client.writer_db, "litellm_config"), TableActions[PrismaRecord], "find_unique"
-    )
+    config: Final = database_rows.ConfigRowsRepository(prisma_client)
     for scope in BudgetGroupScope:
-        if data.id in await budget_group_ids(config, scope):
+        if data.id in await budget_group_ids(config, scope, use_writer=True):
             raise HTTPException(
                 status_code=409, detail={"error": f"Remove this group through {scope.value.removesuffix('_ids')}s."}
             )
@@ -643,17 +610,15 @@ async def delete_budget(
             },
         )
 
-    async with prisma_client.tx() as tx_ctx:
-        tx: Final = cast("_BudgetUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-        response: Final = await delete_unattached_customer_budget(tx.litellm_budgettable, data.id)
+    async with transactions.transaction(prisma_client) as tx:
+        budgets: Final = database_rows.BudgetRowsRepository(tx)
+        response: Final = await delete_unattached_customer_budget(budgets, data.id)
         if isinstance(response, Failure):
             raise HTTPException(
                 status_code=409,
                 detail={"error": "Budget is attached to a customer or app. Remove it through the owning entity."},
             )
-        unlinked_teams: Final = _UNLINKED_TEAM_ROWS.validate_python(
-            await tx.query_raw(_UNLINK_TEAM_MEMBER_BUDGET, data.id)
-        )
+        unlinked_teams: Final = _UNLINKED_TEAM_ROWS.validate_python(await budgets.unlink_team_default(data.id))
     await evict_and_broadcast(
         (
             *(AuthObject.team(team.team_id).key for team in unlinked_teams),

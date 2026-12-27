@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AppCustomerOrgTable\" AS r (\"app_id\", \"customer_org_id\", \"tier_budget_id\", \"budget_id\", \"budget_override_id\", \"budget_override_expires_at\", \"customer_member_budget_id\")\nSELECT v.\"app_id\",\n        v.\"customer_org_id\",\n        v.\"tier_budget_id\",\n        v.\"budget_id\",\n        v.\"budget_override_id\",\n        v.\"budget_override_expires_at\",\n        v.\"customer_member_budget_id\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_AppCustomerOrgTable\", $1::jsonb) AS v\nON CONFLICT (\"app_id\", \"customer_org_id\") DO UPDATE\nSET (\"tier_budget_id\", \"budget_id\", \"budget_override_id\", \"budget_override_expires_at\", \"customer_member_budget_id\") = (\n    SELECT CASE WHEN $2::jsonb ? 'tier_budget_id' THEN v.\"tier_budget_id\" ELSE r.\"tier_budget_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_override_id' THEN v.\"budget_override_id\" ELSE r.\"budget_override_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_override_expires_at' THEN v.\"budget_override_expires_at\" ELSE r.\"budget_override_expires_at\" END,\n        CASE WHEN $2::jsonb ? 'customer_member_budget_id' THEN v.\"customer_member_budget_id\" ELSE r.\"customer_member_budget_id\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_AppCustomerOrgTable\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f6dc449df353eeb035e68e36a1828ef447acb61fddaa6dbfc2a984259b9021db"
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\nFROM \"LiteLLM_CustomerMemberTable\" AS r\nWHERE r.\"budget_id\" IS NOT DISTINCT FROM $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1c9e5764f9ac2365e21b43e2459bfea7af8de9f7935e09ffc9080f1c3889845e"
+}

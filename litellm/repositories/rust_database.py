@@ -6,17 +6,15 @@ with ``decode``; nothing outside ``litellm/repositories/`` touches a Rust reposi
 installed database, so its own memory tier lives as long as the pool does.
 """
 
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final, Literal, NoReturn, TypeVar
+from typing import Final, NoReturn, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.rust_bridge._rust import RustDatabase
-from litellm.rust_bridge._rust import RustDatabaseFailure as QueryFailure
 
 RepositoryT = TypeVar("RepositoryT")
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -86,30 +84,6 @@ class QueryTransaction:
     database: RustDatabase
 
 
-@asynccontextmanager
-async def transaction(
-    client: object,
-    *,
-    mode: Literal["write", "read", "snapshot"] = "write",
-    max_wait_ms: int = 2000,
-    timeout_ms: int = 5000,
-) -> AsyncGenerator[QueryTransaction, None]:
-    database: Final = current()
-    if client is None or database is None:
-        _raise_no_db_connected()
-    if isinstance(client, QueryTransaction):
-        raise TypeError("Pass the existing transaction to the repository")
-    native: Final = await database.begin_transaction(mode, max_wait_ms, timeout_ms)
-    try:
-        yield QueryTransaction(native)
-    except BaseException:
-        with suppress(QueryFailure):
-            await native.finish_transaction(False)
-        raise
-    else:
-        await native.finish_transaction(True)
-
-
 def read_from_writer(requested: bool) -> bool:
     return requested or strict_cache_refill()
 
@@ -118,6 +92,13 @@ def connected_repository(kind: Callable[[RustDatabase], RepositoryT], client: ob
     if client is None:
         raise RuntimeError("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
     return kind(client.database) if isinstance(client, QueryTransaction) else required_repository(kind)
+
+
+_RAW_ROW: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def raw_rows(stored: Sequence[str]) -> Sequence[Mapping[str, object]]:
+    return tuple(_RAW_ROW.validate_json(row) for row in stored)
 
 
 def decode(model_class: type[ModelT], payload: str | None) -> ModelT | None:

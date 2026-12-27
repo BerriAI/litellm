@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app_id FROM \"LiteLLM_AppCustomerMemberTable\" WHERE app_id = $1 AND customer_member_id = $2 FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AppCustomerMemberTable\"",
+            "name": "app_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fe1c8b9ad57ef6a29ef0aa7755bbb74f6cd1a1ae08e8befadf22e6ab9b879736"
+}

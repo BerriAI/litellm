@@ -5,28 +5,8 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy.management_helpers.customer_hierarchy import PrismaRecord
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.table_repositories import PrismaTableRepository
-
-
-class _UserRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_usertable"
-
-
-class _TeamRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_teamtable"
-
-
-class _OrganizationRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_organizationtable"
-
-
-class _OrganizationMembershipRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_organizationmembership"
-
-
-class _ObjectPermissionRepository(PrismaTableRepository[PrismaRecord]):
-    table_name = "litellm_objectpermissiontable"
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 
 class _Grantee(BaseModel):
@@ -41,11 +21,6 @@ class _Permission(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     apps: tuple[str, ...] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _Connection:
-    db: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,21 +48,22 @@ async def granted_app_ids(db: object, user_id: str | None) -> frozenset[str]:
     """Apps granted through object_permission.apps on the user, the user's teams and the user's organizations."""
     if not user_id:
         return frozenset()
-    connection: Final = _Connection(db)
-    user_row: Final = await _UserRepository(connection).table.find_unique(where={"user_id": user_id})
+
+    user_row: Final = await database_rows.UserRowsRepository(db).record_by_user_id(user_id)
     if user_row is None:
         return frozenset()
     user: Final = _Grantee.model_validate(user_row.model_dump())
     memberships: Final = _grantees(
-        tuple(await _OrganizationMembershipRepository(connection).table.find_many(where={"user_id": user_id}))
+        tuple(await database_rows.OrganizationMembershipRowsRepository(db).records_by_user_id(user_id))
     )
-    teams: Final = _grantees(tuple(await find_many_in(_TeamRepository(connection).table, "team_id", user.teams or ())))
+    teams: Final = _grantees(
+        tuple(await fetch_in_chunks(user.teams or (), database_rows.TeamRowsRepository(db).records_by_team_id_in))
+    )
     organizations: Final = _grantees(
         tuple(
-            await find_many_in(
-                _OrganizationRepository(connection).table,
-                "organization_id",
+            await fetch_in_chunks(
                 tuple(row.organization_id for row in memberships if row.organization_id),
+                database_rows.OrganizationRowsRepository(db).records_by_organization_id_in,
             )
         )
     )
@@ -96,8 +72,8 @@ async def granted_app_ids(db: object, user_id: str | None) -> frozenset[str]:
             row.object_permission_id for row in (user, *teams, *organizations) if row.object_permission_id is not None
         )
     )
-    permissions: Final = await find_many_in(
-        _ObjectPermissionRepository(connection).table, "object_permission_id", permission_ids
+    permissions: Final = await fetch_in_chunks(
+        permission_ids, database_rows.ObjectPermissionRowsRepository(db).records_by_object_permission_id_in
     )
     return frozenset(
         chain.from_iterable(_Permission.model_validate(row.model_dump()).apps or () for row in permissions)

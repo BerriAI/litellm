@@ -4,8 +4,8 @@ from itertools import chain
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerScopeKey,
     app_budget_limits,
@@ -75,7 +75,7 @@ def _usage(
 
 async def customer_budget_usage(
     entities: Sequence[Entity],
-    table: TableActions["LiteLLM_BudgetWindowSpend"],
+    table: database_rows.BudgetWindowSpendRowsRepository,
     now: datetime,
     settings: BudgetResetSettings,
 ) -> tuple[Entity, ...]:
@@ -91,11 +91,9 @@ async def customer_budget_usage(
         for scope, entity_id, budget in identities
     )
     windows: Final = tuple(chain.from_iterable(counters))
-    rows: Final = await find_many_in(
-        table,
-        "entity_id",
-        tuple(counter.entity_id for counter in windows),
-        where={"entity_type": identities[0][0]},
+    rows: Final = await fetch_in_chunks(
+        (counter.entity_id for counter in windows),
+        lambda chunk: table.records_by_entity_id_in_and_entity_type(chunk, identities[0][0]),
     )
     by_window: Final = {(row.entity_type, row.entity_id, row.window_duration): row for row in rows}
     return tuple(
@@ -111,7 +109,7 @@ async def app_budget_usage(
     entity_id: str,
     budget: Budget | None,
     lifetime_spend: float,
-    table: TableActions["LiteLLM_BudgetWindowSpend"],
+    table: database_rows.BudgetWindowSpendRowsRepository,
     now: datetime,
     settings: BudgetResetSettings,
 ) -> tuple[CustomerBudgetUsage, ...]:
@@ -124,9 +122,7 @@ async def app_budget_usage(
         now=now,
         reset_settings=settings,
     )
-    rows: Final = (
-        await find_many_in(table, "entity_id", (entity_id,), where={"entity_type": scope_key}) if counters else ()
-    )
+    rows: Final = await table.records_by_entity_id_in_and_entity_type((entity_id,), scope_key) if counters else ()
     by_window: Final = {(row.entity_type, row.entity_id, row.window_duration): row for row in rows}
     scalar: Final = (
         (

@@ -22,6 +22,8 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import (
 )
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW, Database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -7,6 +7,7 @@ from typing import Final
 from pydantic import BaseModel, Json, JsonValue
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustConfigRepository
 
 
@@ -101,3 +102,12 @@ class ConfigRowsRepository:
     async def delete_by_param_name(self, param_name: str) -> ConfigRow | None:
         stored: Final = await self._repository.delete_by_param_name(param_name)
         return rust_database.decode(ConfigRow, stored)
+
+    async def lock_app_definition(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> ConfigRow:
+        stored: Final = await self._repository.lock_app_definition(
+            encode_fields(insert_values, ("param_name", "param_value"), ("param_value",)),
+            encode_fields(changes, ("last_run_at",)),
+        )
+        return ConfigRow.model_validate_json(stored)

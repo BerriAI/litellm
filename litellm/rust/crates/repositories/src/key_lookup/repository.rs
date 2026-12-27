@@ -660,4 +660,45 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn app_resource_page(
+        &self,
+        skip: i64,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::app_resource_page(db, skip, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn assign_missing_key_id(
+        &self,
+        token: &str,
+        key_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::assign_missing_key_id(db, token, key_id).await,
+                )
+            })
+            .await
+    }
 }

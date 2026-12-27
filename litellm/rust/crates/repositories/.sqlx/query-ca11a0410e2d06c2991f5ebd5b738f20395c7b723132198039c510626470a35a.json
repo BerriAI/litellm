@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CustomerMemberTable\" AS r\nSET (\"alias\", \"parent_team_ids\", \"budget_id\", \"budget_override_id\", \"budget_override_expires_at\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'alias' THEN v.\"alias\" ELSE r.\"alias\" END,\n        CASE WHEN $2::jsonb ? 'parent_team_ids' THEN v.\"parent_team_ids\" ELSE r.\"parent_team_ids\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_override_id' THEN v.\"budget_override_id\" ELSE r.\"budget_override_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_override_expires_at' THEN v.\"budget_override_expires_at\" ELSE r.\"budget_override_expires_at\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_CustomerMemberTable\", $2::jsonb) AS v\n)\nWHERE r.\"customer_member_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'parent_team_ids', COALESCE(to_jsonb(r.\"parent_team_ids\"), '[]'::jsonb),\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ca11a0410e2d06c2991f5ebd5b738f20395c7b723132198039c510626470a35a"
+}

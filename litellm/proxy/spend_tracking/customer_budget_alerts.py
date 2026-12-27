@@ -25,6 +25,7 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     related_budget,
     utc_now,
 )
+from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from litellm.types.integrations.customer_budget import (
     AppBudgetScope,
     CustomerBudgetEvent,
@@ -323,8 +324,12 @@ async def _detect_app_events(
     windows: Sequence[CommittedWindowSpend] | None = None,
 ) -> None:
     try:
-        store: Final = AppStore(getattr(database, "writer_db", getattr(database, "db", database)), now)
-        for event in await _app_events(scope, entity_id, store, windows):
+        token: Final = require_strict_cache_refill()
+        try:
+            events: Final = await _app_events(scope, entity_id, AppStore(database, now), windows)
+        finally:
+            release_strict_cache_refill(token)
+        for event in events:
             await CustomerBudgetAlerting.emit(event, cache)
     except Exception:  # noqa: BLE001  # Alert failures must not replay committed spend.
         verbose_proxy_logger.exception("Failed to send %s budget alert for %s", scope, entity_id)

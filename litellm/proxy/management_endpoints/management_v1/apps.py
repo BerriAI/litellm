@@ -14,6 +14,7 @@ from litellm.proxy.management_endpoints.management_v1.customers import (
 from litellm.proxy.management_helpers.app_access import ALL_APPS, AppAccess, granted_app_ids
 from litellm.proxy.management_helpers.app_models import app_resource_models
 from litellm.proxy.management_helpers.apps import AppStore
+from litellm.repositories import transactions
 from litellm.types.proxy.management_endpoints.apps import (
     App,
     AppCreate,
@@ -42,7 +43,7 @@ async def get_app_store() -> AsyncIterator[AppStore]:
 
     if prisma_client is None:
         raise HTTPException(503, "Database unavailable.")
-    async with prisma_client.db.tx() as db:
+    async with transactions.transaction(prisma_client) as db:
         store: Final = AppStore(db, cache=user_api_key_cache, cache_reads=False)
         yield store
     await store.invalidate_cache()

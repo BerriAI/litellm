@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS locked FROM \"LiteLLM_TeamMembership\" WHERE budget_id = $1::text ORDER BY team_id COLLATE \"C\", user_id COLLATE \"C\" FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53ff3d84505ee2f67f274b667719c023b6fa7165fcead4bafdfccc06ad99499d"
+}

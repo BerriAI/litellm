@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamMembership\" SET rollover_credit = NULL WHERE budget_id = $1 AND rollover_credit IS NOT NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f9f7ad82be734c0fe74a0ac29d9f45a0764f2653ccf0f849eff604bcf25b6ce7"
+}

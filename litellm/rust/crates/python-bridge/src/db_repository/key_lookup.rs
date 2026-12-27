@@ -663,4 +663,45 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (skip, take, *, use_writer=false))]
+    fn app_resource_page<'py>(
+        &self,
+        py: Python<'py>,
+        skip: i64,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .app_resource_page(skip, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn assign_missing_key_id<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        key_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .assign_missing_key_id(&token, &key_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

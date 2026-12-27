@@ -326,4 +326,24 @@ impl ConfigRepository {
             })
             .await
     }
+    pub async fn lock_app_definition(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_Config"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::lock_app_definition(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
 }

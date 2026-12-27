@@ -43,8 +43,7 @@ async def _app_resource_auth(
 ) -> UserAPIKeyAuth | AppFailure:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    table, identity = store.resource_table(resource_type)
-    row: Final = await table.find_unique(where={identity: resource_id})
+    row: Final = await store.resource_row(resource_type, resource_id)
     if row is None:
         return AppFailure(404, "App resource not found.")
     resource: Final = _ResourceIdentity.model_validate(row.model_dump())

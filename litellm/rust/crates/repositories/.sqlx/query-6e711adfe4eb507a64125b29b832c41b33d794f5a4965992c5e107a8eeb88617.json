@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CustomerBudgetIncreaseRequest\"\nSET status = $2, reviewed_by = $3, reviewed_at = ($4::timestamptz AT TIME ZONE 'UTC'), review_notes = $5\nWHERE request_id = $1 AND status = 'pending_review'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e711adfe4eb507a64125b29b832c41b33d794f5a4965992c5e107a8eeb88617"
+}

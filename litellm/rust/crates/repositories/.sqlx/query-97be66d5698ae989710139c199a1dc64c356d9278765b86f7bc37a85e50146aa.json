@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'budget', (\n        SELECT to_jsonb(j0) || jsonb_build_object(\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'model_tpm_limit', j0.\"model_tpm_limit\"::text,\n            'model_rpm_limit', j0.\"model_rpm_limit\"::text,\n            'budget_limits', j0.\"budget_limits\"::text,\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_models', COALESCE(to_jsonb(j0.\"allowed_models\"), '[]'::jsonb),\n            'temp_budget_expiry', to_char(j0.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_BudgetTable\" AS j0\n        WHERE j0.\"budget_id\" = r.\"budget_id\"\n    ),\n    'budget_override', (\n        SELECT to_jsonb(j1) || jsonb_build_object(\n            'model_max_budget', j1.\"model_max_budget\"::text,\n            'model_tpm_limit', j1.\"model_tpm_limit\"::text,\n            'model_rpm_limit', j1.\"model_rpm_limit\"::text,\n            'budget_limits', j1.\"budget_limits\"::text,\n            'budget_reset_at', to_char(j1.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_models', COALESCE(to_jsonb(j1.\"allowed_models\"), '[]'::jsonb),\n            'temp_budget_expiry', to_char(j1.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j1.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j1.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_BudgetTable\" AS j1\n        WHERE j1.\"budget_id\" = r.\"budget_override_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_CustomerTeamTable\" AS r\nWHERE ($1::text IS NULL OR parent_org_id = $1)\nORDER BY created_at, customer_team_id\nOFFSET $2 LIMIT $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "97be66d5698ae989710139c199a1dc64c356d9278765b86f7bc37a85e50146aa"
+}

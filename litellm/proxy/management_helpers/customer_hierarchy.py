@@ -1,5 +1,5 @@
+import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -13,7 +13,6 @@ from typing import (
     Protocol,
     TypeAlias,
     TypeVar,
-    cast,  # noqa: TID251  # generated Prisma raw-query signatures need a structural protocol boundary
 )
 from uuid import uuid4
 
@@ -34,15 +33,12 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.db.rollup_lock_timeout import lock_timeout_sql
 from litellm.proxy.list_api.common import escape_like
 from litellm.proxy.management_helpers.customer_budget_usage import customer_budget_usage
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, lock_budget_limits
-from litellm.repositories.budget_repository import create_budget_row, update_budget_row
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, count_in, delete_many_in, find_many_in
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.types.proxy.management_endpoints.customer_hierarchy import (
     Budget,
     BudgetGroupChange,
@@ -65,8 +61,8 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import (
 )
 
 if TYPE_CHECKING:
-    from prisma import Json, Prisma
-    from prisma.models import LiteLLM_BudgetWindowSpend
+    from prisma import Json
+    from prisma import models as prisma_models
 
 
 BudgetSort: TypeAlias = Literal["budget_asc", "budget_desc"]
@@ -167,27 +163,6 @@ class _CapacityCounts(BaseModel):
     full_teams: int
 
 
-_LOCK_ORGANIZATION_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = $1 FOR UPDATE'
-)
-_LOCK_MEMBER_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_CustomerMemberTable" WHERE customer_member_id = $1 FOR UPDATE'
-)
-_LOCK_MEMBER_ORGANIZATION_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = '
-    '(SELECT parent_org_id FROM "LiteLLM_CustomerMemberTable" WHERE customer_member_id = $1) FOR UPDATE'
-)
-_LOCK_TEMPLATES_SQL: Final = (
-    'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id IN '
-    '(SELECT unnest(budget_template_ids) FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = $1) '
-    "ORDER BY budget_id FOR UPDATE"
-)
-
-_LOCK_CUSTOMER_IDENTITIES_SQL: Final = (
-    "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('litellm:customer-identities', 0))"
-)
-
-
 class TransactionOperation(str, Enum):
     READ_WRITE = "read_write"
     DELETE = "delete"
@@ -195,10 +170,6 @@ class TransactionOperation(str, Enum):
 
 class PrismaRecord(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
-
-
-class TransactionSource(Protocol):
-    def tx(self) -> AbstractAsyncContextManager["Prisma"]: ...
 
 
 T = TypeVar("T")
@@ -392,11 +363,11 @@ class _BudgetGroupDefault(BaseModel):
     budget_id: str | None = None
 
 
-async def default_budget_group_id(config: TableActions[PrismaRecord], scope: BudgetGroupScope) -> str | None:
+async def default_budget_group_id(config: database_rows.ConfigRowsRepository, scope: BudgetGroupScope) -> str | None:
     key: Final = _DEFAULT_GROUP_KEYS.get(scope)
     if key is None:
         return None
-    row: Final = await config.find_unique(where={"param_name": key})
+    row: Final = await config.record_by_param_name(key)
     if row is None:
         return None
     value: Final = row.model_dump()["param_value"]
@@ -408,12 +379,14 @@ async def default_budget_group_id(config: TableActions[PrismaRecord], scope: Bud
     return default.budget_id
 
 
-async def organization_budget_group_ids(config: TableActions[PrismaRecord]) -> tuple[str, ...]:
+async def organization_budget_group_ids(config: database_rows.ConfigRowsRepository) -> tuple[str, ...]:
     return await budget_group_ids(config, BudgetGroupScope.ORGANIZATION)
 
 
-async def budget_group_ids(config: TableActions[PrismaRecord], scope: BudgetGroupScope) -> tuple[str, ...]:
-    row: Final = await config.find_unique(where={"param_name": scope.value})
+async def budget_group_ids(
+    config: database_rows.ConfigRowsRepository, scope: BudgetGroupScope, *, use_writer: bool = False
+) -> tuple[str, ...]:
+    row: Final = await config.record_by_param_name(scope.value, use_writer=use_writer)
     if row is None:
         return ()
     value: Final = row.model_dump()["param_value"]
@@ -467,33 +440,6 @@ class _TeamDeletionRow(BaseModel):
 
 
 _DELETE_BATCH_SIZE: Final = 100
-BUDGET_REFERENCE_FIELDS: Final = (
-    "app_groups",
-    "app_group_org_budgets",
-    "customer_organization_defaults",
-    "customer_organizations",
-    "customer_member_overrides",
-    "customer_teams",
-    "customer_team_overrides",
-    "customer_members",
-    "organization",
-    "projects",
-    "keys",
-    "end_users",
-    "tags",
-    "model_access_groups",
-    "team_membership",
-    "organization_membership",
-    "apps",
-    "app_default_tiers",
-    "app_default_members",
-    "app_org_tiers",
-    "app_org_budgets",
-    "app_member_budgets",
-    "app_org_overrides",
-    "app_org_members",
-    "app_member_overrides",
-)
 
 
 def organization_response(
@@ -666,15 +612,7 @@ def default_template_patch(
     return {"default_budget_template_id": selected}
 
 
-_BUDGET_INCLUDE: Final = {"budget": True}
-_MEMBER_INCLUDE: Final = {"budget": True, "budget_override": True}
 _ID: Final = TypeAdapter(str)
-
-
-def _search_filter(search: str, fields: tuple[str, ...]) -> Mapping[str, object]:
-    if not search:
-        return {}
-    return {"OR": tuple({field: {"contains": escape_like(search), "mode": "insensitive"}} for field in fields)}
 
 
 def _member_ids(rows: Sequence[PrismaRecord]) -> tuple[str, ...]:
@@ -684,7 +622,7 @@ def _member_ids(rows: Sequence[PrismaRecord]) -> tuple[str, ...]:
 class CustomerHierarchyStore:
     def __init__(
         self,
-        db: "Prisma",
+        db: object,
         now: datetime,
         settings: BudgetResetSettings | None = None,
         *,
@@ -695,44 +633,33 @@ class CustomerHierarchyStore:
         self.now = now
         self.settings = settings if settings is not None else get_budget_reset_settings()
         self.auth_cache_keys: tuple[str, ...] = ()
-        self.organizations: TableActions[PrismaRecord] = db.litellm_customerorganizationtable  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
-        self.teams: TableActions[PrismaRecord] = db.litellm_customerteamtable  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
-        self.members: TableActions[PrismaRecord] = db.litellm_customermembertable  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
-        self.budgets: TableActions[PrismaRecord] = db.litellm_budgettable  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
-        self.config: TableActions[PrismaRecord] = db.litellm_config  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
-        self.window_spend: TableActions[LiteLLM_BudgetWindowSpend] = db.litellm_budgetwindowspend  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
+        self.organizations: Final = database_rows.CustomerOrganizationRowsRepository(db)
+        self.teams: Final = database_rows.CustomerTeamRowsRepository(db)
+        self.members: Final = database_rows.CustomerMemberRowsRepository(db)
+        self.budgets: Final = database_rows.BudgetRowsRepository(db)
+        self.config: Final = database_rows.ConfigRowsRepository(db)
+        self.window_spend: Final = database_rows.BudgetWindowSpendRowsRepository(db)
 
     async def lock_free_capacity(self, scope: str | None = None) -> None:
-        await self.db.execute_raw(lock_timeout_sql(FREE_CAPACITY_LOCK_TIMEOUT_MS))
+        await self.organizations.limit_capacity_lock_wait()
         if scope is None:
-            await self.db.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock($1)", FREE_CAPACITY_ADVISORY_LOCK)
+            await self.organizations.lock_capacity(FREE_CAPACITY_ADVISORY_LOCK)
             return
-        await self.db.query_raw(
-            "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended($1, $2))",
-            scope,
-            FREE_CAPACITY_ADVISORY_LOCK,
-        )
+        await self.organizations.lock_scoped_capacity(scope, FREE_CAPACITY_ADVISORY_LOCK)
 
     async def member_capacity_reached(self, team_ids: Sequence[str]) -> bool:
         if self.premium_user or not team_ids:
             return False
         for team_id in sorted(frozenset(team_ids)):
             await self.lock_free_capacity(f"members:{team_id}")
-            if await self.members.count(where={"parent_team_ids": {"has": team_id}}) >= FREE_MEMBERS_PER_TEAM_LIMIT:
+            if await self.members.count_records_by_parent_team_ids_has(team_id) >= FREE_MEMBERS_PER_TEAM_LIMIT:
                 return True
         return False
 
     async def portal_limits(self) -> CustomerPortalLimits:
-        organization_count: Final = await self.organizations.count()
+        organization_count: Final = await self.organizations.count_records()
         counts: Final = TypeAdapter(tuple[_CapacityCounts, ...]).validate_python(
-            await self.db.query_raw(
-                'SELECT (SELECT COUNT(*) FROM (SELECT parent_org_id FROM "LiteLLM_CustomerTeamTable" '
-                "GROUP BY parent_org_id HAVING COUNT(*) >= $1) AS full_orgs) AS full_organizations, "
-                '(SELECT COUNT(*) FROM (SELECT team_id FROM "LiteLLM_CustomerMemberTable", '
-                "unnest(parent_team_ids) AS team_id GROUP BY team_id HAVING COUNT(*) >= $2) AS full_members) AS full_teams",
-                FREE_TEAMS_PER_ORGANIZATION_LIMIT,
-                FREE_MEMBERS_PER_TEAM_LIMIT,
-            )
+            await self.organizations.capacity_counts(FREE_TEAMS_PER_ORGANIZATION_LIMIT, FREE_MEMBERS_PER_TEAM_LIMIT)
         )
         return CustomerPortalLimits(
             limits_apply=not self.premium_user,
@@ -759,7 +686,7 @@ class CustomerHierarchyStore:
             for row in rows
         )
         budget_ids: Final = tuple(chain.from_iterable(record.budget_template_ids for record in records))
-        budget_rows: Final = await find_many_in(self.budgets, "budget_id", budget_ids)
+        budget_rows: Final = await fetch_in_chunks(budget_ids, self.budgets.records_by_budget_id_in)
         resolved: Final = tuple(StoredBudget.model_validate(row.model_dump()) for row in budget_rows)
         budgets: Final = {budget.budget_id: budget for budget in resolved}
 
@@ -773,27 +700,18 @@ class CustomerHierarchyStore:
         if not organization_ids:
             return {}
         async with db_span("find_many", "LiteLLM_CustomerMemberTable"):
-            rows: Final = _MEMBER_COUNTS.validate_python(
-                await self.db.query_raw(
-                    "SELECT parent_org_id AS customer_org_id, COUNT(customer_member_id) AS member_count "
-                    'FROM "LiteLLM_CustomerMemberTable" '
-                    "WHERE parent_org_id = ANY($1::text[]) GROUP BY parent_org_id",
-                    list(organization_ids),
-                )
-            )
+            rows: Final = _MEMBER_COUNTS.validate_python(await self.organizations.member_counts(list(organization_ids)))
         return {row.customer_org_id: row.member_count for row in rows}
 
     async def get_organization(self, organization_id: str) -> Organization | Failure:
-        row: Final = await self.organizations.find_unique(
-            where={"customer_org_id": organization_id}, include=_BUDGET_INCLUDE
-        )
+        row: Final = await self.organizations.record_by_customer_org_id_with_budget(organization_id)
         if row is None:
             return Failure(ErrorCode.NOT_FOUND)
         organizations: Final = await self.organization_responses((row,))
         return organizations[0]
 
     async def get_team(self, team_id: str) -> Team | Failure:
-        row: Final = await self.teams.find_unique(where={"customer_team_id": team_id}, include=_MEMBER_INCLUDE)
+        row: Final = await self.teams.record_by_customer_team_id_with_budget_and_budget_override(team_id)
         if row is None:
             return Failure(ErrorCode.NOT_FOUND)
         responses: Final = await customer_budget_usage(
@@ -802,7 +720,7 @@ class CustomerHierarchyStore:
         return responses[0]
 
     async def get_member(self, member_id: str) -> CustomerMember | Failure:
-        row: Final = await self.members.find_unique(where={"customer_member_id": member_id}, include=_MEMBER_INCLUDE)
+        row: Final = await self.members.record_by_customer_member_id_with_budget_and_budget_override(member_id)
         if row is None:
             return Failure(ErrorCode.NOT_FOUND)
         responses: Final = await customer_budget_usage(
@@ -814,27 +732,29 @@ class CustomerHierarchyStore:
         self, budget: Budget, actor: str, name: str | None = None, *, previous: tuple[BudgetLimit, ...] = ()
     ) -> str:
         budget_id: Final = str(uuid4())
-        await create_budget_row(
-            self.budgets,
-            budget_row_values(
-                {
-                    **budget_values(budget),
-                    **budget_window_values(budget, budget.model_fields_set),
-                    **(
-                        {
-                            "budget_limits": initialize_budget_limits(
-                                carry_budget_limit_resets(budget.budget_limits, previous), self.settings, self.now
-                            )
-                        }
-                        if budget.budget_limits is not None
-                        else {}
-                    ),
-                    "allowed_models": budget.allowed_models or (),
-                    "budget_id": budget_id,
-                    "name": name,
-                }
-            ),
-            actor,
+        await self.budgets.insert_values(
+            {
+                **budget_row_values(
+                    {
+                        **budget_values(budget),
+                        **budget_window_values(budget, budget.model_fields_set),
+                        **(
+                            {
+                                "budget_limits": initialize_budget_limits(
+                                    carry_budget_limit_resets(budget.budget_limits, previous), self.settings, self.now
+                                )
+                            }
+                            if budget.budget_limits is not None
+                            else {}
+                        ),
+                        "allowed_models": budget.allowed_models or (),
+                        "budget_id": budget_id,
+                        "name": name,
+                    }
+                ),
+                "created_by": actor,
+                "updated_by": actor,
+            }
         )
         return budget_id
 
@@ -849,42 +769,39 @@ class CustomerHierarchyStore:
             await validate_budget_windows_update(self.db, budget_id)
         patch: Final = _VALUES.validate_python(budget.model_dump(exclude_unset=True))
         if "budget_limits" in patch:
-            await lock_budget_limits(
-                cast("BudgetLimitsTransaction", self.db),  # cast-ok: Prisma transaction implements raw queries
-                "LiteLLM_BudgetTable",
-                budget_id,
-            )
-        stored: Final = await self.budgets.find_unique(where={"budget_id": budget_id})
+            await self.budgets.lock_window_limits(budget_id)
+        stored: Final = await self.budgets.record_by_budget_id(budget_id)
         current: Final = _StoredWindow.model_validate(stored, from_attributes=True) if stored is not None else None
-        await update_budget_row(
-            self.budgets,
+        await self.budgets.change_values(
             budget_id,
-            budget_row_values(
-                {
-                    **patch,
-                    **budget_window_values(budget, patch, current),
-                    **(
-                        {
-                            "budget_limits": initialize_budget_limits(
-                                carry_budget_limit_resets(
-                                    budget.budget_limits,
-                                    previous
-                                    if previous is not None
-                                    else (current.budget_limits or ())
-                                    if current is not None
-                                    else (),
-                                ),
-                                self.settings,
-                                self.now,
-                            )
-                        }
-                        if budget.budget_limits is not None
-                        else {}
-                    ),
-                    **({"allowed_models": budget.allowed_models or ()} if "allowed_models" in patch else {}),
-                }
-            ),
-            actor,
+            {
+                **budget_row_values(
+                    {
+                        **patch,
+                        **budget_window_values(budget, patch, current),
+                        **(
+                            {
+                                "budget_limits": initialize_budget_limits(
+                                    carry_budget_limit_resets(
+                                        budget.budget_limits,
+                                        previous
+                                        if previous is not None
+                                        else current.budget_limits or ()
+                                        if current is not None
+                                        else (),
+                                    ),
+                                    self.settings,
+                                    self.now,
+                                )
+                            }
+                            if budget.budget_limits is not None
+                            else {}
+                        ),
+                        **({"allowed_models": budget.allowed_models or ()} if "allowed_models" in patch else {}),
+                    }
+                ),
+                "updated_by": actor,
+            },
         )
         self.auth_cache_keys += (AuthObject.customer_app_budget(budget_id).key,)
         return budget_id
@@ -892,35 +809,26 @@ class CustomerHierarchyStore:
     async def write_template_metadata(
         self, organization_id: str, template_ids: Sequence[str], default_id: str | None, actor: str
     ) -> None:
-        await self.organizations.update(
-            where={"customer_org_id": organization_id},
-            data={
-                "budget_template_ids": tuple(template_ids),
-                "default_budget_template_id": default_id,
-                "updated_by": actor,
-            },
+        await self.organizations.change_values(
+            organization_id,
+            {"budget_template_ids": tuple(template_ids), "default_budget_template_id": default_id, "updated_by": actor},
         )
 
     async def lock_organization(self, organization_id: str) -> None:
-        await self.db.query_raw(_LOCK_ORGANIZATION_SQL, organization_id)
+        await self.organizations.lock_organization(organization_id)
 
     async def lock_member(self, member_id: str) -> None:
-        await self.db.query_raw(_LOCK_MEMBER_ORGANIZATION_SQL, member_id)
-        await self.db.query_raw(_LOCK_MEMBER_SQL, member_id)
+        await self.organizations.lock_member_parent(member_id)
+        await self.members.lock_member(member_id)
 
     async def lock_customer_identities(self) -> None:
-        await self.db.query_raw(_LOCK_CUSTOMER_IDENTITIES_SQL)
+        await self.organizations.lock_identities()
 
     async def claim_organization_alias(self, alias: str | None, organization_id: str | None) -> Failure | None:
         await self.lock_customer_identities()
         if alias is None:
             return None
-        duplicates: Final = await self.organizations.find_many(
-            where={"alias": alias, "customer_org_id": {"not": organization_id}}
-            if organization_id
-            else {"alias": alias},
-            take=1,
-        )
+        duplicates: Final = await self.organizations.conflicting_alias(alias, organization_id or None)
         return Failure(ErrorCode.ALIAS_ALREADY_EXISTS) if duplicates else None
 
     async def create_organization(self, payload: OrganizationCreate, actor: str) -> Organization | Failure:
@@ -929,9 +837,9 @@ class CustomerHierarchyStore:
             return alias_failure
         if not self.premium_user:
             await self.lock_free_capacity()
-            if await self.organizations.count() >= FREE_ORGANIZATION_LIMIT and (
+            if await self.organizations.count_records() >= FREE_ORGANIZATION_LIMIT and (
                 payload.customer_org_id is None
-                or await self.organizations.find_unique(where={"customer_org_id": payload.customer_org_id}) is None
+                or await self.organizations.record_by_customer_org_id(payload.customer_org_id) is None
             ):
                 return Failure(ErrorCode.FREE_TIER_LIMIT)
         default_index: Final = default_template_index(payload.default_budgets, payload.default_budget_template)
@@ -949,8 +857,8 @@ class CustomerHierarchyStore:
         overall_id: Final = await self.organization_budget_patch(default_overall_id, payload, actor)
         if isinstance(overall_id, Failure):
             return overall_id
-        await self.organizations.create(
-            data={
+        await self.organizations.insert_values(
+            {
                 "customer_org_id": organization_id,
                 "alias": payload.alias,
                 "budget_id": overall_id,
@@ -1015,9 +923,8 @@ class CustomerHierarchyStore:
         budget_id: Final = await self.organization_budget_patch(organization.budget_id, payload, actor)
         if isinstance(budget_id, Failure):
             return budget_id
-        await self.organizations.update(
-            where={"customer_org_id": organization_id},
-            data={**alias_patch(payload), **default_patch, "budget_id": budget_id, "updated_by": actor},
+        await self.organizations.change_values(
+            organization_id, {**alias_patch(payload), **default_patch, "budget_id": budget_id, "updated_by": actor}
         )
         if organization.budget_id is not None and organization.budget_id != budget_id:
             await self._delete_unused_budgets((organization.budget_id,))
@@ -1054,7 +961,7 @@ class CustomerHierarchyStore:
         patch: Final = Budget.model_validate(payload.model_dump(exclude_unset=True, exclude={"name"}))
         await self.update_budget(budget_id, patch, actor)
         if name != names[budget_id]:
-            await update_budget_row(self.budgets, budget_id, {"name": name}, actor)
+            await self.budgets.change_values(budget_id, {"name": name, "updated_by": actor})
         await self.write_template_metadata(
             organization_id, tuple(names), organization.default_budget_template_id, actor
         )
@@ -1070,7 +977,7 @@ class CustomerHierarchyStore:
             return Failure(ErrorCode.TEMPLATE_NOT_IN_ORG)
         if organization.default_budget_template_id == budget_id:
             return Failure(ErrorCode.TEMPLATE_IN_USE)
-        if await self.members.count(where={"budget_id": budget_id}):
+        if await self.members.count_records_by_budget_id(budget_id):
             return Failure(ErrorCode.TEMPLATE_IN_USE)
         remaining: Final = tuple(key for key in names if key != budget_id)
         await self.write_template_metadata(organization_id, remaining, organization.default_budget_template_id, actor)
@@ -1114,13 +1021,10 @@ class CustomerHierarchyStore:
     ) -> BudgetGroups | Failure:
         if organization_id is None:
             await self.lock_customer_identities()
-            await self.db.query_raw(
-                'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = ANY($1::text[]) ORDER BY budget_id FOR UPDATE',
-                list(await budget_group_ids(self.config, scope)),
-            )
+            await self.budgets.lock_budget_group(list(await budget_group_ids(self.config, scope)))
         else:
             await self.lock_organization(organization_id)
-            await self.db.query_raw(_LOCK_TEMPLATES_SQL, organization_id)
+            await self.budgets.lock_templates(organization_id)
         organization: Final = await self.get_budget_groups(organization_id, scope=scope)
         if isinstance(organization, Failure):
             return organization
@@ -1140,15 +1044,10 @@ class CustomerHierarchyStore:
             return Failure(ErrorCode.INVALID_DEFAULT_BUDGET)
         removed: Final = tuple(budget_id for budget_id in originals if budget_id not in retained)
         if organization_id is None:
-            unreferenced: Final = await count_in(
-                self.budgets,
-                "budget_id",
-                removed,
-                where={field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS},
-            )
+            unreferenced: Final = await self.budgets.count_unused_budgets(removed)
             if unreferenced != len(removed):
                 return Failure(ErrorCode.TEMPLATE_IN_USE)
-        elif await count_in(self.members, "budget_id", removed):
+        elif await self.members.count_budgets_in(removed):
             return Failure(ErrorCode.TEMPLATE_IN_USE)
         ids: Final = tuple(
             [
@@ -1160,25 +1059,10 @@ class CustomerHierarchyStore:
             ids[names.index(payload.default_budget_template)] if payload.default_budget_template else None
         )
         if organization_id is None:
-            from prisma import Json
-
-            await self.config.upsert(
-                where={"param_name": scope.value},
-                data={
-                    "create": {"param_name": scope.value, "param_value": Json(list(ids))},
-                    "update": {"param_value": Json(list(ids))},
-                },
-            )
+            await self.config.upsert_setting(scope.value, json.dumps(ids))
             self.auth_cache_keys += (AuthObject.customer_app_shared_profiles().key,)
             if (default_key := _DEFAULT_GROUP_KEYS.get(scope)) is not None:
-                default_value: Final = Json({"budget_id": default_id})
-                await self.config.upsert(
-                    where={"param_name": default_key},
-                    data={
-                        "create": {"param_name": default_key, "param_value": default_value},
-                        "update": {"param_value": default_value},
-                    },
-                )
+                await self.config.upsert_setting(default_key, json.dumps({"budget_id": default_id}))
         else:
             await self.write_template_metadata(organization_id, ids, default_id, actor)
         await self._delete_unused_budgets(removed)
@@ -1189,7 +1073,9 @@ class CustomerHierarchyStore:
     ) -> BudgetGroups | Failure:
         if organization_id is not None:
             return await self.get_organization(organization_id)
-        rows: Final = await find_many_in(self.budgets, "budget_id", await budget_group_ids(self.config, scope))
+        rows: Final = await fetch_in_chunks(
+            await budget_group_ids(self.config, scope), self.budgets.records_by_budget_id_in
+        )
         budgets: Final = tuple(OrganizationBudget.model_validate(row, from_attributes=True) for row in rows)
         default_id: Final = await default_budget_group_id(self.config, scope)
         return BudgetGroups(
@@ -1202,10 +1088,10 @@ class CustomerHierarchyStore:
     ) -> tuple[tuple[str, ...], tuple[str | None, ...]]:
         organizations: Final = tuple(
             Organization.model_validate(row.model_dump())
-            for row in await find_many_in(self.organizations, "budget_id", ids)
+            for row in await fetch_in_chunks(ids, self.organizations.records_by_budget_id_in)
         )
-        members: Final = await find_many_in(
-            self.members, "parent_org_id", (org.customer_org_id for org in organizations)
+        members: Final = await fetch_in_chunks(
+            (org.customer_org_id for org in organizations), self.members.records_by_parent_org_id_in
         )
         return _member_ids(members), tuple(org.alias for org in organizations)
 
@@ -1218,20 +1104,20 @@ class CustomerHierarchyStore:
         if patch.model_fields_set:
             await self.update_budget(current.budget_id, patch, actor)
         if group.name != current.name:
-            await update_budget_row(self.budgets, current.budget_id, {"name": group.name}, actor)
+            await self.budgets.change_values(current.budget_id, {"name": group.name, "updated_by": actor})
         return current.budget_id
 
     async def create_team(self, payload: TeamCreate, actor: str) -> Team | Failure:
-        parent: Final = await self.organizations.find_unique(where={"customer_org_id": payload.parent_org_id})
+        parent: Final = await self.organizations.record_by_customer_org_id(payload.parent_org_id)
         if parent is None:
             return Failure(ErrorCode.PARENT_NOT_FOUND)
         if not self.premium_user:
             await self.lock_free_capacity(f"teams:{payload.parent_org_id}")
-            if await self.teams.count(
-                where={"parent_org_id": payload.parent_org_id}
+            if await self.teams.count_records_by_parent_org_id(
+                payload.parent_org_id
             ) >= FREE_TEAMS_PER_ORGANIZATION_LIMIT and (
                 payload.customer_team_id is None
-                or await self.teams.find_unique(where={"customer_team_id": payload.customer_team_id}) is None
+                or await self.teams.record_by_customer_team_id(payload.customer_team_id) is None
             ):
                 return Failure(ErrorCode.FREE_TIER_LIMIT)
         budget_id: Final = await self.create_budget(payload.budget, actor) if payload.budget is not None else None
@@ -1239,8 +1125,8 @@ class CustomerHierarchyStore:
             await self.create_budget(payload.budget_override, actor) if payload.budget_override is not None else None
         )
         team_id: Final = payload.customer_team_id or str(uuid4())
-        await self.teams.create(
-            data={
+        await self.teams.insert_values(
+            {
                 "customer_team_id": team_id,
                 "alias": payload.alias,
                 "parent_org_id": payload.parent_org_id,
@@ -1260,9 +1146,9 @@ class CustomerHierarchyStore:
             return team
         budget_id: Final = await self.overall_budget_patch(team.budget_id, payload, actor)
         override_id: Final = await self.override_patch(team.budget_override_id, payload, actor)
-        await self.teams.update(
-            where={"customer_team_id": team_id},
-            data={
+        await self.teams.change_values(
+            team_id,
+            {
                 **alias_patch(payload),
                 "budget_id": budget_id,
                 "budget_override_id": override_id,
@@ -1276,7 +1162,7 @@ class CustomerHierarchyStore:
 
     async def member_organization(self, payload: MemberCreate) -> str | Failure:
         """The one organization every listed team belongs to, which the payload's ``parent_org_id`` must match."""
-        teams: Final = await find_many_in(self.teams, "customer_team_id", payload.parent_team_ids)
+        teams: Final = await fetch_in_chunks(payload.parent_team_ids, self.teams.records_by_customer_team_id_in)
         organizations: Final = frozenset(_ID.validate_python(team.model_dump()["parent_org_id"]) for team in teams)
         if len(teams) != len(set(payload.parent_team_ids)) or len(organizations) != 1:
             return Failure(ErrorCode.PARENT_NOT_FOUND)
@@ -1294,7 +1180,7 @@ class CustomerHierarchyStore:
         await self.lock_organization(organization_id)
         if await self.member_capacity_reached(payload.parent_team_ids) and (
             payload.customer_member_id is None
-            or await self.members.find_unique(where={"customer_member_id": payload.customer_member_id}) is None
+            or await self.members.record_by_customer_member_id(payload.customer_member_id) is None
         ):
             return Failure(ErrorCode.FREE_TIER_LIMIT)
         budget_id: Final = await self.member_budget_patch(organization_id, None, payload, actor, inherit_default=True)
@@ -1306,8 +1192,8 @@ class CustomerHierarchyStore:
             await self.create_budget(payload.budget_override, actor) if payload.budget_override is not None else None
         )
         member_id: Final = payload.customer_member_id or str(uuid4())
-        await self.members.create(
-            data={
+        await self.members.insert_values(
+            {
                 "customer_member_id": member_id,
                 "alias": payload.alias,
                 "parent_org_id": organization_id,
@@ -1336,7 +1222,7 @@ class CustomerHierarchyStore:
         if isinstance(original, Failure):
             return original
         if payload.parent_team_ids is not None:
-            teams: Final = await find_many_in(self.teams, "customer_team_id", payload.parent_team_ids)
+            teams: Final = await fetch_in_chunks(payload.parent_team_ids, self.teams.records_by_customer_team_id_in)
             if len(teams) != len(payload.parent_team_ids):
                 return Failure(ErrorCode.PARENT_NOT_FOUND)
             if any(team.model_dump()["parent_org_id"] != original.parent_org_id for team in teams):
@@ -1361,9 +1247,9 @@ class CustomerHierarchyStore:
         if had_budget and selected is None and override is None:
             return Failure(ErrorCode.BUDGET_REQUIRED)
         override_id: Final = await self.override_patch(member.budget_override_id, payload, actor)
-        await self.members.update(
-            where={"customer_member_id": member_id},
-            data={
+        await self.members.change_values(
+            member_id,
+            {
                 **alias_patch(payload),
                 **({"parent_team_ids": payload.parent_team_ids} if payload.parent_team_ids is not None else {}),
                 **({"budget_id": selected} if payload.model_fields_set & {"budget", "budget_id"} else {}),
@@ -1401,7 +1287,7 @@ class CustomerHierarchyStore:
         return await self.overall_budget_patch(owned_id, payload, actor)
 
     async def fork_budget(self, source_id: str | None, patch: Budget, actor: str) -> str:
-        original: Final = await self.budgets.find_unique(where={"budget_id": source_id}) if source_id else None
+        original: Final = await self.budgets.record_by_budget_id(source_id) if source_id else None
         source: Final = related_budget(original.model_dump()) if original is not None else None
         custom: Final = Budget.model_validate(
             {**(budget_values(source) if source is not None else {}), **patch.model_dump(exclude_unset=True)}
@@ -1412,7 +1298,7 @@ class CustomerHierarchyStore:
         if original is not None and source is not None and custom.budget_duration == source.budget_duration:
             reset_at: Final = window_reset_at(original.model_dump())
             if reset_at is not None:
-                await update_budget_row(self.budgets, budget_id, {"budget_reset_at": reset_at}, actor)
+                await self.budgets.change_values(budget_id, {"budget_reset_at": reset_at, "updated_by": actor})
         return budget_id
 
     async def preserve_member_custom_budget(self, member: CustomerMember, actor: str) -> CustomerMember | Failure:
@@ -1422,54 +1308,36 @@ class CustomerHierarchyStore:
         base_id: Final = await self.update_budget(
             member.budget_override_id, permanent, actor, previous=permanent.budget_limits or ()
         )
-        await update_budget_row(self.budgets, base_id, {"budget_reset_at": member.budget_reset_at}, actor)
-        await self.members.update(
-            where={"customer_member_id": member.customer_member_id},
-            data={
-                "budget_id": base_id,
-                "budget_override_id": None,
-                "budget_override_expires_at": None,
-                "updated_by": actor,
-            },
+        await self.budgets.change_values(base_id, {"budget_reset_at": member.budget_reset_at, "updated_by": actor})
+        await self.members.change_values(
+            member.customer_member_id,
+            {"budget_id": base_id, "budget_override_id": None, "budget_override_expires_at": None, "updated_by": actor},
         )
         await self.delete_released_budget(member.budget_id, base_id)
         return await self.get_member(member.customer_member_id)
 
     async def list_organizations(self, page: int, page_size: int, search: str = "") -> Page[Organization]:
-        where: Final = _search_filter(search, ("alias", "customer_org_id"))
-        count: Final = await self.organizations.count(where=where)
-        rows: Final = await self.organizations.find_many(
-            where=where,
-            skip=(page - 1) * page_size,
-            take=page_size,
-            order=[{"created_at": "asc"}, {"customer_org_id": "asc"}],
-            include=_BUDGET_INCLUDE,
-        )
+        pattern: Final = f"%{escape_like(search)}%" if search else ""
+        count: Final = await self.organizations.matching_count(pattern)
+        rows: Final = await self.organizations.matching_page(pattern, (page - 1) * page_size, page_size)
         return Page(await self.organization_responses(rows), count)
 
     async def list_teams(
         self, parent_org_id: str | None, page: int, page_size: int, sort: BudgetSort | None = None
     ) -> Page[Team]:
-        where: Final = {"parent_org_id": parent_org_id} if parent_org_id is not None else {}
-        count: Final = await self.teams.count(where=where)
+
+        count: Final = await self.teams.matching_count(parent_org_id)
         if sort is not None:
             ids: Final = await self._budget_sort_ids(
-                await self.db.query_raw(
-                    "SELECT customer_team_id AS entity_id, budget_id, budget_override_id, budget_override_expires_at "
-                    'FROM "LiteLLM_CustomerTeamTable" WHERE ($1::text IS NULL OR parent_org_id = $1) '
-                    "ORDER BY created_at ASC, customer_team_id ASC",
-                    parent_org_id,
-                ),
+                await self.teams.sort_candidates(parent_org_id),
                 sort,
                 page,
                 page_size,
             )
             chunks: Final = tuple(
                 [
-                    await self.teams.find_many(
-                        # bounded-ok: Each slice has at most IN_LIST_CHUNK_SIZE ids.
-                        where={"customer_team_id": {"in": list(ids[start : start + IN_LIST_CHUNK_SIZE])}},
-                        include=_MEMBER_INCLUDE,
+                    await self.teams.records_by_customer_team_id_in_with_budgets(
+                        ids[start : start + IN_LIST_CHUNK_SIZE]
                     )
                     for start in range(0, len(ids), IN_LIST_CHUNK_SIZE)
                 ]
@@ -1490,13 +1358,7 @@ class CustomerHierarchyStore:
                 ),
                 count,
             )
-        rows: Final = await self.teams.find_many(
-            where=where,
-            skip=(page - 1) * page_size,
-            take=page_size,
-            order=[{"created_at": "asc"}, {"customer_team_id": "asc"}],
-            include=_MEMBER_INCLUDE,
-        )
+        rows: Final = await self.teams.matching_page(parent_org_id, (page - 1) * page_size, page_size)
         return Page(
             await customer_budget_usage(
                 tuple(team_response(row, self.now) for row in rows),
@@ -1517,34 +1379,19 @@ class CustomerHierarchyStore:
         search: str = "",
         sort: BudgetSort | None = None,
     ) -> Page[CustomerMember]:
-        where: Final[Mapping[str, object]] = {
-            **({"parent_team_ids": {"has": parent_team_id}} if parent_team_id is not None else {}),
-            **({"parent_org_id": parent_org_id} if parent_org_id is not None else {}),
-            **_search_filter(search, ("alias", "customer_member_id")),
-        }
-        count: Final = await self.members.count(where=where)
+        pattern: Final = f"%{escape_like(search)}%" if search else ""
+        count: Final = await self.members.matching_count(parent_org_id, parent_team_id, pattern)
         if sort is not None:
             ids: Final = await self._budget_sort_ids(
-                await self.db.query_raw(
-                    "SELECT customer_member_id AS entity_id, budget_id, budget_override_id, budget_override_expires_at "
-                    'FROM "LiteLLM_CustomerMemberTable" WHERE ($1::text IS NULL OR parent_org_id = $1) '
-                    "AND ($2::text IS NULL OR parent_team_ids @> ARRAY[$2]::text[]) "
-                    "AND ($3 = '' OR alias ILIKE $3 OR customer_member_id ILIKE $3) "
-                    "ORDER BY created_at ASC, customer_member_id ASC",
-                    parent_org_id,
-                    parent_team_id,
-                    f"%{escape_like(search)}%" if search else "",
-                ),
+                await self.members.sort_candidates(parent_org_id, parent_team_id, pattern),
                 sort,
                 page,
                 page_size,
             )
             chunks: Final = tuple(
                 [
-                    await self.members.find_many(
-                        # bounded-ok: Each slice has at most IN_LIST_CHUNK_SIZE ids.
-                        where={"customer_member_id": {"in": list(ids[start : start + IN_LIST_CHUNK_SIZE])}},
-                        include=_MEMBER_INCLUDE,
+                    await self.members.records_by_customer_member_id_in_with_budgets(
+                        ids[start : start + IN_LIST_CHUNK_SIZE]
                     )
                     for start in range(0, len(ids), IN_LIST_CHUNK_SIZE)
                 ]
@@ -1565,12 +1412,8 @@ class CustomerHierarchyStore:
                 ),
                 count,
             )
-        rows: Final = await self.members.find_many(
-            where=where,
-            skip=(page - 1) * page_size,
-            take=page_size,
-            order=[{"created_at": "asc"}, {"customer_member_id": "asc"}],
-            include=_MEMBER_INCLUDE,
+        rows: Final = await self.members.matching_page(
+            parent_org_id, parent_team_id, pattern, (page - 1) * page_size, page_size
         )
         return Page(
             await customer_budget_usage(
@@ -1587,7 +1430,9 @@ class CustomerHierarchyStore:
         references: Final = chain.from_iterable((row.budget_id, row.budget_override_id) for row in candidates)
         budgets: Final = {
             _ID.validate_python(row.model_dump()["budget_id"]): row.model_dump()
-            for row in await find_many_in(self.budgets, "budget_id", (ref for ref in references if ref is not None))
+            for row in await fetch_in_chunks(
+                (ref for ref in references if ref is not None), self.budgets.records_by_budget_id_in
+            )
         }
 
         def key(row: _BudgetSortRow) -> tuple[bool, float]:
@@ -1605,14 +1450,8 @@ class CustomerHierarchyStore:
         return tuple(row.entity_id for row in ordered[(page - 1) * page_size : page * page_size])
 
     async def lock_team(self, team_id: str) -> None:
-        await self.db.query_raw(
-            'SELECT 1 FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = '
-            '(SELECT parent_org_id FROM "LiteLLM_CustomerTeamTable" WHERE customer_team_id = $1) FOR UPDATE',
-            team_id,
-        )
-        await self.db.query_raw(
-            'SELECT 1 FROM "LiteLLM_CustomerTeamTable" WHERE customer_team_id = $1 FOR UPDATE', team_id
-        )
+        await self.organizations.lock_team_parent(team_id)
+        await self.teams.lock_team(team_id)
 
     @staticmethod
     def _member_deletion_budget_ids(members: Sequence[_MemberDeletionRow]) -> tuple[str, ...]:
@@ -1626,58 +1465,46 @@ class CustomerHierarchyStore:
     async def _delete_unused_budgets(self, budget_ids: Sequence[str]) -> None:
         if not budget_ids:
             return
-        organizations: Final = await self.organizations.find_many(
-            where={"budget_template_ids": {"has_some": tuple(budget_ids)}}
-        )
+        organizations: Final = await self.organizations.records_by_budget_template_ids_has_some(budget_ids)
         member_templates: Final = chain.from_iterable(
             _BUDGET_IDS.validate_python(row.model_dump().get("budget_template_ids", ())) for row in organizations
         )
         catalogs: Final = tuple([await budget_group_ids(self.config, scope) for scope in BudgetGroupScope])
         groups: Final = frozenset((*chain.from_iterable(catalogs), *member_templates))
-        where: Final[Mapping[str, object]] = {field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS}
-        await delete_many_in(
-            self.budgets,
-            "budget_id",
-            tuple(budget_id for budget_id in budget_ids if budget_id not in groups),
-            atomicity="caller_transaction",
-            where=where,
-            chunk_size=_DELETE_BATCH_SIZE,
-        )
+        unused: Final = tuple(budget_id for budget_id in budget_ids if budget_id not in groups)
+        for start in range(0, len(unused), _DELETE_BATCH_SIZE):
+            await self.budgets.delete_unused_budgets(unused[start : start + _DELETE_BATCH_SIZE])
         self.auth_cache_keys += tuple(AuthObject.customer_app_budget(budget_id).key for budget_id in budget_ids)
 
-    async def _delete_member_batch(self, where: Mapping[str, object]) -> bool:
-        rows: Final = await self.members.find_many(
-            where=where,
-            take=_DELETE_BATCH_SIZE,
-            include={"apps": True},
-        )
+    async def _delete_member_batch(self, organization_id: str | None, team_ids: Sequence[str]) -> bool:
+        rows: Final = await self.members.members_to_delete(organization_id, team_ids, _DELETE_BATCH_SIZE)
         members: Final = tuple(_MemberDeletionRow.model_validate(row) for row in rows)
         if not members:
             return False
         member_ids: Final = tuple(member.customer_member_id for member in members)
         budget_ids: Final = self._member_deletion_budget_ids(members)
-        await delete_many_in(self.members, "customer_member_id", member_ids, atomicity="caller_transaction")
+        await self.members.delete_ids(member_ids)
         for member in members:
             for association in member.apps or ():
                 self.auth_cache_keys += association.cache_keys("member", member.customer_member_id)
         await self._delete_unused_budgets(budget_ids)
         return True
 
-    async def _delete_members(self, where: Mapping[str, object]) -> None:
+    async def _delete_members(self, *, organization_id: str | None = None, team_ids: Sequence[str] = ()) -> None:
         while True:
-            if not await self._delete_member_batch(where):
+            if not await self._delete_member_batch(organization_id, team_ids):
                 return
 
     async def _delete_organization_team_batch(self, organization_id: str) -> bool:
-        rows: Final = await self.teams.find_many(where={"parent_org_id": organization_id}, take=_DELETE_BATCH_SIZE)
+        rows: Final = await self.teams.records_by_parent_org_id_take(organization_id, _DELETE_BATCH_SIZE)
         teams: Final = tuple(_TeamDeletionRow.model_validate(row) for row in rows)
         if not teams:
             return False
         team_ids: Final = tuple(team.customer_team_id for team in teams)
-        await self._delete_members({"parent_team_ids": {"has_some": list(team_ids)}})
+        await self._delete_members(team_ids=team_ids)
         team_budget_ids: Final = chain.from_iterable((team.budget_id, team.budget_override_id) for team in teams)
         budget_ids: Final = tuple(budget_id for budget_id in team_budget_ids if budget_id is not None)
-        await delete_many_in(self.teams, "customer_team_id", team_ids, atomicity="caller_transaction")
+        await self.teams.delete_ids(team_ids)
         await self._delete_unused_budgets(budget_ids)
         return True
 
@@ -1687,21 +1514,21 @@ class CustomerHierarchyStore:
                 return
 
     async def member_ids_in_team(self, team_id: str) -> tuple[str, ...]:
-        return _member_ids(await self.members.find_many(where={"parent_team_ids": {"has": team_id}}))
+        return _member_ids(await self.members.records_by_parent_team_ids_has(team_id))
 
     async def member_ids_in_organization(self, organization_id: str) -> tuple[str, ...]:
-        return _member_ids(await self.members.find_many(where={"parent_org_id": organization_id}))
+        return _member_ids(await self.members.records_by_parent_org_id(organization_id))
 
     async def member_ids_using_template(self, budget_id: str) -> tuple[str, ...]:
-        return _member_ids(await self.members.find_many(where={"budget_id": budget_id}))
+        return _member_ids(await self.members.records_by_budget_id(budget_id))
 
     async def delete_member(self, member_id: str) -> None | Failure:
         await self.lock_member(member_id)
-        row: Final = await self.members.find_unique(where={"customer_member_id": member_id}, include={"apps": True})
+        row: Final = await self.members.record_by_customer_member_id_with_apps(member_id)
         if row is None:
             return Failure(ErrorCode.NOT_FOUND)
         member: Final = _MemberDeletionRow.model_validate(row)
-        await self.members.delete(where={"customer_member_id": member_id})
+        await self.members.delete_by_customer_member_id(member_id)
         for association in member.apps or ():
             self.auth_cache_keys += association.cache_keys("member", member_id)
         await self._delete_unused_budgets(self._member_deletion_budget_ids((member,)))
@@ -1714,10 +1541,10 @@ class CustomerHierarchyStore:
         if isinstance(team, Failure):
             return team
         if cascade:
-            await self._delete_members({"parent_team_ids": {"has": team_id}})
-        elif await self.members.count(where={"parent_team_ids": {"has": team_id}}):
+            await self._delete_members(team_ids=(team_id,))
+        elif await self.members.count_records_by_parent_team_ids_has(team_id):
             return Failure(ErrorCode.HAS_CHILDREN)
-        await self.teams.delete(where={"customer_team_id": team_id})
+        await self.teams.delete_by_customer_team_id(team_id)
         await self._delete_unused_budgets(tuple(b for b in (team.budget_id, team.budget_override_id) if b is not None))
         return None
 
@@ -1729,18 +1556,16 @@ class CustomerHierarchyStore:
             return organization
         if cascade:
             await self._delete_organization_teams(organization_id)
-            await self._delete_members({"parent_org_id": organization_id})
-        elif await self.teams.count(where={"parent_org_id": organization_id}) or await self.members.count(
-            where={"parent_org_id": organization_id}
-        ):
+            await self._delete_members(organization_id=organization_id)
+        elif await self.teams.count_records_by_parent_org_id(
+            organization_id
+        ) or await self.members.count_records_by_parent_org_id(organization_id):
             return Failure(ErrorCode.HAS_CHILDREN)
-        row: Final = await self.organizations.find_unique(
-            where={"customer_org_id": organization_id}, include={"apps": True}
-        )
+        row: Final = await self.organizations.record_by_customer_org_id_with_apps(organization_id)
         associations: Final = TypeAdapter(tuple[_AssociationDeletionRow, ...]).validate_python(
             row.model_dump().get("apps") or () if row is not None else ()
         )
-        await self.organizations.delete(where={"customer_org_id": organization_id})
+        await self.organizations.delete_by_customer_org_id(organization_id)
         for association in associations:
             self.auth_cache_keys += association.cache_keys("organization", organization_id)
         budget_ids: Final = (
@@ -1752,23 +1577,20 @@ class CustomerHierarchyStore:
         return None
 
 
-async def delete_unattached_customer_budget(budgets: TableActions[T], budget_id: str) -> T | Failure | None:
-    row: Final = await budgets.find_unique(where={"budget_id": budget_id})
+async def delete_unattached_customer_budget(
+    budgets: database_rows.BudgetRowsRepository, budget_id: str
+) -> "prisma_models.LiteLLM_BudgetTable | Failure | None":
+    row: Final = await budgets.record_by_budget_id(budget_id)
     if row is None:
-        return await budgets.delete(where={"budget_id": budget_id})
-    deleted: Final = await budgets.delete_many(
-        where={
-            "budget_id": budget_id,
-            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field.startswith(("customer_", "app"))},
-        }
-    )
+        return await budgets.delete_by_budget_id(budget_id)
+    deleted: Final = await budgets.delete_unattached_customer_budget(budget_id)
     return row if deleted else Failure(ErrorCode.HAS_CHILDREN)
 
 
 class CustomerHierarchy:
     def __init__(
         self,
-        db: TransactionSource,
+        db: object,
         *,
         premium_user: bool,
         clock: Callable[[], datetime] = utc_now,
@@ -1788,30 +1610,23 @@ class CustomerHierarchy:
         *,
         operation_type: TransactionOperation = TransactionOperation.READ_WRITE,
     ) -> T | Failure:
-        from prisma.errors import (
-            DataError,
-            ForeignKeyViolationError,
-            RecordNotFoundError,
-            TransactionExpiredError,
-            UniqueViolationError,
-        )
 
         try:
-            async with self.db.tx() as tx:
+            async with transactions.transaction(self.db) as tx:
                 store: Final = CustomerHierarchyStore(tx, self.clock(), premium_user=self.premium_user)
                 result: Final = await operation(store)
-        except UniqueViolationError:
-            return Failure(ErrorCode.ALREADY_EXISTS)
-        except RecordNotFoundError:
-            return Failure(ErrorCode.NOT_FOUND)
-        except TransactionExpiredError:
-            return Failure(ErrorCode.TRANSACTION_TIMEOUT)
-        except ForeignKeyViolationError:
-            return Failure(
-                ErrorCode.HAS_CHILDREN if operation_type is TransactionOperation.DELETE else ErrorCode.PARENT_NOT_FOUND
-            )
-        except DataError as error:
-            if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+        except transactions.QueryFailure as error:
+            if error.transaction_expired:
+                return Failure(ErrorCode.TRANSACTION_TIMEOUT)
+            if error.sqlstate == "23505":
+                return Failure(ErrorCode.ALREADY_EXISTS)
+            if error.sqlstate == "23503":
+                return Failure(
+                    ErrorCode.HAS_CHILDREN
+                    if operation_type is TransactionOperation.DELETE
+                    else ErrorCode.PARENT_NOT_FOUND
+                )
+            if error.sqlstate == "55P03":
                 return Failure(ErrorCode.CAPACITY_BUSY)
             raise
         if self.cache is not None:

@@ -120,6 +120,18 @@ pub(super) async fn delete_by_object_permission_id(
     .await?)
 }
 
+pub(super) async fn records_by_object_permission_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/records_by_object_permission_id_in.sql",
+        object_permission_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

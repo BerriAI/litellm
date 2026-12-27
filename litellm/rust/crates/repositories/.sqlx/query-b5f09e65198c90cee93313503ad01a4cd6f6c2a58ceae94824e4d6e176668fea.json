@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_CustomerMemberTable\" AS r\nWHERE ($1::text IS NULL OR parent_org_id = $1)\n    AND ($2::text IS NULL OR parent_team_ids @> ARRAY[$2]::text[])\n    AND ($3 = '' OR alias ILIKE $3 OR customer_member_id ILIKE $3)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b5f09e65198c90cee93313503ad01a4cd6f6c2a58ceae94824e4d6e176668fea"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AppTable\" AS r\nSET (\"app_group_id\", \"alias\", \"budget_id\", \"default_tier_budget_id\", \"default_customer_member_budget_id\", \"auto_create_customers\", \"customer_margin\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'app_group_id' THEN v.\"app_group_id\" ELSE r.\"app_group_id\" END,\n        CASE WHEN $2::jsonb ? 'alias' THEN v.\"alias\" ELSE r.\"alias\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'default_tier_budget_id' THEN v.\"default_tier_budget_id\" ELSE r.\"default_tier_budget_id\" END,\n        CASE WHEN $2::jsonb ? 'default_customer_member_budget_id' THEN v.\"default_customer_member_budget_id\" ELSE r.\"default_customer_member_budget_id\" END,\n        CASE WHEN $2::jsonb ? 'auto_create_customers' THEN v.\"auto_create_customers\" ELSE r.\"auto_create_customers\" END,\n        CASE WHEN $2::jsonb ? 'customer_margin' THEN v.\"customer_margin\" ELSE r.\"customer_margin\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_AppTable\", $2::jsonb) AS v\n)\nWHERE r.\"app_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "00210b6f59add9c70c6dac272e232cb024eb685e5b36c8476d3d0be57fa4c75f"
+}

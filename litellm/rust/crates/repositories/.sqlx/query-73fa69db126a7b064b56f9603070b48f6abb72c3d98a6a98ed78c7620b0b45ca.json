@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS locked FROM \"LiteLLM_CustomerOrganizationTable\" WHERE customer_org_id = (SELECT parent_org_id FROM \"LiteLLM_CustomerTeamTable\" WHERE customer_team_id = $1) FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "73fa69db126a7b064b56f9603070b48f6abb72c3d98a6a98ed78c7620b0b45ca"
+}

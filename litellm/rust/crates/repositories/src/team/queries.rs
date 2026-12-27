@@ -484,6 +484,18 @@ pub(super) async fn update_rows_object_permission_id_by_team_id(
     .rows_affected())
 }
 
+pub(super) async fn app_resource_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/app_resource_page.sql", skip, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

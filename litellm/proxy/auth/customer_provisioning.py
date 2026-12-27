@@ -50,7 +50,7 @@ async def registration_refusal(
     )
     if missing_header is not None:
         return f"Missing required customer header {missing_header}."
-    store: Final = AppStore(prisma_client.db, cache=user_api_key_cache)
+    store: Final = AppStore(prisma_client, cache=user_api_key_cache)
     definition: Final = await store.definition()
     resource_id: Final = (
         await authenticated_resource_id(store, definition.resource_type, authenticated)

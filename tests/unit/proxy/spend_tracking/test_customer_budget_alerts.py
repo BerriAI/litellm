@@ -22,6 +22,8 @@ from litellm.types.proxy.management_endpoints.apps import App
 from tests.unit.proxy.management_helpers import test_apps
 from tests.unit.proxy.management_helpers.test_apps import AppDatabase
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 app_store: Final = test_apps.app_store
 
 _NOW: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)

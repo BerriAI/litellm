@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_CustomerMemberTable\" WHERE customer_member_id = ANY($1::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f993f0670e79d6f54552cd8799f9e9fa3a9fff599de28fb54b479b0682e65ae1"
+}

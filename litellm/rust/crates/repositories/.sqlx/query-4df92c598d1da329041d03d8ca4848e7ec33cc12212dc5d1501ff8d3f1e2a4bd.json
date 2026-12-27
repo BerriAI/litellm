@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_CustomerOrganizationTable\" AS r\nWHERE ($1 = '' OR alias ILIKE $1 OR customer_org_id ILIKE $1)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4df92c598d1da329041d03d8ca4848e7ec33cc12212dc5d1501ff8d3f1e2a4bd"
+}

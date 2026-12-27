@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AppGroupCustomerOrgTable\" AS r\nWHERE r.\"app_group_id\" = $1\n  AND r.\"customer_org_id\" = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "07883bbddefd2a4a32908a24a70169a4d2a43a819a37deb6447bd2cba0925a6f"
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AppTable\" AS r (\"app_group_id\", \"resource_type\", \"resource_id\", \"alias\", \"budget_id\", \"default_tier_budget_id\", \"default_customer_member_budget_id\", \"auto_create_customers\", \"customer_margin\", \"created_by\", \"updated_by\", \"app_id\", \"updated_at\")\nSELECT v.\"app_group_id\",\n        v.\"resource_type\",\n        v.\"resource_id\",\n        v.\"alias\",\n        v.\"budget_id\",\n        v.\"default_tier_budget_id\",\n        v.\"default_customer_member_budget_id\",\n        CASE WHEN $1::jsonb ? 'auto_create_customers' THEN v.\"auto_create_customers\" ELSE true END,\n        v.\"customer_margin\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_AppTable\", $1::jsonb) AS v\nON CONFLICT (resource_type, resource_id) DO NOTHING\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "295f97fb32517ca739c595070f5beb09d18120701fdc19536d503c7f4bbae836"
+}

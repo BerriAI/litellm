@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AppCustomerMemberTable\" AS r (\"app_id\", \"customer_member_id\", \"budget_override_id\", \"budget_id\", \"budget_override_expires_at\")\nSELECT v.\"app_id\",\n        v.\"customer_member_id\",\n        v.\"budget_override_id\",\n        v.\"budget_id\",\n        v.\"budget_override_expires_at\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_AppCustomerMemberTable\", $1::jsonb) AS v\nON CONFLICT (\"app_id\", \"customer_member_id\") DO UPDATE\nSET (\"budget_override_id\", \"budget_id\", \"budget_override_expires_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'budget_override_id' THEN v.\"budget_override_id\" ELSE r.\"budget_override_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_override_expires_at' THEN v.\"budget_override_expires_at\" ELSE r.\"budget_override_expires_at\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_AppCustomerMemberTable\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2cec00b16c78abd862914abd8d22608c6ce06bbcbfc31901b34f93c2f1645da1"
+}

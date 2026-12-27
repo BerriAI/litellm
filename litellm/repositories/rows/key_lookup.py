@@ -259,3 +259,16 @@ class KeyLookupRowsRepository:
 
     async def update_rows_object_permission_id_by_token(self, token: str, object_permission_id: str | None) -> int:
         return await self._repository.update_rows_object_permission_id_by_token(token, object_permission_id)
+
+    async def app_resource_page(
+        self, skip: int, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.app_resource_page(
+            skip, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def assign_missing_key_id(self, token: str, key_id: str) -> int:
+        return await self._repository.assign_missing_key_id(token, key_id)

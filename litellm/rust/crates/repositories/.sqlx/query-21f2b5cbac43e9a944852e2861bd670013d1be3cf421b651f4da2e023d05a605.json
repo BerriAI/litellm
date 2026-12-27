@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BudgetTable\" AS r\nSET (\"rollover_max_budget\", \"name\", \"max_budget\", \"soft_budget\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"tpd_limit\", \"model_max_budget\", \"model_tpm_limit\", \"model_rpm_limit\", \"budget_duration\", \"budget_limits\", \"cap_policy\", \"budget_reset_at\", \"budget_reset_count\", \"allowed_models\", \"temp_budget_increase\", \"temp_budget_expiry\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'rollover_max_budget' THEN v.\"rollover_max_budget\" ELSE r.\"rollover_max_budget\" END,\n        CASE WHEN $2::jsonb ? 'name' THEN v.\"name\" ELSE r.\"name\" END,\n        CASE WHEN $2::jsonb ? 'max_budget' THEN v.\"max_budget\" ELSE r.\"max_budget\" END,\n        CASE WHEN $2::jsonb ? 'soft_budget' THEN v.\"soft_budget\" ELSE r.\"soft_budget\" END,\n        CASE WHEN $2::jsonb ? 'max_parallel_requests' THEN v.\"max_parallel_requests\" ELSE r.\"max_parallel_requests\" END,\n        CASE WHEN $2::jsonb ? 'tpm_limit' THEN v.\"tpm_limit\" ELSE r.\"tpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'rpm_limit' THEN v.\"rpm_limit\" ELSE r.\"rpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'tpd_limit' THEN v.\"tpd_limit\" ELSE r.\"tpd_limit\" END,\n        CASE WHEN $2::jsonb ? 'model_max_budget' THEN ($2::jsonb ->> 'model_max_budget')::jsonb ELSE r.\"model_max_budget\" END,\n        CASE WHEN $2::jsonb ? 'model_tpm_limit' THEN ($2::jsonb ->> 'model_tpm_limit')::jsonb ELSE r.\"model_tpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'model_rpm_limit' THEN ($2::jsonb ->> 'model_rpm_limit')::jsonb ELSE r.\"model_rpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'budget_duration' THEN v.\"budget_duration\" ELSE r.\"budget_duration\" END,\n        CASE WHEN $2::jsonb ? 'budget_limits' THEN ($2::jsonb ->> 'budget_limits')::jsonb ELSE r.\"budget_limits\" END,\n        CASE WHEN $2::jsonb ? 'cap_policy' THEN v.\"cap_policy\" ELSE r.\"cap_policy\" END,\n        CASE WHEN $2::jsonb ? 'budget_reset_at' THEN v.\"budget_reset_at\" ELSE r.\"budget_reset_at\" END,\n        CASE WHEN $2::jsonb ? 'budget_reset_count' THEN v.\"budget_reset_count\" ELSE r.\"budget_reset_count\" END,\n        CASE WHEN $2::jsonb ? 'allowed_models' THEN v.\"allowed_models\" ELSE r.\"allowed_models\" END,\n        CASE WHEN $2::jsonb ? 'temp_budget_increase' THEN v.\"temp_budget_increase\" ELSE r.\"temp_budget_increase\" END,\n        CASE WHEN $2::jsonb ? 'temp_budget_expiry' THEN v.\"temp_budget_expiry\" ELSE r.\"temp_budget_expiry\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_BudgetTable\", $2::jsonb) AS v\n)\nWHERE r.\"budget_id\" = $1 AND r.rollover_max_budget IS NULL\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'budget_limits', r.\"budget_limits\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_models', COALESCE(to_jsonb(r.\"allowed_models\"), '[]'::jsonb),\n    'temp_budget_expiry', to_char(r.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "21f2b5cbac43e9a944852e2861bd670013d1be3cf421b651f4da2e023d05a605"
+}

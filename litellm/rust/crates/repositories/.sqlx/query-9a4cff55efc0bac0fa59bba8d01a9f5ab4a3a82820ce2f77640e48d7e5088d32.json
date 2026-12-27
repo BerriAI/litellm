@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'budget_template_ids', COALESCE(to_jsonb(r.\"budget_template_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'apps', (\n        SELECT COALESCE(jsonb_agg(to_jsonb(j0) || jsonb_build_object(\n            'budget_override_expires_at', to_char(j0.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )), '[]'::jsonb)\n        FROM \"LiteLLM_AppCustomerOrgTable\" AS j0\n        WHERE j0.\"customer_org_id\" = r.\"customer_org_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_CustomerOrganizationTable\" AS r\nWHERE r.\"customer_org_id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9a4cff55efc0bac0fa59bba8d01a9f5ab4a3a82820ce2f77640e48d7e5088d32"
+}

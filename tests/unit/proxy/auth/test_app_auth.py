@@ -40,6 +40,8 @@ from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from prisma import Prisma
 

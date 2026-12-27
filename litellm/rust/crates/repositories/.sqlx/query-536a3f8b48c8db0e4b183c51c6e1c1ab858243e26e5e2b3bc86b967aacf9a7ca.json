@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AppGroupTable\" AS r (\"name\", \"description\", \"metadata\", \"budget_id\", \"created_by\", \"updated_by\", \"app_group_id\", \"updated_at\")\nSELECT v.\"name\",\n        v.\"description\",\n        ($1::jsonb ->> 'metadata')::jsonb,\n        v.\"budget_id\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_AppGroupTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'metadata', r.\"metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "536a3f8b48c8db0e4b183c51c6e1c1ab858243e26e5e2b3bc86b967aacf9a7ca"
+}

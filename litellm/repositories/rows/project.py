@@ -53,3 +53,13 @@ class ProjectRowsRepository:
 
         stored: Final = await self._repository.delete_by_project_id(project_id)
         return rust_database.decode(LiteLLM_ProjectTable, stored)
+
+    async def app_resource_page(
+        self, skip: int, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ProjectTable]":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.app_resource_page(
+            skip, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ProjectTable.model_validate_json(row) for row in stored]

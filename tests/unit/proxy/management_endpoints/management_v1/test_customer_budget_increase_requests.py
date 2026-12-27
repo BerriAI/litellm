@@ -10,6 +10,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW, Database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 REQUESTS: Final = "/management/v1/customer_budget_increase_requests"
 EXPIRES: Final = "2026-02-01T00:00:00Z"
 

@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustBudgetRepository
 
 if TYPE_CHECKING:
@@ -51,3 +52,141 @@ class BudgetRowsRepository:
 
         stored: Final = await self._repository.delete_by_budget_id(budget_id)
         return rust_database.decode(LiteLLM_BudgetTable, stored)
+
+    async def lock_budget_group(self, ids: Sequence[str]) -> None:
+        await self._repository.lock_budget_group(list(ids))
+
+    async def lock_templates(self, customer_org_id: str) -> None:
+        await self._repository.lock_templates(customer_org_id)
+
+    async def lock_window_limits(self, budget_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_window_limits(budget_id)
+        return rust_database.raw_rows(stored)
+
+    async def unsupported_references(self, budget_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.unsupported_references(budget_id)
+        return rust_database.raw_rows(stored)
+
+    async def unlink_team_default(self, budget_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.unlink_team_default(budget_id)
+        return rust_database.raw_rows(stored)
+
+    async def delete_unused_budgets(self, budget_ids: Sequence[str]) -> int:
+        return await self._repository.delete_unused_budgets(list(budget_ids))
+
+    async def delete_unattached_customer_budget(self, budget_id: str) -> int:
+        return await self._repository.delete_unattached_customer_budget(budget_id)
+
+    async def insert_values(self, values: Mapping[str, object]) -> "LiteLLM_BudgetTable":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.insert_values(
+            encode_fields(
+                values,
+                (
+                    "rollover_max_budget",
+                    "budget_id",
+                    "name",
+                    "max_budget",
+                    "soft_budget",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "model_max_budget",
+                    "model_tpm_limit",
+                    "model_rpm_limit",
+                    "budget_duration",
+                    "budget_limits",
+                    "cap_policy",
+                    "budget_reset_at",
+                    "budget_reset_count",
+                    "allowed_models",
+                    "temp_budget_increase",
+                    "temp_budget_expiry",
+                    "created_by",
+                    "updated_by",
+                ),
+                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+            )
+        )
+        return LiteLLM_BudgetTable.model_validate_json(stored)
+
+    async def change_values(self, budget_id: str, changes: Mapping[str, object]) -> "LiteLLM_BudgetTable | None":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.change_values(
+            budget_id,
+            encode_fields(
+                changes,
+                (
+                    "rollover_max_budget",
+                    "name",
+                    "max_budget",
+                    "soft_budget",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "model_max_budget",
+                    "model_tpm_limit",
+                    "model_rpm_limit",
+                    "budget_duration",
+                    "budget_limits",
+                    "cap_policy",
+                    "budget_reset_at",
+                    "budget_reset_count",
+                    "allowed_models",
+                    "temp_budget_increase",
+                    "temp_budget_expiry",
+                    "updated_by",
+                ),
+                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_BudgetTable, stored)
+
+    async def lock_rollover_memberships(self, budget_id: str) -> None:
+        await self._repository.lock_rollover_memberships(budget_id)
+
+    async def clear_membership_rollover(self, budget_id: str) -> None:
+        await self._repository.clear_membership_rollover(budget_id)
+
+    async def change_uncapped(self, budget_id: str, changes: Mapping[str, object]) -> "LiteLLM_BudgetTable | None":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.change_uncapped(
+            budget_id,
+            encode_fields(
+                changes,
+                (
+                    "rollover_max_budget",
+                    "name",
+                    "max_budget",
+                    "soft_budget",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "model_max_budget",
+                    "model_tpm_limit",
+                    "model_rpm_limit",
+                    "budget_duration",
+                    "budget_limits",
+                    "cap_policy",
+                    "budget_reset_at",
+                    "budget_reset_count",
+                    "allowed_models",
+                    "temp_budget_increase",
+                    "temp_budget_expiry",
+                    "updated_by",
+                ),
+                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_BudgetTable, stored)
+
+    async def count_unused_budgets(self, budget_ids: Sequence[str], *, use_writer: bool = False) -> int:
+        return await self._repository.count_unused_budgets(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )

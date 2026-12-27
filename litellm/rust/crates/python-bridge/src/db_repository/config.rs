@@ -323,4 +323,25 @@ impl RustConfigRepository {
             })?,
         )
     }
+
+    fn lock_app_definition<'py>(
+        &self,
+        py: Python<'py>,
+        insert_values: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let insert_values = super::json_document("insert_values", insert_values)?;
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_app_definition(&insert_values, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

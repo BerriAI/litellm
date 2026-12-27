@@ -53,3 +53,13 @@ class ObjectPermissionRowsRepository:
 
         stored: Final = await self._repository.delete_by_object_permission_id(object_permission_id)
         return rust_database.decode(LiteLLM_ObjectPermissionTable, stored)
+
+    async def records_by_object_permission_id_in(
+        self, object_permission_id_in: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ObjectPermissionTable]":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.records_by_object_permission_id_in(
+            list(object_permission_id_in), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in stored]

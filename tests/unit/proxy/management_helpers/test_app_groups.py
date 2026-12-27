@@ -30,6 +30,8 @@ from tests.unit.proxy.management_helpers.test_apps import (
 )
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("choice", ("default", "none", "custom", "preset"))

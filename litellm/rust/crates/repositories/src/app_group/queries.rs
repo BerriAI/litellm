@@ -10,6 +10,55 @@ pub(super) async fn record_by_app_group_id(
     .await?)
 }
 
+pub(super) async fn insert_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_group/queries/insert_values.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_group_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_group/queries/change_values.sql",
+        app_group_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/app_group/queries/record_by_name.sql", name)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn page(
+    executor: impl sqlx::PgExecutor<'_>,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/app_group/queries/page.sql", skip, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -54,6 +54,20 @@ pub(super) async fn open_window(
     Ok(())
 }
 
+pub(super) async fn records_by_entity_id_in_and_entity_type(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id_in: &[String],
+    entity_type: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget_window_spend/queries/records_by_entity_id_in_and_entity_type.sql",
+        entity_id_in,
+        entity_type
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

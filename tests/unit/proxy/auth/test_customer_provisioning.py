@@ -27,6 +27,8 @@ from litellm.types.proxy.management_endpoints.apps import (
 from tests.unit.proxy.management_helpers.test_apps import AppDatabase, seed_resources
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from prisma import Prisma
 

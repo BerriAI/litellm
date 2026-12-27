@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT budget_id FROM \"LiteLLM_BudgetTable\" WHERE budget_id IN (SELECT unnest(budget_template_ids) FROM \"LiteLLM_CustomerOrganizationTable\" WHERE customer_org_id = $1) ORDER BY budget_id FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_BudgetTable\"",
+            "name": "budget_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ddd0b5411fe580003096dbde95793e31243a22f246ce76be46c5b3ce4ea3f934"
+}

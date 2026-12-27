@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT (SELECT COUNT(*) FROM (SELECT parent_org_id FROM \"LiteLLM_CustomerTeamTable\" GROUP BY parent_org_id HAVING COUNT(*) >= $1) AS full_orgs) AS full_organizations, (SELECT COUNT(*) FROM (SELECT team_id FROM \"LiteLLM_CustomerMemberTable\", unnest(parent_team_ids) AS team_id GROUP BY team_id HAVING COUNT(*) >= $2) AS full_members) AS full_teams\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e29e6171a383b5c33a1e772da14ffc6fff4474f53c8581b062bade3f6221db46"
+}

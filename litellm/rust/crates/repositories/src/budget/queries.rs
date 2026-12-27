@@ -109,6 +109,161 @@ pub(super) async fn delete_by_budget_id(
     )
 }
 
+pub(super) async fn lock_budget_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/budget/queries/lock_budget_group.sql", ids)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_templates(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/budget/queries/lock_templates.sql", customer_org_id)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/lock_window_limits.sql", budget_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn unsupported_references(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/unsupported_references.sql", budget_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn unlink_team_default(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/unlink_team_default.sql", budget_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn delete_unused_budgets(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/budget/queries/delete_unused_budgets.sql", budget_ids)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn delete_unattached_customer_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget/queries/delete_unattached_customer_budget.sql",
+        budget_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn insert_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/insert_values.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_values(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/change_values.sql",
+        budget_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn lock_rollover_memberships(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/budget/queries/lock_rollover_memberships.sql",
+        budget_id
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn clear_membership_rollover(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/budget/queries/clear_membership_rollover.sql",
+        budget_id
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn change_uncapped(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/change_uncapped.sql",
+        budget_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn count_unused_budgets(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/count_unused_budgets.sql", budget_ids)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

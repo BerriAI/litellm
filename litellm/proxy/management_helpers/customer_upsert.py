@@ -52,7 +52,7 @@ async def organization_by_identity(
     if customer_org_id is not None:
         await store.lock_organization(customer_org_id)
         return await store.get_organization(customer_org_id)
-    rows: Final = await store.organizations.find_many(where={"alias": alias}, take=2)
+    rows: Final = await store.organizations.records_by_alias_take(alias, 2)
     if len(rows) > 1:
         return Failure(ErrorCode.ALIAS_ALREADY_EXISTS)
     if not rows:
@@ -176,22 +176,18 @@ async def customer_team(
     if not store.premium_user:
         await store.lock_free_capacity(f"teams:{organization_id}")
         if (
-            await store.teams.find_unique(where={"customer_team_id": default_team_id(organization_id)}) is None
-            and await store.teams.count(where={"parent_org_id": organization_id}) >= FREE_TEAMS_PER_ORGANIZATION_LIMIT
+            await store.teams.record_by_customer_team_id(default_team_id(organization_id)) is None
+            and await store.teams.count_records_by_parent_org_id(organization_id) >= FREE_TEAMS_PER_ORGANIZATION_LIMIT
         ):
             return Failure(ErrorCode.FREE_TIER_LIMIT)
-    await store.teams.upsert(
-        where={"customer_team_id": default_team_id(organization_id)},
-        data={
-            "create": {
-                "customer_team_id": default_team_id(organization_id),
-                "alias": DEFAULT_TEAM_ALIAS,
-                "parent_org_id": organization_id,
-                "created_by": actor,
-                "updated_by": actor,
-            },
-            "update": {},
-        },
+    await store.teams.insert_default_team(
+        {
+            "customer_team_id": default_team_id(organization_id),
+            "alias": DEFAULT_TEAM_ALIAS,
+            "parent_org_id": organization_id,
+            "created_by": actor,
+            "updated_by": actor,
+        }
     )
     team: Final = await store.get_team(default_team_id(organization_id))
     if isinstance(team, Failure):
@@ -309,9 +305,7 @@ async def upsert_member(
         return MemberUpsertResponse.model_validate({**existing.model_dump(), "created": False})
     if await store.member_capacity_reached(tuple(tid for tid in team_ids if tid not in existing.parent_team_ids)):
         return Failure(ErrorCode.FREE_TIER_LIMIT)
-    await store.members.update(
-        where={"customer_member_id": payload.customer_member_id}, data={"parent_team_ids": team_ids}
-    )
+    await store.members.change_values(payload.customer_member_id, {"parent_team_ids": team_ids})
     updated: Final = await store.update_member(payload.customer_member_id, patch, actor)
     if isinstance(updated, Failure):
         return updated

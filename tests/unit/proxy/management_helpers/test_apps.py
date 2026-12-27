@@ -41,6 +41,8 @@ from tests.unit.proxy.management_helpers.test_customer_hierarchy import (
 )
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class UnavailableAppTable:
     async def find_unique(
@@ -249,21 +251,13 @@ async def seed_resources(database: AppDatabase) -> None:
 async def profile(
     store: AppStore, name: str, maximum: float, scope: BudgetGroupScope = BudgetGroupScope.ORGANIZATION
 ) -> str:
-    from prisma import Json
+    import json
+
+    from litellm.proxy.management_helpers.customer_hierarchy import budget_group_ids
 
     budget_id: Final = await store.customers.create_budget(BudgetTemplate(name=name, max_budget=maximum), "admin", name)
-    current: Final = await store.customers.config.find_unique(where={"param_name": scope.value})
-    ids: Final = TypeAdapter(tuple[str, ...]).validate_python(current.model_dump()["param_value"]) if current else ()
-    await store.customers.config.upsert(
-        where={"param_name": scope.value},
-        data={
-            "create": {
-                "param_name": scope.value,
-                "param_value": Json([budget_id]),
-            },
-            "update": {"param_value": Json([*ids, budget_id])},
-        },
-    )
+    ids: Final = await budget_group_ids(store.customers.config, scope)
+    await store.customers.config.upsert_setting(scope.value, json.dumps([*ids, budget_id]))
     return budget_id
 
 
@@ -1129,8 +1123,8 @@ async def test_app_org_custom_forks_shared_profile_and_expiry_restores_private_b
     assert isinstance(forked, AppOrganization) and forked.budget is not None
     assert forked.budget_id != tier and forked.budget.rpm_limit == 4 and forked.budget.max_budget == 12
     assert await store.budget(tier) == selected.effective_budget
-    original_row: Final = await store.customers.budgets.find_unique(where={"budget_id": tier})
-    private_row: Final = await store.customers.budgets.find_unique(where={"budget_id": forked.budget_id})
+    original_row: Final = await store.customers.budgets.record_by_budget_id(tier)
+    private_row: Final = await store.customers.budgets.record_by_budget_id(forked.budget_id)
     assert original_row is not None and private_row is not None
     assert private_row.model_dump()["budget_reset_at"] == original_row.model_dump()["budget_reset_at"]
     patched: Final = await store.put_organization(

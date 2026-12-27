@@ -106,6 +106,18 @@ pub(super) async fn delete_by_project_id(
     )
 }
 
+pub(super) async fn app_resource_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    skip: i64,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/app_resource_page.sql", skip, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

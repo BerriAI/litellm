@@ -1,0 +1,42 @@
+pub(super) async fn association(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_id: &str,
+    customer_member_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_customer_member/queries/association.sql",
+        app_id,
+        customer_member_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn save_association(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/app_customer_member/queries/save_association.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn lock_association(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_id: &str,
+    customer_member_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/app_customer_member/queries/lock_association.sql",
+        app_id,
+        customer_member_id
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(())
+}

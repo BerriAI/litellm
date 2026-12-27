@@ -16,6 +16,8 @@ from litellm.proxy.utils import PrismaClient
 from litellm.types.proxy.management_endpoints.common_daily_activity import SpendMetrics
 from tests.unit.proxy.management_endpoints.test_common_daily_activity import _grouping_row
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="allow")

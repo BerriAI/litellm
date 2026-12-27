@@ -58,6 +58,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient, jsonify_object
+from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.user_repository import UserRepository
@@ -175,18 +176,6 @@ async def validate_scalar_budget_attachment(
     return row
 
 
-_UNSUPPORTED_BUDGET_REFERENCES: Final = """SELECT EXISTS (
-    SELECT 1 FROM "LiteLLM_VerificationToken" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_EndUserTable" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_ProjectTable" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_TagTable" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_ModelAccessGroupBudgetTable" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_TeamMembership" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_OrganizationMembership" WHERE budget_id = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_TeamTable" WHERE metadata->>'team_member_budget_id' = $1
-    UNION ALL SELECT 1 FROM "LiteLLM_VerificationToken" WHERE metadata->>'end_user_budget_id' = $1
-) AS referenced"""
 _BUDGET_REFERENCE_ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
@@ -195,10 +184,7 @@ class _BudgetReferenceReader(Protocol):
 
 
 async def validate_budget_windows_update(db: object, budget_id: str) -> None:
-    reader: Final = require_attributes(db, _BudgetReferenceReader, "query_raw")
-    rows: Final = _BUDGET_REFERENCE_ROWS.validate_python(
-        await reader.query_raw(_UNSUPPORTED_BUDGET_REFERENCES, budget_id)
-    )
+    rows: Final = await database_rows.BudgetRowsRepository(db).unsupported_references(budget_id)
     if litellm.max_end_user_budget_id == budget_id or any(row.get("referenced") is True for row in rows):
         raise HTTPException(
             status_code=400,

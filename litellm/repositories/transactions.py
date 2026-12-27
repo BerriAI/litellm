@@ -1,0 +1,31 @@
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
+from typing import Final, Literal
+
+from litellm.repositories import rust_database
+from litellm.repositories.rust_database import QueryTransaction
+from litellm.rust_bridge._rust import RustDatabaseFailure as QueryFailure
+
+
+@asynccontextmanager
+async def transaction(
+    client: object,
+    *,
+    mode: Literal["write", "read", "snapshot"] = "write",
+    max_wait_ms: int = 2000,
+    timeout_ms: int = 5000,
+) -> AsyncGenerator[QueryTransaction, None]:
+    database: Final = rust_database.current()
+    if client is None or database is None:
+        raise rust_database.NoDatabaseConnected()
+    if isinstance(client, QueryTransaction):
+        raise TypeError("Pass the existing transaction to the repository")
+    native: Final = await database.begin_transaction(mode, max_wait_ms, timeout_ms)
+    try:
+        yield QueryTransaction(native)
+    except BaseException:
+        with suppress(QueryFailure):
+            await native.finish_transaction(False)
+        raise
+    else:
+        await native.finish_transaction(True)

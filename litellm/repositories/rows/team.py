@@ -192,3 +192,13 @@ class TeamRowsRepository:
 
     async def update_rows_object_permission_id_by_team_id(self, team_id: str, object_permission_id: str | None) -> int:
         return await self._repository.update_rows_object_permission_id_by_team_id(team_id, object_permission_id)
+
+    async def app_resource_page(
+        self, skip: int, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.app_resource_page(
+            skip, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]

@@ -19,6 +19,8 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
@@ -112,7 +114,7 @@ def client_and_mocks(monkeypatch):
     async def transaction_query(query: str, *args: object) -> object:
         if query.startswith("SELECT budget_limits"):
             return [{"budget_limits": None}]
-        if query.startswith('UPDATE "LiteLLM_TeamTable"'):
+        if 'UPDATE "LiteLLM_TeamTable"' in query:
             return []
         return await mock_prisma.db.query_raw(query, *args)
 
@@ -972,7 +974,7 @@ async def test_delete_missing_budget_preserves_prisma_missing_record_error() -> 
     from litellm.proxy.management_helpers.customer_hierarchy import delete_unattached_customer_budget
 
     table: Final = MagicMock(
-        find_unique=AsyncMock(return_value=None), delete=AsyncMock(side_effect=RecordNotFoundError({}))
+        record_by_budget_id=AsyncMock(return_value=None), delete_by_budget_id=AsyncMock(side_effect=RecordNotFoundError({}))
     )
     with pytest.raises(RecordNotFoundError):
         await delete_unattached_customer_budget(table, "missing")
