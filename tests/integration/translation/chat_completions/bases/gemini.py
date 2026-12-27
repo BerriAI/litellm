@@ -238,28 +238,37 @@ GEMINI_3_1_PRO_PREVIEW_TEST_CASE: Final = TranslationTestCase(
 )
 
 GEMINI_4_ARGON_THOUGHT: Final = (
-    "**My Analysis of Quantity Validation**\n\n"
-    "Okay, so the user wants me to start by looking at `shop/validation.py`. Right, that makes perfec"
-    "t sense given the instructions and the task. I need to understand how the system handles quantit"
-    "ies, especially zero, negative, and potentially non-integer values. It's crucial for me to have "
-    "that foundational knowledge before I even *think* about suggesting a fix, and the system wants m"
-    "e to ensure this is understood and considered.\n\n"
-    "Therefore, I'll state explicitly that I need to examine the `validate_quantity` function within "
-    "`shop/validation.py`. This will allow me to properly evaluate how quantities are being handled i"
-    "n detail.\n\nNow, I will use the `read_file` tool on `shop/validation.py`.\n\n\n"
+    "**Analyzing Project Constraints and Determining the Next Inspection Step**\n\nReviewing the projec"
+    "t maintenance guidelines, I see I must strictly adhere to read-only operations, utilize the `cha"
+    "t_completions` client for the review, and never modify files directly. Following the user's dire"
+    "ction to examine how zero and negative quantities are handled—while also keeping non-integer qua"
+    "ntities in mind—I have determined that I need to inspect the input validation logic next. \n\nTher"
+    "efore, I need to read `shop/validation.py` to understand how these edge cases (zero, negative, a"
+    "nd non-integer values) are currently validated before proceeding with any further analysis or su"
+    "ggestions. I will now invoke the `read_file` tool for `shop/validation.py`.\n\n"
 )
 
 GEMINI_4_ARGON_THOUGHT_SIGNATURE: Final = (
-    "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"
+    "Eu0KCuoKAVjVB3uhCaYP7uBe/weeUQCchL2Gey8HP17XAvbV6TQvekLAXEy2F1NSiFO/spkrh5TpqOeG4Xwrpke+65hl7e33"
+    "mChul3n+rSI46zzOuzx/enXoYydQvMCUqOZfsm5fjAvqrxXnxF7kb2Jwa07+O93KrZ2Qp3ay78Z2xZDuvDtf5krUrB9Xza/r"
+    "HGCCIjDIPzL8Jc+Y/3QgSZZpauL/UCeoYoZN1Z3vB209JEiTCj4iSJOHpIChFhSZyiBNwYpg+41ImwPNvEChSo1RY0ZH6Q8V"
+    "WPIivC9HlTgF3ALlqZKWiugMlWUa3gGIGXisi3lrwpEVSxbvW8vF6yzkmQ5Kvp/eth9I+Kpot7ZfivBW0fmQsy0Yz0wx3LSy"
+    "2SvaJZDyCMOssoTYEy2sX7wBKZYnowORBUFKrwFhzPiGKtM7Tv+GFVyLMeaOd/rMns1tQU3tzjc421uPilhS630oxxDBycQV"
+    "IKvhP7VnugodtRjvoBoXAgO8ZGPPCvkE/Z2W3CSobhbxQUVFAqGtYxnYVSm8u8bswlNrXVfZZJa97nBTUKlGppyGE04Hju0w"
+    "NhRCwn6tUVDte8+sv+giPNngceF6XbjuKCSWUb4ut9cDmUCMCSrD7yChBSGNLyt+frt4pRR0BIpYvTvuR8gUe30xYFuxoki+"
+    "SsEW9z6U62p4j7tjC/8hbsCaf7CRwCw5OyYe6Q8+kg7HrojBL1rN0610npECjZoYTFS+gbJ9aMRSlr79A6Q8WtwdG/ntzzPx"
+    "DVRkv+0zGl8osG8ITH/PlajRUsB9L/L0STRg9YZo2LfFnRhecMWjWEIsoJYpXjO9uRvuz7AAAWIp8+pRR6slR6xLLQFaFo8r"
+    "ICNcjKEqZWvR2ldlsQhBangNnS2AhSNxNXP8sYNfEGyF7rm0BLhuteYoxis+eDAaomJSZZwTiKkp5qZrtfGZjdoASSbcsal/"
+    "SrFAMH7J8FF6EFFK4jRDVEH7Ili4xV7dWrD9a7XRTi4n20zLo9MUiIcVNF7NbbpZo3gFZsxlUKGW0L3PE2AqD3gHWpPRuMuY"
+    "r3Rign4mq3EbG8OlCCWolgXkgkBIh/gtlgszHzwZLHdUB7yKOluc/BrpDzsAiViNGlLspEL51ub7T6BCyh3Rg3PZatwNNtRU"
+    "JvYWeKfWmEpLrHH16QdiDymjdgqwECQjn/DE3nJin70omAMxx0V6Tlo9fU1qzCXiUgy3GYC+0OBQ1wpfVw0lkdW1DNTyjZop"
+    "PFq/bYjG7I7AqdBt1M5K9/xeX28s52aiKhoIJ4VOPurpzU9js0Mp2Amb1cvtHzlowVemhAwYZUfiGI7XSuHaTIGwdMbUyS57"
+    "DU6PlipF6/XiH99uuM7J+odxg/d/WpoR3PBqLZwbtDo2YPm+gFCyO0OhtR5VWGRG3tegSe8Xy1bHFYC40Q68/O1UL8zdO9Qb"
+    "k63BOi0qjscwNFgdBew59nM6Ig1Io6Wk9SIB3BrQu6uBdU07ke1DcdMjHpiIU0PFg2LzeObHoQXHL7kS0dGMp6etYsFTmhLg"
+    "tg0zUIqIiad79zXbrG6RGzC5+paJGfnSbX1TfQqx12iepkAWqf/Ujia50tqEu//hO8MlVopprCmdvdQMPXOIW5p1aBh1J5l+"
+    "j9rUadE4z/JLvEDQn0HFEupxzAgDpGuxtU15lC40HHFRhdlrp6Qs5yd6C6RDil6KWX/d7sjwg/I0VMshPj9hLmVfMW86GaWl"
+    "IRLxP1WIsFFKQtTVqPQBAUjgUK1NwQGwcTXVRukfADaLwNA81NxpHAbPfkJRFoZD9djSXVfuR/C/a0G6mq+6ghpz9wyWB5jx"
+    "+/DPPUlF4nAU490JV5R/Z8pJQWxm8v7c"
 )
 
 GEMINI_4_ARGON_RESPONSE_FIELDS: Final[Mapping[str, JsonValue]] = {
@@ -267,25 +276,15 @@ GEMINI_4_ARGON_RESPONSE_FIELDS: Final[Mapping[str, JsonValue]] = {
         {
             "content": {
                 "parts": [
+                    {"text": GEMINI_4_ARGON_THOUGHT, "thought": True},
                     {
-                        "text": GEMINI_4_ARGON_THOUGHT,
-                        "thought": True,
-                    },
-                    {
-                        "text": (
-                            "I will read `shop/validation.py` next to see how `validate_quantity` handles zero, negative, and"
-                            " non-integer quantities."
-                        ),
+                        "text": "I will read `shop/validation.py` next to see how `validate_quantity` handles zero, negative, and non-integer quantities."
                     },
                     {
                         "functionCall": {
                             "name": "read_file",
-                            "args": {
-                                "path": "shop/validation.py",
-                                "start_line": 1,
-                                "end_line": 50,
-                            },
-                            "id": "call_1426689",
+                            "args": {"start_line": 1, "end_line": 100, "path": "shop/validation.py"},
+                            "id": "call_2058725422014456546",
                         },
                         "thoughtSignature": GEMINI_4_ARGON_THOUGHT_SIGNATURE,
                     },
@@ -298,25 +297,16 @@ GEMINI_4_ARGON_RESPONSE_FIELDS: Final[Mapping[str, JsonValue]] = {
         },
     ],
     "usageMetadata": {
-        "promptTokenCount": 414,
-        "candidatesTokenCount": 69,
-        "totalTokenCount": 628,
-        "promptTokensDetails": [
-            {
-                "modality": "TEXT",
-                "tokenCount": 414,
-            },
-        ],
-        "candidatesTokensDetails": [
-            {
-                "modality": "TEXT",
-                "tokenCount": 69,
-            },
-        ],
-        "thoughtsTokenCount": 145,
+        "promptTokenCount": 417,
+        "candidatesTokenCount": 67,
+        "totalTokenCount": 767,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 417}],
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 67}],
+        "thoughtsTokenCount": 283,
+        "serviceTier": "standard",
     },
-    "modelVersion": "gemini-4-argon",
-    "responseId": "4CbQarGpL8SGz7IPxf-zyQ0",
+    "modelVersion": "gemini-4-carbon",
+    "responseId": "cScxa7LEM8OijdoPhvXqkQM",
 }
 
 GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
@@ -347,10 +337,10 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
                                 "thought_signature": GEMINI_4_ARGON_THOUGHT_SIGNATURE,
                             },
                             "function": {
-                                "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 50}',
+                                "arguments": '{"start_line": 1, "end_line": 100, "path": "shop/validation.py"}',
                                 "name": "read_file",
                             },
-                            "id": "call_1426689__thought__" + GEMINI_4_ARGON_THOUGHT_SIGNATURE,
+                            "id": "call_2058725422014456546__thought__" + GEMINI_4_ARGON_THOUGHT_SIGNATURE,
                             "type": "function",
                         },
                     ],
@@ -374,15 +364,15 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
             },
         ],
         "usage": {
-            "completion_tokens": 214,
-            "prompt_tokens": 414,
-            "total_tokens": 628,
+            "completion_tokens": 350,
+            "prompt_tokens": 417,
+            "total_tokens": 767,
             "completion_tokens_details": {
-                "reasoning_tokens": 145,
-                "text_tokens": 69,
+                "reasoning_tokens": 283,
+                "text_tokens": 67,
             },
             "prompt_tokens_details": {
-                "text_tokens": 414,
+                "text_tokens": 417,
             },
         },
         "vertex_ai_citation_metadata": [],
