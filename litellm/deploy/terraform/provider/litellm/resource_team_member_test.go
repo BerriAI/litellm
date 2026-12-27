@@ -781,3 +781,40 @@ func TestTeamMemberReadFailsOnAMalformedBudgetTable(t *testing.T) {
 		t.Fatalf("max_budget_in_team = %v after a failed read, want 25 kept", got)
 	}
 }
+
+func TestTeamMemberUpdateOnlyWritesWhenASettingChanged(t *testing.T) {
+	res := resourceLiteLLMTeamMember()
+	cases := []struct {
+		name        string
+		stateFlag   cty.Value
+		old         string
+		extraDiff   map[string]*terraform.ResourceAttrDiff
+		wantUpdates int
+	}{
+		{"state from before the flag existed", cty.NullVal(cty.Bool), "", nil, 0},
+		{"an omitted budget became an explicit one", cty.False, "false", nil, 1},
+		{"older state and a changed role", cty.NullVal(cty.Bool), "", map[string]*terraform.ResourceAttrDiff{"role": {Old: "user", New: "admin"}}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := map[string]string{
+				"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": "25",
+			}
+			if tc.old != "" {
+				attrs[memberBudgetConfiguredAttr] = tc.old
+			}
+			diffAttrs := map[string]*terraform.ResourceAttrDiff{memberBudgetConfiguredAttr: {Old: tc.old, New: "true"}}
+			for k, v := range tc.extraDiff {
+				diffAttrs[k] = v
+			}
+			diff := &terraform.InstanceDiff{Attributes: diffAttrs, RawState: rawStateWithBudgetConfigured(res, tc.stateFlag)}
+			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{ID: "team-1:user-1", Attributes: attrs}, diff)
+			if err != nil {
+				t.Fatalf("building ResourceData returned error: %v", err)
+			}
+			if got := countMemberUpdates(t, resourceLiteLLMTeamMemberUpdate, d); got != tc.wantUpdates {
+				t.Errorf("member_update calls = %d, want %d", got, tc.wantUpdates)
+			}
+		})
+	}
+}
