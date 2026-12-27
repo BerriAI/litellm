@@ -202,6 +202,119 @@ def test_cache_control_protection_does_not_duplicate_already_protected_rows():
     assert len(protected) == len(set(protected))
 
 
+_SEARCH_CALL: Final[Mapping[str, object]] = {
+    "role": "assistant",
+    "content": [{"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}],
+}
+_SEARCH_RESULT: Final[Mapping[str, object]] = {
+    "type": "tool_result",
+    "tool_use_id": "toolu_1",
+    "content": "kubernetes ingress certificate",
+}
+
+
+@pytest.mark.parametrize(
+    "request_content",
+    [
+        "live instruction",
+        [{"type": "text", "text": "live instruction"}],
+        [{"type": "image", "source": {"type": "url", "url": "https://example.com/screenshot.png"}}],
+        [_SEARCH_RESULT, {"type": "text", "text": "live instruction"}],
+    ],
+    ids=["string", "text block", "image only", "text beside a tool result"],
+)
+def test_the_users_request_stays_protected_while_the_agent_calls_tools(request_content: object) -> None:
+    messages: Final = (
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": request_content},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    assert sorted(get_protected_indices(messages)) == [2, 5, 6]
+
+
+def _document(topic: str) -> str:
+    return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(400))
+
+
+@pytest.mark.parametrize(
+    "turns_after_the_documents",
+    [
+        ({"role": "user", "content": "Fix the rounding"},),
+        (
+            {"role": "user", "content": "Fix the rounding"},
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT]},
+        ),
+        (
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT, {"type": "text", "text": "Fix the rounding"}]},
+        ),
+        (
+            {"role": "user", "content": "Fix the rounding"},
+            {"role": "assistant", "content": "Can you share a screenshot?"},
+            {
+                "role": "user",
+                "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/screenshot.png"}}],
+            },
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT]},
+        ),
+    ],
+    ids=["no tool call", "tool result after the request", "tool result beside the request", "image after the request"],
+)
+def test_history_is_ranked_against_the_users_request_not_a_tool_result(
+    turns_after_the_documents: tuple[Mapping[str, object], ...],
+) -> None:
+    billing: Final = _document("billing invoice rounding")
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": billing},
+        {"role": "assistant", "content": "ok"},
+        *turns_after_the_documents,
+    )
+    document_tokens: Final = token_counter(model="gpt-4o", text=billing)
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=document_tokens,
+        compression_target=document_tokens * 5 // 4,
+    )["messages"]
+
+    assert sent[2]["content"] == billing
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_a_request_is_sent_whole_when_a_large_tool_result_fills_the_target() -> None:
+    request: Final = "Fix the billing invoice ledger. Do not touch the production database."
+    messages: Final = (
+        {"role": "user", "content": request},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("old listing")}]},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]},
+    )
+    tool_result_tokens: Final = token_counter(model="gpt-4o", text=_document("new listing"))
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=tool_result_tokens,
+        compression_target=tool_result_tokens // 2,
+    )
+
+    assert result["compressed_tokens"] < result["original_tokens"]
+    assert result["messages"][0]["content"] == request
+
+
 def test_content_that_is_not_a_list_of_mappings_is_not_treated_as_cache_control():
     # Defensive: a plain string content, or a list of non-dict items, must not
     # raise or be misread as carrying a breakpoint.
