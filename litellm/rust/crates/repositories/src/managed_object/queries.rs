@@ -543,6 +543,33 @@ pub(super) async fn advance_batch_if_unchanged(
     .rows_affected())
 }
 
+pub(super) async fn insert_container(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/insert_container.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn repoint_object_owner(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous_owner: &str,
+    new_owner: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/repoint_object_owner.sql",
+        previous_owner,
+        new_owner
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

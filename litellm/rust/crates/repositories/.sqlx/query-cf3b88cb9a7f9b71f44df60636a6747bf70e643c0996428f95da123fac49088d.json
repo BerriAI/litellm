@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT array_remove(assigned_team_ids, NULL) AS assigned_team_ids, array_remove(assigned_key_ids, NULL) AS assigned_key_ids FROM \"LiteLLM_AccessGroupTable\" WHERE access_group_id = $1 FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cf3b88cb9a7f9b71f44df60636a6747bf70e643c0996428f95da123fac49088d"
+}

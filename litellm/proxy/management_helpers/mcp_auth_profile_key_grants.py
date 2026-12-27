@@ -12,6 +12,9 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -41,28 +44,27 @@ class GrantedKeyWriter:
     groups: tuple[str, ...]
 
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
-        from prisma.errors import UniqueViolationError
-
         try:
-            async with self.client.writer_db.tx() as tx:
-                row: Final = await tx.litellm_objectpermissiontable.create(data=self.permission.record)
+            async with database_transactions.transaction(self.client) as tx:
+                row: Final = await database_rows.ObjectPermissionRowsRepository(tx).insert_permission(
+                    self.permission.record
+                )
                 # Prisma ignores this JSON column. The permission and its key must commit together.
-                written: Final = await tx.execute_raw(
-                    'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = $1::jsonb WHERE object_permission_id = $2',
-                    safe_dumps(self.grants),
-                    row.object_permission_id,
+                written: Final = await database_rows.ObjectPermissionRowsRepository(tx).write_profile_grants(
+                    safe_dumps(self.grants), row.object_permission_id
                 )
                 if written != 1:
                     raise HTTPException(status_code=409, detail="Could not save MCP grants. Retry key creation.")
                 if self.budget is not None:
-                    await tx.litellm_budgettable.create(data=self.budget)
-                key: Final = await tx.litellm_verificationtoken.create(
-                    data={**data, "object_permission_id": row.object_permission_id},
-                    include={"litellm_budget_table": True},
+                    await database_rows.BudgetRowsRepository(tx).insert_values(self.budget)
+                key: Final = await database_rows.KeyLookupRowsRepository(tx).insert_with_budget(
+                    {**data, "object_permission_id": row.object_permission_id}
                 )
                 await attach_new_key_to_groups(tx, key.token, self.groups)
                 return key
-        except UniqueViolationError as exc:
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
             raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
 
 

@@ -238,4 +238,207 @@ impl AccessGroupRepository {
             })
             .await
     }
+    pub async fn conflicting_group_name(
+        &self,
+        group_id: &str,
+        name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::conflicting_group_name(db, group_id, name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_changed_teams(
+        &self,
+        requested: &[String],
+        group_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_changed_teams(db, requested, group_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn pin_group_assignment(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::pin_group_assignment(db, group_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn insert_group(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_AccessGroupTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_group(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_group(&self, access_group_id: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_AccessGroupTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_group(db, access_group_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_group(
+        &self,
+        access_group_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_AccessGroupTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_group(db, access_group_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn register_new_key(
+        &self,
+        key_token: &str,
+        group_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::register_new_key(db, key_token, group_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn assign_key(
+        &self,
+        key_token: &str,
+        group_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::assign_key(db, key_token, group_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn unassign_key(
+        &self,
+        key_token: &str,
+        group_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::unassign_key(db, key_token, group_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn repoint_key(
+        &self,
+        previous_token: &str,
+        new_token: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::repoint_key(db, previous_token, new_token).await,
+                )
+            })
+            .await
+    }
 }

@@ -391,4 +391,44 @@ impl AgentRepository {
             })
             .await
     }
+    pub async fn agents_in_group(
+        &self,
+        group_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_AgentsTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::agents_in_group(db, group_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn replace_agent_groups(
+        &self,
+        agent_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_AgentsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::replace_agent_groups(db, agent_id, changes).await,
+                )
+            })
+            .await
+    }
 }

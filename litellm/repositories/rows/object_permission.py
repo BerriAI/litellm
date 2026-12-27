@@ -249,3 +249,6 @@ class ObjectPermissionRowsRepository:
             ),
         )
         return LiteLLM_ObjectPermissionTable.model_validate_json(stored)
+
+    async def write_profile_grants(self, grants: str, permission_id: str) -> int:
+        return await self._repository.write_profile_grants(grants, permission_id)

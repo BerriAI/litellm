@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AccessGroupTable\" AS r (\"access_group_id\", \"access_group_name\", \"description\", \"access_model_names\", \"access_mcp_server_ids\", \"mcp_tool_permissions\", \"access_agent_ids\", \"access_skill_names\", \"access_vector_store_ids\", \"assigned_team_ids\", \"assigned_key_ids\", \"created_at\", \"created_by\", \"updated_at\", \"updated_by\")\nSELECT CASE WHEN $1::jsonb ? 'access_group_id' THEN v.\"access_group_id\" ELSE gen_random_uuid()::text END,\n        v.\"access_group_name\",\n        v.\"description\",\n        CASE WHEN $1::jsonb ? 'access_model_names' THEN v.\"access_model_names\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'access_mcp_server_ids' THEN v.\"access_mcp_server_ids\" ELSE '{}' END,\n        ($1::jsonb ->> 'mcp_tool_permissions')::jsonb,\n        CASE WHEN $1::jsonb ? 'access_agent_ids' THEN v.\"access_agent_ids\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'access_skill_names' THEN v.\"access_skill_names\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'access_vector_store_ids' THEN v.\"access_vector_store_ids\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'assigned_team_ids' THEN v.\"assigned_team_ids\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'assigned_key_ids' THEN v.\"assigned_key_ids\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"updated_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_AccessGroupTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'access_model_names', COALESCE(to_jsonb(r.\"access_model_names\"), '[]'::jsonb),\n    'access_mcp_server_ids', COALESCE(to_jsonb(r.\"access_mcp_server_ids\"), '[]'::jsonb),\n    'mcp_tool_permissions', r.\"mcp_tool_permissions\"::text,\n    'access_agent_ids', COALESCE(to_jsonb(r.\"access_agent_ids\"), '[]'::jsonb),\n    'access_skill_names', COALESCE(to_jsonb(r.\"access_skill_names\"), '[]'::jsonb),\n    'access_vector_store_ids', COALESCE(to_jsonb(r.\"access_vector_store_ids\"), '[]'::jsonb),\n    'assigned_team_ids', COALESCE(to_jsonb(r.\"assigned_team_ids\"), '[]'::jsonb),\n    'assigned_key_ids', COALESCE(to_jsonb(r.\"assigned_key_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e569563701013f399246c250179f90168e00ec7422475ede09b24d8df241b8fd"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH attached AS (\n    SELECT unnest(assigned_team_ids) AS team_id FROM \"LiteLLM_AccessGroupTable\" WHERE access_group_id = $2\n    UNION\n    SELECT team_id FROM \"LiteLLM_TeamTable\" WHERE access_group_ids @> ARRAY[$2]::text[]\n)\nSELECT t.team_id FROM \"LiteLLM_TeamTable\" t\nWHERE EXISTS (SELECT 1 FROM \"LiteLLM_AccessGroupTable\" WHERE access_group_id = $2)\n  AND (t.team_id = ANY($1::text[])) <> (t.team_id IN (SELECT team_id FROM attached WHERE team_id IS NOT NULL))\nORDER BY t.team_id COLLATE \"C\" FOR UPDATE OF t\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2abce62243471bb1555c05eff91ce7e7914fb746552c0c501d8e91a2913a0b00"
+}

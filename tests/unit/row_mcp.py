@@ -4,6 +4,10 @@ from typing import Final
 
 async def answer_mcp(rows: object, name: str, args: Sequence[object]) -> object:
     match name:
+        case "matching_identifiers":
+            return await rows.find_many(
+                where={"OR": [{key: {"in": args[0]}} for key in ("server_id", "alias", "server_name")]}
+            )
         case "servers_for_groups":
             return await rows.find_many(where={"mcp_access_groups": {"hasSome": args[0]}})
         case "saved_servers":

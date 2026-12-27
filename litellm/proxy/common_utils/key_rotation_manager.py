@@ -26,9 +26,6 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -120,15 +117,9 @@ class KeyRotationManager:
         """
         now: Final = datetime.now(timezone.utc)
 
-        keys_with_rotation: Final = await VerificationTokenRepository(self.prisma_client).table.find_many(
-            where={
-                "auto_rotate": True,  # Only keys marked for auto rotation
-                "OR": [
-                    {"key_rotation_at": None},  # Keys that need initial rotation time setup
-                    {"key_rotation_at": {"lte": now}},  # Keys where rotation time has passed
-                ],
-            }
-        )
+        keys_with_rotation: Final = await database_rows.KeyLookupRowsRepository(
+            self.prisma_client
+        ).keys_due_for_rotation(now)
 
         return keys_with_rotation
 

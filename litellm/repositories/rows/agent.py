@@ -192,3 +192,19 @@ class AgentRowsRepository:
 
     async def increment_spend(self, agent_id: str, cost: float) -> int:
         return await self._repository.increment_spend(agent_id, cost)
+
+    async def agents_in_group(self, group_id: str, *, use_writer: bool = False) -> "Sequence[LiteLLM_AgentsTable]":
+        from prisma.models import LiteLLM_AgentsTable
+
+        stored: Final = await self._repository.agents_in_group(
+            group_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_AgentsTable.model_validate_json(row) for row in stored]
+
+    async def replace_agent_groups(self, agent_id: str, changes: Mapping[str, object]) -> "LiteLLM_AgentsTable | None":
+        from prisma.models import LiteLLM_AgentsTable
+
+        stored: Final = await self._repository.replace_agent_groups(
+            agent_id, encode_fields(changes, ("access_group_ids",))
+        )
+        return rust_database.decode(LiteLLM_AgentsTable, stored)

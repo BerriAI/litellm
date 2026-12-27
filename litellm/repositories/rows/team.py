@@ -468,3 +468,35 @@ class TeamRowsRepository:
             ),
         )
         return LiteLLM_TeamTable.model_validate_json(stored)
+
+    async def check_group_membership(
+        self, group_id: str, stored_ids: Sequence[str], requested: Sequence[str]
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.check_group_membership(group_id, list(stored_ids), list(requested))
+        return rust_database.raw_rows(stored)
+
+    async def assigned_teams(self, team_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.assigned_teams(list(team_ids))
+        return rust_database.raw_rows(stored)
+
+    async def lock_assigned_teams(self, team_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_assigned_teams(list(team_ids))
+        return rust_database.raw_rows(stored)
+
+    async def teams_for_groups(
+        self, group_ids: Sequence[str], team_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.teams_for_groups(
+            list(group_ids), list(team_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def replace_team_groups(self, team_id: str, changes: Mapping[str, object]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.replace_team_groups(
+            team_id, encode_fields(changes, ("access_group_ids",))
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)

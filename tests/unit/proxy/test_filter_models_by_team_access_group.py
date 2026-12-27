@@ -19,6 +19,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy.proxy_server import _filter_models_by_team_id
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_model(model_name: str, model_id: str, access_groups: list[str] = None):
     """Helper to build a model dict matching the router's format."""

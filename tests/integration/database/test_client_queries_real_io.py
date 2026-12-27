@@ -172,3 +172,130 @@ async def test_unsupported_client_filters_cannot_silently_return_an_unrelated_ro
             await client.get_data(table_name="user_notification", user_id=uuid.uuid4().hex)
         with pytest.raises(MissingRequiredValueError):
             await client.delete_data(tokens=[None])
+
+
+@pytest.mark.asyncio
+async def test_grant_conflicts_and_stale_memberships_roll_back_all_four_records(writer: str) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import GrantedKeyWriter
+    from litellm.proxy.management_helpers.object_permission_utils import ObjectPermissionUpsert
+    from litellm.repositories.rows import AccessGroupRowsRepository
+
+    owner, group_id, server, profile, token, existing, budget = (uuid.uuid4().hex for _ in range(7))
+    async with connected_proxy_database(writer) as client:
+        groups: Final = AccessGroupRowsRepository(client)
+        await groups.insert_group(
+            {"access_group_id": group_id, "access_group_name": group_id, "created_by": owner, "updated_by": owner}
+        )
+
+        async def create(identity: str, allowance: str, value: str, assignments: tuple[str, ...]) -> None:
+            grant: Final = GrantedKeyWriter(
+                client,
+                ObjectPermissionUpsert(
+                    object_permission_id=identity, record={"object_permission_id": identity, "mcp_servers": [server]}
+                ),
+                {server: profile},
+                {"budget_id": allowance, "created_by": owner, "updated_by": owner},
+                assignments,
+            )
+            key: Final = await grant({"token": value, "budget_id": allowance, "access_group_ids": list(assignments)})
+            assert key.object_permission_id == identity
+            assert key.litellm_budget_table is not None and key.litellm_budget_table.budget_id == allowance
+
+        await create(existing, budget, token, (group_id,))
+        assert read_rows(
+            'SELECT mcp_auth_profiles FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id=%s',
+            (existing,),
+            database_url=writer,
+        ) == [{"mcp_auth_profiles": {server: profile}}]
+        for value, assignments in ((token, (group_id,)), (uuid.uuid4().hex, (group_id, uuid.uuid4().hex))):
+            permission, allowance = uuid.uuid4().hex, uuid.uuid4().hex
+            with pytest.raises(HTTPException) as failure:
+                await create(permission, allowance, value, assignments)
+            assert failure.value.status_code == 409
+            assert not read_rows(
+                'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id=%s '
+                'UNION ALL SELECT object_permission_id FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id=%s '
+                'UNION ALL SELECT token FROM "LiteLLM_VerificationToken" WHERE budget_id=%s',
+                (allowance, permission, allowance),
+                database_url=writer,
+            )
+        group: Final = await groups.record_by_access_group_id(group_id, use_writer=True)
+        assert group is not None and group.assigned_key_ids == [token]
+
+
+@pytest.mark.asyncio
+async def test_manual_claim_collision_is_a_conflict_while_registration_keeps_the_winner(
+    writer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import (
+        CreateJWTKeyMappingRequest,
+        LitellmUserRoles,
+        UpdateJWTKeyMappingRequest,
+        UserAPIKeyAuth,
+    )
+    from litellm.proxy.management_endpoints.jwt_key_mapping_endpoints import (
+        create_jwt_key_mapping,
+        update_jwt_key_mapping,
+    )
+    from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
+
+    claim, owner = uuid.uuid4().hex, uuid.uuid4().hex
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id=owner)
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        one, two = await asyncio.gather(
+            client.insert_data({"token": uuid.uuid4().hex}, "key"),
+            client.insert_data({"token": uuid.uuid4().hex}, "key"),
+        )
+        first, second = one.token, two.token
+        request: Final = CreateJWTKeyMappingRequest(jwt_claim_name="sub", jwt_claim_value=claim, token=first)
+        created: Final = await create_jwt_key_mapping(request, admin)
+        with pytest.raises(HTTPException) as duplicate:
+            await create_jwt_key_mapping(request.model_copy(update={"token": second}), admin)
+        assert duplicate.value.status_code == 409
+        repository: Final = JWTKeyMappingRepository(client)
+        result: Final = await repository.insert("sub", claim, second, jwt_issuer=None, written_by=owner)
+        assert not result.created and result.token == first
+        with pytest.raises(HTTPException) as missing:
+            await update_jwt_key_mapping(UpdateJWTKeyMappingRequest(id=created.id, token=uuid.uuid4().hex * 2), admin)
+        assert missing.value.status_code == 400
+        assert await repository.mapped_token("sub", claim, None) == first
+        updated: Final = await update_jwt_key_mapping(UpdateJWTKeyMappingRequest(id=created.id, is_active=False), admin)
+        assert not updated.is_active and await repository.mapped_token("sub", claim, None) is None
+
+
+@pytest.mark.asyncio
+async def test_expiry_alerts_respect_opt_in_and_exclude_blocked_ownerless_and_past_keys(writer: str) -> None:
+    from litellm.repositories.rows import KeyLookupRowsRepository
+
+    owner: Final = uuid.uuid4().hex
+    now: Final = datetime.now(timezone.utc).replace(microsecond=0)
+    day: Final = timedelta(days=1)
+    opt_in: Final = {"metadata": {"key_expiry_alert_days": 4}}
+    async with connected_proxy_database(writer) as client:
+
+        async def add(days: int, **options: object) -> str:
+            row: Final = await client.insert_data(
+                {"token": uuid.uuid4().hex, "user_id": owner, "expires": now + days * day, **options}, "key"
+            )
+            return row.token
+
+        ordinary, extended = await add(1), await add(4, **opt_in)
+        rejected: Final = {
+            await add(0),
+            await add(2),
+            await add(5, **opt_in),
+            await add(1, blocked=True),
+            await add(1, user_id=None),
+        }
+        due: Final = await KeyLookupRowsRepository(client).keys_due_for_alert(
+            now.astimezone(timezone(timedelta(hours=5))), now + 4 * day, now + day
+        )
+        selected: Final = frozenset(row["token"] for row in due)
+        assert {ordinary, extended} <= selected
+        assert selected.isdisjoint(rejected)

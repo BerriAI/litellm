@@ -831,3 +831,38 @@ class KeyLookupRowsRepository:
             ),
         )
         return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def keys_due_for_alert(
+        self, now: datetime, ceiling: datetime, default_cutoff: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.keys_due_for_alert(
+            rust_database.utc(now),
+            rust_database.utc(ceiling),
+            rust_database.utc(default_cutoff),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("expires",))
+
+    async def keys_due_for_rotation(
+        self, through: datetime, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.keys_due_for_rotation(
+            rust_database.utc(through), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def replace_key_groups(self, token: str, changes: Mapping[str, object]) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.replace_key_groups(token, encode_fields(changes, ("access_group_ids",)))
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def keys_in_group(self, group_id: str, *, use_writer: bool = False) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.keys_in_group(
+            group_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]

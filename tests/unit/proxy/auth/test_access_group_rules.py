@@ -11,6 +11,8 @@ from litellm.proxy.auth.access_group_rules import AccessGroupRule, access_group_
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @dataclass(frozen=True)
 class _Database:

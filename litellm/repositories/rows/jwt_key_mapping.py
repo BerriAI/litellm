@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustJwtKeyMappingRepository
 
 if TYPE_CHECKING:
@@ -37,4 +38,48 @@ class JwtKeyMappingRowsRepository:
         from prisma.models import LiteLLM_JWTKeyMapping
 
         stored: Final = await self._repository.delete_by_id(id_value)
+        return rust_database.decode(LiteLLM_JWTKeyMapping, stored)
+
+    async def create_mapping(self, values: Mapping[str, object]) -> "LiteLLM_JWTKeyMapping":
+        from prisma.models import LiteLLM_JWTKeyMapping
+
+        stored: Final = await self._repository.create_mapping(
+            encode_fields(
+                values,
+                (
+                    "id",
+                    "jwt_issuer",
+                    "jwt_claim_name",
+                    "jwt_claim_value",
+                    "token",
+                    "description",
+                    "is_active",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+            )
+        )
+        return LiteLLM_JWTKeyMapping.model_validate_json(stored)
+
+    async def change_mapping(self, record_id: str, changes: Mapping[str, object]) -> "LiteLLM_JWTKeyMapping | None":
+        from prisma.models import LiteLLM_JWTKeyMapping
+
+        stored: Final = await self._repository.change_mapping(
+            record_id,
+            encode_fields(
+                changes,
+                (
+                    "jwt_issuer",
+                    "jwt_claim_name",
+                    "jwt_claim_value",
+                    "token",
+                    "description",
+                    "is_active",
+                    "updated_at",
+                    "updated_by",
+                ),
+            ),
+        )
         return rust_database.decode(LiteLLM_JWTKeyMapping, stored)

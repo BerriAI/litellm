@@ -112,6 +112,32 @@ pub(super) async fn delete_by_id(
     )
 }
 
+pub(super) async fn create_mapping(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/jwt_key_mapping/queries/create_mapping.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_mapping(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/jwt_key_mapping/queries/change_mapping.sql",
+        record_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

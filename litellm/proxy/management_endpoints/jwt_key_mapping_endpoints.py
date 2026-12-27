@@ -1,5 +1,4 @@
 import re
-from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final, Protocol
 
@@ -22,11 +21,22 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
-from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
+from litellm.repositories import transactions as database_transactions
 
 router: Final = APIRouter()
 
 _TOKEN_HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
+
+
+def _mapping_error(error: Exception, conflict: str, operation: str) -> HTTPException:
+    state, message = (
+        (error.sqlstate, "") if isinstance(error, database_transactions.QueryFailure) else (None, str(error).lower())
+    )
+    if state == "23505" or "unique" in message or "p2002" in message:
+        return HTTPException(status_code=409, detail=conflict)
+    if state == "23503" or "foreign" in message or "p2003" in message:
+        return HTTPException(status_code=400, detail="The provided key does not match an existing virtual key.")
+    return HTTPException(status_code=500, detail=f"Failed to {operation} JWT key mapping.")
 
 
 def _mapping_cache_keys(jwt_claim_name: str, jwt_claim_value: str, jwt_issuer: str | None) -> tuple[str, ...]:
@@ -120,27 +130,6 @@ class _JWTKeyMappingRecord(Protocol):
     def updated_by(self) -> str | None: ...
 
 
-class _JWTKeyMappingTable(Protocol):
-    """The Prisma table actions these endpoints issue against the JWT key mapping table."""
-
-    async def create(self, *, data: Mapping[str, object]) -> _JWTKeyMappingRecord: ...
-
-    async def find_unique(self, *, where: Mapping[str, object]) -> _JWTKeyMappingRecord | None: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> _JWTKeyMappingRecord: ...
-
-    async def delete(self, *, where: Mapping[str, object]) -> _JWTKeyMappingRecord | None: ...
-
-    async def find_many(self, *, skip: int, take: int, order: Mapping[str, str]) -> Sequence[_JWTKeyMappingRecord]: ...
-
-    async def count(self) -> int: ...
-
-
-def _mapping_table(prisma_client: object) -> _JWTKeyMappingTable:
-    """View the JWT key mapping repository's untyped Prisma table through the actions used here."""
-    return JWTKeyMappingRepository(prisma_client).table
-
-
 def _to_response(mapping: _JWTKeyMappingRecord) -> JWTKeyMappingResponse:
     """Convert a Prisma mapping object to a safe response (no hashed token)."""
     return JWTKeyMappingResponse(
@@ -187,7 +176,7 @@ async def create_jwt_key_mapping(
         if data.description is not None:
             create_data["description"] = data.description
 
-        new_mapping: Final = await _mapping_table(prisma_client).create(data=create_data)
+        new_mapping: Final = await database_rows.JwtKeyMappingRowsRepository(prisma_client).create_mapping(create_data)
 
         await evict_and_broadcast(
             cache_keys=_mapping_cache_keys(data.jwt_claim_name, data.jwt_claim_value, data.jwt_issuer),
@@ -198,21 +187,14 @@ async def create_jwt_key_mapping(
     except HTTPException:
         raise
     except Exception as e:
-        error_str: Final = str(e).lower()
-        if "unique" in error_str or "p2002" in error_str:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"A mapping for claim '{data.jwt_claim_name}' = '{data.jwt_claim_value}' "
-                    f"already exists for issuer '{data.jwt_issuer}'."
-                ),
-            )
-        if "foreign" in error_str or "p2003" in error_str:
-            raise HTTPException(
-                status_code=400,
-                detail="The provided key does not match an existing virtual key.",
-            )
-        raise HTTPException(status_code=500, detail="Failed to create JWT key mapping.")
+        raise _mapping_error(
+            e,
+            (
+                f"A mapping for claim '{data.jwt_claim_name}' = '{data.jwt_claim_value}' "
+                f"already exists for issuer '{data.jwt_issuer}'."
+            ),
+            "create",
+        ) from e
 
 
 @router.post(
@@ -248,7 +230,9 @@ async def update_jwt_key_mapping(
         if old_mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
 
-        updated_mapping: Final = await _mapping_table(prisma_client).update(where={"id": data.id}, data=update_data)
+        updated_mapping: Final = await database_rows.JwtKeyMappingRowsRepository(prisma_client).change_mapping(
+            data.id, update_data
+        )
 
         if updated_mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
@@ -274,18 +258,7 @@ async def update_jwt_key_mapping(
     except HTTPException:
         raise
     except Exception as e:
-        error_str: Final = str(e).lower()
-        if "unique" in error_str or "p2002" in error_str:
-            raise HTTPException(
-                status_code=409,
-                detail="A mapping with those claim values already exists.",
-            )
-        if "foreign" in error_str or "p2003" in error_str:
-            raise HTTPException(
-                status_code=400,
-                detail="The provided key does not match an existing virtual key.",
-            )
-        raise HTTPException(status_code=500, detail="Failed to update JWT key mapping.")
+        raise _mapping_error(e, "A mapping with those claim values already exists.", "update") from e
 
 
 @router.post("/jwt/key/mapping/delete", tags=["JWT Key Mapping"])

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('expires', to_char(result.\"expires\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT token, key_alias, key_name, user_id, expires, metadata\nFROM \"LiteLLM_VerificationToken\"\nWHERE expires IS NOT NULL AND expires > ($1::timestamptz AT TIME ZONE 'UTC') AND expires <= ($2::timestamptz AT TIME ZONE 'UTC')\n  AND (metadata ? 'key_expiry_alert_days' OR expires <= ($3::timestamptz AT TIME ZONE 'UTC'))\n  AND user_id IS NOT NULL AND (blocked = FALSE OR blocked IS NULL)\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1dcfcbef50d1f1d734ae9d04b478c824a888edb7c8c7bf00e876c909791e781a"
+}

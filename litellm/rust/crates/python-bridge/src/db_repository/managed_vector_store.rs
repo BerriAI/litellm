@@ -110,4 +110,24 @@ impl RustManagedVectorStoreRepository {
             })?,
         )
     }
+
+    fn repoint_store_owner<'py>(
+        &self,
+        py: Python<'py>,
+        previous_owner: String,
+        new_owner: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .repoint_store_owner(&previous_owner, &new_owner)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

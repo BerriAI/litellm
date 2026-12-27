@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedVectorStoreTable\" SET \"created_by\" = $2 WHERE \"created_by\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1226c60301b08195a3d66b53d0c71a6e666d85976886a72d3811ccc4be172c83"
+}

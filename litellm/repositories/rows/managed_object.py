@@ -352,3 +352,18 @@ class ManagedObjectRowsRepository:
             (expected_status, rust_database.utc(before) if before is not None else None),
             (file_object, status, updated_by),
         )
+
+    async def insert_container(self, values: Mapping[str, object]) -> "LiteLLM_ManagedObjectTable":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.insert_container(
+            encode_fields(
+                values,
+                ("unified_object_id", "model_object_id", "file_object", "file_purpose", "created_by", "updated_by"),
+                ("file_object",),
+            )
+        )
+        return LiteLLM_ManagedObjectTable.model_validate_json(stored)
+
+    async def repoint_object_owner(self, previous_owner: str, new_owner: str) -> int:
+        return await self._repository.repoint_object_owner(previous_owner, new_owner)

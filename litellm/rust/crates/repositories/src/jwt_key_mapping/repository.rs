@@ -175,6 +175,46 @@ impl JwtKeyMappingRepository {
             })
             .await
     }
+    pub async fn create_mapping(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_mapping(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_mapping(
+        &self,
+        record_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_mapping(db, record_id, changes).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The insert, then on a conflict a read of the mapping that won, in a statement of its own because the insert

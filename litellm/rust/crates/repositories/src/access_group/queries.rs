@@ -165,6 +165,140 @@ pub(super) async fn drop_mcp_server(
     .await?)
 }
 
+pub(super) async fn conflicting_group_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_id: &str,
+    name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/conflicting_group_name.sql",
+        group_id,
+        name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn lock_changed_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    requested: &[String],
+    group_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/lock_changed_teams.sql",
+        requested,
+        group_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn pin_group_assignment(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/pin_group_assignment.sql",
+        group_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn insert_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/insert_group.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn delete_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/access_group/queries/delete_group.sql", access_group_id)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn change_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/change_group.sql",
+        access_group_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn register_new_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_token: &str,
+    group_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/register_new_key.sql",
+        key_token,
+        group_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn assign_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_token: &str,
+    group_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/assign_key.sql",
+        key_token,
+        group_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn unassign_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_token: &str,
+    group_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/unassign_key.sql",
+        key_token,
+        group_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn repoint_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous_token: &str,
+    new_token: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/repoint_key.sql",
+        previous_token,
+        new_token
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

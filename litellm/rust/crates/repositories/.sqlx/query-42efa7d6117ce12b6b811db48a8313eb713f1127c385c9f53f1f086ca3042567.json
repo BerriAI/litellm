@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\" SET \"created_by\" = $2 WHERE \"created_by\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "42efa7d6117ce12b6b811db48a8313eb713f1127c385c9f53f1f086ca3042567"
+}

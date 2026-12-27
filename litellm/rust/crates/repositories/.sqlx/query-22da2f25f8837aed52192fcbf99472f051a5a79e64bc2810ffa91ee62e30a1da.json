@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedObjectTable\" AS r (\"unified_object_id\", \"model_object_id\", \"file_object\", \"file_purpose\", \"created_by\", \"updated_by\", \"id\", \"updated_at\")\nSELECT v.\"unified_object_id\",\n        v.\"model_object_id\",\n        ($1::jsonb ->> 'file_object')::jsonb,\n        v.\"file_purpose\",\n        v.\"created_by\",\n        v.\"updated_by\",\n        gen_random_uuid()::text,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedObjectTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'request_tags', r.\"request_tags\"::text,\n    'creator_billing_context', r.\"creator_billing_context\"::text,\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "22da2f25f8837aed52192fcbf99472f051a5a79e64bc2810ffa91ee62e30a1da"
+}

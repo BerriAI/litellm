@@ -199,6 +199,21 @@ pub(super) async fn replace_contents_if_unchanged(
     .rows_affected())
 }
 
+pub(super) async fn repoint_file_owner(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous_owner: &str,
+    new_owner: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_file/queries/repoint_file_owner.sql",
+        previous_owner,
+        new_owner
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

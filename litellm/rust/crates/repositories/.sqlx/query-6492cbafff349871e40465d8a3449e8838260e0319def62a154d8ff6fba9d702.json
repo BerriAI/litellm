@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ObjectPermissionTable\" SET mcp_auth_profiles = $1::jsonb WHERE object_permission_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6492cbafff349871e40465d8a3449e8838260e0319def62a154d8ff6fba9d702"
+}

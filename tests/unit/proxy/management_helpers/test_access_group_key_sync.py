@@ -10,6 +10,8 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _routed_prisma_client(writer_unavailable: bool = False):
     writer_inner = MagicMock(name="writer_prisma")

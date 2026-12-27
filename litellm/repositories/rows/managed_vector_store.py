@@ -71,3 +71,6 @@ class ManagedVectorStoreRowsRepository:
             )
         )
         return LiteLLM_ManagedVectorStoreTable.model_validate_json(stored)
+
+    async def repoint_store_owner(self, previous_owner: str, new_owner: str) -> int:
+        return await self._repository.repoint_store_owner(previous_owner, new_owner)

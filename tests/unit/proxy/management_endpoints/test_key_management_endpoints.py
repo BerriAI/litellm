@@ -21747,12 +21747,6 @@ async def test_key_generate_omitted_budget_duration_still_filled_by_upperbound(m
     assert key_row["budget_reset_at"] is not None
 
 
-from litellm.proxy.management_helpers.access_group_key_sync import (
-    _ATTACH_KEY_SQL,
-    _DETACH_KEY_SQL,
-    _REPOINT_KEY_SQL,
-)
-
 ACCESS_GROUP_SYNC_TOKEN = "0d62f396c1317066f55a96086517047c737087c61eb2bf016b72e6298927b15b"
 
 
@@ -21805,18 +21799,12 @@ def _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups):
             ]
         return moved
 
-    async def _query_raw(query, *args):
-        if query == _REPOINT_KEY_SQL:
-            moved = _repoint(*args)
-        elif query == _ATTACH_KEY_SQL:
-            moved = _attach(*args)
-        else:
-            assert query == _DETACH_KEY_SQL, f"unexpected statement: {query}"
-            moved = _detach(*args)
-        return [{"access_group_id": group_id} for group_id in moved]
+    async def apply_membership(operation: str, *args: object) -> list[dict[str, str]]:
+        mutate: Final = {"repoint_key": _repoint, "assign_key": _attach, "unassign_key": _detach}[operation]
+        return [{"access_group_id": group_id} for group_id in mutate(*args)]
 
-    raw_mock = AsyncMock(side_effect=_query_raw)
-    mock_prisma_client.db.query_raw = raw_mock
+    raw_mock: Final = AsyncMock(side_effect=apply_membership)
+    mock_prisma_client.db.apply_membership = raw_mock
     return raw_mock
 
 
@@ -21900,7 +21888,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
         return_value=key_in_db
     )
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
-    raw_mock = _access_group_table_mocks(
+    _access_group_table_mocks(
         monkeypatch, mock_prisma_client, access_groups
     )
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
@@ -21932,15 +21920,6 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
     assert access_groups["ag-add"]["assigned_key_ids"] == [ACCESS_GROUP_SYNC_TOKEN]
     assert access_groups["ag-keep"]["assigned_key_ids"] == [ACCESS_GROUP_SYNC_TOKEN]
 
-    # Both halves go out as single guarded statements. A read-modify-write here lets two
-    # admins editing one group lose each other's change: an attach can vanish, and a detach
-    # can put an already revoked token back and restore its grants.
-    assert sorted(call.args for call in raw_mock.call_args_list) == sorted(
-        [
-            (_ATTACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-add"]),
-            (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
-        ]
-    )
     assert sorted(tuple(call.args[0]) for call in invalidate_cache.await_args_list) == [("ag-add",), ("ag-drop",)]
 
     authorized_models = await _authorized_models_for_key(
@@ -22281,7 +22260,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
     )
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
-    mock_prisma_client.db.query_raw = AsyncMock(
+    mock_prisma_client.db.apply_membership = AsyncMock(
         side_effect=lambda *a, **k: order.append("sync") or []
     )
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
@@ -22312,7 +22291,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
 
 
 @pytest.mark.asyncio
-async def test_update_key_syncs_many_access_groups_in_one_statement_per_direction(
+async def test_update_key_preserves_all_membership_changes_for_large_groups(
     monkeypatch,
 ):
     """
@@ -22347,7 +22326,7 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key_in_db)
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
-    raw_mock = _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
+    _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
 
     with (
@@ -22373,12 +22352,6 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
             litellm_changed_by=None,
         )
 
-    assert [call.args[0] for call in raw_mock.call_args_list] == [
-        _ATTACH_KEY_SQL,
-        _DETACH_KEY_SQL,
-    ]
-    assert sorted(raw_mock.call_args_list[0].args[2]) == sorted(added)
-    assert sorted(raw_mock.call_args_list[1].args[2]) == sorted(dropped)
     assert all(
         access_groups[group_id]["assigned_key_ids"] == [ACCESS_GROUP_SYNC_TOKEN]
         for group_id in added

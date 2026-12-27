@@ -17,7 +17,6 @@ from litellm.proxy.common_utils.resource_ownership import (
     user_can_access_resource_owner,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
 if TYPE_CHECKING:
@@ -214,7 +213,6 @@ async def record_container_owner(
         "custom_llm_provider": resolved_provider,
         "provider_container_id": original_container_id,
     }
-    # Prisma Python requires Json fields to be serialized as a JSON string.
     file_object_json: Final[str] = json.dumps(file_object)
 
     prisma_client: Final = await _get_prisma_client()
@@ -222,7 +220,6 @@ async def record_container_owner(
         verbose_proxy_logger.warning("Skipping container ownership tracking because prisma_client is None")
         return response
 
-    table: Final = ManagedObjectRepository(prisma_client).table
     existing: Final = await database_rows.ManagedObjectRowsRepository(prisma_client).record_by_model_object_id(
         model_object_id
     )
@@ -235,8 +232,8 @@ async def record_container_owner(
             model_object_id, container_id, file_object_json, owner
         )
     else:
-        await table.create(
-            data={
+        await database_rows.ManagedObjectRowsRepository(prisma_client).insert_container(
+            {
                 "unified_object_id": container_id,
                 "model_object_id": model_object_id,
                 "file_object": file_object_json,

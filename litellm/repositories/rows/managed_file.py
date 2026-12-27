@@ -178,3 +178,6 @@ class ManagedFileRowsRepository:
 
     async def replace_contents_if_unchanged(self, file_id: str, expected: str | None, replacement: str) -> int:
         return await self._repository.replace_contents_if_unchanged(file_id, expected, replacement)
+
+    async def repoint_file_owner(self, previous_owner: str, new_owner: str) -> int:
+        return await self._repository.repoint_file_owner(previous_owner, new_owner)

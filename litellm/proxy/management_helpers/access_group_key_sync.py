@@ -26,9 +26,8 @@ schema.
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import Final
 
-from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import (
     LiteLLM_VerificationToken,
     RegenerateKeyRequest,
@@ -38,86 +37,18 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     delete_cache_access_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
-from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.repositories import rows as database_rows
-from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.types.llms.base import LiteLLMBaseModel
-
-if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaWrapper
-    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 
 class _MovedGroupRow(LiteLLMBaseModel):
     access_group_id: str
 
 
-class _RawExecutor(Protocol):
-    async def query_raw(self, query: str, *args: str | Sequence[str]) -> Sequence[object]: ...
-
-
-class _PrismaClientView(Protocol):
-    @property
-    def db(self) -> "PrismaWrapper | RoutingPrismaWrapper": ...
-
-
-# Same group lock order as access_group_team_sync.
-_LOCK_LISTED_GROUPS: Final = (
-    'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" '
-    'WHERE "access_group_id" = ANY($2::text[]) ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
-)
-
-_ATTACH_KEY_SQL: Final = (
-    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
-    'SET "assigned_key_ids" = array_append("assigned_key_ids", $1) '
-    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND NOT ($1 = ANY("assigned_key_ids")) '
-    'RETURNING "access_group_id"'
-)
-
-_DETACH_KEY_SQL: Final = (
-    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
-    'SET "assigned_key_ids" = array_remove("assigned_key_ids", $1) '
-    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND $1 = ANY("assigned_key_ids") '
-    'RETURNING "access_group_id"'
-)
-
-# Lists a new key once even where the group already names it, and returns every group that exists.
-_LIST_NEW_KEY_SQL: Final = (
-    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
-    'SET "assigned_key_ids" = array_append(array_remove("assigned_key_ids", $1), $1) '
-    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) RETURNING "access_group_id"'
-)
-
-
-_REPOINT_KEY_SQL: Final = (
-    'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY("assigned_key_ids") '
-    'ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
-    'UPDATE "LiteLLM_AccessGroupTable" '
-    'SET "assigned_key_ids" = array_append(array_remove(array_remove("assigned_key_ids", $1), $2), $2) '
-    'WHERE $1 = ANY("assigned_key_ids") AND "access_group_id" IN (SELECT "access_group_id" FROM locked) '
-    'RETURNING "access_group_id"'
-)
-
-
-def _raw_executor(prisma_client: object) -> _RawExecutor:
-    """Narrow the untyped Prisma client down to the raw-query call this module makes, pinned to the writer."""
-    db: Final = require_attributes(AccessGroupRepository(prisma_client).prisma_client, _PrismaClientView, "db").db
-    return writer_wrapper(db)  # pyright: ignore[reportReturnType]  # untyped Prisma client behind the pin
-
-
 async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
     await invalidate_access_group_caches(
         tuple(_MovedGroupRow.model_validate(row).access_group_id for row in moved_rows)
-    )
-
-
-async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:
-    """Run one guarded membership statement for every listed group, dropping the cache of those it moved."""
-    if not access_group_ids:
-        return
-    await _invalidate_moved_groups(
-        await _raw_executor(prisma_client).query_raw(sql, key_token, sorted(access_group_ids))
     )
 
 
@@ -127,9 +58,9 @@ async def missing_access_groups(prisma_client: object, group_ids: Sequence[str])
     return sorted(frozenset(group_ids) - found)
 
 
-async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, group_ids: Sequence[str]) -> None:
+async def attach_new_key_to_groups(tx: object, key_token: str, group_ids: Sequence[str]) -> None:
     if group_ids:
-        attached: Final = await tx.query_raw(_LIST_NEW_KEY_SQL, key_token, group_ids)
+        attached: Final = await database_rows.AccessGroupRowsRepository(tx).register_new_key(key_token, group_ids)
         if len(attached) != len(group_ids):
             from fastapi import HTTPException
 
@@ -146,8 +77,14 @@ async def sync_key_access_group_membership(
     previous: Final = frozenset(previous_access_group_ids or ())
     updated: Final = frozenset(updated_access_group_ids or ())
 
-    await _write_membership(prisma_client, _ATTACH_KEY_SQL, updated - previous, key_token)
-    await _write_membership(prisma_client, _DETACH_KEY_SQL, previous - updated, key_token)
+    if additions := updated - previous:
+        await _invalidate_moved_groups(
+            await database_rows.AccessGroupRowsRepository(prisma_client).assign_key(key_token, sorted(additions))
+        )
+    if removals := previous - updated:
+        await _invalidate_moved_groups(
+            await database_rows.AccessGroupRowsRepository(prisma_client).unassign_key(key_token, sorted(removals))
+        )
 
 
 async def sync_key_update_access_group_membership(
@@ -192,7 +129,7 @@ async def sync_key_regeneration_access_group_membership(
     appending it keeps a re-run from duplicating it.
     """
     await _invalidate_moved_groups(
-        await _raw_executor(prisma_client).query_raw(_REPOINT_KEY_SQL, previous_key_token, new_key_token)
+        await database_rows.AccessGroupRowsRepository(prisma_client).repoint_key(previous_key_token, new_key_token)
     )
     if data is not None:
         await sync_key_update_access_group_membership(

@@ -213,6 +213,31 @@ pub(super) async fn increment_spend(
     )
 }
 
+pub(super) async fn agents_in_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/agents_in_group.sql", group_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn replace_agent_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent/queries/replace_agent_groups.sql",
+        agent_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

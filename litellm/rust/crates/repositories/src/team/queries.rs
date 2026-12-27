@@ -810,6 +810,70 @@ pub(super) async fn upsert_team(
     .await?)
 }
 
+pub(super) async fn check_group_membership(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_id: &str,
+    stored: &[String],
+    requested: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/check_group_membership.sql",
+        group_id,
+        stored,
+        requested
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn assigned_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/assigned_teams.sql", team_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_assigned_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_assigned_teams.sql", team_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn teams_for_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_ids: &[String],
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/teams_for_groups.sql", group_ids, team_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn replace_team_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/replace_team_groups.sql",
+        team_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

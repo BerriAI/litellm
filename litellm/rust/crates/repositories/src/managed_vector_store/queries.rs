@@ -58,3 +58,18 @@ pub(super) async fn store_resource(
     .fetch_one(executor)
     .await?)
 }
+
+pub(super) async fn repoint_store_owner(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous_owner: &str,
+    new_owner: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_vector_store/queries/repoint_store_owner.sql",
+        previous_owner,
+        new_owner
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

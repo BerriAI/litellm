@@ -33,7 +33,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.access_group import AccessGroupCreateRequest, AccessGroupUpdateRequest
 from tests.integration._support.client import Gateway, Scenario, eventually, string_value
 from tests.integration._support.database import read_rows
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "master")
 TEAM = f"ags-team-a-{_XDIST_WORKER}"
@@ -254,7 +254,7 @@ async def test_a_concurrent_writer_cannot_replay_a_stale_team_row_over_a_newer_o
 @pytest.mark.asyncio
 async def test_group_editors_assign_the_same_teams_in_opposite_request_order(monkeypatch: pytest.MonkeyPatch) -> None:
     actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-    async with _clean_db() as db, connected_proxy_prisma() as client:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         for team in (TEAM, OTHER_TEAM):
             await _set_team_groups(db, team, [])
@@ -304,7 +304,7 @@ async def test_group_editors_assign_the_same_teams_in_opposite_request_order(mon
 @pytest.mark.parametrize("operation", ["missing", "duplicate", "settled"])
 async def test_busy_team_preserves_unrelated_group_responses(operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
     actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-    async with _clean_db() as db, connected_proxy_prisma() as client:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         await _set_team_groups(db, TEAM, [GROUPS[0]])
         await _seed(db, {GROUPS[0]: [TEAM]})
@@ -336,7 +336,7 @@ async def test_settled_request_restores_assignment_removed_while_waiting_for_gro
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-    async with _clean_db() as db, connected_proxy_prisma() as client:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         await _set_team_groups(db, TEAM, [GROUPS[0]])
         await _seed(db, {GROUPS[0]: [TEAM]})
@@ -390,7 +390,7 @@ async def test_group_writer_and_team_sync_on_the_same_groups_both_commit(writer:
     model: Final = f"ags-model-{_XDIST_WORKER}"
     key: Final = f"ags-key-{_XDIST_WORKER}"
     low, high = GROUPS[0], GROUPS[1]
-    async with _clean_db() as db, connected_proxy_prisma() as client:
+    async with _clean_db() as db, connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         await asyncio.to_thread(_store_first_in_scan_order, high, low, model)
         await _set_team_groups(db, TEAM, [low, high])
 

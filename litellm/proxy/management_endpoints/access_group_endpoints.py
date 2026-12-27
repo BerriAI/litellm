@@ -2,12 +2,11 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import ConfigDict, TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -32,7 +31,6 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx
 from litellm.proxy.management_helpers.resource_display_names import (
     agent_display_names,
     key_display_names,
@@ -43,7 +41,8 @@ from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manage
 from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import TeamRepository
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.types.access_group import (
     AccessGroupCreateRequest,
     AccessGroupResource,
@@ -96,102 +95,6 @@ class _TeamRecord(Protocol):
     def access_group_ids(self) -> Sequence[str] | None: ...
 
 
-class _KeyRecord(Protocol):
-    @property
-    def token(self) -> str: ...
-
-    @property
-    def access_group_ids(self) -> Sequence[str] | None: ...
-
-
-class _AccessGroupTable(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> _AccessGroupRecord | None: ...
-
-    async def find_many(self, *, order: Mapping[str, object]) -> Sequence[_AccessGroupRecord]: ...
-
-    async def create(self, data: Mapping[str, object]) -> _AccessGroupRecord: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> _AccessGroupRecord | None: ...
-
-    async def delete(self, where: Mapping[str, object]) -> object: ...
-
-
-class _TeamTable(Protocol):
-    async def find_unique(self, *, where: Mapping[str, object]) -> _TeamRecord | None: ...
-
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_TeamRecord]: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
-
-
-class _KeyTable(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> _KeyRecord | None: ...
-
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_KeyRecord]: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
-
-
-class _AgentRecord(Protocol):
-    @property
-    def agent_id(self) -> str: ...
-
-    @property
-    def access_group_ids(self) -> Sequence[str] | None: ...
-
-
-class _AgentTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_AgentRecord]: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
-
-
-class _HasSomeFilter(TypedDict):
-    hasSome: ReadOnly[Sequence[str]]
-
-
-class _AgentAccessGroupsWhere(TypedDict):
-    access_group_ids: ReadOnly[_HasSomeFilter]
-
-
-class _AgentIdWhere(TypedDict):
-    agent_id: ReadOnly[str]
-
-
-class _AgentAccessGroupsData(TypedDict):
-    access_group_ids: ReadOnly[Sequence[str]]
-
-
-class _AccessGroupTx(AccessGroupSyncTx, Protocol):
-    @property
-    def litellm_accessgrouptable(self) -> _AccessGroupTable: ...
-
-    @property
-    def litellm_teamtable(self) -> _TeamTable: ...
-
-    @property
-    def litellm_verificationtoken(self) -> _KeyTable: ...
-
-    @property
-    def litellm_agentstable(self) -> _AgentTable: ...
-
-
-class _AccessGroupTransaction(Protocol):
-    async def __aenter__(self) -> _AccessGroupTx: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> None: ...
-
-
-def _access_group_transaction(prisma_client: PrismaClient) -> _AccessGroupTransaction:
-    return prisma_client.db.tx()
-
-
 class _PinnedAssignments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     assigned_team_ids: tuple[str, ...] | None
@@ -207,41 +110,21 @@ class _TeamMembership(LiteLLMBaseModel):
 _TeamMemberships: Final = TypeAdapter(tuple[_TeamMembership, ...])
 
 
-_CHANGED_TEAMS: Final = """
-WITH attached AS (
-    SELECT unnest(assigned_team_ids) AS team_id FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = $2
-    UNION
-    SELECT team_id FROM "LiteLLM_TeamTable" WHERE access_group_ids @> ARRAY[$2]::text[]
-)
-SELECT t.team_id FROM "LiteLLM_TeamTable" t
-WHERE EXISTS (SELECT 1 FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = $2)
-  AND (t.team_id = ANY($1::text[])) <> (t.team_id IN (SELECT team_id FROM attached WHERE team_id IS NOT NULL))
-ORDER BY t.team_id COLLATE "C" FOR UPDATE OF t
-"""
-
-
 async def _pin_assignment(
-    tx: _AccessGroupTx, group_id: str, requested: Sequence[str] | None, new_name: str | None
+    tx: database_transactions.QueryTransaction, group_id: str, requested: Sequence[str] | None, new_name: str | None
 ) -> tuple[_PinnedAssignments, frozenset[str]] | None:
     if requested:
         await _require_teams_exist(tx, requested, group_id=group_id)
     if requested is not None and new_name is not None:
-        conflict: Final = await tx.query_raw(
-            'SELECT 1 FROM "LiteLLM_AccessGroupTable" target '
-            'JOIN "LiteLLM_AccessGroupTable" owner ON owner.access_group_id <> target.access_group_id '
-            "WHERE target.access_group_id = $1 AND owner.access_group_name = $2",
-            group_id,
-            new_name,
-        )
+        conflict: Final = await database_rows.AccessGroupRowsRepository(tx).conflicting_group_name(group_id, new_name)
         if conflict:
             raise HTTPException(status_code=409, detail=f"Access group '{new_name}' already exists")
-    rows: Final = await tx.query_raw(_CHANGED_TEAMS, requested, group_id) if requested is not None else ()
-    pinned: Final = await tx.query_raw(
-        "SELECT array_remove(assigned_team_ids, NULL) AS assigned_team_ids, "
-        'array_remove(assigned_key_ids, NULL) AS assigned_key_ids FROM "LiteLLM_AccessGroupTable" '
-        "WHERE access_group_id = $1 FOR UPDATE",
-        group_id,
+    rows: Final = (
+        await database_rows.AccessGroupRowsRepository(tx).lock_changed_teams(requested, group_id)
+        if requested is not None
+        else ()
     )
+    pinned: Final = await database_rows.AccessGroupRowsRepository(tx).pin_group_assignment(group_id)
     if not pinned:
         raise HTTPException(status_code=404, detail=f"Access group '{group_id}' not found")
     existing: Final = _PinnedAssignments.model_validate(pinned[0])
@@ -255,10 +138,10 @@ async def _pin_assignment(
 @asynccontextmanager
 async def _locked_assignment(
     client: PrismaClient, group_id: str, requested: Sequence[str] | None, *, new_name: str | None = None
-) -> AsyncGenerator[tuple[_AccessGroupTx, _PinnedAssignments, frozenset[str]], None]:
+) -> AsyncGenerator[tuple[database_transactions.QueryTransaction, _PinnedAssignments, frozenset[str]], None]:
     """Lock changed teams before the group. Retry if the pinned group requires another team lock."""
     for _ in range(3):
-        async with _access_group_transaction(client) as tx:
+        async with database_transactions.transaction(client) as tx:
             if (assignment := await _pin_assignment(tx, group_id, requested, new_name)) is not None:
                 yield tx, *assignment
                 return
@@ -335,7 +218,7 @@ async def _responses_for(
 ) -> tuple[AccessGroupResponse, ...]:
     if not records:
         return ()
-    teams: Final = await _teams_touching(TeamRepository(prisma_client).table, records)
+    teams: Final = await _teams_touching(prisma_client, records)
     mcp_servers, agents, vector_stores, keys = await asyncio.gather(
         mcp_server_display_names(
             prisma_client,
@@ -385,26 +268,18 @@ def _attached_team_ids_by_group(
     return MappingProxyType({record.access_group_id: attached(record) for record in records})
 
 
-async def _teams_touching(team_table: _TeamTable, records: Sequence[_AccessGroupRecord]) -> Sequence[_TeamRecord]:
+async def _teams_touching(prisma_client: PrismaClient, records: Sequence[_AccessGroupRecord]) -> Sequence[_TeamRecord]:
     """Team rows listed on any of the groups or carrying any of them in access_group_ids."""
     group_ids: Final = tuple(record.access_group_id for record in records)
     stored_team_ids: Final = _ids_across(records, lambda record: record.assigned_team_ids)
-    carrying: Final = {"access_group_ids": {"hasSome": group_ids}}
-    listed: Final = {"team_id": {"in": stored_team_ids}}
-    return await team_table.find_many(where={"OR": (carrying, listed)})
+    return await database_rows.TeamRowsRepository(prisma_client).teams_for_groups(group_ids, stored_team_ids)
 
 
 async def _checked_team_membership(
-    tx: _AccessGroupTx, group_id: str, stored: Sequence[str], requested: Sequence[str]
+    tx: database_transactions.QueryTransaction, group_id: str, stored: Sequence[str], requested: Sequence[str]
 ) -> frozenset[str]:
     rows: Final = _TeamMemberships.validate_python(
-        await tx.query_raw(
-            "SELECT team_id, (team_id = ANY($2::text[]) OR access_group_ids @> ARRAY[$1]::text[]) IS TRUE AS attached "
-            'FROM "LiteLLM_TeamTable" WHERE team_id = ANY($3::text[]) OR access_group_ids @> ARRAY[$1]::text[]',
-            group_id,
-            stored,
-            (*stored, *requested),
-        )
+        await database_rows.TeamRowsRepository(tx).check_group_membership(group_id, stored, (*stored, *requested))
     )
     _reject_missing_teams(frozenset(requested).difference(row.team_id for row in rows))
     return frozenset(row.team_id for row in rows if row.attached)
@@ -416,17 +291,24 @@ def _reject_missing_teams(missing: frozenset[str]) -> None:
 
 
 async def _require_teams_exist(
-    tx: _AccessGroupTx, team_ids: Sequence[str], *, lock: bool = False, group_id: str | None = None
+    tx: database_transactions.QueryTransaction,
+    team_ids: Sequence[str],
+    *,
+    lock: bool = False,
+    group_id: str | None = None,
 ) -> None:
     if not team_ids:
         return
-    query: Final = 'SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_id = ANY($1::text[])'
-    rows: Final = await tx.query_raw(query + (' ORDER BY team_id COLLATE "C" FOR UPDATE' if lock else ""), team_ids)
+    rows: Final = (
+        await database_rows.TeamRowsRepository(tx).lock_assigned_teams(team_ids)
+        if lock
+        else await database_rows.TeamRowsRepository(tx).assigned_teams(team_ids)
+    )
     missing: Final = frozenset(team_ids).difference(row["team_id"] for row in rows)
     if (
         missing
         and group_id is not None
-        and not await tx.litellm_accessgrouptable.find_unique(where={"access_group_id": group_id})
+        and not await database_rows.AccessGroupRowsRepository(tx).record_by_access_group_id(group_id)
     ):
         raise HTTPException(status_code=404, detail=f"Access group '{group_id}' not found")
     _reject_missing_teams(missing)
@@ -461,7 +343,7 @@ async def _cache_access_group_record(record: _AccessGroupRecord) -> None:
 
 
 async def _sync_access_group_on_teams(
-    tx: _AccessGroupTx, add: Sequence[str], remove: Sequence[str], access_group_id: str
+    tx: database_transactions.QueryTransaction, add: Sequence[str], remove: Sequence[str], access_group_id: str
 ) -> tuple[str, ...]:
     """Rows are locked in sorted team_id order, the order every spend writer locks team rows in, so this
     cannot deadlock with them. Returns the aliases of the synced teams, whose cache entries go stale too."""
@@ -469,39 +351,38 @@ async def _sync_access_group_on_teams(
     teams: Final = [
         (team_id, team)
         for team_id in sorted(to_add | frozenset(remove))
-        if (team := await tx.litellm_teamtable.find_unique(where={"team_id": team_id})) is not None
+        if (team := await database_rows.TeamRowsRepository(tx).record_by_team_id(team_id)) is not None
     ]
     for team_id, team in teams:
         current = list(team.access_group_ids or [])
         if team_id in to_add and access_group_id not in current:
-            await tx.litellm_teamtable.update(
-                where={"team_id": team_id}, data={"access_group_ids": [*current, access_group_id]}
+            await database_rows.TeamRowsRepository(tx).replace_team_groups(
+                team_id, {"access_group_ids": [*current, access_group_id]}
             )
         elif team_id not in to_add and access_group_id in current:
-            await tx.litellm_teamtable.update(
-                where={"team_id": team_id},
-                data={"access_group_ids": list(_without_access_group(current, access_group_id))},
+            await database_rows.TeamRowsRepository(tx).replace_team_groups(
+                team_id, {"access_group_ids": list(_without_access_group(current, access_group_id))}
             )
     return tuple(team.team_alias for _, team in teams if team.team_alias)
 
 
 async def _sync_access_group_on_keys(
-    tx: _AccessGroupTx, add: Sequence[str], remove: Sequence[str], access_group_id: str
+    tx: database_transactions.QueryTransaction, add: Sequence[str], remove: Sequence[str], access_group_id: str
 ) -> None:
     """Rows are locked in sorted token order, the order every spend writer locks key rows in."""
     to_add: Final = frozenset(add)
     for token in sorted(to_add | frozenset(remove)):
-        key = await tx.litellm_verificationtoken.find_unique(where={"token": token})
+        key = await database_rows.KeyLookupRowsRepository(tx).record_by_token(token)
         if key is None:
             continue
         current = list(key.access_group_ids or [])
         if token in to_add and access_group_id not in current:
-            await tx.litellm_verificationtoken.update(
-                where={"token": token}, data={"access_group_ids": [*current, access_group_id]}
+            await database_rows.KeyLookupRowsRepository(tx).replace_key_groups(
+                token, {"access_group_ids": [*current, access_group_id]}
             )
         elif token not in to_add and access_group_id in current:
-            await tx.litellm_verificationtoken.update(
-                where={"token": token}, data={"access_group_ids": list(_without_access_group(current, access_group_id))}
+            await database_rows.KeyLookupRowsRepository(tx).replace_key_groups(
+                token, {"access_group_ids": list(_without_access_group(current, access_group_id))}
             )
 
 
@@ -509,16 +390,13 @@ def _without_access_group(access_group_ids: Sequence[str] | None, access_group_i
     return tuple(ag for ag in (access_group_ids or ()) if ag != access_group_id)
 
 
-async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: str) -> tuple[str, ...]:
-    agents_with_group: Final = await tx.litellm_agentstable.find_many(
-        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,)))
-    )
+async def _detach_access_group_from_agents(
+    tx: database_transactions.QueryTransaction, access_group_id: str
+) -> tuple[str, ...]:
+    agents_with_group: Final = await database_rows.AgentRowsRepository(tx).agents_in_group(access_group_id)
     for agent in agents_with_group:
-        await tx.litellm_agentstable.update(
-            where=_AgentIdWhere(agent_id=agent.agent_id),
-            data=_AgentAccessGroupsData(
-                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-            ),
+        await database_rows.AgentRowsRepository(tx).replace_agent_groups(
+            agent.agent_id, {"access_group_ids": _without_access_group(agent.access_group_ids, access_group_id)}
         )
     return tuple(agent.agent_id for agent in agents_with_group)
 
@@ -533,9 +411,7 @@ def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_gr
         global_agent_registry.deregister_agent(agent_name=agent.agent_name)
         global_agent_registry.register_agent(
             agent_config=agent.model_copy(
-                update=_AgentAccessGroupsData(
-                    access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-                )
+                update={"access_group_ids": _without_access_group(agent.access_group_ids, access_group_id)}
             )
         )
 
@@ -578,10 +454,9 @@ async def create_access_group(
     prisma_client: Final = get_prisma_client_or_throw(CommonProxyErrors.db_not_connected_error.value)
 
     try:
-        tx: _AccessGroupTx
-        async with _access_group_transaction(prisma_client) as tx:
-            existing: Final = await tx.litellm_accessgrouptable.find_unique(
-                where={"access_group_name": data.access_group_name}
+        async with database_transactions.transaction(prisma_client) as tx:
+            existing: Final = await database_rows.AccessGroupRowsRepository(tx).record_by_access_group_name(
+                data.access_group_name
             )
             if existing is not None:
                 raise HTTPException(
@@ -592,8 +467,8 @@ async def create_access_group(
             await _require_teams_exist(tx, data.assigned_team_ids or ())
             await _require_teams_exist(tx, data.assigned_team_ids or (), lock=True)
 
-            record: Final = await tx.litellm_accessgrouptable.create(
-                data={
+            record: Final = await database_rows.AccessGroupRowsRepository(tx).insert_group(
+                {
                     "access_group_name": data.access_group_name,
                     "description": data.description,
                     "access_model_names": data.access_model_names or [],
@@ -618,7 +493,7 @@ async def create_access_group(
         raise
     except Exception as e:
         # Race condition: another request created the same name between find_unique and create.
-        if "unique constraint" in str(e).lower() or "P2002" in str(e):
+        if is_unique_violation(e) or "unique constraint" in str(e).lower() or "P2002" in str(e):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Access group '{data.access_group_name}' already exists",
@@ -704,7 +579,6 @@ async def update_access_group(
     keys_to_remove: list[str] = []
 
     try:
-        tx: _AccessGroupTx
         requested: Final = (data.assigned_team_ids or ()) if "assigned_team_ids" in update_fields else None
         locked: Final = _locked_assignment(prisma_client, access_group_id, requested, new_name=data.access_group_name)
         async with locked as (tx, existing, old_team_ids):
@@ -719,10 +593,7 @@ async def update_access_group(
             keys_to_add = list(new_key_ids - old_key_ids)
             keys_to_remove = list(old_key_ids - new_key_ids)
 
-            record: Final = await tx.litellm_accessgrouptable.update(
-                where={"access_group_id": access_group_id},
-                data=update_data,
-            )
+            record: Final = await database_rows.AccessGroupRowsRepository(tx).change_group(access_group_id, update_data)
 
             team_aliases: Final = await _sync_access_group_on_teams(tx, teams_to_add, teams_to_remove, access_group_id)
             await _sync_access_group_on_keys(tx, keys_to_add, keys_to_remove, access_group_id)
@@ -730,7 +601,7 @@ async def update_access_group(
         raise
     except Exception as e:
         # Unique constraint violation (e.g. access_group_name already exists).
-        if "unique constraint" in str(e).lower() or "P2002" in str(e):
+        if is_unique_violation(e) or "unique constraint" in str(e).lower() or "P2002" in str(e):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Access group '{update_data.get('access_group_name', '')}' already exists",
@@ -763,15 +634,12 @@ async def delete_access_group(
     try:
         affected_key_tokens: list[str] = []
 
-        tx: _AccessGroupTx
         async with _locked_assignment(prisma_client, access_group_id, ()) as (tx, existing, attached):
             affected_team_ids: Final = list(attached.union(existing.assigned_team_ids or ()))
 
             # Union of: keys that have this access_group_id in their own access_group_ids
             # AND keys listed in assigned_key_ids (handles out-of-sync data)
-            keys_with_group: Final = await tx.litellm_verificationtoken.find_many(
-                where={"access_group_ids": {"hasSome": [access_group_id]}}
-            )
+            keys_with_group: Final = await database_rows.KeyLookupRowsRepository(tx).keys_in_group(access_group_id)
             all_affected_key_tokens: Final[set[str]] = {key.token for key in keys_with_group} | set(
                 existing.assigned_key_ids or []
             )
@@ -782,7 +650,7 @@ async def delete_access_group(
 
             detached_agent_ids: Final = await _detach_access_group_from_agents(tx, access_group_id)
 
-            await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
+            await database_rows.AccessGroupRowsRepository(tx).delete_group(access_group_id)
 
         _detach_access_group_from_agent_registry(detached_agent_ids, access_group_id)
         await _evict_cached_assignments(

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_AccessGroupTable\" WHERE access_group_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "95ce8fa8fd08d67a4f1ec9645afa12d27a2dc3ec55f0ef2b45c1d1f0abb7befb"
+}

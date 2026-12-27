@@ -1522,4 +1522,87 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn keys_due_for_alert(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        ceiling: chrono::DateTime<chrono::Utc>,
+        default_cutoff: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::keys_due_for_alert(db, now, ceiling, default_cutoff).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn keys_due_for_rotation(
+        &self,
+        through: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::keys_due_for_rotation(db, through).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn replace_key_groups(
+        &self,
+        token: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::replace_key_groups(db, token, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn keys_in_group(
+        &self,
+        group_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::keys_in_group(db, group_id).await
+                    })
+            })
+            .await
+    }
 }

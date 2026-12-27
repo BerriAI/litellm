@@ -969,6 +969,58 @@ pub(super) async fn change_key(
     .await?)
 }
 
+pub(super) async fn keys_due_for_alert(
+    executor: impl sqlx::PgExecutor<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+    ceiling: chrono::DateTime<chrono::Utc>,
+    default_cutoff: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/keys_due_for_alert.sql",
+        now,
+        ceiling,
+        default_cutoff
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn keys_due_for_rotation(
+    executor: impl sqlx::PgExecutor<'_>,
+    through: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/keys_due_for_rotation.sql", through)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn replace_key_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/replace_key_groups.sql",
+        token,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn keys_in_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/keys_in_group.sql", group_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

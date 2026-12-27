@@ -214,6 +214,21 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "keys_due_for_alert": ("key_lookup", "routed", False),
+        "check_group_membership": ("team", "client", False),
+        "conflicting_group_name": ("access_group", "client", False),
+        "lock_changed_teams": ("access_group", "client", False),
+        "pin_group_assignment": ("access_group", "client", False),
+        "assigned_teams": ("team", "client", False),
+        "lock_assigned_teams": ("team", "client", False),
+        "register_new_key": ("access_group", "client", False),
+        "assign_key": ("access_group", "primary", False),
+        "unassign_key": ("access_group", "primary", False),
+        "repoint_key": ("access_group", "primary", False),
+        "repoint_file_owner": ("managed_file", "primary", True),
+        "repoint_object_owner": ("managed_object", "primary", True),
+        "repoint_store_owner": ("managed_vector_store", "primary", True),
+        "write_profile_grants": ("object_permission", "client", True),
         "estimated_rows": ("spend_log", "routed", False),
         "lock_tokens_for_delete": ("key_lookup", "client", False),
         "lock_teams_for_delete": ("team", "client", False),
@@ -856,9 +871,12 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             data={"create": {**location, **amounts}, "update": {k: {"increment": v} for k, v in amounts.items()}},
         )
         return 1
-    from tests.unit import row_client
+    from tests.unit import row_client, row_groups
 
-    if name in row_client.METHODS:
+    if name in row_groups.METHODS:
+        return await row_groups.answer(getattr(_target(client, "routed", use_writer), table), name, args)
+
+    if name in row_client.METHODS and (name != "upsert_budget" or table == "litellm_budgettable"):
         return await row_client.answer(getattr(_target(client, "routed", use_writer), table), name, args)
     if name == "drop_mcp_server":
         grants: Final = await _statement(
@@ -929,6 +947,11 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await answer_artifact(getattr(_target(client, "routed", use_writer), table), name, args)
     if name in ("reset_all_team_spend", "reset_all_key_spend"):
         return await getattr(_target(client, "client", use_writer), table).update_many(data={"spend": 0.0}, where={})
+    if (
+        name in {"assign_key", "unassign_key", "repoint_key"}
+        and getattr_static(client.db, "apply_membership", None) is not None
+    ):
+        return await client.db.apply_membership(name, *args)
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
@@ -1146,10 +1169,6 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             if name == "legacy_by_key":
                 return next(iter(await rows.find_many(where=filters, take=1, order={"updated_at": "desc"})), None)
             return await rows.find_many(where=filters, order={"updated_at": "desc"}, take=args[6], skip=args[7])
-        case "matching_identifiers":
-            return await rows.find_many(
-                where={"OR": [{key: {"in": args[0]}} for key in ("server_id", "alias", "server_name")]}
-            )
         case "retire_agent":
             history: Final = {"original_agent_id": args[0]}
             return await rows.upsert(where=history, data={"create": history, "update": {}})

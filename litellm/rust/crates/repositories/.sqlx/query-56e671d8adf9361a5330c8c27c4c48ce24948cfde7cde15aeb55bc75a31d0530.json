@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AgentsTable\" AS r\nSET (\"access_group_ids\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'access_group_ids' THEN v.\"access_group_ids\" ELSE r.\"access_group_ids\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_AgentsTable\", $2::jsonb) AS v\n)\nWHERE r.\"agent_id\" = $1\nRETURNING (to_jsonb(r) - 'version') || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'agent_card_params', r.\"agent_card_params\"::text,\n    'static_headers', r.\"static_headers\"::text,\n    'extra_headers', COALESCE(to_jsonb(r.\"extra_headers\"), '[]'::jsonb),\n    'kill_switch', r.\"kill_switch\"::text,\n    'agent_access_groups', COALESCE(to_jsonb(r.\"agent_access_groups\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "56e671d8adf9361a5330c8c27c4c48ce24948cfde7cde15aeb55bc75a31d0530"
+}

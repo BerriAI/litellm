@@ -30,6 +30,7 @@ from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
+from litellm.repositories.row_values import without_identity
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -201,12 +202,10 @@ async def handle_update_object_permission_common(
         prisma_client=prisma_client,
         can_grant_apps=can_grant_apps,
     )
-    created_object_permission_row: Final = await ObjectPermissionRepository(prisma_client).table.upsert(
-        where={"object_permission_id": upsert.object_permission_id},
-        data={
-            "create": upsert.record,
-            "update": upsert.record,
-        },
+    created_object_permission_row: Final = await database_rows.ObjectPermissionRowsRepository(
+        prisma_client
+    ).upsert_permission(
+        upsert.record, without_identity(upsert.record, "object_permission_id", upsert.object_permission_id)
     )
 
     verbose_proxy_logger.debug("created_object_permission_row: %s", created_object_permission_row)
@@ -263,7 +262,9 @@ async def set_object_permission(
     if "mcp_tool_permissions" in clean_data:
         clean_data["mcp_tool_permissions"] = safe_dumps(clean_data["mcp_tool_permissions"])
 
-    created_permission: Final = await ObjectPermissionRepository(prisma_client).table.create(data=clean_data)
+    created_permission: Final = await database_rows.ObjectPermissionRowsRepository(prisma_client).insert_permission(
+        clean_data
+    )
 
     data_json["object_permission_id"] = created_permission.object_permission_id
     data_json.pop("object_permission")

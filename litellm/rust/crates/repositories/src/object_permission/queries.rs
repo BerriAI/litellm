@@ -271,6 +271,21 @@ pub(super) async fn upsert_permission(
     .await?)
 }
 
+pub(super) async fn write_profile_grants(
+    executor: impl sqlx::PgExecutor<'_>,
+    grants: &serde_json::value::RawValue,
+    permission_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/write_profile_grants.sql",
+        sqlx::types::Json(grants) as _,
+        permission_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
