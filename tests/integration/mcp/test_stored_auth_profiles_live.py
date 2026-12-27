@@ -323,10 +323,7 @@ async def _failed_read_after_loading(private: str, monkeypatch: pytest.MonkeyPat
             record: Final = await get_mcp_server(pod.client, server)
             assert record is not None
             store_profiles(server, (bearer_profile("build", "second-token"),), SIGNING_VALUE)
-            monkeypatch.setenv("DATABASE_URL", url)
-            # A new connection, so the statement is sent in full again and the relay sees it
-            async with local_pod(monkeypatch):
-                monkeypatch.setenv("DATABASE_URL", private)
+            async with local_pod(monkeypatch, database_url=url):
                 relay.arm()
                 await manager.update_server(record)
                 assert relay.tripped.is_set(), "the rebuild never read the stored accounts"
@@ -353,14 +350,13 @@ async def test_a_moved_server_drops_loaded_accounts_it_cannot_reread(
             await manager.reload_servers_from_database()
             record: Final = await get_mcp_server(pod.client, server)
             assert record is not None
-            monkeypatch.setenv("DATABASE_URL", url)
-            async with local_pod(monkeypatch):
-                monkeypatch.setenv("DATABASE_URL", private_database)
+            async with local_pod(monkeypatch, database_url=url):
                 relay.arm()
                 await manager.update_server(record.model_copy(update={moved: "https://elsewhere.invalid/mcp"}))
                 assert relay.tripped.is_set(), "the rebuild never read the stored accounts"
                 entry: Final = manager.registry[server]
                 assert entry.auth_profiles_unreadable and entry.additional_auth is None
+            assert await get_mcp_server(pod.client, server) == record
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from litellm.integrations.otel.model.payloads import ServiceSpanData
 from litellm.integrations.otel.model.spans import service_span_name
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories import rust_database
 from litellm.repositories.database import Database
 
 
@@ -47,6 +48,7 @@ async def connected_proxy_database(
             environment.delenv("DATABASE_URL_READ_REPLICA", raising=False)
         client: Final = PrismaClient(database_url=writer_url, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
         await client.connect()
+        previous: Final = rust_database.current()
         database: Final = await Database.open(
             client,
             writer_url,
@@ -58,6 +60,8 @@ async def connected_proxy_database(
             yield client
         finally:
             await database.aclose()
+            if previous is not None and rust_database.current() is None:
+                rust_database.install(previous)
 
 
 @dataclass(frozen=True, slots=True)
