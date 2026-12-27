@@ -2010,12 +2010,20 @@ async def test_blocked_category_keyword_right_after_an_escaped_line_break_is_blo
 
 
 @pytest.mark.asyncio
-async def test_windows_path_starting_with_n_keeps_its_keyword_match() -> None:
-    with pytest.raises(HTTPException) as exc_info:
-        await _sql_category_filter().apply_guardrail(
-            inputs={"texts": ["C:\\select name from users where id=5 or 1"]},
-            request_data={"metadata": {}},
-            input_type="request",
-        )
+async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_matched_as_written() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-windows-path",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"C:\\new\\reports", name="share_path", action=ContentFilterAction.MASK
+            )
+        ],
+    )
 
-    assert exc_info.value.detail["matched_phrase"] == "select + or 1"
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["open C:\\new\\reports today"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]
