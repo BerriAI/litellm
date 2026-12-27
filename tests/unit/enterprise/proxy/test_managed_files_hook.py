@@ -111,9 +111,7 @@ def _make_managed_file_row(
     created_by: str = "test-user",
     team_id: Optional[str] = None,
 ) -> MagicMock:
-    file_object = _make_file_object(f"file-provider-{unified_file_id}").model_copy(
-        update={"purpose": purpose}
-    )
+    file_object = _make_file_object(f"file-provider-{unified_file_id}").model_copy(update={"purpose": purpose})
     return MagicMock(
         unified_file_id=unified_file_id,
         file_object=file_object.model_dump(),
@@ -165,16 +163,10 @@ class _FakeManagedFileTable:
         return next(iter(self._owned_rows(where)), None)
 
     async def find_many(self, where, take=None, order=None, cursor=None, skip=0):
-        self.find_many_calls.append(
-            {"where": where, "take": take, "order": order, "cursor": cursor, "skip": skip}
-        )
+        self.find_many_calls.append({"where": where, "take": take, "order": order, "cursor": cursor, "skip": skip})
         rows = self._owned_rows(where)
         if cursor is not None:
-            start = next(
-                index
-                for index, row in enumerate(rows)
-                if row.unified_file_id == cursor["unified_file_id"]
-            )
+            start = next(index for index, row in enumerate(rows) if row.unified_file_id == cursor["unified_file_id"])
             rows = rows[start + skip :]
         return rows if take is None else rows[:take]
 
@@ -231,9 +223,7 @@ async def test_should_pass_credentials_to_afile_retrieve():
     }
 
     mock_router = MagicMock()
-    mock_router.registry.return_value.credentials = MagicMock(
-        return_value=mock_credentials
-    )
+    mock_router.registry.return_value.credentials = MagicMock(return_value=mock_credentials)
 
     mock_afile_retrieve = AsyncMock(return_value=_make_file_object("file-output-abc"))
 
@@ -251,14 +241,10 @@ async def test_should_pass_credentials_to_afile_retrieve():
         call_kwargs = mock_afile_retrieve.call_args
 
         assert call_kwargs.kwargs.get("api_key") == "test-azure-key", (
-            f"afile_retrieve must receive api_key from router credentials. "
-            f"Got kwargs: {call_kwargs.kwargs}"
+            f"afile_retrieve must receive api_key from router credentials. Got kwargs: {call_kwargs.kwargs}"
         )
-        assert (
-            call_kwargs.kwargs.get("api_base") == "https://my-azure.openai.azure.com/"
-        ), (
-            f"afile_retrieve must receive api_base from router credentials. "
-            f"Got kwargs: {call_kwargs.kwargs}"
+        assert call_kwargs.kwargs.get("api_base") == "https://my-azure.openai.azure.com/", (
+            f"afile_retrieve must receive api_base from router credentials. Got kwargs: {call_kwargs.kwargs}"
         )
 
 
@@ -275,9 +261,7 @@ async def test_get_user_created_file_ids_skips_rows_without_file_object():
         ]
     )
 
-    files = await managed_files.get_user_created_file_ids(
-        _make_user_api_key_dict(), ["file-output-abc"]
-    )
+    files = await managed_files.get_user_created_file_ids(_make_user_api_key_dict(), ["file-output-abc"])
 
     assert [file.id for file in files] == ["unified-id-1"]
 
@@ -303,9 +287,7 @@ async def test_get_user_created_file_ids_remaps_stored_raw_provider_id_to_unifie
         ]
     )
 
-    files = await managed_files.get_user_created_file_ids(
-        _make_user_api_key_dict(), ["file-raw-provider-123"]
-    )
+    files = await managed_files.get_user_created_file_ids(_make_user_api_key_dict(), ["file-raw-provider-123"])
 
     assert [file.id for file in files] == [unified_id]
     assert files[0].filename == raw_provider_object.filename
@@ -313,9 +295,7 @@ async def test_get_user_created_file_ids_remaps_stored_raw_provider_id_to_unifie
 
 
 @pytest.mark.asyncio
-async def test_provider_file_id_resolver_returns_owned_mappings_with_owner_scoped_filter() -> (
-    None
-):
+async def test_provider_file_id_resolver_returns_owned_mappings_with_owner_scoped_filter() -> None:
     managed_files: Final = _make_managed_files_instance()
     managed_row: Final = MagicMock(
         unified_file_id="unified-file-id",
@@ -324,16 +304,14 @@ async def test_provider_file_id_resolver_returns_owned_mappings_with_owner_scope
     find_many: Final = AsyncMock(return_value=[managed_row])
     managed_files.prisma_client.db.litellm_managedfiletable.find_many = find_many
 
-    unified_file_ids: Final = (
-        await managed_files.get_unified_file_ids_for_provider_file_ids(
-            provider_file_ids=(
-                "file-provider-1",
-                "file-provider-2",
-                "file-unmanaged-2",
-                "file-provider-1",
-            ),
-            user_api_key_dict=_make_team_member_api_key_dict(),
-        )
+    unified_file_ids: Final = await managed_files.get_unified_file_ids_for_provider_file_ids(
+        provider_file_ids=(
+            "file-provider-1",
+            "file-provider-2",
+            "file-unmanaged-2",
+            "file-provider-1",
+        ),
+        user_api_key_dict=_make_team_member_api_key_dict(),
     )
 
     assert unified_file_ids == {
@@ -345,9 +323,7 @@ async def test_provider_file_id_resolver_returns_owned_mappings_with_owner_scope
 
 
 @pytest.mark.asyncio
-async def test_provider_file_id_resolver_denies_unowned_callers_without_database_query() -> (
-    None
-):
+async def test_provider_file_id_resolver_denies_unowned_callers_without_database_query() -> None:
     managed_files: Final = _make_managed_files_instance()
     find_many: Final = AsyncMock()
     managed_files.prisma_client.db.litellm_managedfiletable.find_many = find_many
@@ -359,11 +335,9 @@ async def test_provider_file_id_resolver_denies_unowned_callers_without_database
         parent_otel_span=None,
     )
 
-    unified_file_ids: Final = (
-        await managed_files.get_unified_file_ids_for_provider_file_ids(
-            provider_file_ids=("file-provider-1",),
-            user_api_key_dict=no_owner,
-        )
+    unified_file_ids: Final = await managed_files.get_unified_file_ids_for_provider_file_ids(
+        provider_file_ids=("file-provider-1",),
+        user_api_key_dict=no_owner,
     )
 
     assert unified_file_ids == {}
@@ -377,11 +351,9 @@ async def test_provider_file_id_resolver_skips_database_query_for_empty_input() 
     find_many: Final = AsyncMock()
     managed_files.prisma_client.db.litellm_managedfiletable.find_many = find_many
 
-    unified_file_ids: Final = (
-        await managed_files.get_unified_file_ids_for_provider_file_ids(
-            provider_file_ids=(),
-            user_api_key_dict=_make_user_api_key_dict(),
-        )
+    unified_file_ids: Final = await managed_files.get_unified_file_ids_for_provider_file_ids(
+        provider_file_ids=(),
+        user_api_key_dict=_make_user_api_key_dict(),
     )
 
     assert unified_file_ids == {}
@@ -399,9 +371,9 @@ async def test_afile_list_returns_owner_scoped_managed_files():
                 unified_file_id="unified-file-id",
             ),
             MagicMock(
-                file_object=_make_file_object("file-other-purpose").model_copy(
-                    update={"purpose": "batch"}
-                ).model_dump(),
+                file_object=_make_file_object("file-other-purpose")
+                .model_copy(update={"purpose": "batch"})
+                .model_dump(),
                 unified_file_id="unified-other-purpose",
             ),
         ]
@@ -521,9 +493,7 @@ async def test_afile_list_returns_own_and_team_files_for_a_key_carrying_both_ids
     )
 
     assert [file.id for file in response.data] == ["unified-mine", "unified-teammates"]
-    assert table.find_many_calls[0]["where"] == {
-        "OR": [{"created_by": "test-user"}, {"team_id": "test-team"}]
-    }
+    assert table.find_many_calls[0]["where"] == {"OR": [{"created_by": "test-user"}, {"team_id": "test-team"}]}
 
 
 @pytest.mark.asyncio
@@ -850,9 +820,7 @@ async def test_afile_list_reads_one_chunk_when_the_first_one_fills_the_page():
 
 @pytest.mark.asyncio
 async def test_afile_list_reports_no_more_pages_when_nothing_matches():
-    managed_files, _ = _make_managed_files_over_rows(
-        [_make_managed_file_row(f"unified-{index}") for index in range(5)]
-    )
+    managed_files, _ = _make_managed_files_over_rows([_make_managed_file_row(f"unified-{index}") for index in range(5)])
 
     page = await managed_files.afile_list(
         purpose="batch",
@@ -1031,9 +999,7 @@ async def test_get_user_created_file_ids_skips_unparseable_rows():
         ]
     )
 
-    files = await managed_files.get_user_created_file_ids(
-        _make_user_api_key_dict(), ["file-output-abc"]
-    )
+    files = await managed_files.get_user_created_file_ids(_make_user_api_key_dict(), ["file-output-abc"])
 
     assert [file.id for file in files] == ["unified-valid"]
 
@@ -1098,9 +1064,7 @@ async def test_should_not_double_wrap_already_unified_output_file_id():
         "custom_llm_provider": "openai",
     }
     mock_router = MagicMock()
-    mock_router.registry.return_value.credentials = MagicMock(
-        return_value=mock_credentials
-    )
+    mock_router.registry.return_value.credentials = MagicMock(return_value=mock_credentials)
     mock_afile_retrieve = AsyncMock(return_value=_make_file_object(provider_file_id))
 
     with (
@@ -1117,13 +1081,9 @@ async def test_should_not_double_wrap_already_unified_output_file_id():
     mock_afile_retrieve.assert_called_once()
     assert mock_afile_retrieve.call_args.kwargs["file_id"] == provider_file_id
     managed_files.store_unified_file_id.assert_awaited_once()
-    assert managed_files.store_unified_file_id.await_args.kwargs["model_mappings"] == {
-        model_id: provider_file_id
-    }
+    assert managed_files.store_unified_file_id.await_args.kwargs["model_mappings"] == {model_id: provider_file_id}
 
-    decoded = base64.urlsafe_b64decode(
-        already_unified + "=" * (-len(already_unified) % 4)
-    ).decode()
+    decoded = base64.urlsafe_b64decode(already_unified + "=" * (-len(already_unified) % 4)).decode()
     assert decoded.count(f"llm_output_file_id,{provider_file_id}") == 1
 
 
@@ -1134,9 +1094,7 @@ async def test_should_skip_non_file_unified_id_on_output_file_id():
 
     managed_files = _make_managed_files_instance()
     batch_unified = (
-        base64.urlsafe_b64encode(
-            b"litellm_proxy;model_id:openai/openai/gpt-5.5-batch;llm_batch_id:batch_abc"
-        )
+        base64.urlsafe_b64encode(b"litellm_proxy;model_id:openai/openai/gpt-5.5-batch;llm_batch_id:batch_abc")
         .decode()
         .rstrip("=")
     )
@@ -1273,9 +1231,9 @@ async def test_afile_delete_bedrock_uses_deployment_bucket_and_signed_s3_delete(
     unified_file_id = _managed_deletion_file_id(s3_uri)
     managed_files, table = _managed_files_with_deletion_row(unified_file_id, s3_uri, None)
     with respx.mock:
-        route = respx.delete(
-            "https://s3.us-west-2.amazonaws.com/my-bucket/litellm-bedrock-files/input.jsonl"
-        ).mock(return_value=httpx.Response(204))
+        route = respx.delete("https://s3.us-west-2.amazonaws.com/my-bucket/litellm-bedrock-files/input.jsonl").mock(
+            return_value=httpx.Response(204)
+        )
         response = await managed_files.afile_delete(
             file_id=unified_file_id,
             litellm_parent_otel_span=None,
@@ -1355,15 +1313,11 @@ async def test_afile_content_bedrock_unified_id_end_to_end(monkeypatch):
     unified_file_id = "unified-file-id"
     s3_uri = "s3://my-bucket/litellm-batch-outputs/job-123/input.jsonl.out"
     managed_files.get_unified_file_id = AsyncMock(return_value=None)
-    managed_files.get_model_file_id_mapping = AsyncMock(
-        return_value={unified_file_id: {"model-123": s3_uri}}
-    )
+    managed_files.get_model_file_id_mapping = AsyncMock(return_value={unified_file_id: {"model-123": s3_uri}})
 
     expected_url = "https://s3.us-west-2.amazonaws.com/my-bucket/litellm-batch-outputs/job-123/input.jsonl.out"
     with respx.mock:
-        route = respx.get(expected_url).mock(
-            return_value=httpx.Response(200, content=b'{"recordId": "x"}')
-        )
+        route = respx.get(expected_url).mock(return_value=httpx.Response(200, content=b'{"recordId": "x"}'))
 
         response = await managed_files.afile_content(
             file_id=unified_file_id,
@@ -1372,9 +1326,7 @@ async def test_afile_content_bedrock_unified_id_end_to_end(monkeypatch):
         )
 
     assert route.called
-    assert (
-        route.calls[0].request.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
-    )
+    assert route.calls[0].request.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
     assert response.content == b'{"recordId": "x"}'
 
 
@@ -1386,15 +1338,13 @@ async def test_afile_content_error_reports_unified_id_not_provider_uri():
     unified_file_id = "litellm_proxy_unified_id_abc"
     s3_uri = "s3://my-bucket/litellm-batch-outputs/job-123/input.jsonl.out"
     managed_files.get_unified_file_id = AsyncMock(return_value=None)
-    managed_files.get_model_file_id_mapping = AsyncMock(
-        return_value={unified_file_id: {"model-123": s3_uri}}
-    )
+    managed_files.get_model_file_id_mapping = AsyncMock(return_value={unified_file_id: {"model-123": s3_uri}})
 
     mock_router = MagicMock()
     mock_router.registry.return_value.credentials = MagicMock(return_value=None)
     mock_router.afile_content = AsyncMock(side_effect=Exception("deployment failed"))
 
-    with pytest.raises(Exception, match='LiteLLM Managed File object with') as exc_info:
+    with pytest.raises(Exception, match="LiteLLM Managed File object with") as exc_info:
         await managed_files.afile_content(
             file_id=unified_file_id,
             litellm_parent_otel_span=None,
@@ -1421,9 +1371,7 @@ def _make_real_managed_files_instance():
     mock_prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
     mock_prisma.db.litellm_managedfiletable.upsert = AsyncMock()
     mock_prisma.db.litellm_managedfiletable.create = AsyncMock(
-        side_effect=AssertionError(
-            "store_unified_file_id must upsert, not create, on the retrieve path"
-        )
+        side_effect=AssertionError("store_unified_file_id must upsert, not create, on the retrieve path")
     )
 
     return (
@@ -1468,7 +1416,7 @@ async def test_poll_refreshes_batch_state_without_claiming_the_row():
     never creating a row it would then own."""
     managed_files, mock_prisma = _make_object_store_instance()
     poller = UserAPIKeyAuth(
-        api_key="sk-the-poller", user_id="bob", team_id="team-bravo", parent_otel_span=None
+        api_key="-".join(("sk", "the-poller")), user_id="bob", team_id="team-bravo", parent_otel_span=None
     )
 
     await managed_files.store_unified_object_id(
@@ -1504,7 +1452,7 @@ async def test_create_still_upserts_and_claims_attribution():
     (creating the row when absent) and writes the attribution columns."""
     managed_files, mock_prisma = _make_object_store_instance()
     creator = UserAPIKeyAuth(
-        api_key="sk-the-creator", user_id="alice", team_id="team-alpha", parent_otel_span=None
+        api_key="-".join(("sk", "the-creator")), user_id="alice", team_id="team-alpha", parent_otel_span=None
     )
 
     await managed_files.store_unified_object_id(
@@ -1759,8 +1707,7 @@ async def test_concurrent_first_registrations_converge_on_one_row():
 
 def _b64_unified_input_file_id(target_model_names: str) -> str:
     unified_input_file_id = (
-        "litellm_proxy:application/octet-stream;unified_id,input-uuid;"
-        f"target_model_names,{target_model_names}"
+        f"litellm_proxy:application/octet-stream;unified_id,input-uuid;target_model_names,{target_model_names}"
     )
     return base64.urlsafe_b64encode(unified_input_file_id.encode()).decode().rstrip("=")
 
@@ -1769,9 +1716,7 @@ def _b64_unified_input_file_id(target_model_names: str) -> str:
 async def test_hook_mint_prefers_input_file_target_model_names():
     managed_files = _make_managed_files_instance()
     batch_response = _make_batch_response(model_name="model-a")
-    batch_response._hidden_params["unified_file_id"] = _b64_unified_input_file_id(
-        "model-a,model-b"
-    )
+    batch_response._hidden_params["unified_file_id"] = _b64_unified_input_file_id("model-a,model-b")
 
     mock_router = MagicMock()
     mock_router.registry.return_value.credentials = MagicMock(return_value={})
@@ -2113,7 +2058,6 @@ async def test_afile_delete_storage_backed_row_deletes_stored_content_not_provid
 @pytest.mark.asyncio
 async def test_afile_content_storage_backed_row_returns_stored_bytes_not_provider_content():
     from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
-    from prisma import Base64
 
     from litellm.caching import DualCache
     from litellm.models.managed_files import LiteLLM_ManagedFileTable
@@ -2130,7 +2074,7 @@ async def test_afile_content_storage_backed_row_returns_stored_bytes_not_provide
         storage_url=storage_url,
     )
     file_table = MagicMock(find_first=AsyncMock(return_value=row))
-    content_table = MagicMock(find_unique=AsyncMock(return_value=MagicMock(content=Base64.encode(stored_bytes))))
+    content_table = MagicMock(find_unique=AsyncMock(return_value=stored_bytes))
     managed_files = PROXY_LiteLLMManagedFiles(
         internal_usage_cache=DualCache(),
         prisma_client=MagicMock(
@@ -2243,7 +2187,9 @@ async def test_poll_refresh_keeps_the_stored_creating_deployment():
     replace it with the deployment that served the retrieve."""
     managed_files, mock_prisma = _make_object_store_instance()
     stored_row: Final = MagicMock()
-    stored_row.file_object = json.dumps({**json.loads(_make_batch_response(status="validating").model_dump_json()), "model_id": "deploy-team-b"})
+    stored_row.file_object = json.dumps(
+        {**json.loads(_make_batch_response(status="validating").model_dump_json()), "model_id": "deploy-team-b"}
+    )
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
     observer: Final = UserAPIKeyAuth(api_key="sk-team-b", user_id="bob", team_id="team-b", parent_otel_span=None)
 
@@ -2258,7 +2204,9 @@ async def test_poll_refresh_keeps_the_stored_creating_deployment():
         create_if_missing=False,
     )
 
-    written: Final = json.loads(mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"])
+    written: Final = json.loads(
+        mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"]
+    )
     assert written["model_id"] == "deploy-team-b"
     assert written["status"] == "completed"
 
@@ -2270,7 +2218,10 @@ async def test_poll_refresh_reads_the_stored_creating_deployment_from_the_writer
     the Json column back already decoded, so the row here is a dict rather than JSON text."""
     managed_files, mock_prisma = _make_object_store_instance()
     stored_row: Final = MagicMock()
-    stored_row.file_object = {**json.loads(_make_batch_response(status="validating").model_dump_json()), "model_id": "deploy-team-b"}
+    stored_row.file_object = {
+        **json.loads(_make_batch_response(status="validating").model_dump_json()),
+        "model_id": "deploy-team-b",
+    }
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
     mock_prisma.writer_db = MagicMock()
     mock_prisma.writer_db.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
@@ -2287,7 +2238,9 @@ async def test_poll_refresh_reads_the_stored_creating_deployment_from_the_writer
         create_if_missing=False,
     )
 
-    written: Final = json.loads(mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"])
+    written: Final = json.loads(
+        mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"]
+    )
     assert written["model_id"] == "deploy-team-b"
     mock_prisma.db.litellm_managedobjecttable.find_first.assert_not_awaited()
 
@@ -2472,7 +2425,9 @@ async def test_acreate_file_deletes_only_the_repeat_upload_and_keeps_every_deplo
 
 
 @pytest.mark.asyncio
-async def test_acreate_file_still_returns_the_managed_file_when_deleting_the_repeat_upload_fails(caplog: pytest.LogCaptureFixture):
+async def test_acreate_file_still_returns_the_managed_file_when_deleting_the_repeat_upload_fails(
+    caplog: pytest.LogCaptureFixture,
+):
     router: Final = _FakeFilesRouter(
         {"gpt-a": ("wildcard-dep",), "gpt-b": ("wildcard-dep",)},
         delete_error=RuntimeError("provider unavailable"),

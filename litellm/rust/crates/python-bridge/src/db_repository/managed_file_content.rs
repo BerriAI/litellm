@@ -18,7 +18,7 @@ impl RustManagedFileContentRepository {
     }
 
     #[pyo3(signature = (id_value, *, use_writer=false))]
-    fn record_by_id<'py>(
+    fn content_by_id<'py>(
         &self,
         py: Python<'py>,
         id_value: String,
@@ -29,11 +29,10 @@ impl RustManagedFileContentRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
-                    .record_by_id(&id_value, super::side(use_writer))
+                repository
+                    .content_by_id(&id_value, super::side(use_writer))
                     .await
-                    .map_err(map_error)?;
-                Ok(row.map(super::record_json))
+                    .map_err(map_error)
             })?,
         )
     }
@@ -44,11 +43,7 @@ impl RustManagedFileContentRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
-                    .delete_by_id(&id_value)
-                    .await
-                    .map_err(map_error)?;
-                Ok(row.map(super::record_json))
+                repository.delete_by_id(&id_value).await.map_err(map_error)
             })?,
         )
     }
@@ -59,11 +54,7 @@ impl RustManagedFileContentRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
-                    .insert_record(&content)
-                    .await
-                    .map_err(map_error)?;
-                Ok(super::record_json(row))
+                repository.insert_record(&content).await.map_err(map_error)
             })?,
         )
     }

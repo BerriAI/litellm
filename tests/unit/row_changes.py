@@ -20,7 +20,6 @@ class Write:
     if_absent: bool = False
 
     async def answer(self, client: object, table: str, *args: object) -> object:
-        from prisma import Base64
         from prisma.errors import UniqueViolationError
 
         values: Final = iter(args)
@@ -30,9 +29,7 @@ class Write:
             for key in keys:
                 field, _, modifier = key.partition(".")
                 value: Final = None if modifier == "null" else next(values)
-                if modifier == "bytes":
-                    result[field] = Base64.encode(value)
-                elif modifier and modifier != "null":
+                if modifier and modifier != "null":
                     result[field] = {modifier: value}
                 else:
                     result[field] = value
@@ -132,7 +129,7 @@ WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
         ("litellm_invitationlink", "delete_by_id"): Write("delete", where=("id",)),
         ("litellm_jwtkeymapping", "delete_by_id"): Write("delete", where=("id",)),
         ("litellm_managedfilecontenttable", "delete_by_id"): Write("delete", where=("id",)),
-        ("litellm_managedfilecontenttable", "insert_record"): Write("create", create=("content.bytes",)),
+        ("litellm_managedfilecontenttable", "insert_record"): Write("create", create=("content",)),
         ("litellm_managedfiletable", "delete_by_unified_file_id"): Write("delete", where=("unified_file_id",)),
         ("litellm_managedfiletable", "delete_rows_by_unified_file_id_in"): Write(
             "delete_many", where=("unified_file_id.in",)

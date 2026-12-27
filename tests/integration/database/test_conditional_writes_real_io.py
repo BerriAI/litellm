@@ -1458,12 +1458,16 @@ async def test_authenticated_team_join_only_creates_a_budget_with_its_membership
 async def test_managed_file_delete_is_idempotent_and_keeps_neighboring_bytes(writer: str) -> None:
     from litellm.llms.base_llm.files.litellm_db_storage_backend import LiteLLMDbStorageBackend
 
-    binary: Final = bytes(range(256)) + b"\x00\xff\n"
+    binary: Final = bytes(range(256)) * 4096 + b"\x00\xff\n"
     async with connected_proxy_database(writer) as client:
         backend: Final = LiteLLMDbStorageBackend(client)
         first: Final = await backend.upload_file(binary, "one.bin", "application/octet-stream")
         second: Final = await backend.upload_file(binary[::-1], "two.bin", "application/octet-stream")
-        assert await backend.download_file(first) == binary
+        empty: Final = await backend.upload_file(b"", "empty.bin", "application/octet-stream")
+        downloaded: Final = await backend.download_file(first)
+        assert isinstance(downloaded, bytes)
+        assert downloaded == binary
+        assert await backend.download_file(empty) == b""
         await backend.delete_file(first)
         await backend.delete_file(first)
         with pytest.raises(ValueError, match="No stored file content"):

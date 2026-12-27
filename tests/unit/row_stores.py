@@ -720,7 +720,7 @@ _STORES: Final = MappingProxyType(
             "litellm_managedfilecontenttable",
             MappingProxyType(
                 {
-                    "record_by_id": _Read("find_unique", ("id",)),
+                    "content_by_id": _Read("find_unique", ("id",)),
                 }
             ),
         ),

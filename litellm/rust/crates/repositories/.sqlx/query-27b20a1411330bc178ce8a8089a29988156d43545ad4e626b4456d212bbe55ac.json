@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT \"content\" FROM \"LiteLLM_ManagedFileContentTable\"\nWHERE \"id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "content",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_ManagedFileContentTable\"",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "27b20a1411330bc178ce8a8089a29988156d43545ad4e626b4456d212bbe55ac"
+}
