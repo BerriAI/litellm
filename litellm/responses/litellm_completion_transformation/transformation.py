@@ -1020,7 +1020,9 @@ def _is_assistant_text_item(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") in (None, "message") and input_item.get("role") == "assistant"
 
 
-def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Mapping[str, object]]) -> frozenset[int]:
+def _reasoning_items_before_text(
+    input_items: Sequence[Mapping[str, object]], *, then_a_client_tool_call: bool
+) -> frozenset[int]:
     def _text_run_ends_in_a_client_tool_call(run_from_next_item_does: bool, item: Mapping[str, object]) -> bool:
         return run_from_next_item_does if _is_assistant_text_item(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
 
@@ -1032,7 +1034,7 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
         for index, (item, following) in enumerate(pairwise(input_items))
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
-        and text_runs_end_in_a_client_tool_call[index + 1]
+        and text_runs_end_in_a_client_tool_call[index + 1] is then_a_client_tool_call
     )
 
 
@@ -2510,7 +2512,10 @@ class LiteLLMCompletionResponsesConfig:
         blocks to their history. It writes several blocks in a row with no step
         between them and rejects a turn resent without any of them, so its own
         turns keep every block. A turn an older Claude model wrote is still read
-        as one that may hold a remote MCP step.
+        as one that may hold a remote MCP step, except for a reasoning item ahead
+        of a text only answer. That item is replayed the same with or without a
+        remote MCP tool, since this model also rejects a block it did not see on
+        an earlier turn of the same chat.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
@@ -2545,8 +2550,13 @@ class LiteLLMCompletionResponsesConfig:
                 else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
-                _reasoning_items_before_text_and_a_client_tool_call(input_items)
+                _reasoning_items_before_text(input_items, then_a_client_tool_call=True)
                 if replay_reasoning and target_writes_thinking_blocks_apart
+                else frozenset[int]()
+            )
+            reasoning_items_before_a_text_only_answer: Final = (
+                _reasoning_items_before_text(input_items, then_a_client_tool_call=False)
+                if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
                 else frozenset[int]()
             )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
@@ -2576,6 +2586,7 @@ class LiteLLMCompletionResponsesConfig:
                     and request_has_remote_mcp
                     and target_binds_thinking_blocks
                     and _input.get("type") == "reasoning"
+                    and index not in reasoning_items_before_a_text_only_answer
                     and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
                 )
                 if (

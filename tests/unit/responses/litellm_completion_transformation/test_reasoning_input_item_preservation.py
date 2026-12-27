@@ -555,6 +555,44 @@ class TestEncryptedReasoningRoundTrip:
         assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
         assert [message["thinking_blocks"] for message in assistants] == [older_turn[-kept_blocks:], own_turn]
 
+    def test_an_older_models_text_answer_is_replayed_the_same_when_a_remote_mcp_tool_is_dropped_then_listed_again(
+        self,
+    ) -> None:
+        older_turn: Final = [
+            {"type": "thinking", "thinking": text, "signature": _signature_naming("claude-opus-4-6")}
+            for text in ("Look.", "Pick.")
+        ]
+        own_turn: Final = [
+            {"type": "thinking", "thinking": "", "signature": base64.b64encode(b"\x08\x04sealed").decode()}
+        ]
+        with_and_without_remote_mcp: Final = [
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="claude-opus-5-6",
+                input=[
+                    {"role": "user", "content": "Where does the wiki explain dependency injection?"},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(older_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Here."}]},
+                    {"role": "user", "content": "How many sessions does a request open?"},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(own_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "One."}]},
+                    {"role": "user", "content": "And without the cache?"},
+                ],
+                responses_api_request={"tools": tools},
+                custom_llm_provider="anthropic",
+            )["messages"]
+            for tools in (
+                [],
+                [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+            )
+        ]
+        assert with_and_without_remote_mcp[1] == with_and_without_remote_mcp[0], (
+            "Claude 5.6 wrote rs_2 over the history sent without the remote MCP tool, so listing it again must not "
+            "add or drop a thinking block of the older turn"
+        )
+        assert [
+            message.get("thinking_blocks") for message in with_and_without_remote_mcp[1] if message["role"] == "assistant"
+        ][1] == own_turn
+
     @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
     def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
         self, reasoning_after_answer: bool
