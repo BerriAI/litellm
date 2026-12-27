@@ -4272,9 +4272,10 @@ def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_f
     assert (displayed["max_tokens"], stored.get("max_tokens")) == (30, None)
 
 
+@pytest.mark.parametrize("sent_alone", [False, True], ids=["with-the-shown-model-info", "alone-without-key"])
 @pytest.mark.parametrize("stored_encrypted", [False, True], ids=["stored-plain", "stored-encrypted"])
 def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
-    monkeypatch: pytest.MonkeyPatch, stored_encrypted: bool
+    monkeypatch: pytest.MonkeyPatch, stored_encrypted: bool, sent_alone: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -4304,7 +4305,9 @@ def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_cata
     stored: Final = json.loads(
         update_db_model(
             db_model=db_model,
-            updated_patch=updateDeployment(model_info={**echoed, "max_tokens": 50}),
+            updated_patch=updateDeployment(
+                model_info={"max_tokens": 50} if sent_alone else {**echoed, "max_tokens": 50}
+            ),
             llm_router=router,
         )["model_info"]
     )

@@ -231,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import derived_max_tokens, get_utc_datetime, shows_own_output_limit_as_max_tokens
+from litellm.utils import derived_max_tokens, get_utc_datetime, shows_own_limit_as_max_tokens
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1549,19 +1549,20 @@ def _derived_max_tokens_entries(
     stored_model_info: Mapping[str, object],
     displayed_entry: Mapping[str, object],
     discovered_limits: tuple[Mapping[str, object], ...],
-    shows_own_output_limit: bool,
+    shows_own_limit: bool,
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``max_tokens`` ``/model/info`` fills in from the deployment's own limits, which it does when the
-    deployment sets none and either shows its own output limit or neither the cost map nor discovery sets one."""
-    sources: Final = (displayed_entry, *discovered_limits)
-    if stored_model_info.get("max_tokens") is not None or (
-        not shows_own_output_limit and any(source.get("max_tokens") is not None for source in sources)
+    """The ``max_tokens`` ``/model/info`` derives when the deployment sets none: from its own limit where it shows
+    that, else from discovered limits when the deployment sets no limit and neither the cost map nor discovery sets
+    ``max_tokens``."""
+    if stored_model_info.get("max_tokens") is not None:
+        return ()
+    if shows_own_limit:
+        return ({"max_tokens": derived_max_tokens(stored_model_info)},)
+    if any(stored_model_info.get(field) is not None for field in ("max_input_tokens", "max_output_tokens")) or any(
+        source.get("max_tokens") is not None for source in (displayed_entry, *discovered_limits)
     ):
         return ()
-    return tuple(
-        {"max_tokens": derived_max_tokens(shown)}
-        for shown in (stored_model_info, *({**limits, **stored_model_info} for limits in discovered_limits))
-    )
+    return tuple({"max_tokens": derived_max_tokens({**limits, **stored_model_info})} for limits in discovered_limits)
 
 
 def _echoed_derived_max_tokens(
@@ -1707,13 +1708,11 @@ def update_db_model(
         discovered_limits: Final = _discovered_limits(db_model, incoming_model_info, listed_row)
         displayed_entry: Final = _displayed_entry(db_model, incoming_model_info, listed_row)
         served_params: Final = _served_litellm_params(db_model, llm_router)
+        shows_own_limit: Final = shows_own_limit_as_max_tokens(
+            stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
+        )
         derived_max_tokens_entries: Final = _derived_max_tokens_entries(
-            stored_model_info,
-            displayed_entry,
-            discovered_limits,
-            shows_own_output_limit_as_max_tokens(
-                stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
-            ),
+            stored_model_info, displayed_entry, discovered_limits, shows_own_limit
         )
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
@@ -1728,7 +1727,11 @@ def update_db_model(
                 frozenset(
                     (
                         *echoed_cost_map_fields(incoming_model_info, *cost_map_entries),
-                        *_echoed_derived_max_tokens(incoming_model_info, derived_max_tokens_entries),
+                        *(
+                            _echoed_derived_max_tokens(incoming_model_info, derived_max_tokens_entries)
+                            if shows_own_limit
+                            else ()
+                        ),
                     )
                 )
             )

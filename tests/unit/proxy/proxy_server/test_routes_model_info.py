@@ -538,6 +538,25 @@ def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(
     publish(litellm.model_cost)
 
 
+def test_model_info_never_shows_an_own_output_limit_as_max_tokens_where_the_catalog_sets_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    catalog_key: Final = "acme-namesake-routing-test-model"
+    litellm.register_model({catalog_key: {"litellm_provider": "openai", "max_output_tokens": 16384, "mode": "chat"}})
+    deployment: Final = {
+        "model_name": "namesake-own-limit",
+        "litellm_params": {"model": f"hosted_vllm/{catalog_key}", "api_base": "https://vllm.test/v1"},
+        "model_info": {"id": "namesake-own-limit-id", "max_output_tokens": 30},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert enriched["max_tokens"] in (None, 16384)
+    publish(litellm.model_cost)
+
+
 def _enriched_model_info(monkeypatch, litellm_params: dict, model_info: dict) -> dict:
     monkeypatch.setattr(proxy_server, "llm_router", None)
     enriched: Final = proxy_server._get_proxy_model_info(

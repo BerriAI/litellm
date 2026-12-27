@@ -4710,6 +4710,48 @@ def test_modify_params_keeps_the_limit_main_found_under_the_bare_name_for_a_depl
         litellm.get_model_info.cache_clear()
 
 
+def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_has_none_and_a_bare_name_does() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    bare_key: Final = "acme-vendor/acme-bare-limit-routing-model"
+    model: Final = f"gmi/{bare_key}"
+    litellm.register_model(
+        {
+            bare_key: {"litellm_provider": "openai", "max_output_tokens": 64000, "mode": "chat"},
+            model: {"litellm_provider": "gmi", "max_input_tokens": 128000, "mode": "chat"},
+        }
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (bare_key, model, "bare-limit-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "bare-limit",
+                    "litellm_params": {"model": model, "api_key": "fake-key"},
+                    "model_info": {"id": "bare-limit-deployment", "max_output_tokens": 77},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "bare-limit-deployment", "max_output_tokens": 77},
+            )
+            == 77
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 
