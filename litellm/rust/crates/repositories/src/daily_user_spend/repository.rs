@@ -113,6 +113,76 @@ impl DailyUserSpendRepository {
             })
             .await
     }
+    pub async fn user_alert_totals(
+        &self,
+        today: &str,
+        month_start: &str,
+        baseline_start: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::user_alert_totals(db, today, month_start, baseline_start).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn cloudzero_usage(
+        &self,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+        take: Option<i64>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cloudzero_usage(db, start, end, take).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn focus_usage(
+        &self,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+        take: Option<i64>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::focus_usage(db, start, end, take).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

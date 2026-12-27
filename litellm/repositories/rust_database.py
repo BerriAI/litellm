@@ -129,6 +129,10 @@ def decode(model_class: type[ModelT], payload: str | None) -> ModelT | None:
     return None if payload is None else model_class.model_validate_json(payload)
 
 
+def utc_instant(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 def utc(value: datetime) -> datetime:
-    instant: Final = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    instant: Final = utc_instant(value)
     return instant.replace(microsecond=instant.microsecond // 1000 * 1000)

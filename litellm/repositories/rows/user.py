@@ -220,3 +220,11 @@ class UserRowsRepository:
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.suggest_invitees(search, within_own_orgs, exclude_user, take)
         return rust_database.raw_rows(stored)
+
+    async def member_addresses(
+        self, user_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.member_addresses(
+            list(user_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

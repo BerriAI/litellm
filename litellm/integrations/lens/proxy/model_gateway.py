@@ -2,13 +2,11 @@ import hashlib
 import hmac
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import timedelta
 from enum import Enum
 from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
-    cast,  # noqa: TID251  # generated Prisma inputs need the typed repository interface
 )
 
 import httpx
@@ -20,10 +18,10 @@ from litellm.integrations.lens.remote import bounded_response
 from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, ProxyException, SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_span import db_span
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
     from litellm.proxy.utils import PrismaClient
@@ -162,7 +160,7 @@ async def setup(
         return SetupFailure.DATABASE
 
     async def lookup(hashed: str, alias: str) -> _ModelKeyState:
-        async with database.tx() as transaction:
+        async with database_transactions.transaction(database) as transaction:
             return await _model_key_state(transaction, hashed, alias)
 
     async def generate(request: GenerateKeyRequest) -> None:
@@ -181,24 +179,14 @@ async def setup(
     )
 
 
-async def _model_key_state(transaction: "Prisma", hashed: str, alias: str) -> _ModelKeyState:
+async def _model_key_state(
+    transaction: database_transactions.QueryTransaction, hashed: str, alias: str
+) -> _ModelKeyState:
     async with db_span("find_first", "LiteLLM_VerificationToken"):
-        row: Final = await transaction.query_first(
-            """
-            SELECT CASE
-                WHEN EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" WHERE token = $1) THEN 'retired'
-                WHEN EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = $1) THEN 'active'
-                WHEN EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" WHERE key_alias = $2) THEN 'retired'
-                ELSE 'missing'
-            END AS state
-            """,
-            hashed,
-            alias,
-            model=_ModelKeyStateRow,
-        )
-    if row is None:
+        rows: Final = await database_rows.KeyLookupRowsRepository(transaction).model_key_state(hashed, alias)
+    if not rows:
         raise RuntimeError("The Lens key state query returned no result")
-    return row.state
+    return _ModelKeyStateRow.model_validate(rows[0]).state
 
 
 async def _persist_model_key(
@@ -210,16 +198,11 @@ async def _persist_model_key(
     alias: Final = data["key_alias"]
     if not isinstance(hashed, str) or not isinstance(alias, str):
         raise KeyPersistenceError(status_code=409, detail=SetupFailure.KEY_POLICY.value)
-    async with database.tx(timeout=timedelta(seconds=10)) as transaction:
-        await transaction.query_raw(
-            "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))", f"lens-model-key:{hashed}"
-        )
+    async with database_transactions.transaction(database, timeout_ms=10000) as transaction:
+        await database_rows.KeyLookupRowsRepository(transaction).lock_model_key(f"lens-model-key:{hashed}")
         if await _model_key_state(transaction, hashed, alias) is not _ModelKeyState.MISSING:
             raise KeyPersistenceError(status_code=409, detail=SetupFailure.KEY_POLICY.value)
-        keys: Final = cast(  # cast-ok: normalized insert fields use the repository's mapping interface
-            "TableActions[prisma_models.LiteLLM_VerificationToken]", transaction.litellm_verificationtoken
-        )
-        return await keys.create(data=data, include={"litellm_budget_table": True})
+        return await database_rows.KeyLookupRowsRepository(transaction).insert_with_budget(data)
 
 
 async def ensure_model_key(

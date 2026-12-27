@@ -31,6 +31,8 @@ from litellm.proxy.utils import (
     prefetch_config_params,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def _swap_config_cache(

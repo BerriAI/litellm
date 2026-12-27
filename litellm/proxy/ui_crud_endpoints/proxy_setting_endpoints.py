@@ -11,7 +11,6 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
-    Protocol,
     cast,  # noqa: TID251  # prisma types Json columns as fields.Json but de-serializes them to plain python on read
 )
 from urllib.parse import urlparse
@@ -75,10 +74,9 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
-from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
-from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.config_repository import ConfigRepository
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp import MCPToolSearchSettings
@@ -118,11 +116,6 @@ class JsonSchemaPropertyEntry(TypedDict):
     description: ReadOnly[str]
     type: ReadOnly[str]
     items: NotRequired[ReadOnly["JsonSchemaItems"]]
-
-
-class _UiSettingsRow(Protocol):
-    @property
-    def ui_settings(self) -> str | Mapping[str, JsonValue] | None: ...
 
 
 # Maps each UIThemeConfig field to the env var the UI branding path reads it
@@ -1111,8 +1104,8 @@ async def _validate_default_organization_exists(organization_id: str) -> None:
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    organization_exists: Final = await OrganizationRepository(prisma_client).exists(
-        organization_id, id_field="organization_id"
+    organization_exists: Final = await database_rows.OrganizationRowsRepository(prisma_client).count_by_id(
+        organization_id
     )
     if not organization_exists:
         raise HTTPException(
@@ -2336,19 +2329,19 @@ async def update_ui_settings(
         if any(f"artifact_{field}" in domains for field in configured.viewer_domains.model_fields_set):
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
-    async with prisma_client.tx() as transaction:
-        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
-        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
-            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
-        )
-        row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
+    async with database_transactions.transaction(prisma_client) as transaction:
+        await database_rows.ConfigRowsRepository(transaction).lock_config_param("ui_settings")
+        row: Final = await database_rows.UiSettingsRowsRepository(transaction).record_by_id("ui_settings")
         stored: Final = row.ui_settings if row is not None else None
-        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
+        existing: Final = (
+            _UI_SETTINGS_OBJECT.validate_json(stored)
+            if isinstance(stored, str)
+            else _UI_SETTINGS_OBJECT.validate_python(stored or {})
+        )
         ui_settings: Final = {**existing, **incoming, **domains}
         encoded: Final = json.dumps(ui_settings)
-        await settings_table.upsert(
-            where={"id": "ui_settings"},
-            data={"create": {"id": "ui_settings", "ui_settings": encoded}, "update": {"ui_settings": encoded}},
+        await database_rows.UiSettingsRowsRepository(transaction).upsert_id_and_ui_settings_with_replacement(
+            "ui_settings", encoded, encoded
         )
     await publish_config_change_for_object_type("litellm_uisettings")
     apply_runtime_general_settings_flags(ui_settings)

@@ -9,6 +9,8 @@ from litellm.integrations.cloudzero.cloudzero import CloudZeroLogger
 from litellm.integrations.cloudzero.cz_stream_api import CloudZeroStreamer
 from litellm.integrations.cloudzero.database import LiteLLMDatabase
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TestCloudZeroHourlyExport:
     @pytest.mark.asyncio
@@ -146,7 +148,7 @@ class TestCloudZeroHourlyExport:
                 if limit is not None:
                     joined = joined.head(int(limit))
 
-                return joined
+                return joined.to_dicts()
 
             fake_db.query_raw = AsyncMock(side_effect=query_raw_mock)
             fake_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])

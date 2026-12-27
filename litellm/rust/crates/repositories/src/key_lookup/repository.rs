@@ -1173,4 +1173,132 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn collection_entities(
+        &self,
+        entities: &serde_json::value::RawValue,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::collection_entities(db, entities).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn collection_rules(
+        &self,
+        settings: &serde_json::value::RawValue,
+        take: i64,
+        skip: i64,
+        kind: Option<&str>,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::collection_rules(db, settings, take, skip, kind).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn owner_collection_keys(
+        &self,
+        owner: &str,
+        dashboard_team: &str,
+        take: i64,
+        skip: i64,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::owner_collection_keys(db, owner, dashboard_team, take, skip).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn model_key_state(
+        &self,
+        token: &str,
+        key_alias: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::model_key_state(db, token, key_alias).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_model_key(
+        &self,
+        identity: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_model_key(db, identity).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn insert_with_budget(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_with_budget(db, values).await,
+                )
+            })
+            .await
+    }
 }

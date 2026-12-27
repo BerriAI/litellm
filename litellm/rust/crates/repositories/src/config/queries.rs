@@ -441,6 +441,64 @@ pub(super) async fn external_budget_reference(
     .await?)
 }
 
+pub(super) async fn lock_config_param(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/lock_config_param.sql", param_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn delete_stale_params(
+    executor: impl sqlx::PgExecutor<'_>,
+    prefix: &str,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/config/queries/delete_stale_params.sql", prefix, before)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn initialize_revision(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    value: &serde_json::value::RawValue,
+    revision: i32,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/initialize_revision.sql",
+        param_name,
+        sqlx::types::Json(value) as _,
+        revision
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn change_revision(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    value: &serde_json::value::RawValue,
+    revision: i32,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/change_revision.sql",
+        param_name,
+        sqlx::types::Json(value) as _,
+        revision
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

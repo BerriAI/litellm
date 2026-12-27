@@ -586,8 +586,8 @@ class SpendLogRowsRepository:
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.owners_by_call(
             lookup_id,
-            rust_database.utc(start) if start is not None else None,
-            rust_database.utc(end) if end is not None else None,
+            rust_database.utc_instant(start) if start is not None else None,
+            rust_database.utc_instant(end) if end is not None else None,
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)
@@ -606,8 +606,8 @@ class SpendLogRowsRepository:
         stored: Final = await self._repository.payload_by_call(
             lookup_id,
             (
-                rust_database.utc(start) if start is not None else None,
-                rust_database.utc(end) if end is not None else None,
+                rust_database.utc_instant(start) if start is not None else None,
+                rust_database.utc_instant(end) if end is not None else None,
             ),
             (unrestricted, owner, list(teams)),
             use_writer=rust_database.read_from_writer(use_writer),

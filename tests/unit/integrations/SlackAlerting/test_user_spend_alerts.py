@@ -16,6 +16,8 @@ from litellm.types.integrations.slack_alerting import (
     SlackAlertingArgs,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 TODAY: Final = datetime.date(2026, 8, 15)
 
 

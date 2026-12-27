@@ -212,6 +212,16 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "user_alert_totals": ("daily_user_spend", "routed", False),
+        "member_addresses": ("user", "routed", False),
+        "cloudzero_usage": ("daily_user_spend", "routed", False),
+        "focus_usage": ("daily_user_spend", "routed", False),
+        "collection_entities": ("key_lookup", "client", False),
+        "collection_rules": ("key_lookup", "client", False),
+        "owner_collection_keys": ("key_lookup", "client", False),
+        "model_key_state": ("key_lookup", "client", False),
+        "lock_model_key": ("key_lookup", "client", False),
+        "lock_config_param": ("config", "client", False),
         "owners_by_request": ("spend_log", "client", False),
         "payload_by_request": ("spend_log", "client", False),
         "owners_by_call": ("spend_log", "client", False),
@@ -697,6 +707,18 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         )
         scope: Final = {} if unrestricted else grants[0] if len(grants) == 1 else {"OR": list(grants)}
         return await client.db.litellm_spendlogs.count(where={"session_id": session_id, **scope})
+    if name == "count_by_id" and table == "litellm_organizationtable":
+        organization: Final = await client.db.litellm_organizationtable.find_unique(where={"organization_id": args[0]})
+        return int(organization is not None)
+    if name == "delete_stale_params":
+        return await client.db.litellm_config.delete_many(
+            where={"param_name": {"startswith": args[0]}, "last_run_at": {"lt": args[1]}}
+        )
+    if name in {"initialize_revision", "change_revision"}:
+        statement: Final = (_SOURCE / "config" / "queries" / f"{name}.sql").read_text().strip()
+        return len(await client.writer_db.query_raw(statement + " RETURNING param_name", *args))
+    if name == "insert_with_budget" and table == "litellm_verificationtoken":
+        return await client.db.litellm_verificationtoken.create(data=args[0], include={"litellm_budget_table": True})
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":

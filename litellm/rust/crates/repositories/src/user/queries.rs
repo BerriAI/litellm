@@ -742,6 +742,17 @@ pub(super) async fn suggest_invitees(
     .await?)
 }
 
+pub(super) async fn member_addresses(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/member_addresses.sql", user_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

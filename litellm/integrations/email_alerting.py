@@ -3,27 +3,15 @@ Functions for sending Email Alerts
 """
 
 import os
-from collections.abc import Awaitable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from litellm._logging import verbose_logger
 from litellm.repositories import rows as database_rows
 from litellm.types.integrations.slack_alerting import Litellm_EntityType, WebhookEvent
 
-if TYPE_CHECKING:
-    from litellm.proxy.utils import PrismaClient
-
 # we use this for the email header, please send a test email if you change this. verify it looks good on email
 LITELLM_LOGO_URL: Final = "https://litellm-listing.s3.amazonaws.com/litellm_logo.png"
 LITELLM_SUPPORT_CONTACT: Final = "support@berri.ai"
-
-
-def _query_raw_rows(
-    client: "PrismaClient", query: str, *args: object
-) -> Awaitable[Sequence[Mapping[str, object]] | None]:
-    from litellm.proxy.utils import query_raw_rows
-
-    return query_raw_rows(client.db, query, *args)
 
 
 async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, ...]:
@@ -53,18 +41,7 @@ async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, .
             if _user_id and isinstance(_user_id, str):
                 _team_member_user_ids.append(_user_id)
 
-    sql_query: Final = """
-        SELECT user_email
-        FROM "LiteLLM_UserTable"
-        WHERE user_id = ANY($1::TEXT[]);
-    """
-
-    _result: Final = await _query_raw_rows(prisma_client, sql_query, _team_member_user_ids)
-
-    verbose_logger.debug("Email Alerting: Got all Emails for team, emails=%s", _result)
-
-    if _result is None:
-        return ()
+    _result: Final = await database_rows.UserRowsRepository(prisma_client).member_addresses(_team_member_user_ids)
 
     return tuple(email for user in _result if isinstance(email := user.get("user_email"), str) and email)
 

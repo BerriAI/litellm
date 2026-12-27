@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from pydantic import TypeAdapter
 
 from litellm.constants import HOURS_IN_A_DAY
+from litellm.repositories import rows as database_rows
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingArgs
 
 if TYPE_CHECKING:
@@ -14,18 +15,6 @@ if TYPE_CHECKING:
 
 DAY_SECONDS: Final = HOURS_IN_A_DAY * 60 * 60
 MONTHLY_ALERT_TTL_SECONDS: Final = 32 * DAY_SECONDS
-
-USER_SPEND_QUERY: Final = """
-SELECT
-    user_id,
-    COALESCE(SUM(spend) FILTER (WHERE date = $1), 0)::float AS daily_spend,
-    COALESCE(SUM(spend) FILTER (WHERE date >= $2), 0)::float AS monthly_spend,
-    COALESCE(SUM(spend) FILTER (WHERE date >= $3 AND date < $1), 0)::float AS baseline_spend
-FROM "LiteLLM_DailyUserSpend"
-WHERE date >= LEAST($2, $3) AND user_id IS NOT NULL
-GROUP BY user_id
-HAVING COALESCE(SUM(spend) FILTER (WHERE date >= $2), 0) > 0
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,13 +42,13 @@ async def fetch_user_spend_rows(
     today: datetime.date,
     baseline_days: int,
 ) -> tuple[UserSpendRow, ...]:
-    from litellm.proxy.utils import query_raw_rows
-
     today_str: Final = today.strftime("%Y-%m-%d")
     month_start_str: Final = today.replace(day=1).strftime("%Y-%m-%d")
     baseline_start_str: Final = (today - datetime.timedelta(days=max(baseline_days, 1))).strftime("%Y-%m-%d")
     return USER_SPEND_ROWS_ADAPTER.validate_python(
-        await query_raw_rows(prisma_client.db, USER_SPEND_QUERY, today_str, month_start_str, baseline_start_str)
+        await database_rows.DailyUserSpendRowsRepository(prisma_client).user_alert_totals(
+            today_str, month_start_str, baseline_start_str
+        )
     )
 
 

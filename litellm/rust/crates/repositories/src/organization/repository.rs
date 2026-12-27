@@ -421,4 +421,23 @@ impl OrganizationRepository {
             })
             .await
     }
+    pub async fn count_by_id(
+        &self,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_by_id(db, organization_id).await
+                    })
+            })
+            .await
+    }
 }

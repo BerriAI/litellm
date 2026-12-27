@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_Config\" (param_name, param_value, last_run_at)\nSELECT $1, $2::jsonb, (statement_timestamp() AT TIME ZONE 'UTC') WHERE $3::int = 0\nON CONFLICT (param_name) DO UPDATE\nSET param_value = EXCLUDED.param_value, last_run_at = (statement_timestamp() AT TIME ZONE 'UTC')\nWHERE COALESCE((\"LiteLLM_Config\".param_value->>'revision')::int, 0) = $3::int\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2fe132d173957460f4d67b16023f9529794f90c81da57edaede1f569977b2297"
+}

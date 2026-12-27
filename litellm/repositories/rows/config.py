@@ -178,3 +178,16 @@ class ConfigRowsRepository:
     async def external_budget_reference(self, budget_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.external_budget_reference(budget_id)
         return rust_database.raw_rows(stored)
+
+    async def lock_config_param(self, param_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_config_param(param_name)
+        return rust_database.raw_rows(stored)
+
+    async def delete_stale_params(self, prefix: str, before: datetime) -> int:
+        return await self._repository.delete_stale_params(prefix, rust_database.utc(before))
+
+    async def initialize_revision(self, param_name: str, value: str, revision: int) -> int:
+        return await self._repository.initialize_revision(param_name, value, revision)
+
+    async def change_revision(self, param_name: str, value: str, revision: int) -> int:
+        return await self._repository.change_revision(param_name, value, revision)

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT r.scope, r.id,\nCASE r.scope WHEN 'key' THEN COALESCE(k.key_alias, k.key_name) WHEN 'team' THEN t.team_alias\n     WHEN 'user' THEN COALESCE(u.user_email, u.user_alias) ELSE o.organization_alias END AS name,\nCASE r.scope WHEN 'key' THEN k.token IS NOT NULL WHEN 'team' THEN t.team_id IS NOT NULL\n     WHEN 'user' THEN u.user_id IS NOT NULL ELSE o.organization_id IS NOT NULL END AS found,\nCASE r.scope WHEN 'key' THEN k.user_id WHEN 'user' THEN r.id END AS user_id,\nCASE r.scope WHEN 'organization' THEN r.id ELSE COALESCE(k.organization_id, t.organization_id) END AS organization_id,\nCASE WHEN jsonb_typeof(k.metadata->'lens_enabled') = 'boolean' THEN (k.metadata->>'lens_enabled')::boolean END\n     AS key_rule,\nCASE WHEN jsonb_typeof(t.metadata->'lens_enabled') = 'boolean' THEN (t.metadata->>'lens_enabled')::boolean END\n     AS team_rule,\nCOALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out\nFROM (SELECT 'key'::text AS scope, token AS id FROM \"LiteLLM_VerificationToken\"\nWHERE user_id = $1 AND team_id IS DISTINCT FROM $2 ORDER BY token LIMIT $3 OFFSET $4) r\nLEFT JOIN \"LiteLLM_VerificationToken\" k ON r.scope = 'key' AND k.token = r.id\nLEFT JOIN \"LiteLLM_TeamTable\" t ON t.team_id = CASE r.scope WHEN 'team' THEN r.id WHEN 'key' THEN k.team_id END\nLEFT JOIN \"LiteLLM_UserTable\" u ON u.user_id = CASE r.scope WHEN 'user' THEN r.id WHEN 'key' THEN k.user_id END\nLEFT JOIN \"LiteLLM_OrganizationTable\" o ON r.scope = 'organization' AND o.organization_id = r.id\nORDER BY array_position(ARRAY['organization','team','user','key'], r.scope), name NULLS LAST, r.id\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b6bcdb8c0a5cb7f860edfa2bf788c50390663fa26de38dcae742bbc8f0ea5e8d"
+}

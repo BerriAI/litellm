@@ -683,4 +683,85 @@ impl RustConfigRepository {
             })?,
         )
     }
+
+    fn lock_config_param<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_config_param(&param_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn delete_stale_params<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: String,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_stale_params(&prefix, before)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn initialize_revision<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        value: String,
+        revision: i32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let value = super::json_document("value", value)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .initialize_revision(&param_name, &value, revision)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn change_revision<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        value: String,
+        revision: i32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let value = super::json_document("value", value)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .change_revision(&param_name, &value, revision)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

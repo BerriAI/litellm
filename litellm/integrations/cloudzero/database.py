@@ -18,17 +18,12 @@
 
 """Database connection and data extraction for LiteLLM."""
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Protocol
+from typing import Final
 
 import polars as pl
 
-from litellm.litellm_core_utils.core_helpers import require_attributes
-
-
-class _FrameRows(Protocol):
-    def to_dicts(self) -> Sequence[Mapping[str, object]]: ...
+from litellm.repositories import rows as database_rows
 
 
 class LiteLLMDatabase:
@@ -47,72 +42,25 @@ class LiteLLMDatabase:
     async def get_usage_data(
         self,
         limit: int | None = None,
-        start_time_utc: datetime | None = None,
-        end_time_utc: datetime | None = None,
+        start_time_utc: datetime | str | None = None,
+        end_time_utc: datetime | str | None = None,
     ) -> pl.DataFrame:
         """Retrieve usage data from LiteLLM daily user spend table."""
         client: Final = self._ensure_prisma_client()
-
-        # Query to get user spend data with team information. Use parameter binding to
-        # avoid SQL injection from user-supplied timestamps or limits.
-        query = """
-        SELECT
-            dus.id,
-            dus.date,
-            dus.user_id,
-            dus.api_key,
-            dus.model,
-            dus.model_group,
-            dus.custom_llm_provider,
-            dus.prompt_tokens,
-            dus.completion_tokens,
-            dus.spend,
-            dus.api_requests,
-            dus.successful_requests,
-            dus.failed_requests,
-            dus.cache_creation_input_tokens,
-            dus.cache_read_input_tokens,
-            dus.created_at,
-            dus.updated_at,
-            vt.team_id,
-            vt.key_alias as api_key_alias,
-            tt.team_alias,
-            ut.user_email as user_email
-        FROM "LiteLLM_DailyUserSpend" dus
-        LEFT JOIN "LiteLLM_VerificationToken" vt ON dus.api_key = vt.token
-        LEFT JOIN "LiteLLM_TeamTable" tt ON vt.team_id = tt.team_id
-        LEFT JOIN "LiteLLM_UserTable" ut ON dus.user_id = ut.user_id
-        WHERE ($1::timestamptz IS NULL OR dus.updated_at >= $1::timestamptz)
-          AND ($2::timestamptz IS NULL OR dus.updated_at <= $2::timestamptz)
-        ORDER BY dus.date DESC, dus.created_at DESC
-        """
-
-        params: Final[list[object]] = [
-            start_time_utc,
-            end_time_utc,
-        ]
-
-        if limit is not None:
-            try:
-                params.append(int(limit))
-            except (TypeError, ValueError):
-                raise ValueError("limit must be an integer")
-            query += " LIMIT $3"
+        try:
+            take: Final = int(limit) if limit is not None else None
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be an integer") from exc
 
         try:
-            from litellm.proxy.utils import query_raw_rows
-
-            db_response: Final = await query_raw_rows(client.db, query, *params)
             from litellm.proxy.spend_tracking.key_metadata_recovery import (
                 fill_missing_api_key_aliases,
             )
 
-            usage_rows: Final = (
-                require_attributes(db_response, _FrameRows, "to_dicts").to_dicts()
-                if isinstance(db_response, pl.DataFrame)
-                else db_response
-                if isinstance(db_response, list)
-                else []
+            start: Final = datetime.fromisoformat(start_time_utc) if isinstance(start_time_utc, str) else start_time_utc
+            end: Final = datetime.fromisoformat(end_time_utc) if isinstance(end_time_utc, str) else end_time_utc
+            usage_rows: Final = await database_rows.DailyUserSpendRowsRepository(client).cloudzero_usage(
+                start, end, take
             )
             recovered_rows: Final = await fill_missing_api_key_aliases(client, usage_rows)
             return pl.DataFrame([dict(row) for row in recovered_rows], infer_schema_length=None)

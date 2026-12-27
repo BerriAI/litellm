@@ -78,3 +78,51 @@ pub(super) async fn user_keys_in_window(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn user_alert_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    today: &str,
+    month_start: &str,
+    baseline_start: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/user_alert_totals.sql",
+        today,
+        month_start,
+        baseline_start
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn cloudzero_usage(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    end: Option<chrono::DateTime<chrono::Utc>>,
+    take: Option<i64>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/cloudzero_usage.sql",
+        start,
+        end,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn focus_usage(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    end: Option<chrono::DateTime<chrono::Utc>>,
+    take: Option<i64>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/focus_usage.sql",
+        start,
+        end,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}

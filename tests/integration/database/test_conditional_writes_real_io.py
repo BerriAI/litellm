@@ -717,3 +717,61 @@ async def test_a_batch_without_the_processed_column_uses_the_original_timestamp_
             assert await jobs.legacy_finalize_unbilled_batch(job.id, job.updated_at, "completed", "{}") == 1
             assert await jobs.legacy_retire_batch(job.id, job.updated_at) == 0
             assert not await jobs.legacy_polling_batches(["completed"], prefix, through, None, None, None, 5)
+
+
+@pytest.mark.asyncio
+async def test_only_one_alert_claim_advances_a_revision_and_concurrent_edits_keep_both_changes(writer: str) -> None:
+    from litellm.repositories.config_repository import ConfigRepository
+
+    receipt: Final = uuid.uuid4().hex
+    counter: Final = uuid.uuid4().hex
+
+    def increment(current: object) -> tuple[int, int]:
+        value: Final = current if isinstance(current, int) else 0
+        return value + 1, value + 1
+
+    async with connected_proxy_database(writer) as client:
+        repo: Final = ConfigRepository(client, use_writer=True)
+        assert not await repo.set_param_if_revision(receipt, {"revision": 9}, 8)
+        first: Final = await asyncio.gather(
+            *(repo.set_param_if_revision(receipt, {"revision": 1}, 0) for _ in range(2))
+        )
+        assert sum(first) == 1
+        claims: Final = await asyncio.gather(
+            *(repo.set_param_if_revision(receipt, {"revision": 2, "sender": index}, 1) for index in range(2))
+        )
+        assert sum(claims) == 1
+        saved: Final = await repo.get_param(receipt)
+        assert saved is not None and saved.param_value == {"revision": 2, "sender": claims.index(True)}
+        assert sorted(await asyncio.gather(*(repo.edit_param(counter, increment) for _ in range(3)))) == [1, 2, 3]
+        assert await repo.edit_param(counter, lambda current: (None, current)) == 3
+        assert await repo.delete_params_older_than(receipt, datetime.now(timezone.utc) - timedelta(days=1)) == 0
+        assert await repo.delete_params_older_than(receipt, datetime.now(timezone.utc) + timedelta(days=1)) == 1
+        assert await repo.get_param(receipt) is None
+        assert await repo.get_param(counter) is not None
+
+
+@pytest.mark.asyncio
+async def test_competing_lens_model_keys_keep_the_original_budget_and_reject_a_reused_alias(writer: str) -> None:
+    from litellm.integrations.lens.proxy.model_gateway import _persist_model_key
+    from litellm.proxy.management_endpoints.key_management_endpoints import KeyPersistenceError
+
+    budget, token, alias = (uuid.uuid4().hex for _ in range(3))
+    write_rows(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES (%s, %s, %s)',
+        (budget, "creator", "editor"),
+        database_url=writer,
+    )
+    data: Final = {"token": token, "key_alias": alias, "budget_id": budget}
+    async with connected_proxy_database(writer) as client:
+        results: Final = await asyncio.gather(
+            *(_persist_model_key(client, data) for _ in range(2)), return_exceptions=True
+        )
+        rejected: Final = tuple(item for item in results if isinstance(item, KeyPersistenceError))
+        assert len(rejected) == 1 and rejected[0].status_code == 409
+        (saved,) = (item for item in results if not isinstance(item, BaseException))
+        assert saved.token == token
+        assert saved.litellm_budget_table is not None and saved.litellm_budget_table.budget_id == budget
+        with pytest.raises(KeyPersistenceError) as conflict:
+            await _persist_model_key(client, {**data, "token": uuid.uuid4().hex})
+        assert conflict.value.status_code == 409

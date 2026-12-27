@@ -285,6 +285,17 @@ pub(super) async fn lock_reset_rows(
     Ok(())
 }
 
+pub(super) async fn count_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/organization/queries/count_by_id.sql", organization_id)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -216,7 +216,7 @@ SEEDED_AT: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     [
         (_SpendLogWindow(start=SEEDED_AT - timedelta(seconds=1)), ("own",)),
         (_SpendLogWindow(start=SEEDED_AT, end=SEEDED_AT), ("own",)),
-        (_SpendLogWindow(start=SEEDED_AT + timedelta(seconds=1)), ()),
+        (_SpendLogWindow(start=SEEDED_AT + timedelta(microseconds=1)), ()),
         (_SpendLogWindow(end=SEEDED_AT - timedelta(seconds=1)), ()),
     ],
 )

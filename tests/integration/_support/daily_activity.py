@@ -28,7 +28,7 @@ AGGREGATED_USER_ACTIVITY: Final = "/user/daily/activity/aggregated"
 INSERT_DAILY_ROW: Final = sql.SQL(
     "INSERT INTO {table} (id, {entity}, date, api_key, model, model_group, custom_llm_provider, prompt_tokens,"
     " completion_tokens, spend, api_requests, successful_requests, failed_requests, updated_at)"
-    " VALUES (gen_random_uuid()::text, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())"
+    " VALUES (gen_random_uuid()::text, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() AT TIME ZONE 'UTC')"
 )
 DELETE_DAILY_ROWS: Final = sql.SQL("DELETE FROM {table} WHERE api_key = ANY(%s)")
 INSERT_SPEND_LOG: Final = (

@@ -27,6 +27,7 @@ from litellm.integrations.lens.collection import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
+from litellm.repositories import rows as database_rows
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -105,42 +106,6 @@ class _Entity(BaseModel):
 
 
 _ENTITIES: Final = TypeAdapter(tuple[_Entity, ...])
-_DESCRIBE: Final = """SELECT r.scope, r.id,
-CASE r.scope WHEN 'key' THEN COALESCE(k.key_alias, k.key_name) WHEN 'team' THEN t.team_alias
-     WHEN 'user' THEN COALESCE(u.user_email, u.user_alias) ELSE o.organization_alias END AS name,
-CASE r.scope WHEN 'key' THEN k.token IS NOT NULL WHEN 'team' THEN t.team_id IS NOT NULL
-     WHEN 'user' THEN u.user_id IS NOT NULL ELSE o.organization_id IS NOT NULL END AS found,
-CASE r.scope WHEN 'key' THEN k.user_id WHEN 'user' THEN r.id END AS user_id,
-CASE r.scope WHEN 'organization' THEN r.id ELSE COALESCE(k.organization_id, t.organization_id) END AS organization_id,
-CASE WHEN jsonb_typeof(k.metadata->'lens_enabled') = 'boolean' THEN (k.metadata->>'lens_enabled')::boolean END
-     AS key_rule,
-CASE WHEN jsonb_typeof(t.metadata->'lens_enabled') = 'boolean' THEN (t.metadata->>'lens_enabled')::boolean END
-     AS team_rule,
-COALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out
-FROM {source} r
-LEFT JOIN "LiteLLM_VerificationToken" k ON r.scope = 'key' AND k.token = r.id
-LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = CASE r.scope WHEN 'team' THEN r.id WHEN 'key' THEN k.team_id END
-LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = CASE r.scope WHEN 'user' THEN r.id WHEN 'key' THEN k.user_id END
-LEFT JOIN "LiteLLM_OrganizationTable" o ON r.scope = 'organization' AND o.organization_id = r.id
-{narrowed}ORDER BY array_position(ARRAY['organization','team','user','key'], r.scope), name NULLS LAST, r.id"""
-_NAMED: Final = _DESCRIBE.format(
-    source="(SELECT s.scope, s.id FROM jsonb_to_recordset($1::jsonb) AS s(scope text, id text))", narrowed=""
-)
-_OWN_KEYS: Final = _DESCRIBE.format(
-    source="""(SELECT 'key'::text AS scope, token AS id FROM "LiteLLM_VerificationToken"
-WHERE user_id = $1 AND team_id IS DISTINCT FROM $2 ORDER BY token LIMIT $3 OFFSET $4)""",
-    narrowed="",
-)
-_EVERY_SETTING: Final = (
-    _DESCRIBE.format(
-        source="""(SELECT s.scope, s.id FROM jsonb_to_recordset($1::jsonb) AS s(scope text, id text)
-UNION ALL SELECT 'team', team_id FROM "LiteLLM_TeamTable" WHERE jsonb_typeof(metadata->'lens_enabled') = 'boolean'
-UNION ALL SELECT 'key', token FROM "LiteLLM_VerificationToken"
-WHERE jsonb_typeof(metadata->'lens_enabled') = 'boolean')""",
-        narrowed="WHERE $4::text IS NULL OR r.scope = $4\n",
-    )
-    + " LIMIT $2 OFFSET $3"
-)
 
 
 def _admin(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> None:
@@ -209,7 +174,9 @@ def _rule(settings: CollectionSettings, entity: _Entity) -> EntityRule:
 
 
 async def _described(writer: Writer, scope: Scope, entity_id: str) -> _Entity:
-    rows: Final = await writer.query_raw(_NAMED, json.dumps([{"scope": scope, "id": entity_id}]))
+    rows: Final = await database_rows.KeyLookupRowsRepository(writer).collection_entities(
+        json.dumps([{"scope": scope, "id": entity_id}])
+    )
     return _ENTITIES.validate_python(rows)[0]
 
 
@@ -270,12 +237,14 @@ async def collection_rules(
             raise HTTPException(403, "Only your own virtual keys are available.")
         return (_rule(settings, entity),)
     if auth.user_role == LitellmUserRoles.PROXY_ADMIN:
-        every: Final = await state.writer.query_raw(_EVERY_SETTING, _saved_rules(settings), limit, offset, kind)
+        every: Final = await database_rows.KeyLookupRowsRepository(state.writer).collection_rules(
+            _saved_rules(settings), limit, offset, kind
+        )
         return tuple(_rule(settings, row) for row in _ENTITIES.validate_python(every))
     if kind != "key":
         raise HTTPException(403, "Only your own virtual keys are available.")
-    own: Final = await state.writer.query_raw(
-        _OWN_KEYS, _dashboard_owner(auth), UI_SESSION_TOKEN_TEAM_ID, limit, offset
+    own: Final = await database_rows.KeyLookupRowsRepository(state.writer).owner_collection_keys(
+        _dashboard_owner(auth), UI_SESSION_TOKEN_TEAM_ID, limit, offset
     )
     return tuple(_rule(settings, row) for row in _ENTITIES.validate_python(own))
 

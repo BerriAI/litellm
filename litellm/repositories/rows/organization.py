@@ -182,3 +182,8 @@ class OrganizationRowsRepository:
 
     async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
         await self._repository.lock_reset_rows(list(budget_ids))
+
+    async def count_by_id(self, organization_id: str, *, use_writer: bool = False) -> int:
+        return await self._repository.count_by_id(
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )

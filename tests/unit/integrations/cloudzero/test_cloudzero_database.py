@@ -8,6 +8,8 @@ import pytest
 
 from litellm.integrations.cloudzero.database import LiteLLMDatabase
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _setup_db(monkeypatch: pytest.MonkeyPatch, query_return):
     """Return a database instance with prisma client mocked out."""
@@ -27,23 +29,19 @@ async def test_get_usage_data_parameterized(monkeypatch: pytest.MonkeyPatch):
 
     await db.get_usage_data(limit=10, start_time_utc=start, end_time_utc=end)
 
-    query_text, *params = query_mock.await_args.args
-    assert "dus.updated_at >= $1::timestamptz" in query_text
-    assert "dus.updated_at <= $2::timestamptz" in query_text
-    assert "LIMIT $3" in query_text
+    _, *params = query_mock.await_args.args
     assert params == [start, end, 10]
 
 
 @pytest.mark.asyncio
 async def test_get_usage_data_handles_missing_filters(monkeypatch: pytest.MonkeyPatch):
-    """When no filters provided the params should be None placeholders."""
+    """An unbounded request imposes no time or row limit."""
     db, query_mock = _setup_db(monkeypatch, [])
 
     await db.get_usage_data()
 
-    query_text, *params = query_mock.await_args.args
-    assert "LIMIT $3" not in query_text
-    assert params == [None, None]
+    _, *params = query_mock.await_args.args
+    assert params == [None, None, None]
 
 
 @pytest.mark.asyncio
@@ -51,7 +49,7 @@ async def test_get_usage_data_rejects_invalid_limit(monkeypatch: pytest.MonkeyPa
     """limit must coerce to int or raise ValueError before hitting the DB."""
     db, query_mock = _setup_db(monkeypatch, [])
 
-    with pytest.raises(ValueError, match='limit must be an integer'):
+    with pytest.raises(ValueError, match="limit must be an integer"):
         await db.get_usage_data(limit="invalid")
 
     assert query_mock.await_count == 0

@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Protocol
+from typing import Final
 
 import polars as pl
 
-from litellm.litellm_core_utils.core_helpers import require_attributes
-
-
-class _FrameRows(Protocol):
-    def to_dicts(self) -> Sequence[Mapping[str, object]]: ...
+from litellm.repositories import rows as database_rows
 
 
 class FocusLiteLLMDatabase:
@@ -32,90 +27,26 @@ class FocusLiteLLMDatabase:
         self,
         *,
         limit: int | None = None,
-        start_time_utc: datetime | None = None,
-        end_time_utc: datetime | None = None,
+        start_time_utc: datetime | str | None = None,
+        end_time_utc: datetime | str | None = None,
     ) -> pl.DataFrame:
         """Return usage data for the requested window."""
         client: Final = self._ensure_prisma_client()
-
-        where_clauses: Final[list[str]] = []
-        query_params: Final[list[datetime | int]] = []
-        placeholder_index = 1
-        if start_time_utc:
-            where_clauses.append(f"dus.updated_at >= ${placeholder_index}::timestamptz")
-            query_params.append(start_time_utc)
-            placeholder_index += 1
-        if end_time_utc:
-            where_clauses.append(f"dus.updated_at <= ${placeholder_index}::timestamptz")
-            query_params.append(end_time_utc)
-            placeholder_index += 1
-
-        where_clause = ""
-        if where_clauses:
-            where_clause = "WHERE " + " AND ".join(where_clauses)
-
-        limit_clause = ""
-        if limit is not None:
-            try:
-                limit_value: Final = int(limit)
-            except (TypeError, ValueError) as exc:  # pragma: no cover - defensive guard
-                raise ValueError("limit must be an integer") from exc
-            if limit_value < 0:
-                raise ValueError("limit must be non-negative")
-            limit_clause = f" LIMIT ${placeholder_index}"
-            query_params.append(limit_value)
-
-        query: Final = f"""
-        SELECT
-            dus.id,
-            dus.date,
-            dus.user_id,
-            dus.api_key,
-            dus.model,
-            dus.model_group,
-            dus.custom_llm_provider,
-            dus.prompt_tokens,
-            dus.completion_tokens,
-            dus.spend,
-            dus.api_requests,
-            dus.successful_requests,
-            dus.failed_requests,
-            dus.cache_creation_input_tokens,
-            dus.cache_read_input_tokens,
-            dus.created_at,
-            dus.updated_at,
-            vt.team_id,
-            vt.key_alias as api_key_alias,
-            tt.team_alias,
-            ut.user_email as user_email,
-            COALESCE(vt.organization_id, tt.organization_id) as organization_id,
-            ot.organization_alias as organization_alias
-        FROM "LiteLLM_DailyUserSpend" dus
-        LEFT JOIN "LiteLLM_VerificationToken" vt ON dus.api_key = vt.token
-        LEFT JOIN "LiteLLM_TeamTable" tt ON vt.team_id = tt.team_id
-        LEFT JOIN "LiteLLM_UserTable" ut ON dus.user_id = ut.user_id
-        LEFT JOIN "LiteLLM_OrganizationTable" ot
-            ON ot.organization_id = COALESCE(vt.organization_id, tt.organization_id)
-        {where_clause}
-        ORDER BY dus.date DESC, dus.created_at DESC
-        {limit_clause}
-        """
+        try:
+            take: Final = int(limit) if limit is not None else None
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be an integer") from exc
+        if take is not None and take < 0:
+            raise ValueError("limit must be non-negative")
 
         try:
-            from litellm.proxy.utils import query_raw_rows
-
-            db_response: Final = await query_raw_rows(client.db, query, *query_params)
             from litellm.proxy.spend_tracking.key_metadata_recovery import (
                 fill_missing_api_key_aliases,
             )
 
-            usage_rows: Final = (
-                require_attributes(db_response, _FrameRows, "to_dicts").to_dicts()
-                if isinstance(db_response, pl.DataFrame)
-                else db_response
-                if isinstance(db_response, list)
-                else []
-            )
+            start: Final = datetime.fromisoformat(start_time_utc) if isinstance(start_time_utc, str) else start_time_utc
+            end: Final = datetime.fromisoformat(end_time_utc) if isinstance(end_time_utc, str) else end_time_utc
+            usage_rows: Final = await database_rows.DailyUserSpendRowsRepository(client).focus_usage(start, end, take)
             recovered_rows: Final = await fill_missing_api_key_aliases(client, usage_rows)
             return pl.DataFrame([dict(row) for row in recovered_rows], infer_schema_length=None)
         except Exception as exc:

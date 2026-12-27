@@ -744,6 +744,91 @@ pub(super) async fn reset_all_key_spend(
     )
 }
 
+pub(super) async fn collection_entities(
+    executor: impl sqlx::PgExecutor<'_>,
+    entities: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/collection_entities.sql",
+        sqlx::types::Json(entities) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn collection_rules(
+    executor: impl sqlx::PgExecutor<'_>,
+    settings: &serde_json::value::RawValue,
+    take: i64,
+    skip: i64,
+    kind: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/collection_rules.sql",
+        sqlx::types::Json(settings) as _,
+        take,
+        skip,
+        kind
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn owner_collection_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    owner: &str,
+    dashboard_team: &str,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/owner_collection_keys.sql",
+        owner,
+        dashboard_team,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn model_key_state(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    key_alias: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/model_key_state.sql",
+        token,
+        key_alias
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn lock_model_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    identity: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/lock_model_key.sql", identity)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn insert_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/insert_with_budget.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

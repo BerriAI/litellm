@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
@@ -12,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, FallbackRulesEditor, SavedFallbackRule
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -48,18 +48,6 @@ class _ConfigTable(Protocol):
     async def delete_many(self, *, where: Mapping[str, object]) -> int: ...
 
 
-class _ConfigTransaction(Protocol):
-    @property
-    def litellm_config(self) -> _ConfigTable: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
-
-
-class _ConfigWriter(_ConfigTransaction, Protocol):
-    def tx(self) -> AbstractAsyncContextManager[_ConfigTransaction]: ...
-
-
-CONFIG_PARAM_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))"
 ROUTER_SETTINGS_PARAM: Final = "router_settings"
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_RULES: Final = TypeAdapter(list[JsonValue])
@@ -119,12 +107,6 @@ class ConfigRepository:
     def table(self) -> _ConfigTable:
         return self._config_table
 
-    @property
-    def _writer(self) -> _ConfigWriter:
-        return cast(  # cast-ok: Prisma delegates database methods and transactions dynamically
-            _ConfigWriter, self.prisma_client.writer_db
-        )
-
     async def get_param(self, param_name: str) -> ConfigParam | None:
         """Get a config parameter from the database."""
         record: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
@@ -158,22 +140,9 @@ class ConfigRepository:
         await self.set_param("prompt_cache_alerts_enabled", enabled)
 
     async def set_param_if_revision(self, param_name: str, param_value: object, revision: int) -> bool:
-        rows: Final = await self._writer.query_raw(
-            """INSERT INTO "LiteLLM_Config" (param_name, param_value, last_run_at)
-               SELECT $1, $2::jsonb, NOW() WHERE $3::int = 0
-               ON CONFLICT (param_name) DO UPDATE
-               SET param_value = EXCLUDED.param_value, last_run_at = NOW()
-               WHERE COALESCE(("LiteLLM_Config".param_value->>'revision')::int, 0) = $3::int
-               RETURNING param_name"""
-            if revision == 0
-            else """UPDATE "LiteLLM_Config" SET param_value = $2::jsonb, last_run_at = NOW()
-               WHERE param_name = $1 AND COALESCE((param_value->>'revision')::int, 0) = $3::int
-               RETURNING param_name""",
-            param_name,
-            json.dumps(param_value),
-            revision,
-        )
-        return bool(rows)
+        repository: Final = database_rows.ConfigRowsRepository(self.prisma_client)
+        change: Final = repository.initialize_revision if revision == 0 else repository.change_revision
+        return bool(await change(param_name, json.dumps(param_value), revision))
 
     async def saved_rules(self, fallback_key: str) -> Sequence[SavedFallbackRule] | None:
         row: Final = await database_rows.ConfigRowsRepository(self.prisma_client).record_by_param_name(
@@ -188,42 +157,30 @@ class ConfigRepository:
 
     async def edit_rules(self, fallback_key: str, edit: FallbackRulesEditor) -> FallbackRulesEdit:
         param_name: Final = ROUTER_SETTINGS_PARAM
-        async with self._writer.tx() as transaction:
-            await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
-            row: Final = await transaction.litellm_config.find_unique(where={"param_name": param_name})
+        async with database_transactions.transaction(self.prisma_client) as transaction:
+            settings: Final = database_rows.ConfigRowsRepository(transaction)
+            await settings.lock_config_param(param_name)
+            row: Final = await settings.record_by_param_name(param_name)
             value, result = _edited_router_settings(None if row is None else row.param_value, fallback_key, edit)
             value_json: Final = json.dumps(dict(value))
-            await transaction.litellm_config.upsert(
-                where={"param_name": param_name},
-                data={
-                    "create": {"param_name": param_name, "param_value": value_json},
-                    "update": {"param_value": value_json},
-                },
-            )
+            await settings.upsert_setting(param_name, value_json)
         return result
 
     async def edit_param(self, param_name: str, edit: Callable[[object], tuple[object, EditedT]]) -> EditedT:
         """Change one parameter with other edits of it held off until this one commits, so two at once both
         land. ``edit`` is given its value, None while it is not set, and returns the value to save, or None to
         save nothing, with what to answer."""
-        async with self._writer.tx() as transaction:
-            await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
-            row: Final = await transaction.litellm_config.find_unique(where={"param_name": param_name})
+        async with database_transactions.transaction(self.prisma_client) as transaction:
+            settings: Final = database_rows.ConfigRowsRepository(transaction)
+            await settings.lock_config_param(param_name)
+            row: Final = await settings.record_by_param_name(param_name)
             stored: Final = None if row is None else row.param_value
             value, answer = edit(_decoded_json(stored) if isinstance(stored, str) else stored)
             if value is not None:
                 value_json: Final = json.dumps(value)
-                await transaction.litellm_config.upsert(
-                    where={"param_name": param_name},
-                    data={
-                        "create": {"param_name": param_name, "param_value": value_json},
-                        "update": {"param_value": value_json},
-                    },
-                )
+                await settings.upsert_setting(param_name, value_json)
         return answer
 
     async def delete_params_older_than(self, prefix: str, before: datetime) -> int:
         """Expire operational config records using the timestamp written by revision claims."""
-        return await self._config_table.delete_many(
-            where={"param_name": {"startswith": prefix}, "last_run_at": {"lt": before}}
-        )
+        return await database_rows.ConfigRowsRepository(self.prisma_client).delete_stale_params(prefix, before)

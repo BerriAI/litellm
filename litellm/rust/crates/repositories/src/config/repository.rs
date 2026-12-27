@@ -695,4 +695,88 @@ impl ConfigRepository {
             })
             .await
     }
+    pub async fn lock_config_param(
+        &self,
+        param_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_config_param(db, param_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_stale_params(
+        &self,
+        prefix: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_Config"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_stale_params(db, prefix, before).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn initialize_revision(
+        &self,
+        param_name: &str,
+        value: &serde_json::value::RawValue,
+        revision: i32,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_Config"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::initialize_revision(db, param_name, value, revision).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_revision(
+        &self,
+        param_name: &str,
+        value: &serde_json::value::RawValue,
+        revision: i32,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_Config"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_revision(db, param_name, value, revision).await,
+                )
+            })
+            .await
+    }
 }

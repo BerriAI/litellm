@@ -19,6 +19,8 @@ import respx
 
 from .conftest import normalize
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 # ---------------------------------------------------------------------------
 # Helpers

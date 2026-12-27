@@ -237,6 +237,7 @@ from litellm.proxy.management_helpers.model_runtime_pricing import (
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -6194,24 +6195,6 @@ _CONFIG_UNMANAGED_EXCLUSIONS: Final = frozenset(("environment_variables", "model
 _CONFIG_SECTION_VALUES: Final = TypeAdapter(Mapping[str, JsonValue])
 
 
-class _ConfigParamWhere(TypedDict):
-    param_name: ReadOnly[str]
-
-
-class _ConfigParamCreate(TypedDict):
-    param_name: ReadOnly[str]
-    param_value: ReadOnly[str]
-
-
-class _ConfigParamUpdate(TypedDict):
-    param_value: ReadOnly[str]
-
-
-class _ConfigParamUpsert(TypedDict):
-    create: ReadOnly[_ConfigParamCreate]
-    update: ReadOnly[_ConfigParamUpdate]
-
-
 class _EnvironmentVariablesConfigData(TypedDict):
     environment_variables: ReadOnly[object]
 
@@ -6924,11 +6907,9 @@ class ProxyConfig:
         removed_keys: frozenset[str],
         prisma_client: PrismaClient,
     ) -> Mapping[str, JsonValue] | None:
-        async with prisma_client.tx() as tx:
-            await tx.query_raw(CONFIG_PARAM_LOCK_SQL, section_name)
-            config_table: Final = cast("TableActions[_ConfigParamRow]", tx.litellm_config)
-            config_where: Final[_ConfigParamWhere] = {"param_name": section_name}
-            existing_row: Final[_ConfigParamRow | None] = await config_table.find_first(where=config_where)
+        async with database_transactions.transaction(prisma_client) as tx:
+            await database_rows.ConfigRowsRepository(tx).lock_config_param(section_name)
+            existing_row: Final = await database_rows.ConfigRowsRepository(tx).first_record_by_param_name(section_name)
             existing_value: Final[object] = cast(object, existing_row.param_value) if existing_row is not None else None
             existing_section: Final[Mapping[str, JsonValue]] = (
                 _CONFIG_SECTION_VALUES.validate_json(existing_value)
@@ -6949,11 +6930,7 @@ class ProxyConfig:
             if merged_section == existing_section:
                 return None
             serialized_section: Final = json.dumps(dict(merged_section))
-            config_data: Final[_ConfigParamUpsert] = {
-                "create": {"param_name": section_name, "param_value": serialized_section},
-                "update": {"param_value": serialized_section},
-            }
-            await config_table.upsert(where=config_where, data=config_data)
+            await database_rows.ConfigRowsRepository(tx).upsert_setting(section_name, serialized_section)
             return merged_section
 
     async def save_environment_variables(self, updates: dict[str, str | None]) -> None:
@@ -16373,7 +16350,7 @@ from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cl
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
-from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
+from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.table_repositories import (

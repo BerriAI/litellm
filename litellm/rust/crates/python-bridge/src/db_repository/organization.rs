@@ -432,4 +432,24 @@ impl RustOrganizationRepository {
             })?,
         )
     }
+    #[pyo3(signature = (organization_id, *, use_writer=false))]
+    fn count_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        organization_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_by_id(&organization_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

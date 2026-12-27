@@ -18,6 +18,7 @@ class UiSettingsRow(BaseModel, frozen=True):
 
 class UiSettingsRowsRepository:
     def __init__(self, client: object) -> None:
+        self._publish: Final = not isinstance(client, rust_database.QueryTransaction)
         self._repository: Final = rust_database.connected_repository(RustUiSettingsRepository, client)
 
     async def find(self, *, use_writer: bool = False) -> JsonValue:
@@ -39,5 +40,6 @@ class UiSettingsRowsRepository:
             id_value, ui_settings, new_ui_settings
         )
         result: Final = UiSettingsRow.model_validate_json(stored)
-        await publish_config_change_for_object_type("litellm_uisettings")
+        if self._publish:
+            await publish_config_change_for_object_type("litellm_uisettings")
         return result

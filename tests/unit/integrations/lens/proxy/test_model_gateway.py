@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import jwt
 import pytest
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 from starlette.exceptions import HTTPException
 
 from litellm.integrations.lens.proxy.adapter import Connection, Identity
@@ -22,6 +22,8 @@ from litellm.integrations.lens.proxy.model_gateway import (
 from litellm.integrations.lens.remote import LensConnection
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import check_model_access_helper
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 CONNECTION: Final = Connection(
     LensConnection("https://lens.test", "lens-service-fixture-32-characters"),
@@ -187,10 +189,7 @@ async def test_setup_reuses_a_key_committed_by_another_worker_during_lookup(monk
     transaction.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
     transaction.litellm_verificationtoken.find_many = AsyncMock(return_value=[object()])
 
-    async def committed_snapshot(_query: str, _token: str, _alias: str, *, model: type[BaseModel]) -> BaseModel:
-        return model.model_validate({"state": "active"})
-
-    transaction.query_first = committed_snapshot
+    transaction.query_raw = AsyncMock(return_value=[{"state": "active"}])
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", database)
 
     def transport(request: httpx.Request) -> httpx.Response:

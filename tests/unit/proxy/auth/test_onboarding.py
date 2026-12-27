@@ -22,6 +22,8 @@ from fastapi import HTTPException
 import litellm
 from litellm.proxy._types import InvitationClaim, ProxyException
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _POLICY_NO_BREACH_CHECK = {"password_policy_check_breached_passwords": False}
 
 # ---------------------------------------------------------------------------

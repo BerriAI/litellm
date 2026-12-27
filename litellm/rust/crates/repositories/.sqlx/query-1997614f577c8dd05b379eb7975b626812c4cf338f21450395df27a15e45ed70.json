@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    user_id,\n    COALESCE(SUM(spend) FILTER (WHERE date = $1), 0)::float AS daily_spend,\n    COALESCE(SUM(spend) FILTER (WHERE date >= $2), 0)::float AS monthly_spend,\n    COALESCE(SUM(spend) FILTER (WHERE date >= $3 AND date < $1), 0)::float AS baseline_spend\nFROM \"LiteLLM_DailyUserSpend\"\nWHERE date >= LEAST($2, $3) AND user_id IS NOT NULL\nGROUP BY user_id\nHAVING COALESCE(SUM(spend) FILTER (WHERE date >= $2), 0) > 0\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1997614f577c8dd05b379eb7975b626812c4cf338f21450395df27a15e45ed70"
+}

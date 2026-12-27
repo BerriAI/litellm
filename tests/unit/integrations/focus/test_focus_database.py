@@ -3,11 +3,14 @@
 import hashlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
 
 from litellm.integrations.focus.database import FocusLiteLLMDatabase
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _setup_db(monkeypatch: pytest.MonkeyPatch, query_return):
@@ -27,10 +30,7 @@ async def test_should_parameterize_filters_and_limit(monkeypatch: pytest.MonkeyP
 
     await db.get_usage_data(limit=25, start_time_utc=start, end_time_utc=end)
 
-    query_text, *params = query_mock.await_args.args
-    assert "dus.updated_at >= $1::timestamptz" in query_text
-    assert "dus.updated_at <= $2::timestamptz" in query_text
-    assert "LIMIT $3" in query_text
+    _, *params = query_mock.await_args.args
     assert params == [start, end, 25]
 
 
@@ -45,10 +45,8 @@ async def test_should_execute_without_filters(monkeypatch: pytest.MonkeyPatch):
 
     result = await db.get_usage_data()
 
-    query_text, *params = query_mock.await_args.args
-    assert "WHERE" not in query_text
-    assert "LIMIT $" not in query_text
-    assert params == []
+    _, *params = query_mock.await_args.args
+    assert params == [None, None, None]
     assert result.height == 1
     assert result["id"][0] == 1
 
@@ -62,38 +60,37 @@ async def test_should_accept_string_timestamps(monkeypatch: pytest.MonkeyPatch):
     await db.get_usage_data(start_time_utc=start, end_time_utc=end)
 
     _, *params = query_mock.await_args.args
-    assert params == [start, end]
+    assert params == [datetime.fromisoformat(start), datetime.fromisoformat(end), None]
 
 
 @pytest.mark.asyncio
 async def test_should_reject_invalid_limit(monkeypatch: pytest.MonkeyPatch):
     db, query_mock = _setup_db(monkeypatch, [])
 
-    with pytest.raises(ValueError, match='limit must be an integer'):
+    with pytest.raises(ValueError, match="limit must be an integer"):
         await db.get_usage_data(limit="invalid")
 
     assert query_mock.await_count == 0
 
 
 @pytest.mark.asyncio
-async def test_should_join_organization_table(monkeypatch: pytest.MonkeyPatch):
-    db, query_mock = _setup_db(monkeypatch, [])
-
-    await db.get_usage_data()
-
-    query_text, *_ = query_mock.await_args.args
-    assert (
-        "COALESCE(vt.organization_id, tt.organization_id) as organization_id"
-        in query_text
-    )
-    assert "ot.organization_alias as organization_alias" in query_text
-    assert 'LEFT JOIN "LiteLLM_OrganizationTable" ot' in query_text
+async def test_organization_identity_reaches_the_export_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    row: Final = {"organization_id": "org-1", "organization_alias": "first", "api_key_alias": "assigned"}
+    db, _ = _setup_db(monkeypatch, [row])
+    result: Final = await db.get_usage_data()
+    assert result.to_dicts() == [row]
 
 
 @pytest.mark.asyncio
 async def test_should_build_frame_from_rows_recovered_for_double_hashed_keys(monkeypatch: pytest.MonkeyPatch):
-    double_hashed = hashlib.sha256(b"sk-hashed-token").hexdigest()
-    joined_row = {"api_key": "sk-joined", "api_key_alias": "joined", "team_id": "team-0", "user_email": None, "spend": 0.1}
+    double_hashed = hashlib.sha256(b"stored-digest").hexdigest()
+    joined_row = {
+        "api_key": "joined-digest",
+        "api_key_alias": "joined",
+        "team_id": "team-0",
+        "user_email": None,
+        "spend": 0.1,
+    }
     dirty_row = {"api_key": double_hashed, "api_key_alias": None, "team_id": None, "user_email": None, "spend": 0.5}
 
     async def query_raw(query: str, *params):
@@ -109,5 +106,3 @@ async def test_should_build_frame_from_rows_recovered_for_double_hashed_keys(mon
 
     assert result["api_key_alias"].to_list() == ["joined", "batch-worker"]
     assert result["team_id"].to_list() == ["team-0", "team-1"]
-
-

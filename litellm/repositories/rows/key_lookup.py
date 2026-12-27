@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.repositories.rust_database import utc
 from litellm.rust_bridge._rust import RustKeyLookupRepository
 
@@ -400,3 +401,100 @@ class KeyLookupRowsRepository:
 
     async def reset_all_key_spend(self) -> int:
         return await self._repository.reset_all_key_spend()
+
+    async def collection_entities(self, entities: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.collection_entities(entities)
+        return rust_database.raw_rows(stored)
+
+    async def collection_rules(
+        self, settings: str, take: int, skip: int, kind: str | None
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.collection_rules(settings, take, skip, kind)
+        return rust_database.raw_rows(stored)
+
+    async def owner_collection_keys(
+        self, owner: str, dashboard_team: str, take: int, skip: int
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owner_collection_keys(owner, dashboard_team, take, skip)
+        return rust_database.raw_rows(stored)
+
+    async def model_key_state(self, token: str, key_alias: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.model_key_state(token, key_alias)
+        return rust_database.raw_rows(stored)
+
+    async def lock_model_key(self, identity: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_model_key(identity)
+        return rust_database.raw_rows(stored)
+
+    async def insert_with_budget(self, values: Mapping[str, object]) -> "LiteLLM_VerificationToken":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.insert_with_budget(
+            encode_fields(
+                values,
+                (
+                    "key_id",
+                    "token",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_limits",
+                ),
+            )
+        )
+        return LiteLLM_VerificationToken.model_validate_json(stored)

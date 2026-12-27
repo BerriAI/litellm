@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'updated_at', to_char(result.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    dus.id,\n    dus.date,\n    dus.user_id,\n    dus.api_key,\n    dus.model,\n    dus.model_group,\n    dus.custom_llm_provider,\n    dus.prompt_tokens,\n    dus.completion_tokens,\n    dus.spend,\n    dus.api_requests,\n    dus.successful_requests,\n    dus.failed_requests,\n    dus.cache_creation_input_tokens,\n    dus.cache_read_input_tokens,\n    dus.created_at,\n    dus.updated_at,\n    vt.team_id,\n    vt.key_alias as api_key_alias,\n    tt.team_alias,\n    ut.user_email as user_email,\n    COALESCE(vt.organization_id, tt.organization_id) as organization_id,\n    ot.organization_alias as organization_alias\nFROM \"LiteLLM_DailyUserSpend\" dus\nLEFT JOIN \"LiteLLM_VerificationToken\" vt ON dus.api_key = vt.token\nLEFT JOIN \"LiteLLM_TeamTable\" tt ON vt.team_id = tt.team_id\nLEFT JOIN \"LiteLLM_UserTable\" ut ON dus.user_id = ut.user_id\nLEFT JOIN \"LiteLLM_OrganizationTable\" ot\n    ON ot.organization_id = COALESCE(vt.organization_id, tt.organization_id)\nWHERE ($1::timestamptz IS NULL OR dus.updated_at >= ($1 AT TIME ZONE 'UTC'))\n  AND ($2::timestamptz IS NULL OR dus.updated_at <= ($2 AT TIME ZONE 'UTC'))\nORDER BY dus.date DESC, dus.created_at DESC\nLIMIT $3::bigint\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f8623e2b508fb10239c416933875b769bfd6d65543099c82a379d4c28482daec"
+}
