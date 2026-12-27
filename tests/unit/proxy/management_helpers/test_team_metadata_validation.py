@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
-
+from pydantic import JsonValue, ValidationError
 
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_helpers.team_metadata_validation import (
@@ -20,7 +20,8 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
     run_team_metadata_validation,
     validate_team_metadata_if_configured,
 )
-from pydantic import JsonValue, ValidationError
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio
@@ -49,21 +50,25 @@ async def test_lens_policy_rejects_non_boolean_values_without_a_custom_validator
 async def test_valid_lens_policy_is_accepted_for_team_creation_and_updates(
     enabled: bool | None, operation: Literal["create", "update"]
 ) -> None:
-    assert await validate_team_metadata_if_configured(
-        operation=operation,
-        metadata={"lens_enabled": enabled},
-        existing_metadata=None,
-        team_id="team-1",
-        team_alias=None,
-        user_api_key_dict=UserAPIKeyAuth(),
-        registry=TeamMetadataValidatorRegistry(),
-    ) is None
+    assert (
+        await validate_team_metadata_if_configured(
+            operation=operation,
+            metadata={"lens_enabled": enabled},
+            existing_metadata=None,
+            team_id="team-1",
+            team_alias=None,
+            user_api_key_dict=UserAPIKeyAuth(),
+            registry=TeamMetadataValidatorRegistry(),
+        )
+        is None
+    )
 
 
 def _registry_with(validator):
     registry = TeamMetadataValidatorRegistry()
     registry.set(validator)
     return registry
+
 
 UNAVAILABLE_MESSAGE = "validation system down, contact ops"
 
@@ -321,12 +326,11 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-from tests.unit.proxy.management_helpers import team_metadata_validator_impls as impls
-
 from litellm.proxy._types import ProxyException
 from litellm.proxy.management_helpers.team_metadata_validation import (
     TEAM_METADATA_VALIDATOR_REGISTRY,
 )
+from tests.unit.proxy.management_helpers import team_metadata_validator_impls as impls
 
 
 class _CostCenterServiceHandler(BaseHTTPRequestHandler):
@@ -387,7 +391,7 @@ def _configured(validator):
 async def _drive_create(metadata, mock_sink=None):
     from fastapi import Request
 
-    from litellm.proxy._types import LiteLLM_TeamTable, NewTeamRequest
+    from litellm.proxy._types import NewTeamRequest
     from litellm.proxy.management_endpoints.team_endpoints import new_team
 
     with (
@@ -448,9 +452,7 @@ async def _drive_update(kind, existing_metadata, payload):
         ),
     ):
         pc.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
-        pc.db.litellm_teamtable.update = AsyncMock(
-            return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix")
-        )
+        pc.db.litellm_teamtable.update = AsyncMock(return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix"))
         pc.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
 
         req = Mock(spec=Request)
@@ -608,6 +610,7 @@ async def test_http_validator_service_outage_fails_closed(monkeypatch, kind, exi
     monkeypatch.setenv("TEAM_METADATA_VALIDATION_SERVICE_URL", _closed_port_url())
 
     with _configured(impls.validate_via_http):
+
         async def _drive():
             if kind == "create":
                 await _drive_create(metadata=request_payload)
@@ -706,7 +709,7 @@ async def test_non_callable_validator_is_rejected_with_clean_500():
 
 
 def test_parse_schema_duplicate_error_lists_offending_keys():
-    with pytest.raises(ValueError, match='team_metadata_schema contains duplicate keys: app_name') as exc_info:
+    with pytest.raises(ValueError, match="team_metadata_schema contains duplicate keys: app_name") as exc_info:
         parse_team_metadata_schema(
             [{"key": "cost_center"}, {"key": "app_name"}, {"key": "cost_center"}, {"key": "app_name"}]
         )
