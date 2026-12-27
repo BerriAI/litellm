@@ -1080,6 +1080,8 @@ _THINKING_SWITCHES_SCHEMA: Final = {
             "reasoning.enabled",
             "chat_template_kwargs.thinking",
             "chat_template_kwargs.enable_thinking",
+            "chat_template_args.thinking",
+            "chat_template_args.enable_thinking",
         ],
     },
     "uniqueItems": True,

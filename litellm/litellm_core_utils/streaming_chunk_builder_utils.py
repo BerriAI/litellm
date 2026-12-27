@@ -1683,15 +1683,29 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
             provider_reported_usage_cost(
-                chunk_usage(chunk),
-                LlmProviders.OPENCODE_GO.value,
+                _opencode_chunk_usage(chunk),
+                logged_provider,
                 bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None)),
             )
             for chunk in reversed(chunks)

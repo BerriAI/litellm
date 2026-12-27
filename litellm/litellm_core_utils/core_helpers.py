@@ -1402,7 +1402,7 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
+PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode", "opencode_go"})
 
 BILL_PROVIDER_REPORTED_COST: Final = "bill_provider_reported_cost"
 
@@ -1480,7 +1480,7 @@ def _billed_usage_block(response: object) -> object:
     return response.provider_usage if isinstance(response, RerankResponse) else _usage_field(response, "usage")
 
 
-_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
+_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode", "opencode_go"})
 
 
 def reports_native_messages_cost(custom_llm_provider: object, bill_provider_reported_cost: bool = False) -> bool:
@@ -1509,14 +1509,28 @@ def provider_reported_usage_cost(
 ) -> float | None:
     """The request cost a provider states on its usage block, as a number or a breakdown with ``total_cost``.
 
+    OpenCode Console charges ``usage.cost`` (zero on free requests) and falls back to ``usage.opencode.list_cost``.
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan. A
-    deployment that bills its provider's reported cost is billed ``usage.cost`` there too.
+    deployment that bills its provider's reported cost is billed ``usage.cost`` on both, with no ``list_cost``
+    fallback.
     EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
     sends no ``usage.tool_usage`` count for them (a Linkup web search).
     """
-    if custom_llm_provider == "opencode_go" and not bill_provider_reported_cost:
-        return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"), refuses_negative=False)
+    if not bill_provider_reported_cost:
+        if custom_llm_provider == "opencode_go":
+            return _reported_cost_value(
+                _usage_field(_usage_field(usage, "opencode"), "list_cost"), refuses_negative=False
+            )
+        if custom_llm_provider == "opencode":
+            cost: Final = _reported_cost_value(_usage_field(usage, "cost"), refuses_negative=False)
+            return (
+                cost
+                if cost is not None
+                else _reported_cost_value(
+                    _usage_field(_usage_field(usage, "opencode"), "list_cost"), refuses_negative=False
+                )
+            )
     if custom_llm_provider == "empiriolabs":
         return _reported_cost_value(_usage_field(usage, "cost_usd"), refuses_negative=bill_provider_reported_cost)
     return _reported_cost_value(_usage_field(usage, "cost"), refuses_negative=bill_provider_reported_cost)

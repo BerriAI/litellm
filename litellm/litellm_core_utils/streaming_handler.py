@@ -172,7 +172,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value}
+    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value}
 )
 
 
@@ -3082,7 +3082,7 @@ class CustomStreamWrapper:
                     if response is None:
                         continue
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
@@ -3301,7 +3301,7 @@ class CustomStreamWrapper:
                         continue
 
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
 
                     if processed_chunk.choices:

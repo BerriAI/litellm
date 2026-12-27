@@ -261,6 +261,31 @@ _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_toke
 )
 
 
+def annotations_within_text(
+    annotations: Sequence[GenericResponseOutputItemContentAnnotation], start: int, end: int | None
+) -> Sequence[GenericResponseOutputItemContentAnnotation]:
+    """
+    The annotations of a turn's whole text that start inside ``[start, end)``,
+    counted from ``start`` and cut off at ``end``. ``end`` is ``None`` for the
+    last text, which also keeps the annotations that have no position.
+    """
+    return [
+        annotation.model_copy(
+            update={
+                "start_index": annotation.start_index - start,
+                "end_index": None
+                if annotation.end_index is None
+                else (annotation.end_index if end is None else min(annotation.end_index, end)) - start,
+            }
+        )
+        if annotation.start_index is not None
+        else annotation
+        for annotation in annotations
+        if (end is None if annotation.start_index is None else start <= annotation.start_index)
+        and (end is None or annotation.start_index is None or annotation.start_index < end)
+    ]
+
+
 class _EchoedResponsesRequestParams(TypedDict, total=False):
     """Responses API request fields that the response object echoes back."""
 
@@ -959,15 +984,35 @@ def _turns_with_an_unreplayed_tool_step(
     return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
 
 
-def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
-    blocks: Final = tuple(
+def _thinking_blocks_of(reasoning_messages: Sequence[object]) -> tuple[object, ...]:
+    return tuple(
         chain.from_iterable(
             as_object_list((as_str_mapping(message) or {}).get("thinking_blocks")) or ()
             for message in reasoning_messages
         )
     )
+
+
+def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import is_narration_block
+
+    blocks: Final = _thinking_blocks_of(reasoning_messages)
     return len(blocks) > 1 and all(
-        message_field(block, "type") == "thinking" and message_field(block, "text_offset") is None for block in blocks
+        message_field(block, "type") == "thinking"
+        and message_field(block, "text_offset") is None
+        and not is_narration_block(block)
+        for block in blocks
+    )
+
+
+def _are_written_by_a_model_that_does_not_bind_them(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo, thinking_block_writer
+
+    writers: Final = frozenset(map(thinking_block_writer, _thinking_blocks_of(reasoning_messages)))
+    return bool(writers) and not any(
+        writer is None
+        or AnthropicModelInfo.supports_model_capability(writer, "supports_thinking_block_binding", "anthropic")
+        for writer in writers
     )
 
 
@@ -988,6 +1033,31 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
         and text_runs_end_in_a_client_tool_call[index + 1]
+    )
+
+
+def _reasoning_items_of_a_text_only_answer(input_items: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
+        return item.get("type") == "reasoning" or _is_assistant_text_item(item)
+
+    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
+        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+    def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
+        return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
+
+    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
+    )[:0:-1]
+    text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
+    )[:0:-1]
+    return frozenset(
+        index
+        for index, item in enumerate(input_items)
+        if item.get("type") == "reasoning"
+        and text_follows_in_answer[index]
+        and not answers_end_in_a_client_tool_call[index]
     )
 
 
@@ -1433,6 +1503,19 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     except BadRequestError:
         return False
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
+def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            == "snowflake"
+        )
+    except BadRequestError:
+        return False
 
 
 def target_writes_thinking_blocks_apart(model: str, custom_llm_provider: str | None) -> bool:
@@ -1986,7 +2069,7 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-            request_has_remote_mcp=False if target_binds_thinking_blocks(model, custom_llm_provider) else None,
+            target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
         converted_messages: Final = (
@@ -2096,6 +2179,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
     ) -> list[
         AllMessageValues
@@ -2189,6 +2273,7 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            target_binds_thinking_blocks=target_binds_thinking_blocks,
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart,
         )
         try:
@@ -2430,6 +2515,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
@@ -2443,17 +2529,25 @@ class LiteLLMCompletionResponsesConfig:
         ``request_has_remote_mcp`` is on when the request offers a remote MCP
         tool. Claude returns no item for a remote MCP step, so the thinking
         blocks it wrote on both sides of that step arrive in one reasoning item
-        and every turn is read as one that may hold such a step. It stays off
-        for a model that binds thinking blocks to their history, which writes
-        several blocks in a row with no step between them and rejects a turn
-        resent without any of them.
+        and every turn is read as one that may hold such a step.
+
+        ``target_binds_thinking_blocks`` is on for a model that binds thinking
+        blocks to their history. It writes several blocks in a row with no step
+        between them and rejects a turn resent without any of them, so its own
+        turns keep every block. A turn an older Claude model wrote is still read
+        as one that may hold a remote MCP step, except for a reasoning item of
+        an answer that is only text. That item is replayed the same with or without a
+        remote MCP tool, since this model also rejects a block it did not see on
+        an earlier turn of the same chat.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
         a reasoning item holding several unmarked blocks ahead of text and a
         client tool call was saved before blocks recorded their place, with
         text between them. That item keeps only its newest block, since Claude
-        rejects the blocks side by side.
+        rejects the blocks side by side. It is also on for a name that hides a
+        model that does bind them, such as an inference profile ARN, so an item
+        with a narration block, which only those models write, keeps every block.
         """
         messages: list[
             AllMessageValues
@@ -2475,12 +2569,17 @@ class LiteLLMCompletionResponsesConfig:
                 frozenset[int]()
                 if not replay_reasoning
                 else frozenset(turns)
-                if request_has_remote_mcp
+                if request_has_remote_mcp and not target_binds_thinking_blocks
                 else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
                 _reasoning_items_before_text_and_a_client_tool_call(input_items)
                 if replay_reasoning and target_writes_thinking_blocks_apart
+                else frozenset[int]()
+            )
+            reasoning_items_of_a_text_only_answer: Final = (
+                _reasoning_items_of_a_text_only_answer(input_items)
+                if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
                 else frozenset[int]()
             )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
@@ -2505,7 +2604,19 @@ class LiteLLMCompletionResponsesConfig:
                     index in reasoning_items_before_text_and_a_client_tool_call
                     and _are_side_by_side_thinking_blocks_of_unknown_place(chat_completion_messages)
                 )
-                if sits_in_a_turn_with_an_unreplayed_tool_step or holds_blocks_of_unknown_place:
+                may_surround_an_unreplayed_remote_mcp_step = (
+                    replay_reasoning
+                    and request_has_remote_mcp
+                    and target_binds_thinking_blocks
+                    and _input.get("type") == "reasoning"
+                    and index not in reasoning_items_of_a_text_only_answer
+                    and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
+                )
+                if (
+                    sits_in_a_turn_with_an_unreplayed_tool_step
+                    or holds_blocks_of_unknown_place
+                    or may_surround_an_unreplayed_remote_mcp_step
+                ):
                     reasoning_run_start = _trailing_reasoning_run_start(messages)
                     messages[reasoning_run_start:] = _with_only_the_newest_thinking_block_per_step(
                         (*messages[reasoning_run_start:], *chat_completion_messages)
@@ -2651,8 +2762,8 @@ class LiteLLMCompletionResponsesConfig:
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
         of the run. A plain text answer keeps only blocks whose place is known:
-        all of them when their text offsets place them or they follow their
-        own text item, else the blocks marked as written before any text, and
+        all of them when their text offsets place them, else the first one that
+        follows its own text item, else the first one written before any text, and
         none when several carry no marks, since its text parts arrive joined
         and nothing then records whether Claude wrote text before them. Any other
         assistant message keeps only the newest one, including
@@ -2668,9 +2779,11 @@ class LiteLLMCompletionResponsesConfig:
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
         reasoning message is preserved so the reasoning is still passed back,
-        with the blocks written before any text, or the first block when none
-        is marked. After a plain text answer it keeps its blocks only when they
-        follow that text item, and after any other answer only the newest.
+        with the first block written before any text. After a plain text answer
+        it keeps its first block only when that one follows the text item, and
+        after any other answer only the newest. Only one block goes back at
+        each of these places, since the silent server tool steps Claude wrote
+        between two blocks are not recorded either.
         """
 
         def _role(msg: object) -> str:
@@ -2761,9 +2874,9 @@ class LiteLLMCompletionResponsesConfig:
             if text_split_at_thinking_blocks(_content(msg), blocks) is not None:
                 return blocks
             if follows_its_text and _written_after_text(blocks[0]):
-                return blocks
+                return blocks[:1]
             if any(map(_written_after_text, blocks)):
-                return _opening_blocks(blocks)
+                return _opening_blocks(blocks)[:1]
             return blocks if len(blocks) <= 1 else ()
 
         def _kept_blocks(
@@ -2785,12 +2898,10 @@ class LiteLLMCompletionResponsesConfig:
             previous: object | None,
         ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
             if previous is not None and _answers_in_plain_text(previous):
-                return blocks if blocks and _written_after_text(blocks[0]) else ()
+                return blocks[:1] if blocks and _written_after_text(blocks[0]) else ()
             if previous is not None and _role(previous) == "assistant":
                 return blocks[-1:]
-            if any(map(_written_after_text, blocks)):
-                return _opening_blocks(blocks)
-            return blocks[:1]
+            return _opening_blocks(blocks)[:1] if any(map(_written_after_text, blocks)) else blocks[:1]
 
         def _apply_pending(
             msg: object,
@@ -4858,6 +4969,7 @@ class LiteLLMCompletionResponsesConfig:
             )
             for index, run in enumerate(runs)
         )
+        text_ends: Final = tuple(accumulate(map(len, texts)))
         messages: Final = tuple(
             message.model_copy(
                 update={
@@ -4867,7 +4979,13 @@ class LiteLLMCompletionResponsesConfig:
                         OutputText(
                             type="output_text",
                             text=text,
-                            annotations=output_text.annotations if index == len(texts) - 1 else [],
+                            annotations=[
+                                *annotations_within_text(
+                                    output_text.annotations or (),
+                                    text_ends[index - 1] if index else 0,
+                                    text_ends[index] if index < len(texts) - 1 else None,
+                                )
+                            ],
                         ),
                         *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
                     ],
