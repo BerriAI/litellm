@@ -23,6 +23,8 @@ from litellm.proxy.common_utils.key_expiry_alert_manager import KeyExpiryAlertMa
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 NOW: Final = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 
 

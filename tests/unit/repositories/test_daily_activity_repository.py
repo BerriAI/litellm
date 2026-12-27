@@ -35,6 +35,8 @@ from litellm.types.repositories.daily_activity import (
     UserSpendRow,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @dataclass(frozen=True, slots=True)
 class _FakeVerificationToken:

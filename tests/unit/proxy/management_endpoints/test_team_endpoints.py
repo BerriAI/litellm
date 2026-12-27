@@ -15486,9 +15486,9 @@ async def test_roster_user_ids_for_email_match_what_team_info_shows(email, user_
     )
     find_many = AsyncMock(return_value=[_user_row(user_id, user_email) for user_id, user_email in user_rows])
 
-    with patch.object(team_endpoints, "UserRepository") as repo:
-        repo.return_value.table.find_many = find_many
-        resolved = await team_endpoints._roster_user_ids_for_email(MagicMock(), roster, email)
+    client: Final = MagicMock()
+    client.writer_db.litellm_usertable.find_many = find_many
+    resolved = await team_endpoints._roster_user_ids_for_email(client, roster, email)
 
     assert resolved == expected
     assert find_many.await_count == user_lookups
@@ -15508,9 +15508,9 @@ async def test_roster_user_ids_for_email_skips_the_user_table_when_every_roster_
     )
     find_many = AsyncMock(return_value=[])
 
-    with patch.object(team_endpoints, "UserRepository") as repo:
-        repo.return_value.table.find_many = find_many
-        resolved = await team_endpoints._roster_user_ids_for_email(MagicMock(), roster, "member@example.com")
+    client: Final = MagicMock()
+    client.writer_db.litellm_usertable.find_many = find_many
+    resolved = await team_endpoints._roster_user_ids_for_email(client, roster, "member@example.com")
 
     assert resolved == ("member",)
     find_many.assert_not_awaited()
@@ -15526,9 +15526,9 @@ async def test_roster_user_ids_for_email_returns_every_roster_entry_showing_that
     )
     find_many = AsyncMock(return_value=[_user_row("earlier-email-on-user-row", "shared@example.com")])
 
-    with patch.object(team_endpoints, "UserRepository") as repo:
-        repo.return_value.table.find_many = find_many
-        resolved = await team_endpoints._roster_user_ids_for_email(MagicMock(), roster, "shared@example.com")
+    client: Final = MagicMock()
+    client.writer_db.litellm_usertable.find_many = find_many
+    resolved = await team_endpoints._roster_user_ids_for_email(client, roster, "shared@example.com")
 
     assert resolved == ("earlier-email-on-user-row", "later-email-on-roster")
 

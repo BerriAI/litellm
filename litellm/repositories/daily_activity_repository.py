@@ -71,7 +71,7 @@ class _VerificationTokenRow(BaseModel, frozen=True, from_attributes=True):
     metadata: Mapping[str, object] | None
 
 
-class _DeletedVerificationTokenRow(_VerificationTokenRow):
+class _DeletedVerificationTokenRow(_VerificationTokenRow, frozen=True):
     deleted_at: datetime
 
 

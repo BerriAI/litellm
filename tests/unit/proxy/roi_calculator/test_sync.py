@@ -22,6 +22,8 @@ from litellm.types.roi_calculator import (
     ROISyncStatus,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _PULL_LIST_JSON: Final = """[
   {
     "number": 42,

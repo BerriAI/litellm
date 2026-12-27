@@ -27,6 +27,8 @@ from litellm.types.proxy.model_deprecation import (
     SuccessorModelSource,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 NOW = datetime(2026, 11, 1, tzinfo=timezone.utc)
 
 
@@ -173,7 +175,8 @@ async def test_should_dedupe_model_aliases_and_skip_models_with_no_observed_owne
 async def test_should_scope_usage_to_current_owners_and_admins_excluding_former_admins_across_pages(
     monkeypatch,
 ):
-    instance = module.ModelDeprecationEmailSender(MagicMock())
+    client: Final = MagicMock()
+    instance = module.ModelDeprecationEmailSender(client)
     monkeypatch.setattr(module, "_PAGE_SIZE", 2)
     grouped = AsyncMock(
         side_effect=[
@@ -184,22 +187,14 @@ async def test_should_scope_usage_to_current_owners_and_admins_excluding_former_
             [{"api_key": "three", "_sum": {"api_requests": 30}}],
         ]
     )
-    monkeypatch.setattr(
-        module.DailyUserSpendRepository,
-        "table",
-        property(lambda _: MagicMock(group_by=grouped)),
-    )
+    client.db.litellm_dailyuserspend.group_by = grouped
     keys = [
         LiteLLM_VerificationToken(token="one", user_id="alice", team_id="research"),
         LiteLLM_VerificationToken(token="two", user_id="alice"),
         LiteLLM_VerificationToken(token="three", user_id="bob", team_id="research"),
     ]
 
-    async def key_rows(_, field, values):
-        ids = set(values)
-        return [key for key in keys if key.token in ids]
-
-    monkeypatch.setattr(module.VerificationTokenRepository, "find_many_in", key_rows)
+    client.db.litellm_verificationtoken.find_many = AsyncMock(side_effect=(keys[:2], keys[2:]))
     team = LiteLLM_TeamTable(
         team_id="research",
         team_alias="Research",
@@ -210,15 +205,10 @@ async def test_should_scope_usage_to_current_owners_and_admins_excluding_former_
         ],
     )
 
-    async def team_rows(_, field, values):
-        return [team] if "research" in values else []
-
-    monkeypatch.setattr(module.TeamRepository, "find_many_in", team_rows)
-
-    async def user_rows(_, field, values):
-        return [LiteLLM_UserTable(user_id=user_id, user_email=f"{user_id}@example.com") for user_id in values]
-
-    monkeypatch.setattr(module.UserRepository, "find_many_in", user_rows)
+    client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+    client.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[LiteLLM_UserTable(user_id=who, user_email=f"{who}@example.com") for who in ("alice", "bob")]
+    )
     impacts = await instance._impacts("gemini/gemini-2.5-pro", date(2026, 10, 3), NOW.date())
     assert set(impacts) == {"alice@example.com", "bob@example.com"}
     assert impacts["alice@example.com"].requests == 30

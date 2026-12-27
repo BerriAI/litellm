@@ -27,6 +27,8 @@ from litellm.proxy.utils import hash_token
 from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _FakeClock:
     def __init__(self) -> None:

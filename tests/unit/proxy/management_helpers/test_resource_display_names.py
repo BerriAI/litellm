@@ -14,6 +14,8 @@ from litellm.proxy.management_helpers.resource_display_names import (
 from litellm.types.agents import AgentResponse
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _table(rows=()):
     return types.SimpleNamespace(find_many=AsyncMock(return_value=list(rows)))
