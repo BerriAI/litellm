@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.constants import JWT_SESSION_KEY_PREFIX
+from litellm.constants import JWT_SESSION_KEY_HASHED_USER_ID_PREFIX, JWT_SESSION_KEY_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -148,7 +148,10 @@ _ROLLUP_WITH_OWNER: Final = f"""
     FROM {{rollup}}
     LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
     CROSS JOIN LATERAL (
-        SELECT COALESCE(vt.user_id, substring(rollup.api_key FROM '^{JWT_SESSION_KEY_PREFIX}-(.+)$')) AS user_id
+        SELECT COALESCE(
+            vt.user_id,
+            substring(rollup.api_key FROM '^{JWT_SESSION_KEY_PREFIX}-(?!{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX})(.+)$')
+        ) AS user_id
     ) owner
 """
 
@@ -740,9 +743,13 @@ async def get_per_user_analytics(
         top_tag AS (
             SELECT DISTINCT ON (owner.user_id) owner.user_id, rollup.tag
             {_ROLLUP_WITH_OWNER.format(rollup='"LiteLLM_DailyTagSpend" rollup')}
-            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "rollup.tag LIKE 'User-Agent:%'"}
+            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "TRUE"}
             GROUP BY owner.user_id, rollup.tag
-            ORDER BY owner.user_id, SUM(rollup.api_requests) DESC, rollup.tag
+            ORDER BY
+                owner.user_id,
+                {"" if tag_condition else "(rollup.tag LIKE 'User-Agent:%') DESC,"}
+                SUM(rollup.api_requests) DESC,
+                rollup.tag
         )
         SELECT
             ut.user_id,

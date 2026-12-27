@@ -12,6 +12,7 @@ spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 import asyncio
 import json
 import os
+import queue
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ import respx
 
 import litellm
 from litellm.integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import StandardLoggingGuardrailInformation
@@ -127,6 +129,28 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
         "team:payments"
     ]
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected"),
+    [
+        ({"litellm_session_id": "conversation-1", "metadata": {}}, {"session_id": "conversation-1"}),
+        ({"metadata": {"session_id": "conversation-1"}}, {"session_id": "conversation-1"}),
+        ({"metadata": {}}, {}),
+        ({"litellm_session_id": "", "metadata": {}}, {}),
+        (get_litellm_params(metadata={"trace_id": "trace-1"}), {}),
+    ],
+    ids=["request-session", "metadata-session", "no-session", "empty-session", "trace-id-only"],
+)
+def test_a_span_carries_the_session_id_only_when_the_request_has_one(
+    logger: DataDogLLMObsLogger, litellm_params: dict[str, object], expected: dict[str, str]
+) -> None:
+    kwargs: Final = {**build_payload(), "litellm_params": litellm_params}
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    span: Final = json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
+
+    assert {key: value for key, value in span.items() if key == "session_id"} == expected
 
 
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])
@@ -1444,6 +1468,106 @@ async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_
     await sent.wait()
 
     assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+class _AppThreadWithItsOwnEventLoop:
+    def __init__(self) -> None:
+        self._ready: Final = threading.Event()
+        self._thread: Final = threading.Thread(target=lambda: asyncio.run(self._serve()))
+        self._thread.start()
+        assert self._ready.wait(timeout=30)
+
+    async def _serve(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self._done = asyncio.Event()
+        self._ready.set()
+        _ = await self._done.wait()
+
+    def log_one_call(self, logger: DataDogLLMObsLogger) -> None:
+        start: Final = datetime(2026, 9, 1, 12, 0, 0)
+        asyncio.run_coroutine_threadsafe(
+            logger.async_log_success_event(build_payload(), None, start, start + timedelta(seconds=2)), self.loop
+        ).result(timeout=30)
+
+    def exit(self) -> None:
+        if self._thread.is_alive():
+            _ = self.loop.call_soon_threadsafe(self._done.set)
+        self._thread.join(timeout=30)
+
+
+_FlushTimer = tuple[asyncio.AbstractEventLoop, asyncio.Event]
+
+
+@pytest.fixture
+def flush_timers(monkeypatch: pytest.MonkeyPatch) -> "queue.Queue[_FlushTimer]":
+    armed: Final[queue.Queue[_FlushTimer]] = queue.Queue()
+
+    async def sleep_until_the_test_fires_the_timer(_: float) -> None:
+        fired: Final = asyncio.Event()
+        armed.put((asyncio.get_running_loop(), fired))
+        _ = await fired.wait()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep_until_the_test_fires_the_timer)
+    return armed
+
+
+@pytest.fixture
+def spans_reaching_datadog(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter
+) -> "queue.Queue[int]":
+    batches: Final[queue.Queue[int]] = queue.Queue()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        batches.put(len(json.loads(request.content)["data"]["attributes"]["spans"]))
+        return httpx.Response(202)
+
+    _ = respx_mock.post(INTAKE_URL).mock(side_effect=accept)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    return batches
+
+
+def test_app_logging_from_two_event_loops_in_turn_arms_one_flush_timer_and_sends_every_span(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    flush_timers: "queue.Queue[_FlushTimer]",
+    spans_reaching_datadog: "queue.Queue[int]",
+) -> None:
+    first: Final = _AppThreadWithItsOwnEventLoop()
+    second: Final = _AppThreadWithItsOwnEventLoop()
+    try:
+        for app_thread in (first, second, first, second, first, second):
+            app_thread.log_one_call(logger_built_without_event_loop)
+
+        timer_loop, fire = flush_timers.get(timeout=30)
+        assert flush_timers.empty(), "each switch between event loops must not arm another flush timer"
+        _ = timer_loop.call_soon_threadsafe(fire.set)
+
+        assert spans_reaching_datadog.get(timeout=30) == 6
+    finally:
+        first.exit()
+        second.exit()
+
+
+def test_spans_queued_from_a_second_event_loop_are_still_sent_after_the_first_loop_exits(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    flush_timers: "queue.Queue[_FlushTimer]",
+    spans_reaching_datadog: "queue.Queue[int]",
+) -> None:
+    first: Final = _AppThreadWithItsOwnEventLoop()
+    second: Final = _AppThreadWithItsOwnEventLoop()
+    try:
+        first.log_one_call(logger_built_without_event_loop)
+        second.log_one_call(logger_built_without_event_loop)
+        assert flush_timers.get(timeout=30)[0] is first.loop
+        first.exit()
+
+        timer_loop, fire = flush_timers.get(timeout=30)
+        assert timer_loop is second.loop, "the loop that is still running must take over the flush timer"
+        _ = timer_loop.call_soon_threadsafe(fire.set)
+
+        assert spans_reaching_datadog.get(timeout=30) == 2
+    finally:
+        first.exit()
+        second.exit()
 
 
 def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(

@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import secrets
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -614,9 +616,7 @@ FROM "LiteLLM_DailyUserSpend" WHERE api_key IN (%s, %s) GROUP BY api_key, user_i
 
 
 def _per_user_analytics(proxy: Gateway, users: frozenset[str], params: Mapping[str, str]) -> dict[str, JsonValue]:
-    response: Final = proxy.request(
-        "GET", "/tag/user-agent/per-user-analytics", params={"page_size": "1000", **params}
-    )
+    response: Final = proxy.request("GET", "/tag/user-agent/per-user-analytics", params={"page_size": "1000", **params})
     assert response.status_code == 200, response.text
     return {row["user_id"]: row for row in response.json()["results"] if row["user_id"] in users}
 
@@ -628,9 +628,10 @@ def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
         alice: Final = scenario.user(user_role="internal_user", user_email=f"alice-{uuid.uuid4().hex}@example.com")
         bob: Final = scenario.user(user_role="internal_user", user_email=f"bob-{uuid.uuid4().hex}@example.com")
+        hashed_key_user: Final = scenario.user(user_id=f"sha256:{uuid.uuid4().hex}", user_role="internal_user")
         team: Final = scenario.team(
             models=[model],
-            members_with_roles=[{"role": "user", "user_id": alice}, {"role": "user", "user_id": bob}],
+            members_with_roles=[{"role": "user", "user_id": user} for user in (alice, bob, hashed_key_user)],
         )
         sent: Final = {
             user: [
@@ -649,6 +650,24 @@ def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_
             alice: [200, 200],
             bob: [200],
         }, [response.text for responses in sent.values() for response in responses]
+        hashed_user_id: Final = f"sha256:{hashlib.sha256(hashed_key_user.encode()).hexdigest()}"
+        hashed_key_call: Final = proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": f"per user {uuid.uuid4().hex}"}]},
+            key=keyless_proxy.token(team, hashed_key_user),
+            headers={"User-Agent": PER_USER_ANALYTICS_AGENT},
+        )
+        assert hashed_key_call.status_code == 200, hashed_key_call.text
+        eventually(
+            lambda: proxy.rows(
+                """SELECT api_key FROM "LiteLLM_DailyTagSpend" WHERE api_key = %s
+                UNION ALL SELECT api_key FROM "LiteLLM_DailyUserSpend" WHERE api_key = %s""",
+                (f"jwt-session-{hashed_user_id}",) * 2,
+            ),
+            lambda found: len(found) >= 3,
+            seconds=70,
+        )
         session_keys: Final = (f"jwt-session-{alice}", f"jwt-session-{bob}")
         rollups: Final = eventually(
             lambda: {
@@ -691,3 +710,36 @@ def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_
 
         assert _per_user_analytics(proxy, frozenset(sent), {}) == expected
         assert _per_user_analytics(proxy, frozenset(sent), {"tag_filters": "User-Agent: jwtcli"}) == expected
+        assert _per_user_analytics(proxy, frozenset({hashed_user_id}), {}) == {}
+        assert _per_user_analytics(proxy, frozenset({hashed_user_id}), {"tag_filters": "User-Agent: jwtcli"}) == {}
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_a_very_long_user_id_does_not_drop_the_daily_rows_flushed_with_it(keyless_proxy: CustomAuthProxy) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        long_user: Final = scenario.user(user_id=secrets.token_hex(1200), user_role="internal_user")
+        key_user: Final = scenario.user(user_id=f"key-user-{uuid.uuid4().hex}", user_role="internal_user")
+        model: Final = scenario.model()
+        team: Final = scenario.team(
+            models=[model], members_with_roles=[{"role": "user", "user_id": user} for user in (long_user, key_user)]
+        )
+
+        for _ in range(3):
+            assert _chat(proxy, model, keyless_proxy.token(team, long_user)).status_code == 200
+            assert _chat(proxy, model, keyless_proxy.token(team, key_user)).status_code == 200
+
+        rows: Final = eventually(
+            lambda: proxy.rows(
+                """SELECT user_id, min(api_key) AS api_key, sum(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend"
+                WHERE user_id IN (%s, %s) GROUP BY user_id""",
+                (long_user, key_user),
+            ),
+            lambda found: sum(row["requests"] for row in found) == 6,
+            seconds=70,
+        )
+
+        assert {row["user_id"]: row["requests"] for row in rows} == {long_user: 3, key_user: 3}
+        assert next(row["api_key"] for row in rows if row["user_id"] == long_user) == (
+            f"jwt-session-sha256:{hashlib.sha256(long_user.encode()).hexdigest()}"
+        )
