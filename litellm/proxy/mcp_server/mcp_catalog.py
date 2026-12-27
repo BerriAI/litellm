@@ -159,6 +159,7 @@ def auth_method_for_new_client(
         ),
         None,
     )
-    if method == "client_secret_basic" and not submitted.get("client_secret"):
+    secret: Final = submitted.get("client_secret", server.client_secret)
+    if method == "client_secret_basic" and not secret:
         return None
     return method
