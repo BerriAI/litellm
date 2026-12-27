@@ -1774,7 +1774,7 @@ MIXED_TEAM_DEPLOYMENT: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("pinned", "failover"), [("team", "shared"), ("shared", "team")])
-@pytest.mark.parametrize("requested", ["g", "an-alias-of-g"])
+@pytest.mark.parametrize("requested", ["g", "an-alias-of-g", "an-auto-router"])
 async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(
     pinned: str, failover: str, requested: str
 ):
@@ -1784,7 +1784,9 @@ async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(
         ttl_seconds=60,
         enable_user_key_affinity=True,
         enable_responses_api_affinity=False,
-        registered_deployment_ids=lambda model_group, team_id: ("shared", "team"),
+        registered_deployment_ids=lambda model_group, team_id: (
+            ("auto-router-marker",) if model_group == "an-auto-router" else ("shared", "team")
+        ),
         deployments_named=lambda model_name: tuple(deployments.values()) if model_name == "g" else (),
     )
     metadata: Final = {

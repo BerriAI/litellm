@@ -499,17 +499,20 @@ class DeploymentAffinityCheck(CustomLogger):
             return False
         if deployment_name is None or requested is None:
             return False
-        route_ids: Final = frozenset(
-            self.registered_deployment_ids(
-                requested,
-                self.get_served_team_id(request_kwargs)
-                or self._first_metadata_value(metadata_dicts, "user_api_key_team_id"),
-            )
+        team_id: Final = self.get_served_team_id(request_kwargs) or self._first_metadata_value(
+            metadata_dicts, "user_api_key_team_id"
         )
-        reachable: Final = tuple(
-            deployment
+        route_ids: Final = frozenset(self.registered_deployment_ids(requested, team_id))
+        named: Final = tuple(
+            (deployment, as_str_mapping(deployment.get("model_info")) or {})
             for deployment in self.deployments_named(deployment_name)
-            if (as_str_mapping(deployment.get("model_info")) or {}).get("id") in route_ids
+        )
+        on_route: Final = tuple(deployment for deployment, info in named if info.get("id") in route_ids)
+        # A name that reaches the group indirectly, like an auto-router's, lists none of its deployments.
+        reachable: Final = on_route or tuple(
+            deployment
+            for deployment, info in named
+            if (team_model := self._team_model(info)) is None or team_model[0] == team_id
         )
         for other_group in self._get_stable_model_map_keys_from_deployments(reachable):
             if other_group == pin_group:
