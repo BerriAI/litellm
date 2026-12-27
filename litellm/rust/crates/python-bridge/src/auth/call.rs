@@ -821,6 +821,7 @@ pub(crate) enum DenialView {
         status: u16,
         detail: String,
         internal_message: String,
+        error_type: String,
     },
     Plain {
         message: String,
@@ -868,10 +869,12 @@ impl From<PublicDenial> for DenialView {
                 status,
                 detail,
                 internal_message,
+                error_type,
             } => Self::ModelAccess {
                 status,
                 detail,
                 internal_message,
+                error_type: <&'static str>::from(error_type).to_owned(),
             },
             PublicDenial::Plain { message } => Self::Plain { message },
             PublicDenial::BudgetExceeded(budget) => Self::BudgetExceeded {

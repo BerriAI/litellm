@@ -92,7 +92,7 @@ _HOP_BY_HOP_HEADERS: Final = frozenset(
 )
 
 # Placeholder for headers that exist but are not on the allowlist (we don't expose their value).
-_HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
+HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
 
 _AFTER_CONNECT_FAILURES: Final = (
     httpx.ReadTimeout,
@@ -186,7 +186,7 @@ def _sanitize_inbound_headers(
             except Exception:
                 continue
         else:
-            sanitized[key] = _HEADER_PRESENT_PLACEHOLDER
+            sanitized[key] = HEADER_PRESENT_PLACEHOLDER
 
     return sanitized or None
 
@@ -615,6 +615,15 @@ class GenericGuardrailAPI(CustomGuardrail):
         verbose_proxy_logger.error("Generic Guardrail API: failed to make request: %s", str(error))
         raise Exception(f"Generic Guardrail API failed: {error}")
 
+    def _accept_checked_inputs(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        checked: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+    ) -> GenericGuardrailAPIInputs:
+        return checked
+
     async def _post_check(
         self,
         payload: Mapping[str, object],
@@ -741,7 +750,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                     blocked_content=True,
                 )
 
-            return self._build_guardrail_return_inputs(
+            checked: Final = self._build_guardrail_return_inputs(
                 texts=texts,
                 images=images,
                 tools=tools,
@@ -750,6 +759,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
+            return self._accept_checked_inputs(inputs, checked, request_data, input_type)
 
         except GuardrailRaisedException:
             raise

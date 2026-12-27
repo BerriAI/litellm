@@ -56,7 +56,9 @@ def test_abliteration_complete_url_appends_endpoint():
     assert url == f"{ABLITERATION_BASE_URL}/chat/completions"
 
 
-def test_abliteration_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost_map: None) -> None:
+@pytest.mark.parametrize("model", ("abliterated-model-large-v2", "abliterated-model-large-flash-v2", "arlen-1"))
+def test_abliteration_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost_map: None, model: str) -> None:
+    model_id: Final = f"abliteration/{model}"
     with respx.mock() as upstream:
         route: Final = upstream.post("https://api.abliteration.ai/v1/chat/completions").respond(
             200,
@@ -64,7 +66,7 @@ def test_abliteration_chat_forwards_reasoning_and_accounts_for_cache(local_model
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "abliterated-model-large-v2",
+                "model": model,
                 "choices": [
                     {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
                 ],
@@ -77,7 +79,7 @@ def test_abliteration_chat_forwards_reasoning_and_accounts_for_cache(local_model
             },
         )
         response: Final = litellm.completion(
-            model="abliteration/abliterated-model-large-v2",
+            model=model_id,
             api_key="fake-test-key",
             messages=[{"role": "user", "content": "Say hello"}],
             reasoning_effort="low",
@@ -85,10 +87,10 @@ def test_abliteration_chat_forwards_reasoning_and_accounts_for_cache(local_model
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert request.headers["authorization"] == "Bearer fake-test-key"
-    assert body["model"] == "abliterated-model-large-v2"
+    assert body["model"] == model
     assert body["reasoning_effort"] == "low"
     assert response.choices[0].message.content == "hello"
-    rates: Final = litellm.model_cost["abliteration/abliterated-model-large-v2"]
+    rates: Final = litellm.model_cost[model_id]
     expected: Final = (
         20 * rates["input_cost_per_token"]
         + 80 * rates["cache_read_input_token_cost"]

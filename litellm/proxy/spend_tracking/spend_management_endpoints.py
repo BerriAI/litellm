@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import partial, reduce
 from itertools import groupby
 from types import MappingProxyType
@@ -71,9 +71,7 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
-    AzureBillingScope,
     BedrockBillingScope,
-    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -89,6 +87,7 @@ from litellm.proxy.spend_tracking.spend_log_api_key_scope import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team,
     get_spend_by_team_and_customer,
+    spend_log_equality_filters,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
 from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
@@ -194,6 +193,7 @@ class _SessionSpendRow(TypedDict):
 
 
 _SESSION_MODELS_LIMIT: Final = 10
+_MAX_SQL_LIMIT: Final = 2**63 - 1
 _SESSION_MODEL_NAME_MAX_LEN: Final = 256
 
 
@@ -385,7 +385,7 @@ def _team_table(prisma_client: PrismaClient) -> _TeamTable:
 def _spend_logs_daily_summary_sql(
     *,
     start_date_iso: str,
-    end_date_iso: str,
+    last_instant_of_end_date_iso: str,
     api_key: str | None,
     request_id: str | None,
     user_id: str | None,
@@ -424,7 +424,7 @@ ORDER BY 1
 """
     params: Final[tuple[object, ...]] = (
         start_date_iso,
-        end_date_iso,
+        last_instant_of_end_date_iso,
         *(value for _, value in filter_params),
         *((organization_ids,) if organization_ids is not None else ()),
     )
@@ -434,8 +434,10 @@ ORDER BY 1
 def _sum_spend_by(
     rows: Sequence[Mapping[str, object]], column: Literal["api_key", "user", "model"]
 ) -> Mapping[object, float]:
-    keys: Final = frozenset(row[column] for row in rows)
-    return {key: sum(float_of(row["spend"]) for row in rows if row[column] == key) for key in keys}
+    spends: Final[dict[object, list[float]]] = {}  # mutable-ok: built and summed here, never handed out
+    for row in rows:
+        spends.setdefault(row[column], []).append(float_of(row["spend"]))
+    return {key: sum(values) for key, values in spends.items()}
 
 
 def _daily_summary_item(summary_date: date, rows: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
@@ -1308,9 +1310,8 @@ async def get_spend_capture_rate(
                 "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs "
                 "ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by "
                 "spend_capture_rate_check.anthropic_workspace_ids; bedrock reads "
-                "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
-                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
-                "credentials, all three scoped by general_settings.spend_capture_rate_check"
+                "AWS Cost Explorer with the proxy's AWS credentials, scoped by "
+                "general_settings.spend_capture_rate_check"
             )
         ),
     ] = "openai",
@@ -1374,12 +1375,6 @@ async def get_spend_capture_rate(
         anthropic_workspace_ids=configured.anthropic_workspace_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
-        ),
-        azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
-        gcp_scope=GcpBillingScope(
-            configured.gcp_billing_export_table,
-            configured.gcp_billing_service_names,
-            configured.gcp_billing_project_ids,
         ),
         use_stored_bill=True,
     )
@@ -1618,12 +1613,15 @@ async def get_global_spend_report(
         if premium_user is not True:
             verbose_proxy_logger.debug("accessing /spend/report but not a premium user")
             raise ValueError("/spend/report endpoint " + CommonProxyErrors.not_premium_user.value)
+        customer_filter: Final = customer_id or None
+        filters_from_3: Final = spend_log_equality_filters(team_id or None, customer_filter, first_param=3)
+        filters_from_4: Final = spend_log_equality_filters(team_id or None, customer_filter, first_param=4)
         db_response: Sequence[Mapping[str, object]] | None
         if api_key is not None:
             verbose_proxy_logger.debug("Getting /spend for api_key: [set=%s]", api_key is not None)
             if api_key.startswith("sk-"):
                 api_key = hash_token(token=api_key)
-            sql_query = """
+            sql_query = f"""
                 WITH SpendByModelApiKey AS (
                     SELECT
                         sl.api_key,
@@ -1637,46 +1635,7 @@ async def get_global_spend_report(
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
                         AND sl.api_key = $3
-                    GROUP BY
-                        sl.api_key,
-                        sl.model
-                )
-                SELECT
-                    api_key,
-                    SUM(model_cost) AS total_cost,
-                    SUM(model_input_tokens) AS total_input_tokens,
-                    SUM(model_output_tokens) AS total_output_tokens,
-                    jsonb_agg(jsonb_build_object(
-                        'model', model,
-                        'total_cost', model_cost,
-                        'total_input_tokens', model_input_tokens,
-                        'total_output_tokens', model_output_tokens
-                    )) AS model_details
-                FROM
-                    SpendByModelApiKey
-                GROUP BY
-                    api_key
-                ORDER BY
-                    total_cost DESC;
-            """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj, api_key)
-            return db_response
-        elif internal_user_id is not None:
-            verbose_proxy_logger.debug("Getting /spend for internal_user_id: %s", internal_user_id)
-            sql_query = """
-                WITH SpendByModelApiKey AS (
-                    SELECT
-                        sl.api_key,
-                        sl.model,
-                        SUM(sl.spend) AS model_cost,
-                        SUM(sl.prompt_tokens) AS model_input_tokens,
-                        SUM(sl.completion_tokens) AS model_output_tokens
-                    FROM
-                        "LiteLLM_SpendLogs" sl
-                    WHERE
-                        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-                        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-                        AND sl.user = $3
+                        {filters_from_4.sql}
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1700,18 +1659,62 @@ async def get_global_spend_report(
                     total_cost DESC;
             """
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id
+                prisma_client, sql_query, start_date_obj, end_date_obj, api_key, *filters_from_4.params
             )
             return db_response
+        elif internal_user_id is not None:
+            verbose_proxy_logger.debug("Getting /spend for internal_user_id: %s", internal_user_id)
+            sql_query = f"""
+                WITH SpendByModelApiKey AS (
+                    SELECT
+                        sl.api_key,
+                        sl.model,
+                        SUM(sl.spend) AS model_cost,
+                        SUM(sl.prompt_tokens) AS model_input_tokens,
+                        SUM(sl.completion_tokens) AS model_output_tokens
+                    FROM
+                        "LiteLLM_SpendLogs" sl
+                    WHERE
+                        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
+                        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        AND sl.user = $3
+                        {filters_from_4.sql}
+                    GROUP BY
+                        sl.api_key,
+                        sl.model
+                )
+                SELECT
+                    api_key,
+                    SUM(model_cost) AS total_cost,
+                    SUM(model_input_tokens) AS total_input_tokens,
+                    SUM(model_output_tokens) AS total_output_tokens,
+                    jsonb_agg(jsonb_build_object(
+                        'model', model,
+                        'total_cost', model_cost,
+                        'total_input_tokens', model_input_tokens,
+                        'total_output_tokens', model_output_tokens
+                    )) AS model_details
+                FROM
+                    SpendByModelApiKey
+                GROUP BY
+                    api_key
+                ORDER BY
+                    total_cost DESC;
+            """
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id, *filters_from_4.params
+            )
+            return db_response
+        # Beside the other one, a blank team or customer has always selected the spend that has none.
         elif team_id is not None and customer_id is not None:
             return await get_spend_by_team_and_customer(
                 start_date_obj, end_date_obj, team_id, customer_id, prisma_client
             )
         if group_by == "team":
-            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client)
+            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client, customer_filter)
 
         elif group_by == "customer":
-            sql_query = """
+            sql_query = f"""
 
             WITH SpendByModelApiKey AS (
                 SELECT
@@ -1726,6 +1729,7 @@ async def get_global_spend_report(
                 WHERE
                     sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                     AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                    {filters_from_3.sql}
                 GROUP BY
                     date_trunc('day', sl."startTime"),
                     customer,
@@ -1763,10 +1767,12 @@ async def get_global_spend_report(
                 group_by_day;
                 """
 
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, *filters_from_3.params
+            )
             return db_response
         elif group_by == "api_key":
-            sql_query = """
+            sql_query = f"""
                 WITH SpendByModelApiKey AS (
                     SELECT
                         sl.api_key,
@@ -1779,6 +1785,7 @@ async def get_global_spend_report(
                     WHERE
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        {filters_from_3.sql}
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1801,7 +1808,9 @@ async def get_global_spend_report(
                 ORDER BY
                     total_cost DESC;
             """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, *filters_from_3.params
+            )
             return db_response
 
     except HTTPException:
@@ -2646,6 +2655,10 @@ async def ui_view_spend_logs(
     ),
     model_group: str | None = fastapi.Query(default=None, description="Filter logs by model group"),
     key_alias: str | None = fastapi.Query(default=None, description="Filter logs by exact key alias match"),
+    project_id: str | None = fastapi.Query(
+        default=None,
+        description="Filter logs by the project the request's key belongs to now, or belonged to when it was deleted",
+    ),
     end_user: str | None = fastapi.Query(default=None, description="Filter logs by end user"),
     error_code: str | None = fastapi.Query(default=None, description="Filter logs by error code (e.g., '404', '500')"),
     error_message: str | None = fastapi.Query(
@@ -3034,6 +3047,13 @@ async def ui_view_spend_logs(
             )
             sql_params.append(key_alias)
             p += 1
+        if project_id is not None:
+            sql_conditions.append(
+                f'api_key IN (SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = ${p} '
+                f'UNION SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE project_id = ${p})'
+            )
+            sql_params.append(project_id)
+            p += 1  # rebind-ok: advances the file's shared $N placeholder counter
         if error_code is not None:
             sql_conditions.append(f"metadata->'error_information'->>'error_code' = ${p}")
             sql_params.append(error_code)
@@ -3542,7 +3562,7 @@ async def view_spend_logs(
     ),
     end_date: str | None = fastapi.Query(
         default=None,
-        description="Time till which to view key spend",
+        description="Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included",
     ),
     summarize: bool = fastapi.Query(
         default=True,
@@ -3623,15 +3643,16 @@ async def view_spend_logs(
             start_date_obj: Final = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             end_date_obj: Final = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
 
-            # Convert to ISO format strings for Prisma
             start_date_iso: Final = start_date_obj.isoformat()
-            end_date_iso: Final = end_date_obj.isoformat()
+            last_instant_of_end_date_iso: Final = datetime.combine(
+                end_date_obj, time.max, tzinfo=timezone.utc
+            ).isoformat()
 
             filter_query: Final[dict[str, object]] = {
                 **organization_filter,
                 "startTime": {
-                    "gte": start_date_iso,  # Greater than or equal to Start Date
-                    "lte": end_date_iso,  # Less than or equal to End Date
+                    "gte": start_date_iso,
+                    "lte": last_instant_of_end_date_iso,
                 },
             }
 
@@ -3662,7 +3683,7 @@ async def view_spend_logs(
             # Legacy behavior: return summarized data (when summarize=true)
             summary_sql_and_params: Final = _spend_logs_daily_summary_sql(
                 start_date_iso=start_date_iso,
-                end_date_iso=end_date_iso,
+                last_instant_of_end_date_iso=last_instant_of_end_date_iso,
                 api_key=summary_api_key,
                 request_id=request_id,
                 user_id=user_id,
@@ -4145,7 +4166,7 @@ async def global_spend_key_internal_user(user_api_key_dict: UserAPIKeyAuth, limi
     include_in_schema=False,
 )
 async def global_spend_keys(
-    limit: int = fastapi.Query(
+    limit: int | None = fastapi.Query(
         default=None,
         description="Number of keys to get. Will return Top 'n' keys.",
     ),
@@ -4158,12 +4179,21 @@ async def global_spend_keys(
     """
     from litellm.proxy.proxy_server import prisma_client
 
+    if limit is not None and not 0 < limit <= _MAX_SQL_LIMIT:
+        bound: Final = "greater than 0" if limit < 1 else f"at most {_MAX_SQL_LIMIT}"
+        raise HTTPException(
+            status_code=422,
+            detail={"error": f"Invalid limit: {limit}, error: Limit must be {bound}"},
+        )
+
     response: Sequence[Mapping[str, object]]
     if (
         user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER
         or user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY
     ):
-        response = await global_spend_key_internal_user(user_api_key_dict=user_api_key_dict)
+        response = await global_spend_key_internal_user(
+            user_api_key_dict=user_api_key_dict, limit=10 if limit is None else limit
+        )
 
         return response
     if prisma_client is None:
@@ -4173,14 +4203,8 @@ async def global_spend_keys(
     if limit is None:
         response = await _query_raw(prisma_client, sql_query)
         return response
-    try:
-        limit = int(limit)
-        if limit < 1:
-            raise ValueError("Limit must be greater than 0")
-        sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
-        response = await _query_raw(prisma_client, sql_query, limit)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail={"error": f"Invalid limit: {limit}, error: {e}"}) from e
+    sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
+    response = await _query_raw(prisma_client, sql_query, limit)
 
     return response
 

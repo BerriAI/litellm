@@ -9,7 +9,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 def test_native_memory_coexists_with_an_upstream_memory_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "memory_content_search_enabled", True)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     manager = MCPServerManager()
     upstream = MCPServer(

@@ -38,12 +38,18 @@ const perMillion = (pricing: RuntimePricing, field: string): string | null => {
 };
 
 export function runtimePricingSummary(pricing: RuntimePricing) {
-  if (billsFlatCost(pricing)) return { input_cost: null, output_cost: null, output_cost_per_second: null };
-  const perSecond = pricing.prices.find((price) => price.field === "output_cost_per_second")?.value;
+  if (billsFlatCost(pricing)) {
+    return { input_cost: null, output_cost: null, input_cost_per_second: null, output_cost_per_second: null };
+  }
+  const perSecond = (field: string): number | null => {
+    const value = pricing.prices.find((price) => price.field === field)?.value;
+    return typeof value === "number" ? value : null;
+  };
   return {
     input_cost: perMillion(pricing, "input_cost_per_token"),
     output_cost: perMillion(pricing, "output_cost_per_token"),
-    output_cost_per_second: typeof perSecond === "number" ? perSecond : null,
+    input_cost_per_second: perSecond("input_cost_per_second"),
+    output_cost_per_second: perSecond("output_cost_per_second"),
   };
 }
 
@@ -164,6 +170,7 @@ export const pricingCardModel = (pricing: RuntimePricing, model: SummaryModel): 
     ...runtimePricingSummary(pricing),
     output_cost_per_second_tiers: model.output_cost_per_second_tiers,
     model_info: {
+      mode: model.model_info?.mode,
       pricing_overrides: pricing.prices
         .filter((price) => price.source === "litellm_params" || price.source === "model_info")
         .map((price) => price.field),
