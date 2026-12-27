@@ -3509,6 +3509,9 @@ class CustomStreamWrapper:
     def bill_failure_after_earlier_rounds(self, earlier: "BilledRoundsSpend") -> None:
         self._earlier_rounds_spend = earlier
 
+    def keep_first_token_time_of(self, earlier_round: "CustomStreamWrapper") -> None:
+        self._first_token_time_recorded = earlier_round._first_token_time_recorded
+
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (
             litellm.stream_chunk_builder(

@@ -3360,3 +3360,24 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_keeps_the_first_token_time_of_round_one_through_the_follow_up(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-first-token-time", stream=True)
+
+    with _echo_tool_served():
+        stream: Final = await _open_chat_echo_stream(logging_obj)
+        await anext(aiter(stream))
+        first_token_at: Final = logging_obj.completion_start_time
+        await _read_all(stream)
+    await recorder.settled(logged=1)
+
+    assert first_token_at is not None
+    assert recorder.logged[0]["completionStartTime"] == first_token_at.timestamp(), (
+        "the follow-up round restamped the first token time"
+    )
