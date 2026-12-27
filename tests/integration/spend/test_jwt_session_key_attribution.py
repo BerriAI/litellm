@@ -621,14 +621,15 @@ def _per_user_analytics(proxy: Gateway, users: frozenset[str], params: Mapping[s
     return {row["user_id"]: row for row in response.json()["results"] if row["user_id"] in users}
 
 
-@pytest.mark.parametrize("keyless_proxy", ["jwt"], indirect=True)
-def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_proxy: JwtProxy) -> None:
+def test_per_user_analytics_lists_each_user_without_a_key_under_their_own_user_id(
+    keyless_proxy: JwtProxy | CustomAuthProxy,
+) -> None:
     proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
         alice: Final = scenario.user(user_role="internal_user", user_email=f"alice-{uuid.uuid4().hex}@example.com")
         bob: Final = scenario.user(user_role="internal_user", user_email=f"bob-{uuid.uuid4().hex}@example.com")
-        hashed_key_user: Final = scenario.user(user_id=f"sha256:{uuid.uuid4().hex}", user_role="internal_user")
+        hashed_key_user: Final = scenario.user(user_id=secrets.token_hex(300), user_role="internal_user")
         team: Final = scenario.team(
             models=[model],
             members_with_roles=[{"role": "user", "user_id": user} for user in (alice, bob, hashed_key_user)],
