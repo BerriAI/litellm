@@ -429,6 +429,12 @@ class _TeamLedger:
         return json.dumps({"request_id": delivery_id, "spend": 0.25, "metadata": {"accounting_entities": entities}})
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "pg_advisory_xact_lock" in query:
+            self.team_lock_waits += 1
+            if args[0] in self.held_teams:
+                self.lock_wait_seconds += SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
+                raise self.failure
+            return ()
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
             if ("attempts > 0" in query) is not (self.retried > 0):
                 return ()
@@ -457,11 +463,6 @@ class _TeamLedger:
     async def execute(self, query: str, *args: object) -> int:
         if query.startswith("SET LOCAL lock_timeout = "):
             self.lock_timeout_seconds = int(query.removeprefix("SET LOCAL lock_timeout = ")) / 1000
-        if "pg_advisory_xact_lock" in query:
-            self.team_lock_waits += 1
-        if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
-            self.lock_wait_seconds += SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
-            raise self.failure
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
         if query.lstrip().startswith("WITH deferred"):

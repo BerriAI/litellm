@@ -22,6 +22,8 @@ from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, FakeUserStore, RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _ExclusionsDB:
     def __init__(self, owner_id: str = "owner", *, opted_out: bool = True) -> None:

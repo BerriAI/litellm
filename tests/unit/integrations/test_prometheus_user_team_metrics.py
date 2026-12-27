@@ -13,6 +13,7 @@ from prometheus_client import REGISTRY
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.repositories.directory_values import KeyListFilters
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -40,34 +41,18 @@ def cleanup_prometheus_registry():
 _Row: TypeAlias = Mapping[str, str | float | None]
 
 
-def _condition_matches(field: str, condition: object, row: _Row) -> bool:
-    if field == "OR" and isinstance(condition, list):
-        return any(_sql_matches(branch, row) for branch in condition)
-    if field == "AND" and isinstance(condition, list):
-        return all(_sql_matches(branch, row) for branch in condition)
-    if isinstance(condition, dict):
-        assert list(condition) == ["not"], f"unsupported operator {condition} on {field}"
-        return row[field] is not None and row[field] != condition["not"]
-    return row[field] == condition
-
-
-def _sql_matches(where: Mapping[str, object], row: _Row) -> bool:
-    """Evaluate a Prisma `where` the way PostgreSQL does, where `team_id <> 'x'` is not true for a NULL team_id.
-
-    Prisma documents that `not` leaves out NULL rows unless NULL is matched separately
-    (https://www.prisma.io/docs/orm/reference/prisma-client-reference#not, read 2026-12-14).
-    """
-    return all(_condition_matches(field, condition, row) for field, condition in where.items())
-
-
 class _KeyTable:
     def __init__(self, rows: Sequence[_Row]) -> None:
         self._rows: Final = rows
 
-    async def find_many(self, where: Mapping[str, object], **_: object) -> list[UserAPIKeyAuth]:
-        return [UserAPIKeyAuth(**row) for row in self._rows if _sql_matches(where, row)]
+    async def find_many(self, where: KeyListFilters, **_: object) -> list[UserAPIKeyAuth]:
+        return [
+            UserAPIKeyAuth(**row)
+            for row in self._rows
+            if row["team_id"] != where.session_team and (where.team_id is None or row["team_id"] == where.team_id)
+        ]
 
-    async def count(self, where: Mapping[str, object]) -> int:
+    async def count(self, where: KeyListFilters) -> int:
         return len(await self.find_many(where))
 
 

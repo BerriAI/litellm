@@ -54,6 +54,8 @@ from tests._master_key import MASTER_KEY
 # Import shared proxy test helpers from conftest
 from tests.unit.proxy.conftest import create_proxy_test_client
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_db_health_cache_hit_returns_cached():
@@ -1105,11 +1107,8 @@ async def test_test_model_connection_uses_loaded_deployment_team_id():
             "can_user_make_model_call",
             wraps=ModelManagementAuthChecks.can_user_make_model_call,
         ) as spy_auth_check,
-        patch("litellm.proxy.management_endpoints.model_management_endpoints.TeamRepository") as MockTeamRepo,
     ):
-        mock_team_repo_instance = MagicMock()
-        mock_team_repo_instance.table.find_unique = AsyncMock(side_effect=fake_find_unique)
-        MockTeamRepo.return_value = mock_team_repo_instance
+        mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(side_effect=fake_find_unique)
 
         with pytest.raises(HTTPException) as exc_info:
             await health_test_model_connection(
@@ -1203,11 +1202,8 @@ async def test_test_model_connection_uses_loaded_deployment_team_id_via_model_na
             "can_user_make_model_call",
             wraps=ModelManagementAuthChecks.can_user_make_model_call,
         ) as spy_auth_check,
-        patch("litellm.proxy.management_endpoints.model_management_endpoints.TeamRepository") as MockTeamRepo,
     ):
-        mock_team_repo_instance = MagicMock()
-        mock_team_repo_instance.table.find_unique = AsyncMock(side_effect=fake_find_unique)
-        MockTeamRepo.return_value = mock_team_repo_instance
+        mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(side_effect=fake_find_unique)
 
         with pytest.raises(HTTPException) as exc_info:
             await health_test_model_connection(
@@ -1451,7 +1447,6 @@ async def test_test_model_connection_authorized_team_admin_passes_real_auth():
             "can_user_make_model_call",
             wraps=ModelManagementAuthChecks.can_user_make_model_call,
         ) as spy_auth_check,
-        patch("litellm.proxy.management_endpoints.model_management_endpoints.TeamRepository") as MockTeamRepo,
         patch(
             "litellm.proxy.health_endpoints._health_endpoints.litellm.ahealth_check",
             AsyncMock(return_value=health_result),
@@ -1461,9 +1456,7 @@ async def test_test_model_connection_authorized_team_admin_passes_real_auth():
             AsyncMock(return_value=health_result),
         ),
     ):
-        mock_team_repo_instance = MagicMock()
-        mock_team_repo_instance.table.find_unique = AsyncMock(side_effect=fake_find_unique)
-        MockTeamRepo.return_value = mock_team_repo_instance
+        mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(side_effect=fake_find_unique)
 
         result = await health_test_model_connection(
             request=mock_request,

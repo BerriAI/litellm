@@ -1727,17 +1727,14 @@ class TestMCPServerManager:
         )
         manager.registry[server.server_id] = server
         manager._set_oauth_discovery_deferred(server.server_id, True)
-        repository = MagicMock()
-        repository.table.find_many = AsyncMock(return_value=[])
+        prisma: Final = MagicMock()
+        prisma.writer_db = prisma.db
+        prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
 
         with (
             patch(
-                "litellm.proxy.mcp_server.db.MCPServerRepository",
-                return_value=repository,
-            ),
-            patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=prisma,
             ),
         ):
             await manager.reload_servers_from_database()
@@ -1783,11 +1780,12 @@ class TestMCPServerManager:
         )
         raw_row = MagicMock()
         raw_row.model_dump.return_value = row.model_dump()
-        repository = MagicMock()
+        prisma: Final = MagicMock()
+        prisma.writer_db = prisma.db
         other_row: Final = row.model_copy(
             update={"server_id": "changed-other", "server_name": "changed_other", "auth_type": MCPAuth.none}
         )
-        repository.table.find_many = AsyncMock(return_value=[raw_row, other_row])
+        prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[raw_row, other_row])
 
         async def publish_while_staged(*_args, **_kwargs):
             assert manager.registry is previous_registry
@@ -1795,12 +1793,8 @@ class TestMCPServerManager:
 
         with (
             patch(
-                "litellm.proxy.mcp_server.db.MCPServerRepository",
-                return_value=repository,
-            ),
-            patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=prisma,
             ),
             patch.object(
                 manager,
@@ -10258,15 +10252,12 @@ class TestMCPServerTimestamps:
         manager._descovery_metadata = fake_discovery  # type: ignore[attr-defined]
 
         update_mcp_server_mock = AsyncMock()
-        repo_instance = MagicMock()
-        repo_instance.table.update = AsyncMock()
+        prisma: Final = MagicMock()
+        prisma.writer_db = prisma.db
+        prisma.db.litellm_mcpservertable.update = AsyncMock()
         with (
             patch("litellm.proxy.mcp_server.db.update_mcp_server", new=update_mcp_server_mock),
-            patch(
-                "litellm.proxy.mcp_server.db.MCPServerRepository",
-                return_value=repo_instance,
-            ),
-            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),
         ):
             for auth_type, flow in ((MCPAuth.oauth2, "authorization_code"), (MCPAuth.oauth2_token_exchange, None)):
                 record = LiteLLM_MCPServerTable(
@@ -10282,7 +10273,7 @@ class TestMCPServerTimestamps:
                 assert built.token_url == "https://idp.example.com/token"
 
         update_mcp_server_mock.assert_not_awaited()
-        repo_instance.table.update.assert_not_awaited()
+        prisma.db.litellm_mcpservertable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_declared_endpoints_survive_a_failed_discovery(self):
@@ -10429,20 +10420,17 @@ class TestMCPServerTimestamps:
 
         raw_row = MagicMock()
         raw_row.model_dump.return_value = row.model_dump()
-        repo_instance = MagicMock()
-        repo_instance.table.find_many = AsyncMock(return_value=[raw_row])
+        prisma: Final = MagicMock()
+        prisma.writer_db = prisma.db
+        prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[raw_row])
 
         async def run_reload(previous_entry):
             manager.registry = {"retry-1": previous_entry}
             build_mock = AsyncMock(return_value=previous_entry)
             with (
                 patch(
-                    "litellm.proxy.mcp_server.db.MCPServerRepository",
-                    return_value=repo_instance,
-                ),
-                patch(
                     "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                    return_value=MagicMock(),
+                    return_value=prisma,
                 ),
                 patch.object(manager, "build_mcp_server_from_table", new=build_mock),
             ):
@@ -16090,8 +16078,9 @@ class TestConfigServerIdPinning:
         )
         raw_row = MagicMock()
         raw_row.model_dump.return_value = row.model_dump()
-        repository = MagicMock()
-        repository.table.find_many = AsyncMock(return_value=[raw_row])
+        prisma: Final = MagicMock()
+        prisma.writer_db = prisma.db
+        prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[raw_row])
         built = MCPServer(
             server_id=server_id,
             name=db_name,
@@ -16100,13 +16089,9 @@ class TestConfigServerIdPinning:
             transport=MCPTransport.http,
         )
         with (
-            patch(  # test-quality-ok: the db reload path has no seam but its own repository
-                "litellm.proxy.mcp_server.db.MCPServerRepository",
-                return_value=repository,
-            ),
             patch(  # test-quality-ok: same, the prisma client is fetched inside the reload
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=prisma,
             ),
             patch.object(manager, "build_mcp_server_from_table", new=AsyncMock(return_value=built)),
         ):
@@ -22222,11 +22207,10 @@ class TestSharedIdentifierPrefixWarning:
             ),
         ]
         raw_rows = [MagicMock(model_dump=lambda row=row, **kwargs: row.model_dump(**kwargs)) for row in rows]
-        repository = MagicMock()
         prisma = MagicMock()
         prisma.writer_db = prisma.db
         prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
-        repository.table.find_many = AsyncMock(return_value=raw_rows)
+        prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=raw_rows)
 
         async def build_from_table(table, **_kwargs):
             return MCPServer(
@@ -22240,10 +22224,6 @@ class TestSharedIdentifierPrefixWarning:
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma),
-            patch(
-                "litellm.proxy.mcp_server.db.MCPServerRepository",
-                return_value=repository,
-            ),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
                 return_value=prisma,
@@ -22280,7 +22260,6 @@ async def test_reload_warns_once_about_a_blocked_stdio_row_that_is_rebuilt_every
     else:
         monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", flag)
     manager = MCPServerManager()
-    repository = MagicMock()
     prisma = MagicMock()
     prisma.writer_db = prisma.db
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
@@ -22290,10 +22269,6 @@ async def test_reload_warns_once_about_a_blocked_stdio_row_that_is_rebuilt_every
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client", prisma),
-        patch(
-            "litellm.proxy.mcp_server.db.MCPServerRepository",
-            return_value=repository,
-        ),
         patch(
             "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
             return_value=prisma,
@@ -22307,7 +22282,7 @@ async def test_reload_warns_once_about_a_blocked_stdio_row_that_is_rebuilt_every
             row = LiteLLM_MCPServerTable(
                 server_id="srv-null-ts", server_name="null_ts", transport=transport, command="python", updated_at=None
             )
-            repository.table.find_many = AsyncMock(return_value=[MagicMock(model_dump=row.model_dump)])
+            prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[MagicMock(model_dump=row.model_dump)])
             await manager.reload_servers_from_database()
 
     assert manager.registry["srv-null-ts"].transport == transports[-1]

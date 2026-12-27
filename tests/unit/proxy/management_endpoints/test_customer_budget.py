@@ -113,13 +113,6 @@ async def test_update_customer_with_budget_id(
 async def test_update_customer_creates_budget_with_proper_relations(
     mock_prisma_client, mock_user_api_key_dict, mock_existing_customer
 ):
-    """
-    Test that creating a new budget for a customer uses proper database relations.
-
-    When budget creation fields are provided, the system should create a budget
-    with correct database relationship includes.
-    """
-    # Arrange
     mock_existing_customer.model_dump.return_value = {
         "user_id": "test-user",
         "blocked": False,
@@ -153,15 +146,11 @@ async def test_update_customer_creates_budget_with_proper_relations(
     # Act
     await update_end_user(update_request, mock_user_api_key_dict)
 
-    # Assert
-    # Verify budget creation was called with correct include field
-    mock_prisma_client.db.litellm_budgettable.create.assert_called_once()
-    call_args = mock_prisma_client.db.litellm_budgettable.create.call_args
-
-    # Check that include uses correct relation name "end_users"
-    include_param = call_args[1]["include"]  # kwargs['include']
-    assert "end_users" in include_param
-    assert include_param["end_users"] is True
+    mock_prisma_client.db.litellm_budgettable.create.assert_awaited_once()
+    mock_prisma_client.db.litellm_endusertable.update.assert_awaited_once()
+    assert mock_prisma_client.db.litellm_endusertable.update.await_args.kwargs["data"]["budget_id"] == (
+        mock_created_budget.budget_id
+    )
 
 
 @pytest.mark.asyncio

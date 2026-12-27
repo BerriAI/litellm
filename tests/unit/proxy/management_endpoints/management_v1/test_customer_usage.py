@@ -13,6 +13,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.list_api.common import ManagementProblem, problem_response
 from litellm.proxy.management_endpoints.management_v1.customer_usage import get_customer_usage_prisma, router
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.daily_activity_sql import ActivityFilters
 from litellm.types.proxy.management_endpoints.common_daily_activity import SpendMetrics
 from tests.unit.proxy.management_endpoints.test_common_daily_activity import _grouping_row
 
@@ -315,12 +316,14 @@ class ActivityDatabase(Database):
     organization_id: str = "org-a"
     app_id: str | None = None
 
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        if [self.organization_id] not in args:
+    async def query_raw(
+        self, query: str, filters: ActivityFilters, report: str, *args: object
+    ) -> Sequence[Mapping[str, object]]:
+        if filters.scope.entity_ids != (self.organization_id,):
             return ()
-        if self.app_id is not None and self.app_id not in args:
+        if self.app_id is not None and filters.scope.app_id != self.app_id:
             return ()
-        if "GROUPING SETS" in query:
+        if report == "grouped":
             values: Final = {
                 **asdict(_grouping_row(63, spend=500)),
                 "prompt_tokens": 3000,
@@ -328,7 +331,7 @@ class ActivityDatabase(Database):
                 "api_requests": 1000,
             }
             return ({**values, "group_level": 127}, values)
-        if "api_key_rolled" in query:
+        if report == "entities":
             return (
                 {
                     **asdict(_grouping_row(63, spend=500)),

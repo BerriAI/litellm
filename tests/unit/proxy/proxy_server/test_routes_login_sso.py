@@ -20,6 +20,8 @@ from fastapi.testclient import TestClient
 
 from .conftest import normalize
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -504,10 +506,9 @@ def _db_user(monkeypatch, email: str):
     user.password = "scrypt:stored"
     user.password_reset_required = None
     user.last_breach_check_at = datetime.now(timezone.utc)
-    repo = MagicMock()
-    repo.return_value.table.find_first = AsyncMock(return_value=user)
-    monkeypatch.setattr(ps, "prisma_client", MagicMock())
-    monkeypatch.setattr("litellm.proxy.auth.login_utils.UserRepository", repo)
+    client: Final = MagicMock()
+    client.db.litellm_usertable.find_first = AsyncMock(return_value=user)
+    monkeypatch.setattr(ps, "prisma_client", client)
     monkeypatch.setattr("litellm.proxy.auth.login_utils._rehash_password_if_needed", AsyncMock())
     monkeypatch.setattr(
         "litellm.proxy.auth.login_utils.verify_password", lambda given, stored: given == "right-db-password"

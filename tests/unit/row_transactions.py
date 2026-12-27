@@ -56,6 +56,10 @@ def _translate_failure() -> Iterator[None]:
         raise failure from error
 
 
+def _owns_transaction(source: object) -> bool:
+    return "tx" in dir(source) if isinstance(source, Mock) else getattr_static(source, "tx", None) is not None
+
+
 @asynccontextmanager
 async def transaction(client: object, **options: object) -> AsyncGenerator[DirectClient, None]:
     if isinstance(client, DirectClient):
@@ -84,16 +88,10 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         return
     candidate: Final = (
         getattr(client, "writer_db", None)
-        if not isinstance(client, Mock) or getattr_static(client, "writer_db", None) is not None
+        if not isinstance(client, Mock) or "writer_db" in dir(client)
         else None
     )
-    owner: Final = (
-        client
-        if getattr_static(client, "tx", None) is not None or (isinstance(client, Mock) and "tx" in dir(client))
-        else candidate
-        if candidate is not None and hasattr(candidate, "tx")
-        else client.db
-    )
+    owner: Final = client if _owns_transaction(client) else candidate if _owns_transaction(candidate) else client.db
     with _translate_failure():
         converted: Final = {
             **{key: value for key, value in options.items() if not key.endswith("_ms") and key != "mode"},
@@ -814,6 +812,9 @@ async def _daily_activity(client: object, name: str, *args: object) -> object:
             "date": {"gte": scope.start_date, "lte": scope.end_date},
             **({scope.entity_id_field: {"in": list(scope.entity_ids)}} if scope.entity_ids is not None else {}),
             **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
+            **({"team_id": {"in": list(scope.team_ids)}} if scope.team_ids is not None else {}),
+            **({"app_id": scope.app_id} if scope.app_id is not None else {}),
+            **({"app_group_id": scope.app_group_id} if scope.app_group_id is not None else {}),
             **({"model": scope.model} if scope.model else {}),
             **(
                 {
