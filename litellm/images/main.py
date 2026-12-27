@@ -24,6 +24,7 @@ from litellm.exceptions import LiteLLMUnknownProvider
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     callable_of,
     drops_unsupported_params,
     require_attributes,
@@ -1024,9 +1025,9 @@ def _custom_edit_logging_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, ob
     Spend tracking reads ``litellm_metadata`` when both buckets are logged and carries over only the
     ``user_api_key`` keys, which drops the caller IP, user agent and customer budget held in ``metadata``.
     """
-    metadata: Final = kwargs.get("metadata")
-    litellm_metadata: Final = kwargs.get("litellm_metadata")
-    if not isinstance(metadata, dict) or not isinstance(litellm_metadata, dict):
+    metadata: Final = as_str_mapping(kwargs.get("metadata"))
+    litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
+    if metadata is None or litellm_metadata is None:
         return kwargs
     return {"metadata": {**litellm_metadata, **metadata}}
 
