@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('guardrail_id', \"guardrail_id\", 'litellm_params', \"litellm_params\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_GuardrailsTable\"\nWHERE \"litellm_params\" IS NOT NULL\n  AND \"litellm_params\"::text LIKE '%' || $1 || '%'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "acf89e8975826695d2e3b7efde47f347fa955b8262d2f4907b53fda249053b55"
+}

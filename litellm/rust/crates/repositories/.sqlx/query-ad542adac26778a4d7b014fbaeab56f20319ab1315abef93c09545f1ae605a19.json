@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\"\nSET \"metadata\" = $1::text::jsonb\nWHERE \"token\" = $2 AND \"metadata\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ad542adac26778a4d7b014fbaeab56f20319ab1315abef93c09545f1ae605a19"
+}

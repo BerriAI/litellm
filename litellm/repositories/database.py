@@ -42,6 +42,24 @@ def _token_refresh(
     return (asyncio.create_task(keep_token_fresh(install, rotation, current)),)
 
 
+@asynccontextmanager
+async def boot_writer(writer_url: str) -> AsyncGenerator[RustDatabase, None]:
+    active: Final = rust_database.current()
+    if active is not None:
+        yield active
+        return
+    writer: Final = await DatabaseEndpoint.resolve(writer_url, 1, client_identity=client_identity(writer_url))
+    connection: Final = await RustDatabase.connect(
+        ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=proxy_service_logging),
+        writer,
+        None,
+    )
+    try:
+        yield connection
+    finally:
+        await connection.close()
+
+
 @dataclass(frozen=True, slots=True)
 class Database:
     prisma: "PrismaClient"

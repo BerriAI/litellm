@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPServerTable\"\nSET \"credentials\" = $1::text::jsonb\nWHERE \"server_id\" = $2 AND \"credentials\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb22b575c850a9e1d0cc0c64fd4b2e687d238147b23d5e1db2bc4ffd7d5ab939"
+}

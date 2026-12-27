@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPUserEnvVars\"\nSET \"values_b64\" = $1\nWHERE \"id\" = $2 AND \"values_b64\" = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a16417da7bba22bf9d2332ab752c9a5ed23b57afcac93d47863c98e4b232273d"
+}

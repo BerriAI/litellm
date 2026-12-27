@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_GuardrailsTable\"\nSET \"litellm_params\" = $1::text::jsonb\nWHERE \"guardrail_id\" = $2 AND \"litellm_params\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc2368c8735018c1c83eab4d1473d65f6dd022740e1b35bd7351592f5bfd93ef"
+}

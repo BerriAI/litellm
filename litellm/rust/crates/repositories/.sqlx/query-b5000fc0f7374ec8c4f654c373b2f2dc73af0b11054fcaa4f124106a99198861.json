@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('user_id', \"user_id\", 'metadata', \"metadata\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_UserTable\"\nWHERE \"metadata\" IS NOT NULL\n  AND \"metadata\"::text LIKE '%' || $1 || '%'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b5000fc0f7374ec8c4f654c373b2f2dc73af0b11054fcaa4f124106a99198861"
+}

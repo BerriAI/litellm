@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('param_name', \"param_name\", 'param_value', \"param_value\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_Config\"\nWHERE \"param_value\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "306d05047488efce87fd58248a7c4e131133a1b1661127d158dd4704d1554548"
+}

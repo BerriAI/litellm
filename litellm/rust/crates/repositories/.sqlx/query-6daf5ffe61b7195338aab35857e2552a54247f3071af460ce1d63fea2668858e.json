@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CredentialsTable\"\nSET \"credential_values\" = $1::text::jsonb\nWHERE \"credential_id\" = $2 AND \"credential_values\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6daf5ffe61b7195338aab35857e2552a54247f3071af460ce1d63fea2668858e"
+}

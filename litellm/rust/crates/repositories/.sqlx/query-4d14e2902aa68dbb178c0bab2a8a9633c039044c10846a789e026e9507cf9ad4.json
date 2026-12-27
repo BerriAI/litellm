@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPUserCredentials\"\nSET \"credential_b64\" = $1\nWHERE \"id\" = $2 AND \"credential_b64\" = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d14e2902aa68dbb178c0bab2a8a9633c039044c10846a789e026e9507cf9ad4"
+}

@@ -335,6 +335,9 @@ class _ProxyModelRow(Protocol):
     @property
     def model_info(self) -> object: ...
 
+    @property
+    def litellm_params(self) -> object: ...
+
     def model_dump_json(self, *, exclude_none: bool = False) -> str: ...
 
 

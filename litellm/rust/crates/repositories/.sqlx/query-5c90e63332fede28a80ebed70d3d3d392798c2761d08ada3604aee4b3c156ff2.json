@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ConfigOverrides\"\nSET \"config_value\" = $1::text::jsonb\nWHERE \"config_type\" = $2 AND \"config_value\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c90e63332fede28a80ebed70d3d3d392798c2761d08ada3604aee4b3c156ff2"
+}

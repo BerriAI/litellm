@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT \"id\", \"config\" FROM \"LiteLLM_AgentRevision\" WHERE \"config\" IS NOT NULL AND \"id\" > $1 ORDER BY \"id\" LIMIT 100\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f101bfd0ba553b3384e38e12f400f0586c740311be90ed770017a3c990ac552c"
+}

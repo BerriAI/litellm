@@ -886,6 +886,16 @@ pub(super) async fn model_alias_warnings(
     )
 }
 
+pub(super) async fn callback_metadata(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/callback_metadata.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

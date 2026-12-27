@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('server_id', \"server_id\", 'credentials', \"credentials\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_MCPServerOAuthClient\"\nWHERE \"credentials\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "eaf79d5555e842eed77bf79aec5349449a7635b5be71bc76baf2ee0147c892f7"
+}

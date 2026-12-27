@@ -23,7 +23,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.management_endpoints.credential_migration import check_encryption, migrate_encryption
 from litellm.proxy.utils import PrismaClient
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 SALT_KEY: Final = "sk-integration-profile-migration-salt"
 SERVER: Final = "tickets"
@@ -100,7 +100,7 @@ async def _server_with_profiles(
                 (SERVER, json.dumps([legacy_profile, current_profile])),
             )
         monkeypatch.setenv("DATABASE_URL", _scoped_url(database_url, schema))
-        async with connected_proxy_prisma() as client:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
             yield _Database(client, database_url, schema), (legacy_profile, current_profile)
 
 
@@ -150,3 +150,75 @@ async def test_running_the_aes_migration_again_writes_nothing(monkeypatch: pytes
         after_the_second_run: Final = database.stored_profiles()
 
     assert after_the_second_run == after_the_first_run
+
+
+@pytest.mark.asyncio
+async def test_boot_inventory_and_guarded_updates_on_every_registered_secret_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import AsyncExitStack
+    from itertools import groupby
+
+    from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
+    from litellm.proxy.db.master_key_migration import _SECRET_COLUMNS, _history_pages, _rows_of, _secret_columns_in
+    from litellm.repositories import rows, transactions
+    from tests.integration._support.agent_database import migrated_database
+
+    schema: Final = "inspection_" + uuid.uuid4().hex
+    with migrated_database() as url:
+        monkeypatch.setenv("DATABASE_URL", _scoped_url(url, schema))
+        with psycopg.connect(url) as connection:
+            connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            for table, fields in groupby(sorted(_SECRET_COLUMNS, key=lambda col: col.table), key=lambda col: col.table):
+                columns: Final = tuple(fields)
+                key: Final = columns[0].primary_key
+                connection.execute(
+                    sql.SQL("CREATE TABLE {} AS SELECT {}, {} FROM {} WITH NO DATA").format(
+                        sql.Identifier(schema, table),
+                        sql.Identifier(key),
+                        sql.SQL(", ").join(sql.Identifier(col.column) for col in columns),
+                        sql.Identifier(table),
+                    )
+                )
+                for field in columns:
+                    marker: Final = CALLBACK_VAR_ENCRYPTED_PREFIX + uuid.uuid4().hex
+                    value: Final = json.dumps({"field": marker}) if field.is_json else marker
+                    connection.execute(
+                        sql.SQL("INSERT INTO {} ({},{}) VALUES (%s,%s)").format(
+                            sql.Identifier(schema, table), sql.Identifier(key), sql.Identifier(field.column)
+                        ),
+                        (field.column, value),
+                    )
+            connection.execute(
+                sql.SQL("""CREATE TABLE {} AS SELECT lpad(n::text,3,'0') AS id, n::text AS config
+                          FROM generate_series(1,101) AS n""").format(sql.Identifier(schema, "LiteLLM_AgentRevision"))
+            )
+        assert not transactions.is_connected()
+        async with AsyncExitStack() as stack:
+            database: Final = await proxy_server._connect_to_count_stored_values(stack)
+            assert await _secret_columns_in(database) == _SECRET_COLUMNS
+            store: Final = rows.StoredSecretRowsRepository(database)
+            for column in _SECRET_COLUMNS:
+                (current,) = await _rows_of(database, column)
+                assert current[column.primary_key] == column.column
+                old: Final = current[column.column]
+                assert CALLBACK_VAR_ENCRYPTED_PREFIX in str(old)
+                original: Final = json.dumps(old) if column.is_json else str(old)
+                new_value: Final = json.dumps("updated") if column.is_json else "updated"
+                assert (
+                    await store.replace_unchanged(column.table, column.column, new_value, column.column, original) == 1
+                )
+                assert (
+                    await store.replace_unchanged(column.table, column.column, new_value, column.column, original) == 0
+                )
+                remaining: Final = await _rows_of(database, column)
+                if column.only_rows_with_marked_ciphertexts:
+                    assert remaining == ()
+                else:
+                    assert remaining[0][column.column] == "updated"
+            pages: Final = [page async for page in _history_pages(database)]
+            assert [row["config"] for page in pages for row in page] == [str(index) for index in range(1, 102)]
+            history: Final = rows.AgentRevisionRowsRepository(database)
+            assert await history.replace_history_config("changed", "101", "101") == 1
+            assert await history.replace_history_config("lost", "101", "101") == 0
+        assert not transactions.is_connected()

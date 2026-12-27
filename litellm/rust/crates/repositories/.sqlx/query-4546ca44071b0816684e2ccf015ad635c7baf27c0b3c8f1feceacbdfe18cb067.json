@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('id', \"id\", 'values_b64', \"values_b64\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_MCPUserEnvVars\"\nWHERE \"values_b64\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4546ca44071b0816684e2ccf015ad635c7baf27c0b3c8f1feceacbdfe18cb067"
+}

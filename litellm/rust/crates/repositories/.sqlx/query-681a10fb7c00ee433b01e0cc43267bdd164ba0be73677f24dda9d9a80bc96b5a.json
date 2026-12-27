@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('id', \"id\", 'credential_b64', \"credential_b64\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_UserProviderCredentials\"\nWHERE \"credential_b64\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "681a10fb7c00ee433b01e0cc43267bdd164ba0be73677f24dda9d9a80bc96b5a"
+}

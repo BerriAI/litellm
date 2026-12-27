@@ -10350,7 +10350,7 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_i
     mock_tx.litellm_proxymodeltable = MagicMock()
     mock_tx.litellm_proxymodeltable.delete_many = AsyncMock()
     mock_tx.litellm_proxymodeltable.create_many = AsyncMock()
-    mock_tx.litellm_proxymodeltable.update_many = AsyncMock()
+    mock_tx.litellm_proxymodeltable.update = AsyncMock()
     mock_prisma_client.db.tx = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_tx),
@@ -10398,8 +10398,8 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_i
     mock_tx.litellm_proxymodeltable.delete_many.assert_not_called()
     mock_tx.litellm_proxymodeltable.create_many.assert_not_called()
 
-    mock_tx.litellm_proxymodeltable.update_many.assert_called_once()
-    call_args = mock_tx.litellm_proxymodeltable.update_many.call_args
+    mock_tx.litellm_proxymodeltable.update.assert_called_once()
+    call_args = mock_tx.litellm_proxymodeltable.update.call_args
 
     assert call_args.kwargs["where"] == {
         "model_id": "model-1"
@@ -10411,12 +10411,7 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_i
         f"other column wipes it (blocked, audit columns), got {sorted(update_data.keys())}"
     )
 
-    import prisma
-
-    assert isinstance(
-        update_data["litellm_params"], prisma.Json
-    ), f"litellm_params should be prisma.Json for update_many(), got {type(update_data['litellm_params'])}"
-    reencrypted_params = update_data["litellm_params"].data
+    reencrypted_params = update_data["litellm_params"]
     assert set(reencrypted_params.keys()) >= {"model", "api_key"}
     assert (
         reencrypted_params["api_key"] != "sk-decrypted-key"
@@ -10571,7 +10566,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         }
     )
     tx: Final = MagicMock()
-    tx.litellm_proxymodeltable.update_many = AsyncMock()
+    tx.litellm_proxymodeltable.update = AsyncMock()
     prisma_client: Final = AsyncMock()
     prisma_client.db = MagicMock(
         litellm_mcpservertable=mcp_servers,
@@ -10601,7 +10596,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         new_master_key="sk-new-master-key",
     )
 
-    model_params: Final = tx.litellm_proxymodeltable.update_many.call_args.kwargs["data"]["litellm_params"].data
+    model_params: Final = tx.litellm_proxymodeltable.update.call_args.kwargs["data"]["litellm_params"]
     env_vars: Final = json.loads(prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"])
     stored: Final = {
         "model": model_params["api_key"],

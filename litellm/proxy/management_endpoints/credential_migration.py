@@ -30,23 +30,22 @@ config rows, and the SSO config table.
 """
 
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.db.create_views import SupportsRawQueries
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.master_key_migration import stored_auth_profile_sets
 from litellm.repositories import rows as database_rows
+from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.types.mcp_server.auth_profile import AUTH_PROFILE_SECRET_FIELDS
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
-    from litellm.repositories.prisma_protocols import TableActions
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     _ALGO_AES_GCM,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _ENCRYPTION_ALGORITHM_SETTING,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -64,6 +63,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
 
 ValueClass = Literal["migrated", "legacy", "plaintext", "undecryptable", "not-a-string"]
 
+_ROW_KEY: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -212,7 +212,7 @@ def _assert_aes_gate_enabled() -> None:
 
 
 async def _migrate_config_settings_row(
-    prisma_client: object,
+    prisma_client: DatabaseClient,
     param_name: str,
     sensitive_fields: list[str],
     dry_run: bool,
@@ -267,7 +267,7 @@ async def _migrate_config_settings_row(
     return report
 
 
-async def _migrate_sso_config(prisma_client: object, dry_run: bool) -> LocationReport:
+async def _migrate_sso_config(prisma_client: DatabaseClient, dry_run: bool) -> LocationReport:
     """Migrate the ``LiteLLM_SSOConfig`` row. All non-null fields are encrypted
     (via the same ``_encrypt_env_variables`` path used on save), so we re-encrypt
     every present string field.
@@ -320,7 +320,7 @@ async def _migrate_sso_config(prisma_client: object, dry_run: bool) -> LocationR
 
 
 async def _migrate_callback_vars_table(
-    prisma_client: object,
+    prisma_client: DatabaseClient,
     table_name: Literal["team", "verification_token"],
     dry_run: bool,
 ) -> LocationReport:
@@ -339,16 +339,15 @@ async def _migrate_callback_vars_table(
 
     report: Final = LocationReport(location=f"{table_name}.callback_vars")
 
-    if table_name == "team":
-        table = prisma_client.db.litellm_teamtable
-        pk = "team_id"
-    else:
-        table = prisma_client.db.litellm_verificationtoken
-        pk = "token"
-
-    rows: Final = await table.find_many()
-    for row in rows or []:
-        metadata = getattr(row, "metadata", None)
+    team: Final = table_name == "team"
+    pk: Final = "team_id" if team else "token"
+    rows: Final = (
+        await database_rows.TeamRowsRepository(prisma_client).callback_metadata()
+        if team
+        else await database_rows.KeyLookupRowsRepository(prisma_client).callback_metadata()
+    )
+    for row in rows:
+        metadata = row.get("metadata")
         if not isinstance(metadata, dict) or ("logging" not in metadata and "callback_settings" not in metadata):
             continue
 
@@ -387,18 +386,23 @@ async def _migrate_callback_vars_table(
             verbose_proxy_logger.warning(
                 "Skipping %s row %s callback_vars (transform failed): %s",
                 table_name,
-                getattr(row, pk, "?"),
+                row.get(pk, "?"),
                 str(e),
             )
             report.undecryptable += row_legacy
             continue
         report.migrated += row_legacy
-        await table.update(
-            where={pk: getattr(row, pk)},
-            data={"metadata": json.dumps(re_encrypted)},
+        await _update_callback_metadata(
+            prisma_client, team, _ROW_KEY.validate_python(row[pk]), json.dumps(re_encrypted)
         )
-
     return report
+
+
+async def _update_callback_metadata(prisma_client: DatabaseClient, team: bool, key: str, metadata_json: str) -> None:
+    if team:
+        await database_rows.TeamRowsRepository(prisma_client).update_metadata_by_team_id(key, metadata_json)
+    else:
+        await database_rows.KeyLookupRowsRepository(prisma_client).change_key(key, {"metadata": metadata_json})
 
 
 def _iter_callback_var_dicts(metadata: dict[str, object]) -> "Iterator[Mapping[object, object]]":
@@ -503,25 +507,41 @@ def _classify_secret_map(value: object, key: str) -> ValueClass | None:
     return "migrated" if is_migrated(ciphertext) else "legacy"
 
 
+async def _scan_rows(prisma_client: DatabaseClient, db_attr: str) -> Sequence[Mapping[str, object]]:
+    repository: Final = database_rows.StoredSecretRowsRepository(prisma_client)
+    match db_attr:
+        case "litellm_proxymodeltable":
+            return await repository.model_table_values()
+        case "litellm_credentialstable":
+            return await repository.credentials_values()
+        case "litellm_mcpservertable":
+            return await repository.mcp_server_values()
+        case "litellm_mcpusercredentials":
+            return await repository.mcp_user_credentials_values()
+        case "litellm_mcpuserenvvars":
+            return await repository.mcp_user_env_vars_values()
+        case "litellm_searchtoolstable":
+            return await repository.search_tools_values()
+        case _:
+            return ()
+
+
 async def _scan_one_table(
-    prisma_client: object,
+    prisma_client: DatabaseClient,
     location: str,
     db_attr: str,
     json_columns: tuple[str, ...],
     scalar_columns: tuple[str, ...],
 ) -> LocationReport:
     report: Final = LocationReport(location=location)
-    table: Final[TableActions[object] | None] = getattr(prisma_client.db, db_attr, None)
-    if table is None:
-        return report
     try:
-        rows: Final = await table.find_many()
+        rows: Final = await _scan_rows(prisma_client, db_attr)
     except Exception as e:  # pragma: no cover - table absent / not migrated
         verbose_proxy_logger.debug("scan: %s unavailable: %s", location, str(e))
         return report
-    for row in rows or []:
+    for row in rows:
         for col in json_columns:
-            raw: object = getattr(row, col, None)
+            raw: object = row.get(col)
             if raw is None:
                 continue
             if db_attr == "litellm_mcpservertable" and col in ("static_headers", "env"):
@@ -535,13 +555,13 @@ async def _scan_one_table(
             for s in _iter_encrypted_strings(raw):
                 _classify_into_report(report, s)
         for col in scalar_columns:
-            v = getattr(row, col, None)
+            v = row.get(col)
             if isinstance(v, str):
                 _classify_into_report(report, v)
     return report
 
 
-async def _scan_config_env_vars(prisma_client: object) -> LocationReport:
+async def _scan_config_env_vars(prisma_client: DatabaseClient) -> LocationReport:
     """Scan the ``environment_variables`` config row (``param_value`` dict)."""
     report: Final = LocationReport(location="config_environment_variables")
     try:
@@ -581,28 +601,21 @@ def _classified_profile_secrets(profile_sets: Iterable[JsonValue]) -> Iterator[V
                 yield classify_value(value, key="scan")
 
 
-async def _scan_auth_profiles(database: SupportsRawQueries, report: LocationReport) -> None:
+async def _scan_auth_profiles(database: DatabaseClient, report: LocationReport) -> None:
     for classification in _classified_profile_secrets(await stored_auth_profile_sets(database)):
         report.count(classification)
 
 
-async def _scan_covered_tables(prisma_client: object) -> list[LocationReport]:
+async def _scan_covered_tables(prisma_client: DatabaseClient) -> list[LocationReport]:
     """Read-only classification of every rotation-covered table. No writes."""
     reports: Final[list[LocationReport]] = []
     for location, db_attr, json_cols, scalar_cols in _COVERED_TABLE_SPECS:
         report = await _scan_one_table(prisma_client, location, db_attr, json_cols, scalar_cols)
         reports.append(report)
         if db_attr == "litellm_mcpservertable":
-            await _scan_auth_profiles(_writer_database(prisma_client), report)
+            await _scan_auth_profiles(prisma_client, report)
     reports.append(await _scan_config_env_vars(prisma_client))
     return reports
-
-
-def _writer_database(prisma_client: object) -> SupportsRawQueries:
-    return cast(  # cast-ok: PrismaWrapper forwards raw queries to the Prisma client dynamically
-        "SupportsRawQueries",
-        cast("PrismaClient", prisma_client).writer_db,  # cast-ok: callers pass the proxy's client
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -614,7 +627,7 @@ _VANTAGE_SENSITIVE: Final = ["api_key", "integration_token"]
 _CLOUDZERO_SENSITIVE: Final = ["api_key"]
 
 
-async def _migrate_covered_tables(prisma_client: object, user_api_key_dict: object) -> list[LocationReport]:
+async def _migrate_covered_tables(prisma_client: DatabaseClient, user_api_key_dict: object) -> list[LocationReport]:
     """Re-encrypt the tables covered by the AES migration helper (model
     table, credentials, MCP credential/env tables, config environment_variables)
     by running that orchestrator in *same-key* mode. With the AES gate on, the
@@ -654,7 +667,7 @@ async def _migrate_covered_tables(prisma_client: object, user_api_key_dict: obje
 
 
 async def migrate_encryption(
-    prisma_client: object,
+    prisma_client: DatabaseClient,
     user_api_key_dict: object,
     dry_run: bool = False,
 ) -> MigrationReport:
@@ -692,7 +705,7 @@ async def migrate_encryption(
     return report
 
 
-async def check_encryption(prisma_client: object) -> MigrationReport:
+async def check_encryption(prisma_client: DatabaseClient) -> MigrationReport:
     """Read-only residual scan across **every** at-rest location. No writes.
 
     Covers both the rotation-managed tables (model / credentials / MCP credential

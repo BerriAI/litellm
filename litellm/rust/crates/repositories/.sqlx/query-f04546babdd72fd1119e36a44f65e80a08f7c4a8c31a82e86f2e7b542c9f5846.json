@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('id', \"id\", 'cache_settings', \"cache_settings\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_CacheConfig\"\nWHERE \"cache_settings\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f04546babdd72fd1119e36a44f65e80a08f7c4a8c31a82e86f2e7b542c9f5846"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AgentRevision\" SET \"config\" = $1 WHERE \"id\" = $2 AND \"config\" = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc733a8e82adf06678f490ca4efa2e8d67c3fd75f8014bfda8df25b70fa07814"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_DeletedTeamTable\"\nSET \"metadata\" = $1::text::jsonb\nWHERE \"id\" = $2 AND \"metadata\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df0a6420a560202d92af0492ce167355421bd66f9356754ba3e609032885fbd7"
+}

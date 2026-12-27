@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('server_id', \"server_id\", 'env_vars', \"env_vars\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_MCPServerTable\"\nWHERE \"env_vars\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0058eac721de09a3866722044d799805f4a8d59e50f94a74337ea11161848c61"
+}

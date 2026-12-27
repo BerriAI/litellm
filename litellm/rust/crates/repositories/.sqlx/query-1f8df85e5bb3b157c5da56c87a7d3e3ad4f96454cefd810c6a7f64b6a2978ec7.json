@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SSOIdentityAssertion\"\nSET \"assertion_b64\" = $1\nWHERE \"user_id\" = $2 AND \"assertion_b64\" = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1f8df85e5bb3b157c5da56c87a7d3e3ad4f96454cefd810c6a7f64b6a2978ec7"
+}

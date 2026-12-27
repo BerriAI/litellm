@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -246,6 +246,7 @@ from litellm.redis.stores.spend_counters import (
     key_window_counter,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import BaseRepository, SupportsDict, SupportsModelDump, record_to_dict
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
@@ -324,31 +325,6 @@ class _UserRowLike(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
 
     def dict(self) -> Mapping[str, object]: ...
-
-
-class _TxTables(Protocol):
-    @property
-    def litellm_proxymodeltable(self) -> TableActions[object]: ...
-
-
-class _ModelReencryptTransaction(Protocol):
-    async def __aenter__(self) -> _TxTables: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> None: ...
-
-
-class _ModelParamsUpdate(TypedDict):
-    litellm_params: ReadOnly["prisma.Json"]
-
-
-class _ModelRowWhere(TypedDict):
-    model_id: ReadOnly[str]
 
 
 class _KeyUpdateResult(TypedDict):
@@ -438,10 +414,6 @@ def _deleted_verification_token_table(
     prisma_client: PrismaClient,
 ) -> "TableActions[prisma_models.LiteLLM_DeletedVerificationToken]":
     return DeletedVerificationTokenRepository(prisma_client).table
-
-
-def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
-    return prisma_client.db.tx(timeout=timedelta(minutes=2))
 
 
 class _CustomKeyHooksModule(Protocol):
@@ -6972,8 +6944,6 @@ async def reencrypt_credentials_for_aes_migration(
     3. Encrypt the values with LITELLM_SALT_KEY when set, otherwise the new master key
     4. Update the values in the DB
     """
-    import prisma
-
     from litellm.proxy.proxy_server import proxy_config
 
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
@@ -7002,11 +6972,10 @@ async def reencrypt_credentials_for_aes_migration(
             ]
         )
         verbose_proxy_logger.debug("Re-encrypting litellm_params on %s model rows", len(reencrypted_models))
-        async with _model_reencrypt_transaction(prisma_client) as tx:
+        async with database_transactions.transaction(prisma_client, timeout_ms=120000) as tx:
             for reencrypted_model in reencrypted_models:
-                await tx.litellm_proxymodeltable.update_many(
-                    data=_ModelParamsUpdate(litellm_params=prisma.Json(reencrypted_model.litellm_params)),
-                    where=_ModelRowWhere(model_id=reencrypted_model.model_id),
+                await database_rows.ProxyModelRowsRepository(tx).change_parameters(
+                    reencrypted_model.model_id, {"litellm_params": reencrypted_model.litellm_params}
                 )
         await publish_config_change(redis_cache=coordination_redis_cache(), object_type="litellm_proxymodeltable")
     # 3. process config table
@@ -7056,7 +7025,7 @@ async def reencrypt_credentials_for_aes_migration(
         verbose_proxy_logger.warning("Failed to rotate MCP server credentials: %s", str(e))
 
     try:
-        async with prisma_client.writer_db.tx(timeout=timedelta(minutes=2)) as tx:
+        async with database_transactions.transaction(prisma_client, timeout_ms=120000) as tx:
             rotation: Final = await reencrypt_auth_profile_secrets(tx, from_key=stored_key, to_key=encryption_key)
         verbose_proxy_logger.info("Re-encrypted %s MCP auth profile secrets", rotation.rotated)
         if rotation.conflicts:
@@ -7127,7 +7096,7 @@ async def reencrypt_credentials_for_aes_migration(
 async def rotate_master_key(prisma_client: PrismaClient, current_master_key: str, new_master_key: str) -> None:
     if SALT_KEY_ENV_VAR in os.environ or current_master_key == new_master_key:
         return
-    async with prisma_client.writer_db.tx(timeout=timedelta(minutes=2)) as tx:
+    async with database_transactions.transaction(prisma_client, timeout_ms=120000) as tx:
         result: Final = await reencrypt_stored_values(
             tx, from_key=current_master_key, to_key=new_master_key, require_unchanged=True, upgrade_legacy_mcp=True
         )

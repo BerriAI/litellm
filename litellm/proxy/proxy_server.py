@@ -796,7 +796,6 @@ from litellm.proxy.db.connection_budget import (
     rust_connections,
     with_configured_connection_budget,
 )
-from litellm.proxy.db.create_views import SupportsRawQueries
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
     SPEND_LOG_RETENTION_JOB,
@@ -1801,14 +1800,8 @@ async def close_shared_aiohttp_sessions() -> None:
 _initialize_shared_aiohttp_session: Final = initialize_shared_aiohttp_session
 
 
-async def _connect_to_count_stored_values(resources: AsyncExitStack) -> SupportsRawQueries:
-    client: Final = prisma_client or PrismaClient(
-        database_url=str(get_secret("DATABASE_URL")), proxy_logging_obj=proxy_logging_obj
-    )
-    if prisma_client is None:
-        resources.push_async_callback(client.aclose)
-    await client.connect()
-    return client.writer_db  # pyright: ignore[reportReturnType]  # PrismaWrapper forwards query_raw via __getattr__
+async def _connect_to_count_stored_values(resources: AsyncExitStack) -> database_runtime.RustDatabase:
+    return await resources.enter_async_context(database_runtime.boot_writer(str(get_secret("DATABASE_URL"))))
 
 
 async def _own_database(resources: AsyncExitStack, client: PrismaClient | None) -> database_runtime.Database | None:
@@ -2079,7 +2072,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         await migrate_stored_values(
             environ=os.environ,
             master_key=master_key,
-            connected_database=lambda: None if prisma_client is None else prisma_client.writer_db,
+            connected_database=lambda: prisma_client,
             log=verbose_proxy_logger.warning,
             raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
         )

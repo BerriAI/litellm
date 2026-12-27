@@ -736,6 +736,57 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if name in {
+        "values_for_rotation",
+        "replace_unchanged",
+        "readable_history_fields",
+        "history_page",
+        "replace_history_config",
+        "available_columns",
+    }:
+        source: Final = client.writer_db if hasattr(client, "writer_db") else client
+        if name in {"values_for_rotation", "replace_unchanged"}:
+            from litellm.proxy.db.master_key_migration import _SECRET_COLUMNS
+
+            destination, field = args[:2]
+            definition: Final = next(
+                item for item in _SECRET_COLUMNS if (item.table, item.column) == (destination, field)
+            )
+            key: Final = definition.primary_key
+            if name == "values_for_rotation":
+                marker: Final = (
+                    f""" AND "{field}"::text LIKE '%{args[2]}%'"""
+                    if definition.only_rows_with_marked_ciphertexts
+                    else ""
+                )
+                order: Final = f' ORDER BY "{key}" COLLATE "C"' if definition.in_lock_order else ""
+                return await source.query_raw(
+                    f'SELECT "{key}", "{field}" FROM "{destination}" WHERE "{field}" IS NOT NULL{marker}{order}'
+                )
+            cast_to: Final = "::jsonb" if definition.is_json else ""
+            return await source.execute_raw(
+                f'UPDATE "{destination}" SET "{field}" = $1{cast_to} WHERE "{key}" = $2 AND "{field}" = $3{cast_to}',
+                *args[2:],
+            )
+        return await _statement(
+            source,
+            "stored_secret" if name == "available_columns" else "agent_revision",
+            name,
+            args,
+            name == "replace_history_config",
+        )
+    if name == "callback_metadata":
+        return [vars(item) for item in await getattr(client.db, table).find_many()]
+    if table == "litellm_storedsecret":
+        delegates: Final = {
+            "model_table_values": "litellm_proxymodeltable",
+            "credentials_values": "litellm_credentialstable",
+            "mcp_server_values": "litellm_mcpservertable",
+            "mcp_user_credentials_values": "litellm_mcpusercredentials",
+            "mcp_user_env_vars_values": "litellm_mcpuserenvvars",
+            "search_tools_values": "litellm_searchtoolstable",
+        }
+        return [vars(item) for item in await getattr(client.db, delegates[name]).find_many()]
     if name == "team_deployments":
         return await client.db.litellm_proxymodeltable.find_many(where={"model_name": {"startswith": args[0]}})
     if name == "delete_team_deployments":

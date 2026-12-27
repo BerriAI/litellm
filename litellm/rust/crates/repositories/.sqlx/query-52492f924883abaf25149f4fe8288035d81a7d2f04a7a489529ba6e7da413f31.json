@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('search_tool_id', \"search_tool_id\", 'litellm_params', \"litellm_params\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_SearchToolsTable\"\nWHERE \"litellm_params\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "52492f924883abaf25149f4fe8288035d81a7d2f04a7a489529ba6e7da413f31"
+}

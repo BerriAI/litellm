@@ -124,6 +124,7 @@ from .spend_log_guardrail_index import SpendLogGuardrailIndexRowsRepository as S
 from .spend_log_tool_index import SpendLogToolIndexRowsRepository as SpendLogToolIndexRowsRepository
 from .sso_config import SsoConfigRowsRepository as SsoConfigRowsRepository
 from .sso_identity_assertion import SsoIdentityAssertionRowsRepository as SsoIdentityAssertionRowsRepository
+from .stored_secret import StoredSecretRowsRepository as StoredSecretRowsRepository
 from .subscription_account import SubscriptionAccountRowsRepository as SubscriptionAccountRowsRepository
 from .tag import TagRowsRepository as TagRowsRepository
 from .team import TeamRowsRepository as TeamRowsRepository

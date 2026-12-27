@@ -121,3 +121,14 @@ class AgentRevisionRowsRepository:
             (rust_database.utc(before) if before is not None else None, change_id),
         )
         return rust_database.raw_rows(stored)
+
+    async def readable_history_fields(self) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.readable_history_fields()
+        return rust_database.raw_rows(stored)
+
+    async def history_page(self, after: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.history_page(after)
+        return rust_database.raw_rows(stored)
+
+    async def replace_history_config(self, replacement: str, record_id: str, original: str) -> int:
+        return await self._repository.replace_history_config(replacement, record_id, original)

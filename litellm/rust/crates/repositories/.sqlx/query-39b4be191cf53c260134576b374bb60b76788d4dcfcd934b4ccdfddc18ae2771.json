@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object('user_id', \"user_id\", 'assertion_b64', \"assertion_b64\") AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_SSOIdentityAssertion\"\nWHERE \"assertion_b64\" IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "39b4be191cf53c260134576b374bb60b76788d4dcfcd934b4ccdfddc18ae2771"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPServerTable\"\nSET \"env_vars\" = $1::text::jsonb\nWHERE \"server_id\" = $2 AND \"env_vars\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "891466543768cb865c5865de4de4d1dca899862bf834787d09710d1abf417d8a"
+}

@@ -91,7 +91,11 @@ def read_from_writer(requested: bool) -> bool:
 def connected_repository(kind: Callable[[RustDatabase], RepositoryT], client: object) -> RepositoryT:
     if client is None:
         raise RuntimeError("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
-    return kind(client.database) if isinstance(client, QueryTransaction) else required_repository(kind)
+    if isinstance(client, QueryTransaction):
+        return kind(client.database)
+    if isinstance(client, RustDatabase):
+        return kind(client)
+    return required_repository(kind)
 
 
 _RAW_ROW: Final = TypeAdapter(dict[str, JsonValue])

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SearchToolsTable\"\nSET \"litellm_params\" = $1::text::jsonb\nWHERE \"search_tool_id\" = $2 AND \"litellm_params\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d0e0257eb8ce5aba75208188a348fc8a1ea32bd47c667782fab6576012afb52"
+}

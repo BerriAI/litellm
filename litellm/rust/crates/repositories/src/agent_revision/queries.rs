@@ -267,3 +267,41 @@ pub(super) async fn own_recent_changes(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn readable_history_fields(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent_revision/queries/readable_history_fields.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn history_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent_revision/queries/history_page.sql", after)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn replace_history_config(
+    executor: impl sqlx::PgExecutor<'_>,
+    replacement: &str,
+    record_id: &str,
+    original: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/agent_revision/queries/replace_history_config.sql",
+        replacement,
+        record_id,
+        original
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

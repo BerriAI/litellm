@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ProxyModelTable\"\nSET \"litellm_params\" = $1::text::jsonb\nWHERE \"model_id\" = $2 AND \"litellm_params\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a01c6d3334cff2f08223f98ed24dbdc78f4906be73ed62217457e559e4bc070a"
+}

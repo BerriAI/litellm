@@ -44,6 +44,8 @@ from litellm.proxy.db.master_key_migration import (
 )
 from tests._master_key import MASTER_KEY
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PREVIOUS_KEY = MASTER_KEY
 NEW_KEY = "sk-qa-9f2c1e7a44b0d3"
 UNRELATED_KEY = "sk-some-other-deployment"

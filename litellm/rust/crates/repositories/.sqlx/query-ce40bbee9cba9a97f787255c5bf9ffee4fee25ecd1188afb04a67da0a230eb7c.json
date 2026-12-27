@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CacheConfig\"\nSET \"cache_settings\" = $1::text::jsonb\nWHERE \"id\" = $2 AND \"cache_settings\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce40bbee9cba9a97f787255c5bf9ffee4fee25ecd1188afb04a67da0a230eb7c"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET \"metadata\" = $1::text::jsonb\nWHERE \"user_id\" = $2 AND \"metadata\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3d1a3814b375a3be63bcadad71d86b6e799bbd0f2655abee6ab9d40d0779fba2"
+}

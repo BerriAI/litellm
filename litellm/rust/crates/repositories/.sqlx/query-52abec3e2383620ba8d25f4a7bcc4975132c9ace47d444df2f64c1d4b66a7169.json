@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SSOConfig\"\nSET \"sso_settings\" = $1::text::jsonb\nWHERE \"id\" = $2 AND \"sso_settings\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52abec3e2383620ba8d25f4a7bcc4975132c9ace47d444df2f64c1d4b66a7169"
+}

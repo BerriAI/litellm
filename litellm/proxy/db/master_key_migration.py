@@ -22,7 +22,12 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_secret_map,
     encrypt_value_helper,
 )
-from litellm.proxy.db.create_views import SupportsRawQueries
+from litellm.repositories import database as database_runtime
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
+from litellm.repositories.prisma_protocols import DatabaseClient
+
+RotationDatabase = DatabaseClient | database_transactions.QueryTransaction | database_runtime.RustDatabase
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +97,7 @@ def replace_ciphertexts(value: JsonValue, replacement_for: ReplaceCiphertext, de
             return value, 0
 
 
-async def count_values_encrypted_with(database: SupportsRawQueries, signing_key: str) -> int:
+async def count_values_encrypted_with(database: RotationDatabase, signing_key: str) -> int:
     def keep(value: str) -> str | None:
         return None if decrypt_if_encrypted_with(value, signing_key) is None else value
 
@@ -115,7 +120,7 @@ async def count_values_encrypted_with(database: SupportsRawQueries, signing_key:
 
 
 async def count_values_encrypted_with_or_none(
-    connect: Callable[[], Awaitable[SupportsRawQueries]], signing_key: str
+    connect: Callable[[], Awaitable[RotationDatabase]], signing_key: str
 ) -> int | None:
     try:
         return await count_values_encrypted_with(await connect(), signing_key)
@@ -134,7 +139,7 @@ def _reencrypting(from_key: str, to_key: str) -> ReplaceCiphertext:
 
 
 async def reencrypt_stored_values(
-    database: SupportsRawQueries,
+    database: RotationDatabase,
     *,
     from_key: str,
     to_key: str,
@@ -160,11 +165,11 @@ async def reencrypt_stored_values(
     return migrated
 
 
-async def _has_auth_profile_column(database: SupportsRawQueries) -> bool:
+async def _has_auth_profile_column(database: RotationDatabase) -> bool:
     return _AUTH_PROFILE_COLUMN in await _secret_columns_in(database)
 
 
-async def stored_auth_profile_sets(database: SupportsRawQueries) -> tuple[JsonValue, ...]:
+async def stored_auth_profile_sets(database: RotationDatabase) -> tuple[JsonValue, ...]:
     if not await _has_auth_profile_column(database):
         return ()
     return tuple(
@@ -179,9 +184,7 @@ class ProfileRotation:
     conflicts: int
 
 
-async def reencrypt_auth_profile_secrets(
-    database: SupportsRawQueries, *, from_key: str, to_key: str
-) -> ProfileRotation:
+async def reencrypt_auth_profile_secrets(database: RotationDatabase, *, from_key: str, to_key: str) -> ProfileRotation:
     if not await _has_auth_profile_column(database):
         return ProfileRotation(rotated=0, conflicts=0)
     reencrypted: Final = _reencrypting(from_key, to_key)
@@ -196,36 +199,26 @@ async def reencrypt_auth_profile_secrets(
     )
 
 
-async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
+async def _secret_columns_in(database: RotationDatabase) -> tuple[_SecretColumn, ...]:
     existing: Final = frozenset(
         (row["table_name"], row["column_name"])
-        for row in await database.query_raw(
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_schema = ANY (current_schemas(false))"
-        )
+        for row in await database_rows.StoredSecretRowsRepository(database).available_columns()
     )
     return tuple(
         secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
     )
 
 
-async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -> tuple[Mapping[str, object], ...]:
-    marked_only: Final = (
-        f" AND \"{secret_column.column}\"::text LIKE '%{CALLBACK_VAR_ENCRYPTED_PREFIX}%'"
-        if secret_column.only_rows_with_marked_ciphertexts
-        else ""
-    )
-    lock_order: Final = f' ORDER BY "{secret_column.primary_key}" COLLATE "C"' if secret_column.in_lock_order else ""
+async def _rows_of(database: RotationDatabase, secret_column: _SecretColumn) -> tuple[Mapping[str, object], ...]:
     return tuple(
-        await database.query_raw(
-            f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
-            f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
+        await database_rows.StoredSecretRowsRepository(database).values_for_rotation(
+            secret_column.table, secret_column.column, CALLBACK_VAR_ENCRYPTED_PREFIX
         )
     )
 
 
 async def _reencrypt_row(
-    database: SupportsRawQueries,
+    database: RotationDatabase,
     secret_column: _SecretColumn,
     row: Mapping[str, object],
     reencrypted: ReplaceCiphertext,
@@ -235,10 +228,9 @@ async def _reencrypt_row(
     migrated, count = _replace_column_ciphertexts(secret_column, stored, reencrypted, legacy_mcp_key)
     if count == 0:
         return 0
-    cast_to: Final = "::jsonb" if secret_column.is_json else ""
-    rows_updated: Final = await database.execute_raw(
-        f'UPDATE "{secret_column.table}" SET "{secret_column.column}" = $1{cast_to} '
-        f'WHERE "{secret_column.primary_key}" = $2 AND "{secret_column.column}" = $3{cast_to}',
+    rows_updated: Final = await database_rows.StoredSecretRowsRepository(database).replace_unchanged(
+        secret_column.table,
+        secret_column.column,
         _as_sql_parameter(migrated, secret_column),
         _PRIMARY_KEY.validate_python(row[secret_column.primary_key]),
         _as_sql_parameter(stored, secret_column),
@@ -246,37 +238,26 @@ async def _reencrypt_row(
     return count if rows_updated else None
 
 
-async def _history_pages(database: SupportsRawQueries) -> AsyncIterator[Sequence[Mapping[str, object]]]:
+async def _history_pages(database: RotationDatabase) -> AsyncIterator[Sequence[Mapping[str, object]]]:
     """Agent history a page at a time, since a row holds a whole agent and the table only grows."""
-    readable: Final = await database.query_raw(
-        "SELECT attname::text AS column_name FROM pg_catalog.pg_attribute "
-        "WHERE attrelid = to_regclass('\"LiteLLM_AgentRevision\"') AND attname IN ('id', 'config') "
-        "AND NOT attisdropped AND has_column_privilege(attrelid, attnum, 'SELECT')"
-    )
+    readable: Final = await database_rows.AgentRevisionRowsRepository(database).readable_history_fields()
     if len(readable) < 2:
         return
     after = ""  # rebind-ok: the id the next page starts after
-    while page := await database.query_raw(
-        'SELECT "id", "config" FROM "LiteLLM_AgentRevision" '
-        'WHERE "config" IS NOT NULL AND "id" > $1 ORDER BY "id" LIMIT 100',
-        after,
-    ):
+    while page := await database_rows.AgentRevisionRowsRepository(database).history_page(after):
         yield page
         after = _PRIMARY_KEY.validate_python(page[-1]["id"])
 
 
 async def _reseal_history_row(
-    database: SupportsRawQueries, row: Mapping[str, object], *, from_key: str, to_key: str
+    database: RotationDatabase, row: Mapping[str, object], *, from_key: str, to_key: str
 ) -> int | None:
     stored: Final = _CIPHERTEXT.validate_python(row["config"])
     moved: Final = resealed(stored, from_key=from_key, to_key=to_key)
     if moved is None:
         return 0
-    rows_updated: Final = await database.execute_raw(
-        'UPDATE "LiteLLM_AgentRevision" SET "config" = $1 WHERE "id" = $2 AND "config" = $3',
-        moved,
-        _PRIMARY_KEY.validate_python(row["id"]),
-        stored,
+    rows_updated: Final = await database_rows.AgentRevisionRowsRepository(database).replace_history_config(
+        moved, _PRIMARY_KEY.validate_python(row["id"]), stored
     )
     return 1 if rows_updated else None
 
@@ -347,7 +328,7 @@ async def migrate_if_requested(
     *,
     environ: Mapping[str, str],
     master_key: str | None,
-    connected_database: Callable[[], SupportsRawQueries | None],
+    connected_database: Callable[[], RotationDatabase | None],
     log: Callable[[str], None],
     raise_unless_tolerated: Callable[[Exception], None],
 ) -> MigrationOutcome | None:
@@ -370,7 +351,7 @@ async def migrate_from_salt_key_if_requested(
     *,
     environ: Mapping[str, str],
     master_key: str | None,
-    connected_database: Callable[[], SupportsRawQueries | None],
+    connected_database: Callable[[], RotationDatabase | None],
     log: Callable[[str], None],
     raise_unless_tolerated: Callable[[Exception], None],
 ) -> MigrationOutcome | None:
@@ -402,7 +383,7 @@ async def migrate_from_previous_master_key(
     previous_master_key: str,
     master_key: str,
     salt_key_is_set: bool,
-    database: SupportsRawQueries | None,
+    database: RotationDatabase | None,
     log: Callable[[str], None],
 ) -> MigrationOutcome:
     if salt_key_is_set:
@@ -446,7 +427,7 @@ class SaltKeyStoredInDatabaseError(Exception):
         )
 
 
-async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
+async def _database_stores_salt_key(database: RotationDatabase) -> bool:
     return any(
         row[_CONFIG_COLUMN.primary_key] == "environment_variables"
         and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
@@ -456,7 +437,7 @@ async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
 
 
 async def _migrate_and_log(
-    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
+    change: _KeyChange, *, database: RotationDatabase | None, log: Callable[[str], None]
 ) -> MigrationOutcome:
     outcome: Final = await _migrate_or_failure(change, database=database, log=log)
     log(describe_outcome(outcome, variable=change.variable, new_key=change.new_key))
@@ -464,7 +445,7 @@ async def _migrate_and_log(
 
 
 async def _migrate_or_failure(
-    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
+    change: _KeyChange, *, database: RotationDatabase | None, log: Callable[[str], None]
 ) -> MigrationOutcome:
     try:
         return await _migrate(change, database=database, log=log)
@@ -473,7 +454,7 @@ async def _migrate_or_failure(
 
 
 async def _migrate(
-    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
+    change: _KeyChange, *, database: RotationDatabase | None, log: Callable[[str], None]
 ) -> MigrationOutcome:
     if database is None:
         return NothingToMigrate.NO_DATABASE

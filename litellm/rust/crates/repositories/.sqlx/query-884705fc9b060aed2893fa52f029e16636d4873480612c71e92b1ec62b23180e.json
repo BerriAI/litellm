@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPServerTable\"\nSET \"additional_auth\" = $1::text::jsonb\nWHERE \"server_id\" = $2 AND \"additional_auth\" = $3::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "884705fc9b060aed2893fa52f029e16636d4873480612c71e92b1ec62b23180e"
+}
