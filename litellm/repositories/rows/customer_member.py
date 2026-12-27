@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -239,3 +240,30 @@ class CustomerMemberRowsRepository:
 
     async def increment_spend(self, customer_member_id: str, cost: float) -> int:
         return await self._repository.increment_spend(customer_member_id, cost)
+
+    async def reset_window_spend(self, rows: str) -> int:
+        return await self._repository.reset_window_spend(rows)
+
+    async def customer_reset_page(
+        self, budget_ids: Sequence[str], now: datetime, cursor: str, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_CustomerMemberTable]":
+        from prisma.models import LiteLLM_CustomerMemberTable
+
+        stored: Final = await self._repository.customer_reset_page(
+            list(budget_ids),
+            rust_database.utc(now),
+            cursor,
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_CustomerMemberTable.model_validate_json(row) for row in stored]
+
+    async def affected_members_page(
+        self, cursor: str | None, teams: bool, identities: Sequence[str], take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_CustomerMemberTable]":
+        from prisma.models import LiteLLM_CustomerMemberTable
+
+        stored: Final = await self._repository.affected_members_page(
+            cursor, teams, list(identities), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_CustomerMemberTable.model_validate_json(row) for row in stored]

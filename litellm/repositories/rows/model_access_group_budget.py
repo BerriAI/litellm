@@ -50,3 +50,19 @@ class ModelAccessGroupBudgetRowsRepository:
             encode_fields(changes, ("budget_id", "updated_by")),
         )
         return LiteLLM_ModelAccessGroupBudgetTable.model_validate_json(stored)
+
+    async def rows_for_spend_reset(
+        self, budget_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ModelAccessGroupBudgetTable]":
+        from prisma.models import LiteLLM_ModelAccessGroupBudgetTable
+
+        stored: Final = await self._repository.rows_for_spend_reset(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ModelAccessGroupBudgetTable.model_validate_json(row) for row in stored]
+
+    async def reset_linked_spend(self, budgets: str) -> int:
+        return await self._repository.reset_linked_spend(budgets)
+
+    async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
+        await self._repository.lock_reset_rows(list(budget_ids))

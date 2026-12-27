@@ -372,4 +372,46 @@ impl CustomerTeamRepository {
             })
             .await
     }
+    pub async fn reset_window_spend(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_CustomerTeamTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::reset_window_spend(db, rows).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn customer_reset_page(
+        &self,
+        budget_ids: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+        cursor: &str,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_CustomerTeamTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::customer_reset_page(db, budget_ids, now, cursor, take).await
+                    })
+            })
+            .await
+    }
 }

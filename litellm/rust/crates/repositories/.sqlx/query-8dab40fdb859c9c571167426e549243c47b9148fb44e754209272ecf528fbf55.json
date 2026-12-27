@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_EndUserTable\" AS r\nWHERE r.user_id > $1 AND (r.budget_id = ANY($2::text[]) OR ($3 AND r.budget_id IS NULL))\n    AND (NOT $4 OR r.spend > 0)\nORDER BY r.user_id ASC LIMIT $5\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Bool",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8dab40fdb859c9c571167426e549243c47b9148fb44e754209272ecf528fbf55"
+}

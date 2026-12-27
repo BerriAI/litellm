@@ -155,3 +155,19 @@ class ProjectRowsRepository:
             ),
         )
         return rust_database.decode(LiteLLM_ProjectTable, stored)
+
+    async def rows_for_spend_reset(
+        self, budget_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ProjectTable]":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.rows_for_spend_reset(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ProjectTable.model_validate_json(row) for row in stored]
+
+    async def reset_linked_spend(self, budgets: str) -> int:
+        return await self._repository.reset_linked_spend(budgets)
+
+    async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
+        await self._repository.lock_reset_rows(list(budget_ids))

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'parent_team_ids', COALESCE(to_jsonb(r.\"parent_team_ids\"), '[]'::jsonb),\n    'budget_override_expires_at', to_char(r.\"budget_override_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_CustomerMemberTable\" AS r\nWHERE ($1::text IS NULL OR r.customer_member_id > $1)\n    AND CASE WHEN $2 THEN r.parent_team_ids && $3::text[] ELSE r.parent_org_id = ANY($3::text[]) END\nORDER BY r.customer_member_id ASC LIMIT $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ff51f6357033d34e2095c8d900e0146ec97f6c140bfa5265cbfcea1790e0c73d"
+}

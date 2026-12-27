@@ -160,6 +160,27 @@ pub(super) async fn write_window(
     .rows_affected())
 }
 
+pub(super) async fn roll_spend_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_type: &str,
+    entity_id: &str,
+    durations: &[String],
+    starts: &[String],
+    written_at: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget_window_spend/queries/roll_spend_windows.sql",
+        entity_type,
+        entity_id,
+        durations,
+        starts,
+        written_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

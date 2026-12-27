@@ -200,4 +200,27 @@ impl RustBudgetWindowSpendRepository {
             })?,
         )
     }
+
+    fn roll_spend_windows<'py>(
+        &self,
+        py: Python<'py>,
+        entity_type: String,
+        entity_id: String,
+        durations: Vec<String>,
+        starts: Vec<String>,
+        written_at: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .roll_spend_windows(&entity_type, &entity_id, &durations, &starts, &written_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

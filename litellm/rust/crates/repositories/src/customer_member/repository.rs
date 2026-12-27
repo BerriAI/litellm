@@ -532,4 +532,69 @@ impl CustomerMemberRepository {
             })
             .await
     }
+    pub async fn reset_window_spend(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_CustomerMemberTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::reset_window_spend(db, rows).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn customer_reset_page(
+        &self,
+        budget_ids: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+        cursor: &str,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_CustomerMemberTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::customer_reset_page(db, budget_ids, now, cursor, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn affected_members_page(
+        &self,
+        cursor: Option<&str>,
+        teams: bool,
+        identities: &[String],
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_CustomerMemberTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::affected_members_page(db, cursor, teams, identities, take).await
+                    })
+            })
+            .await
+    }
 }

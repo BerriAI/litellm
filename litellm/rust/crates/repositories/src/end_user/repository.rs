@@ -234,4 +234,55 @@ impl EndUserRepository {
             })
             .await
     }
+    pub async fn reset_window_spend(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::reset_window_spend(db, rows).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn end_user_reset_page(
+        &self,
+        cursor: &str,
+        budget_ids: &[String],
+        include_unlinked: bool,
+        only_spent: bool,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::end_user_reset_page(
+                            db,
+                            cursor,
+                            budget_ids,
+                            include_unlinked,
+                            only_spent,
+                            take,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

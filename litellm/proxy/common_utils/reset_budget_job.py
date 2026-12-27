@@ -3,7 +3,7 @@ import json
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from itertools import chain
@@ -16,8 +16,7 @@ from typing import (
     Literal,
     Protocol,
     TypeAlias,
-    TypeVar,
-    cast,  # noqa: TID251  # generated Prisma raw-query signatures need a structural protocol boundary
+    TypeVar,  # noqa: TID251  # generated Prisma raw-query signatures need a structural protocol boundary
 )
 
 from pydantic import TypeAdapter
@@ -82,34 +81,18 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.budget_limits_repository import (
-    BudgetLimitsTransaction,
     compare_and_swap_budget_limits,
 )
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.end_user_repository import EndUserRepository
-from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
-from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.prisma_protocols import PrismaBatch, SpendLinkedTable
-from litellm.repositories.project_repository import ProjectRepository
-from litellm.repositories.table_repositories import (
-    CustomerMemberRepository,
-    CustomerOrganizationRepository,
-    CustomerTeamRepository,
-)
-from litellm.repositories.tag_repository import TagRepository
-from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.unit_of_work import (
     CustomerSpendTable,
-    SpendResetWrites,
     WindowedSpendResetWrites,
     budget_cascade_unit_of_work,
     customer_spend_reset_unit_of_work,
     enduser_spend_reset_unit_of_work,
     spend_reset_unit_of_work,
-)
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
 )
 from litellm.types.services import ServiceTypes
 
@@ -161,30 +144,13 @@ class _CustomerScopedRow(Protocol):
     def budget_override(self) -> _BudgetCapRow | None: ...
 
 
-class _CustomerTeamRow(_CustomerScopedRow, Protocol):
-    @property
-    def customer_team_id(self) -> str: ...
-
-
 class _CustomerMemberRow(_CustomerScopedRow, Protocol):
     @property
     def customer_member_id(self) -> str: ...
 
 
 _RowT = TypeVar("_RowT")
-_RowT_co = TypeVar("_RowT_co", covariant=True)
 _CustomerRowT = TypeVar("_CustomerRowT", bound=_CustomerScopedRow)
-
-
-class CustomerScopeTable(Protocol[_RowT_co]):
-    async def find_many(
-        self,
-        *,
-        where: Mapping[str, object],
-        include: Mapping[str, bool],
-        order: Mapping[str, str],
-        take: int,
-    ) -> Sequence[_RowT_co]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,10 +158,6 @@ class _RowReset(Generic[_RowT]):
     row: _RowT
     spend_decrement: float
     expected_reset_at: datetime | None
-
-
-_LINKED_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None, "spend": {"gt": 0}})
-_SPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"gt": 0}})
 
 
 class _BudgetLinkedRow(Protocol):
@@ -354,33 +316,6 @@ def _enduser_cache_keys(row: _EndUserRow) -> tuple[str, ...]:
     return (AuthObject.end_user(row.user_id).key,)
 
 
-def _budget_link_where(
-    budget_ids: Sequence[str],
-    extra: Mapping[str, object] = MappingProxyType({}),
-    link: str = "budget_id",
-) -> dict[str, object]:
-    # bounded-ok: budget_ids is one RESET_BUDGET_JOB_BATCH_SIZE batch of due budget rows
-    return {link: {"in": list(budget_ids)}, **extra}
-
-
-def _active_override_where(now: datetime) -> Mapping[str, object]:
-    """Teams or members whose unexpired override carries its own window, reset on the override's schedule."""
-    return {
-        **_SPENT_ROWS_WHERE,
-        "OR": [{"budget_override_expires_at": None}, {"budget_override_expires_at": {"gt": now}}],
-    }
-
-
-def _customer_due_where(budget_ids: Sequence[str], now: datetime) -> Mapping[str, object]:
-    """Teams or members one of the expiring tiers resets: governed by it as their template, or as their override."""
-    return {
-        "OR": [
-            {**_budget_link_where(budget_ids), **_template_governed_where(now)},
-            {**_budget_link_where(budget_ids, link="budget_override_id"), **_active_override_where(now)},
-        ]
-    }
-
-
 def _customer_effective_cap(row: _CustomerScopedRow, now: datetime) -> float | None:
     """The limit the row is admitted against: an unexpired override's ``max_budget`` when it sets one, else the
     template's. Rollover carries spend past this cap, not past whichever row happens to own the reset clock."""
@@ -431,30 +366,10 @@ def _customer_ids_by_reset(
 
 def _queue_customer_page_resets(
     writes: WindowedSpendResetWrites,
-    id_field: str,
     ids_by_reset: Mapping[tuple[float | None, str | None], tuple[str, ...]],
 ) -> None:
-    """``_queue_enduser_tier_resets`` for one page of customer rows, grouped by the cap each row carries over and the
-    window its clock tier closes."""
     for (cap, window), ids in ids_by_reset.items():
-        page = {id_field: {"in": list(ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
-        if cap is None:
-            writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window)
-            continue
-        writes.queue_spend_zero(where={**page, "spend": {"gt": 0, "lte": cap}}, window=window)
-        writes.queue_spend_decrement(where={**page, "spend": {"gt": cap}}, amount=cap, window=window)
-
-
-def _template_governed_where(now: datetime) -> Mapping[str, object]:
-    """Teams or members whose window comes from their budget: no override, an expired one, or one without a duration."""
-    return {
-        **_SPENT_ROWS_WHERE,
-        "OR": [
-            {"budget_override_id": None},
-            {"budget_override_expires_at": {"lte": now}},
-            {"budget_override": {"is": {"budget_duration": None}}},
-        ],
-    }
+        writes.queue_page(ids, cap, window)
 
 
 def _unlinked_enduser_tier(budget_ids: Sequence[str]) -> str | None:
@@ -462,45 +377,6 @@ def _unlinked_enduser_tier(budget_ids: Sequence[str]) -> str | None:
     with no budget link rides."""
     proxy_default: Final = litellm.max_end_user_budget_id
     return proxy_default if proxy_default in budget_ids else None
-
-
-def _enduser_candidates_where(cascade: "_BudgetCascade") -> dict[str, object]:
-    """Customers a reset of these tiers may touch: the linked ones, and the unlinked ones when a
-    default tier expires. ``_enduser_tiers`` then keeps the unlinked ones that ride an expiring tier.
-
-    ``_enduser_reset_where`` adds the ``spend > 0`` filter, which post-commit
-    would match nobody.
-    """
-    linked: Final = _budget_link_where(cascade.budget_ids)
-    if cascade.unlinked_enduser_tier is None and not cascade.key_default_tiers:
-        return linked
-    return {"OR": [linked, {"budget_id": None}]}
-
-
-def _queue_budget_linked_resets(
-    writes: SpendResetWrites,
-    cascade: "_BudgetCascade",
-    extra: Mapping[str, object] = MappingProxyType({}),
-    link: str = "budget_id",
-) -> None:
-    """Reset one linked table's spend for every expiring tier: tiers with a
-    rollover cap keep spend beyond the cap (decrement preserves writes racing
-    the reset), everything else is zeroed as before. Zero the under-cap rows
-    BEFORE decrementing the over-cap ones: the statements run sequentially in
-    one transaction, so the reverse order lets the zero re-match a row the
-    decrement just moved into the (0, cap] range and erase its carried spend."""
-    for budget_id, cap in cascade.rollover_caps.items():
-        writes.queue_spend_zero(where={link: budget_id, **extra, "spend": {"gt": 0, "lte": cap}})
-        writes.queue_spend_decrement(where={link: budget_id, **extra, "spend": {"gt": cap}}, amount=cap)
-    plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
-    if plain_ids:
-        writes.queue_spend_zero(where=_budget_link_where(plain_ids, extra, link))
-
-
-def _enduser_reset_where(cascade: "_BudgetCascade") -> Mapping[str, object]:
-    """End users with spend to reset: linked to an expiring tier, or carrying
-    no link and riding an expiring default tier (``_enduser_tiers``)."""
-    return {**_enduser_candidates_where(cascade), **_SPENT_ROWS_WHERE}
 
 
 def _enduser_ids_by_tier(tiers: Mapping[str, str]) -> Mapping[str, tuple[str, ...]]:
@@ -515,30 +391,8 @@ def _enduser_ids_by_tier(tiers: Mapping[str, str]) -> Mapping[str, tuple[str, ..
 def _queue_enduser_page_resets(
     writes: WindowedSpendResetWrites, tiers: Mapping[str, str], cascade: "_BudgetCascade"
 ) -> None:
-    """The statements of ``_queue_budget_linked_resets`` for one page of end
-    users, keyed by their user ids so each statement touches at most one page.
-
-    A statement matching the budget link reads the whole end-user table (no
-    index on budget_id) and updates every linked row at once, which past a few
-    million end users outlives the prisma client's 30s request timeout (#46404).
-    A page of ids stays under PostgreSQL's per-statement bind ceiling (#40564)
-    and the spend predicates still classify each row at write time.
-    """
     for tier, user_ids in _enduser_ids_by_tier(tiers).items():
-        _queue_enduser_tier_resets(
-            writes, user_ids, cap=cascade.rollover_caps.get(tier), window=cascade.windows.get(tier)
-        )
-
-
-def _queue_enduser_tier_resets(
-    writes: WindowedSpendResetWrites, user_ids: Sequence[str], cap: float | None, window: str | None
-) -> None:
-    page: Final = {"user_id": {"in": list(user_ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
-    if cap is None:
-        writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window)
-        return
-    writes.queue_spend_zero(where={**page, "spend": {"gt": 0, "lte": cap}}, window=window)
-    writes.queue_spend_decrement(where={**page, "spend": {"gt": cap}}, amount=cap, window=window)
+        writes.queue_page(user_ids, cascade.rollover_caps.get(tier), cascade.windows.get(tier))
 
 
 @dataclass(frozen=True, slots=True)
@@ -710,18 +564,37 @@ class _WindowSource:
     retry_subject: str
     counters: tuple[Litellm_EntityType, Callable[[str, str], str]] | None
 
-    def page_query(self) -> str:
-        """One keyset page, ordered by the primary key so the cursor never repeats a row.
+    async def page(self, client: object, cursor: str) -> Sequence[Mapping[str, object]]:
+        if self.table == "LiteLLM_UserTable":
+            return await database_rows.UserRowsRepository(client).window_limits_page(
+                cursor, RESET_BUDGET_JOB_BATCH_SIZE, use_writer=True
+            )
+        if self.table == "LiteLLM_VerificationToken":
+            return await database_rows.KeyLookupRowsRepository(client).window_limits_page(
+                cursor, RESET_BUDGET_JOB_BATCH_SIZE, use_writer=True
+            )
+        if self.table == "LiteLLM_TeamTable":
+            return await database_rows.TeamRowsRepository(client).window_limits_page(
+                cursor, RESET_BUDGET_JOB_BATCH_SIZE, use_writer=True
+            )
+        if self.table == "LiteLLM_BudgetTable":
+            return await database_rows.BudgetRowsRepository(client).window_limits_page(
+                cursor, RESET_BUDGET_JOB_BATCH_SIZE, use_writer=True
+            )
+        raise ValueError(f"Unsupported budget table {self.table}")
 
-        prisma-client-python cannot null-filter a ``Json?`` column (no DbNull /
-        JsonNull sentinel, RobertCraigie/prisma-client-py#714), so the read stays
-        raw SQL; the table and column names are module constants, never input.
-        """
-        return (
-            f'SELECT {self.id_column}, budget_limits FROM "{self.table}" '
-            f"WHERE budget_limits IS NOT NULL AND {self.id_column} > $1 "
-            f"ORDER BY {self.id_column} LIMIT $2"
-        )
+    async def current(
+        self, transaction: database_transactions.QueryTransaction, row_id: str
+    ) -> Sequence[Mapping[str, object]]:
+        if self.table == "LiteLLM_UserTable":
+            return await database_rows.UserRowsRepository(transaction).current_window_limits(row_id)
+        if self.table == "LiteLLM_VerificationToken":
+            return await database_rows.KeyLookupRowsRepository(transaction).current_window_limits(row_id)
+        if self.table == "LiteLLM_TeamTable":
+            return await database_rows.TeamRowsRepository(transaction).current_window_limits(row_id)
+        if self.table == "LiteLLM_BudgetTable":
+            return await database_rows.BudgetRowsRepository(transaction).current_window_limits(row_id)
+        raise ValueError(f"Unsupported budget table {self.table}")
 
 
 _WINDOW_SOURCES: Final[tuple[_WindowSource, ...]] = (
@@ -781,11 +654,6 @@ class ResetBudgetJob:
         self.prisma_client: PrismaClient = prisma_client
         self.reset_settings: BudgetResetSettings = reset_settings or get_budget_reset_settings()
         self.pod_lock_manager: PodLockManager | None = pod_lock_manager
-
-    @property
-    def _new_batch(self) -> Callable[[], PrismaBatch]:
-        new_batch: Final[Callable[[], PrismaBatch]] = self.prisma_client.db.batch_
-        return new_batch
 
     @with_service_target(POD_LOCK_TARGET)
     async def _lease_is_held(self, lock_manager: PodLockManager) -> bool:
@@ -878,19 +746,11 @@ class ResetBudgetJob:
                 tuple(AuthObject.customer_member(identity).key for identity in identities)
             )
             return
-        table: Final = CustomerMemberRepository(self.prisma_client, use_writer=True).table
-        parents: Final = (
-            {"parent_team_ids": {"has_some": list(identities)}}  # bounded-ok: one RESET_BUDGET_JOB_BATCH_SIZE page
-            if entity == "team"
-            else {"parent_org_id": {"in": list(identities)}}  # bounded-ok: one RESET_BUDGET_JOB_BATCH_SIZE page
-        )
         cursor: str | None = None  # rebind-ok: keyset walk must invalidate every descendant after commit
         while True:
             records = await self._with_db_retry(
-                lambda: table.find_many(
-                    where={**parents, **({"customer_member_id": {"gt": cursor}} if cursor is not None else {})},
-                    order={"customer_member_id": "asc"},
-                    take=RESET_BUDGET_JOB_BATCH_SIZE,
+                lambda: database_rows.CustomerMemberRowsRepository(self.prisma_client).affected_members_page(
+                    cursor, entity == "team", identities, RESET_BUDGET_JOB_BATCH_SIZE, use_writer=True
                 ),
                 reason="reset_budget_read_customer_cache_failure",
             )
@@ -1007,8 +867,7 @@ class ResetBudgetJob:
 
     async def _fetch_linked_rows(
         self,
-        table: SpendLinkedTable[_RowT],
-        where: Mapping[str, object],
+        read: Callable[[], Awaitable[Sequence[_RowT]]],
         log_subject: str,
     ) -> tuple[_RowT, ...]:
         """Read the rows the cascade will zero, so their counters can be
@@ -1016,7 +875,7 @@ class ResetBudgetJob:
         try:
             return tuple(
                 await self._with_db_retry(
-                    lambda: table.find_many(where=where),
+                    read,
                     reason=f"reset_budget_read_{log_subject.replace(' ', '_')}_failure",
                 )
             )
@@ -1090,20 +949,15 @@ class ResetBudgetJob:
         """
         if not cascade.budget_ids:
             return _ENDUSER_WALK_DONE
-        where: Final = _enduser_candidates_where(cascade)
         walk = _EndUserWalk()
         while walk.cursor is not None:
-            walk = await self._invalidate_enduser_page(
-                cascade, where=where, cursor=walk.cursor, reached=walk.invalidated
-            )
+            walk = await self._invalidate_enduser_page(cascade, cursor=walk.cursor, reached=walk.invalidated)
         return walk
 
-    async def _invalidate_enduser_page(
-        self, cascade: _BudgetCascade, where: Mapping[str, object], cursor: str, reached: int
-    ) -> _EndUserWalk:
+    async def _invalidate_enduser_page(self, cascade: _BudgetCascade, cursor: str, reached: int) -> _EndUserWalk:
         """Invalidate one page of customers and say where the walk goes next."""
         try:
-            rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
+            rows: Final = await self._fetch_enduser_page(cascade, cursor, only_spent=False)
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to fetch end users for cache invalidation after %s customers (cursor %r): %s. "
@@ -1157,14 +1011,18 @@ class ResetBudgetJob:
             reason="reset_budget_read_windows_failure",
         )
 
-    async def _fetch_enduser_page(self, where: Mapping[str, object], cursor: str) -> tuple[_EndUserRow, ...]:
+    async def _fetch_enduser_page(
+        self, cascade: _BudgetCascade, cursor: str, *, only_spent: bool
+    ) -> tuple[_EndUserRow, ...]:
         """One keyset page of customers, ordered by primary key so the cursor never repeats a row."""
         return tuple(
             await self._with_db_retry(
-                lambda: EndUserRepository(self.prisma_client).table.find_many(
-                    where={**where, "user_id": {"gt": cursor}},
-                    order={"user_id": "asc"},
-                    take=RESET_BUDGET_JOB_BATCH_SIZE,
+                lambda: database_rows.EndUserRowsRepository(self.prisma_client).end_user_reset_page(
+                    cursor,
+                    cascade.budget_ids,
+                    cascade.unlinked_enduser_tier is not None or bool(cascade.key_default_tiers),
+                    only_spent,
+                    RESET_BUDGET_JOB_BATCH_SIZE,
                 ),
                 reason="reset_budget_read_endusers_failure",
             )
@@ -1219,38 +1077,37 @@ class ResetBudgetJob:
             return _EMPTY_CASCADE
 
         team_memberships: Final[tuple[_TeamMembershipRow, ...]] = await self._fetch_linked_rows(
-            table=TeamMembershipRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids),
+            read=lambda: database_rows.TeamMembershipRowsRepository(self.prisma_client).rows_for_spend_reset(
+                budget_ids
+            ),
             log_subject="team memberships",
         )
         keys: Final[tuple[_KeyRow, ...]] = await self._fetch_linked_rows(
-            table=VerificationTokenRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _LINKED_KEYS_WHERE),
+            read=lambda: database_rows.KeyLookupRowsRepository(self.prisma_client).rows_for_spend_reset(budget_ids),
             log_subject="keys",
         )
         orgs: Final[tuple[_OrgRow, ...]] = await self._fetch_linked_rows(
-            table=OrganizationRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            read=lambda: database_rows.OrganizationRowsRepository(self.prisma_client).rows_for_spend_reset(budget_ids),
             log_subject="orgs",
         )
         tags: Final[tuple[_TagRow, ...]] = await self._fetch_linked_rows(
-            table=TagRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            read=lambda: database_rows.TagRowsRepository(self.prisma_client).rows_for_spend_reset(budget_ids),
             log_subject="tags",
         )
         model_access_groups: Final[tuple[_ModelAccessGroupRow, ...]] = await self._fetch_linked_rows(
-            table=ModelAccessGroupBudgetRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            read=lambda: database_rows.ModelAccessGroupBudgetRowsRepository(self.prisma_client).rows_for_spend_reset(
+                budget_ids
+            ),
             log_subject="model access groups",
         )
         projects: Final[tuple[_ProjectRow, ...]] = await self._fetch_linked_rows(
-            table=ProjectRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            read=lambda: database_rows.ProjectRowsRepository(self.prisma_client).rows_for_spend_reset(budget_ids),
             log_subject="projects",
         )
         customer_orgs: Final[tuple[_CustomerOrgRow, ...]] = await self._fetch_linked_rows(
-            table=CustomerOrganizationRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            read=lambda: database_rows.CustomerOrganizationRowsRepository(self.prisma_client).rows_for_spend_reset(
+                budget_ids
+            ),
             log_subject="customer organizations",
         )
         rollover_caps: Final[Mapping[str, float]] = MappingProxyType(
@@ -1338,16 +1195,13 @@ class ResetBudgetJob:
         """
         if not cascade.budget_ids:
             return 0
-        where: Final = _enduser_reset_where(cascade)
         walk = _EndUserWalk()  # rebind-ok: keyset cursor advances one committed page at a time
         while walk.cursor is not None:
-            walk = await self._reset_enduser_page(cascade, where=where, cursor=walk.cursor, reached=walk.invalidated)
+            walk = await self._reset_enduser_page(cascade, cursor=walk.cursor, reached=walk.invalidated)
         return walk.invalidated
 
-    async def _reset_enduser_page(
-        self, cascade: _BudgetCascade, where: Mapping[str, object], cursor: str, reached: int
-    ) -> _EndUserWalk:
-        rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
+    async def _reset_enduser_page(self, cascade: _BudgetCascade, cursor: str, reached: int) -> _EndUserWalk:
+        rows: Final = await self._fetch_enduser_page(cascade, cursor, only_spent=True)
         if not rows:
             return _EndUserWalk(cursor=None, invalidated=reached)
         tiers: Final = await self._enduser_tiers(rows, cascade)
@@ -1367,24 +1221,24 @@ class ResetBudgetJob:
         return _EndUserWalk(cursor=rows[-1].user_id, invalidated=walked)
 
     async def _reset_customer_team_spend(self, cascade: _BudgetCascade) -> None:
-        table: Final[CustomerScopeTable[_CustomerTeamRow]] = CustomerTeamRepository(self.prisma_client).table
         await self._reset_customer_scope_spend(
             cascade,
             entity="team",
-            table=table,
+            read=lambda cursor, now: database_rows.CustomerTeamRowsRepository(self.prisma_client).customer_reset_page(
+                cascade.budget_ids, now, cursor, RESET_BUDGET_JOB_BATCH_SIZE
+            ),
             batch_table="litellm_customerteamtable",
-            id_field="customer_team_id",
             row_id=attrgetter("customer_team_id"),
         )
 
     async def _reset_customer_member_spend(self, cascade: _BudgetCascade) -> None:
-        table: Final[CustomerScopeTable[_CustomerMemberRow]] = CustomerMemberRepository(self.prisma_client).table
         await self._reset_customer_scope_spend(
             cascade,
             entity="member",
-            table=table,
+            read=lambda cursor, now: database_rows.CustomerMemberRowsRepository(self.prisma_client).customer_reset_page(
+                cascade.budget_ids, now, cursor, RESET_BUDGET_JOB_BATCH_SIZE
+            ),
             batch_table="litellm_customermembertable",
-            id_field="customer_member_id",
             row_id=attrgetter("customer_member_id"),
         )
 
@@ -1392,9 +1246,8 @@ class ResetBudgetJob:
         self,
         cascade: _BudgetCascade,
         entity: CustomerSpendEntity,
-        table: CustomerScopeTable[_CustomerRowT],
+        read: Callable[[str, datetime], Awaitable[Sequence[_CustomerRowT]]],
         batch_table: CustomerSpendTable,
-        id_field: str,
         row_id: Callable[[_CustomerRowT], str],
     ) -> None:
         """Reset the customer teams or members the expiring tiers govern, one committed page at a time.
@@ -1405,17 +1258,11 @@ class ResetBudgetJob:
         if not cascade.budget_ids:
             return
         now: Final = datetime.now(timezone.utc)
-        where: Final = _customer_due_where(cascade.budget_ids, now)
         cursor: str | None = ""  # rebind-ok: keyset cursor advances one committed page at a time
         while cursor is not None:
             rows: tuple[_CustomerRowT, ...] = tuple(
                 await self._with_db_retry(
-                    lambda: table.find_many(
-                        where={**where, id_field: {"gt": cursor}},
-                        include={"budget": True, "budget_override": True},
-                        order={id_field: "asc"},
-                        take=RESET_BUDGET_JOB_BATCH_SIZE,
-                    ),
+                    lambda: read(cursor or "", now),
                     reason=f"reset_budget_read_customer_{entity}s_failure",
                 )
             )
@@ -1424,7 +1271,7 @@ class ResetBudgetJob:
             ids = tuple(row_id(row) for row in rows)
             ids_by_reset = _customer_ids_by_reset(rows, ids, now, cascade.windows)
             await self._with_db_write_retry(
-                lambda: self._commit_customer_page(batch_table, id_field, ids_by_reset),
+                lambda: self._commit_customer_page(batch_table, ids_by_reset),
                 reason=f"reset_budget_write_customer_{entity}s_failure",
             )
             await self._evict_customer_page(entity, ids)
@@ -1439,14 +1286,13 @@ class ResetBudgetJob:
     async def _commit_customer_page(
         self,
         batch_table: CustomerSpendTable,
-        id_field: str,
         ids_by_reset: Mapping[tuple[float | None, str | None], tuple[str, ...]],
     ) -> None:
         async with (
             db_span("reset_budget_customers", batch_table),
-            customer_spend_reset_unit_of_work(self._new_batch, batch_table) as writes,
+            customer_spend_reset_unit_of_work(self.prisma_client, batch_table) as writes,
         ):
-            _queue_customer_page_resets(writes, id_field, ids_by_reset)
+            _queue_customer_page_resets(writes, ids_by_reset)
 
     @staticmethod
     def _rows_on_expiring_tiers(rows: Sequence[_EndUserRow], tiers: Mapping[str, str]) -> tuple[_EndUserRow, ...]:
@@ -1455,7 +1301,7 @@ class ResetBudgetJob:
     async def _commit_enduser_page(self, tiers: Mapping[str, str], cascade: _BudgetCascade) -> None:
         async with (
             db_span("reset_budget_endusers", "LiteLLM_EndUserTable"),
-            enduser_spend_reset_unit_of_work(self._new_batch) as writes,
+            enduser_spend_reset_unit_of_work(self.prisma_client) as writes,
         ):
             _queue_enduser_page_resets(writes, tiers, cascade)
 
@@ -1478,34 +1324,18 @@ class ResetBudgetJob:
     async def _commit_budget_cascade_once(self, cascade: _BudgetCascade) -> None:
         async with (
             db_span("reset_budget_cascade", "LiteLLM_BudgetTable"),
-            budget_cascade_unit_of_work(self._new_batch) as uow,
+            budget_cascade_unit_of_work(self.prisma_client, cascade.budget_ids) as uow,
         ):
-            uow.row_locks.queue_row_locks(cascade.budget_ids)
-            _queue_budget_linked_resets(uow.organizations, cascade, extra=_SPENT_ROWS_WHERE)
-            uow.team_memberships.queue_total_spend_repair(cascade.budget_ids)
-            _queue_budget_linked_resets(
-                uow.team_memberships,
-                replace(
-                    cascade,
-                    budget_ids=tuple(bid for bid in cascade.budget_ids if bid not in cascade.member_credit_budget_ids),
-                    rollover_caps=MappingProxyType(
-                        {
-                            bid: cap
-                            for bid, cap in cascade.rollover_caps.items()
-                            if bid not in cascade.member_credit_budget_ids
-                        }
-                    ),
-                ),
+            uow.organizations.queue_resets(cascade.budget_ids, cascade.rollover_caps)
+            uow.team_memberships.queue_resets(
+                tuple(bid for bid in cascade.budget_ids if bid not in cascade.member_credit_budget_ids),
+                cascade.rollover_caps,
             )
-            _queue_budget_linked_resets(uow.keys, cascade, extra=_LINKED_KEYS_WHERE)
-            _queue_budget_linked_resets(uow.projects, cascade, extra=_SPENT_ROWS_WHERE)
-            _queue_budget_linked_resets(uow.tags, cascade, extra=_SPENT_ROWS_WHERE)
-            _queue_budget_linked_resets(uow.model_access_groups, cascade, extra=_SPENT_ROWS_WHERE)
-            _queue_budget_linked_resets(
-                uow.customer_organizations,
-                replace(cascade, budget_ids=cascade.customer_budget_ids),
-                extra=_SPENT_ROWS_WHERE,
-            )
+            uow.keys.queue_resets(cascade.budget_ids, cascade.rollover_caps)
+            uow.projects.queue_resets(cascade.budget_ids, cascade.rollover_caps)
+            uow.tags.queue_resets(cascade.budget_ids, cascade.rollover_caps)
+            uow.model_access_groups.queue_resets(cascade.budget_ids, cascade.rollover_caps)
+            uow.customer_organizations.queue_resets(cascade.customer_budget_ids, cascade.rollover_caps)
             for advance in cascade.budget_resets:
                 if advance.budget_id in cascade.member_credit_budget_ids:
                     uow.budgets.queue_member_credit_window_advance(
@@ -1643,7 +1473,7 @@ class ResetBudgetJob:
     async def _write_key_reset_updates_once(self, updated_keys: Sequence[_RowReset[_KeyResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_VerificationToken"),
-            spend_reset_unit_of_work(self._new_batch) as uow,
+            spend_reset_unit_of_work(self.prisma_client) as uow,
         ):
             for k in updated_keys:
                 if k.row.token is None:
@@ -1673,7 +1503,7 @@ class ResetBudgetJob:
     async def _write_user_reset_updates_once(self, updated_users: Sequence[_RowReset[_UserResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_UserTable"),
-            spend_reset_unit_of_work(self._new_batch) as uow,
+            spend_reset_unit_of_work(self.prisma_client) as uow,
         ):
             for u in updated_users:
                 if _has_personal_rollover(u.row) and u.row.budget_reset_at is not None:
@@ -1712,7 +1542,7 @@ class ResetBudgetJob:
     async def _write_team_reset_updates_once(self, updated_teams: Sequence[_RowReset[_TeamResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_TeamTable"),
-            spend_reset_unit_of_work(self._new_batch) as uow,
+            spend_reset_unit_of_work(self.prisma_client) as uow,
         ):
             for t in updated_teams:
                 uow.teams.queue_spend_reset(
@@ -2240,12 +2070,11 @@ class ResetBudgetJob:
         spend_counter_store: SpendCounterStore,
     ) -> str | None:
         """Reset one page of windows; return the next cursor, or None when drained."""
-        database: Final = cast("BudgetLimitsTransaction", self.prisma_client.db)  # cast-ok: typed raw query boundary
         rows: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_windows",
                 source.table,
-                lambda: database.query_raw(source.page_query(), cursor, RESET_BUDGET_JOB_BATCH_SIZE),
+                lambda: source.page(self.prisma_client, cursor),
             ),
             reason=f"reset_budget_read_{source.retry_subject}_windows_failure",
         )
@@ -2293,8 +2122,7 @@ class ResetBudgetJob:
             for reset in resets
             if source.counters is not None and reset is not None and reset.window_start is not None
         )
-        async with self.prisma_client.tx() as tx_ctx:
-            transaction: Final = cast("BudgetLimitsTransaction", tx_ctx)  # cast-ok: Prisma raw transaction queries
+        async with database_transactions.transaction(self.prisma_client) as transaction:
             async with db_span("write_budget_windows", source.table):
                 accepted: Final = await compare_and_swap_budget_limits(
                     transaction, source.table, row_id, json.dumps(windows), json.dumps(updated)
@@ -2348,11 +2176,8 @@ class ResetBudgetJob:
         if attempt + 1 >= _WINDOW_RESET_ATTEMPTS:
             verbose_proxy_logger.warning("Budget windows changed during reset for %s=%s", source.table, row_id)
             return
-        async with self.prisma_client.tx() as tx_ctx:
-            transaction: Final = cast("BudgetLimitsTransaction", tx_ctx)  # cast-ok: Prisma raw transaction queries
-            rows: Final = await transaction.query_raw(
-                f'SELECT budget_limits FROM "{source.table}" WHERE "{source.id_column}" = $1::text', row_id
-            )
+        async with database_transactions.transaction(self.prisma_client) as transaction:
+            rows: Final = await source.current(transaction, row_id)
         if not rows or not rows[0]["budget_limits"]:
             return
         fresh: Final = _parse_budget_windows(rows[0]["budget_limits"])

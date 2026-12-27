@@ -166,3 +166,19 @@ class OrganizationRowsRepository:
             ),
         )
         return rust_database.decode(LiteLLM_OrganizationTable, stored)
+
+    async def rows_for_spend_reset(
+        self, budget_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_OrganizationTable]":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.rows_for_spend_reset(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_OrganizationTable.model_validate_json(row) for row in stored]
+
+    async def reset_linked_spend(self, budgets: str) -> int:
+        return await self._repository.reset_linked_spend(budgets)
+
+    async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
+        await self._repository.lock_reset_rows(list(budget_ids))

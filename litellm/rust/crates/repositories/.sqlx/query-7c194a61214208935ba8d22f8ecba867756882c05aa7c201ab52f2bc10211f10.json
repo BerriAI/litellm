@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\" SET budget_limits = $3::text::jsonb, updated_at = (NOW() AT TIME ZONE 'UTC')\nWHERE \"token\" = $1::text\n    AND COALESCE(budget_limits::jsonb, 'null'::jsonb) = $2::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7c194a61214208935ba8d22f8ecba867756882c05aa7c201ab52f2bc10211f10"
+}

@@ -206,3 +206,28 @@ class BudgetRowsRepository:
             list(budget_ids), rust_database.utc(due_before), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_BudgetTable.model_validate_json(row) for row in stored]
+
+    async def window_limits_page(
+        self, cursor: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.window_limits_page(
+            cursor, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def current_window_limits(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.current_window_limits(row_id)
+        return rust_database.raw_rows(stored)
+
+    async def compare_window_limits(self, row_id: str, expected_json: str, updated_json: str) -> int:
+        return await self._repository.compare_window_limits(row_id, expected_json, updated_json)
+
+    async def advance_member_credit_window(
+        self, budget_id: str, carry_overage: bool, reset_at: str, expected_reset_at: str | None, expected_duration: str
+    ) -> int:
+        return await self._repository.advance_member_credit_window(
+            budget_id, carry_overage, reset_at, expected_reset_at, expected_duration
+        )
+
+    async def advance_reset_windows(self, windows: str) -> int:
+        return await self._repository.advance_reset_windows(windows)

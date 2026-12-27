@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\" AS r\nSET spend = CASE WHEN due.cap IS NULL OR r.spend <= due.cap THEN 0 ELSE r.spend - due.cap END,\n    updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS due(budget_id text, cap double precision)\nWHERE r.budget_id = due.budget_id AND r.budget_duration IS NULL AND r.spend > 0\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a462ff150afe37e7656d3f1b21ce3311665403a109a0a9136a5d46f3d000aa5"
+}

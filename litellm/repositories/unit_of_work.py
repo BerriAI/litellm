@@ -1,87 +1,17 @@
-"""
-Units of work over a single Prisma batch.
+"""Collect a reset page before opening its writer transaction."""
 
-Each context manager here opens one ``db.batch_()`` and binds a typed write
-repository per table to it, so every update queued through the yielded object
-lands in the same transaction. The batch commits when the block exits cleanly
-and is abandoned, writing nothing, when the block raises.
-
-``spend_reset_unit_of_work`` covers the per-row key/user/team resets;
-``budget_cascade_unit_of_work`` covers a budget tier's reset, where the
-dependent spend and the tier's next window have to move together.
-
-Each write repository queues narrow ``{spend}`` / ``{budget_reset_at}`` updates
-instead of full-model writes, which trip ``prisma.errors.DataError`` on rows
-carrying fields the update input type rejects (see #27730).
-"""
-
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+import json
+from collections import deque
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isfinite, ulp
-from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Final, Literal, TypeAlias
 
-from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
-
-
-def _spend_reset_data(budget_reset_at: datetime | None, spend_decrement: float) -> Mapping[str, object]:
-    spend: Final[object] = {"decrement": spend_decrement}
-    return {"spend": spend, "budget_reset_at": budget_reset_at}
-
-
-_SPEND_RESET_SET: Final = (
-    " SET spend = CASE WHEN ABS(spend - $3::text::double precision) <= $5::text::double precision"
-    " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, budget_reset_at = $2::timestamp,"
-    " updated_at = (NOW() AT TIME ZONE 'UTC')"
-)
-_SPEND_RESET_WHERE: Final = (
-    " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
-    # IS NOT DISTINCT FROM matches a row with no max_budget, which the tolerance compare cannot (NULL <= x is NULL)
-    " AND (max_budget IS NOT DISTINCT FROM $6::text::double precision"
-    " OR ABS(max_budget - $6::text::double precision) <= $7::text::double precision)"
-    " AND budget_duration IS NOT DISTINCT FROM $8::text"
-)
-_KEY_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_VerificationToken"' + _SPEND_RESET_SET + " WHERE token = $1" + _SPEND_RESET_WHERE
-)
-_USER_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable"' + _SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
-)
-_USER_CREDIT_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable"'
-    + _SPEND_RESET_SET
-    + ", rollover_credit = CASE WHEN budget_duration IS NOT NULL AND max_budget > 0"
-    " AND rollover_max_budget > max_budget AND rollover_max_budget < 'Infinity'::double precision THEN"
-    " LEAST(rollover_max_budget - max_budget, GREATEST(0, max_budget"
-    " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
-    " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
-)
-_MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
-WITH budget AS (
-    UPDATE "LiteLLM_BudgetTable"
-    SET budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
-        updated_at = (NOW() AT TIME ZONE 'UTC')
-    WHERE budget_id = $1 AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp AND budget_duration = $5::text
-    RETURNING budget_id, max_budget,
-        CASE WHEN max_budget > 0 AND rollover_max_budget > max_budget
-            AND rollover_max_budget < 'Infinity'::double precision
-            THEN rollover_max_budget - max_budget END AS credit_room
-)
-UPDATE "LiteLLM_TeamMembership" AS member
-SET rollover_credit = CASE WHEN credit_room IS NOT NULL THEN
-        LEAST(credit_room, GREATEST(0, budget.max_budget
-            + LEAST(credit_room, GREATEST(0, COALESCE(member.rollover_credit, 0))) - member.spend)) END,
-    spend = CASE WHEN $2::boolean AND ABS(budget.max_budget) < 'Infinity'::double precision THEN
-        GREATEST(0, member.spend - budget.max_budget
-            - LEAST(COALESCE(credit_room, 0), GREATEST(0, COALESCE(member.rollover_credit, 0))))
-        ELSE 0 END
-FROM budget
-WHERE member.budget_id = budget.budget_id
-"""
-_TEAM_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_TeamTable"' + _SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
-)
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
+from litellm.repositories.rust_database import utc
 
 
 def _reset_timestamp(value: datetime | None) -> str | None:
@@ -91,43 +21,45 @@ def _reset_timestamp(value: datetime | None) -> str | None:
     return reset_at.replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
-def _budget_config_guard(max_budget: float | None, budget_duration: str | None) -> tuple[str | None, str, str | None]:
-    # Prisma rounds Float reads, so the cap the worker read can sit a few ULPs from the stored one.
-    tolerance: Final = 4 * ulp(max_budget) if max_budget is not None and isfinite(max_budget) else 0.0
-    return (None if max_budget is None else repr(max_budget), str(tolerance), budget_duration)
-
-
-def _queue_guarded_spend_reset(
-    batch: PrismaBatch,
-    query: str,
-    identity: str,
+def _reset(
+    row_id: str,
     budget_reset_at: datetime | None,
     spend_decrement: float,
     expected_reset_at: datetime | None,
     spend_after_reset: float,
     expected_max_budget: float | None,
     expected_budget_duration: str | None,
-) -> bool:
-    if budget_reset_at is None or spend_decrement == 0 or not isfinite(spend_decrement):
-        return False
-    # Prisma rounds Float reads, so exact subtraction can still leave a few ULPs.
-    tolerance: Final = 4 * ulp(spend_decrement) if spend_after_reset == 0.0 else 0.0
-    batch.execute_raw(
-        query,
-        identity,
-        _reset_timestamp(budget_reset_at),
-        repr(spend_decrement),
-        _reset_timestamp(expected_reset_at),
-        str(tolerance),
-        *_budget_config_guard(expected_max_budget, expected_budget_duration),
+    closed_spend: float | None = None,
+) -> Mapping[str, object]:
+    guarded: Final = closed_spend is not None or (
+        budget_reset_at is not None and spend_decrement != 0 and isfinite(spend_decrement)
     )
-    return True
+    budget_tolerance: Final = (
+        4 * ulp(expected_max_budget) if expected_max_budget is not None and isfinite(expected_max_budget) else 0.0
+    )
+    return {
+        "row_id": row_id,
+        "reset_at": _reset_timestamp(budget_reset_at if guarded or budget_reset_at is None else utc(budget_reset_at)),
+        "expected_reset_at": _reset_timestamp(
+            expected_reset_at if guarded or expected_reset_at is None else utc(expected_reset_at)
+        ),
+        "amount": repr(spend_decrement),
+        "tolerance": str(4 * ulp(spend_decrement) if spend_after_reset == 0.0 else 0.0),
+        "expected_max_budget": None if expected_max_budget is None else repr(expected_max_budget),
+        "budget_tolerance": str(budget_tolerance),
+        "expected_duration": expected_budget_duration,
+        "guarded": guarded,
+        "closed_spend": None if closed_spend is None else repr(closed_spend),
+    }
+
+
+def _encode(rows: deque[Mapping[str, object]]) -> str:
+    return json.dumps(tuple(rows), allow_nan=False, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
 class KeySpendResetWrites:
-    table: BatchTable
-    batch: PrismaBatch
+    rows: deque[Mapping[str, object]] = field(default_factory=deque)
 
     def queue_spend_reset(
         self,
@@ -140,28 +72,22 @@ class KeySpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        if _queue_guarded_spend_reset(
-            self.batch,
-            _KEY_SPEND_RESET_SQL,
-            token,
-            budget_reset_at,
-            spend_decrement,
-            expected_reset_at,
-            spend_after_reset,
-            expected_max_budget,
-            expected_budget_duration,
-        ):
-            return
-        self.table.update_many(
-            where={"token": token, "budget_reset_at": expected_reset_at, "budget_duration": expected_budget_duration},
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+        self.rows.append(
+            _reset(
+                token,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
         )
 
 
 @dataclass(frozen=True, slots=True)
 class UserSpendResetWrites:
-    table: BatchTable
-    batch: PrismaBatch
+    rows: deque[Mapping[str, object]] = field(default_factory=deque)
 
     def queue_credit_reset(
         self,
@@ -174,15 +100,17 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        self.batch.execute_raw(
-            _USER_CREDIT_RESET_SQL,
-            user_id,
-            _reset_timestamp(budget_reset_at),
-            repr(spend_decrement),
-            _reset_timestamp(expected_reset_at),
-            str(4 * ulp(spend_decrement) if spend_after_reset == 0.0 else 0.0),
-            *_budget_config_guard(expected_max_budget, expected_budget_duration),
-            repr(closed_spend),
+        self.rows.append(
+            _reset(
+                user_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+                closed_spend,
+            )
         )
 
     def queue_spend_reset(
@@ -196,32 +124,22 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        if _queue_guarded_spend_reset(
-            self.batch,
-            _USER_SPEND_RESET_SQL,
-            user_id,
-            budget_reset_at,
-            spend_decrement,
-            expected_reset_at,
-            spend_after_reset,
-            expected_max_budget,
-            expected_budget_duration,
-        ):
-            return
-        self.table.update_many(
-            where={
-                "user_id": user_id,
-                "budget_reset_at": expected_reset_at,
-                "budget_duration": expected_budget_duration,
-            },
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+        self.rows.append(
+            _reset(
+                user_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
         )
 
 
 @dataclass(frozen=True, slots=True)
 class TeamSpendResetWrites:
-    table: BatchTable
-    batch: PrismaBatch
+    rows: deque[Mapping[str, object]] = field(default_factory=deque)
 
     def queue_spend_reset(
         self,
@@ -234,170 +152,42 @@ class TeamSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        if _queue_guarded_spend_reset(
-            self.batch,
-            _TEAM_SPEND_RESET_SQL,
-            team_id,
-            budget_reset_at,
-            spend_decrement,
-            expected_reset_at,
-            spend_after_reset,
-            expected_max_budget,
-            expected_budget_duration,
-        ):
-            return
-        self.table.update_many(
-            where={
-                "team_id": team_id,
-                "budget_reset_at": expected_reset_at,
-                "budget_duration": expected_budget_duration,
-            },
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+        self.rows.append(
+            _reset(
+                team_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
         )
-
-
-@runtime_checkable
-class SpendResetWrites(Protocol):
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None: ...
-
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class LinkedSpendResetWrites:
-    table: BatchTable
+    rows: deque[Mapping[str, object]] = field(default_factory=deque)
 
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None:
-        self.table.update_many(where=where, data={"spend": 0})
-
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None:
-        """``decrement`` rather than a read-then-set, so spend written between the
-        cascade's read and its commit survives the reset instead of being erased."""
-        self.table.update_many(
-            where=where,
-            data={"spend": {"decrement": amount}},
-        )
+    def queue_resets(self, budget_ids: Sequence[str], caps: Mapping[str, float]) -> None:
+        self.rows.extend({"budget_id": key, "cap": caps.get(key)} for key in budget_ids)
 
 
 @dataclass(frozen=True, slots=True)
 class WindowedSpendResetWrites:
-    """End-user and customer team and member pages commit ahead of the window
-    advance, so a failed advance replays them. Each reset stamps the tier window
-    it closes and skips rows already stamped with it: replaying the cap
-    predicate would zero a carried overage, and replaying the zero would erase
-    spend accrued since. Without a window the resets are unguarded."""
+    rows: deque[Mapping[str, object]] = field(default_factory=deque)
 
-    table: BatchTable
-
-    def queue_spend_zero(self, where: Mapping[str, object], window: str | None) -> None:
-        self.table.update_many(where=_not_reset_in(window, where), data=_stamped(window, {"spend": 0}))
-
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float, window: str | None) -> None:
-        self.table.update_many(
-            where=_not_reset_in(window, where),
-            data=_stamped(window, {"spend": {"decrement": amount}}),
-        )
-
-
-def _stamped(window: str | None, data: Mapping[str, object]) -> Mapping[str, object]:
-    if window is None:
-        return data
-    return {**data, "spend_reset_window": window}
-
-
-def _not_reset_in(window: str | None, where: Mapping[str, object]) -> Mapping[str, object]:
-    if window is None:
-        return where
-    return {
-        "AND": [
-            {**where},
-            {"OR": [{"spend_reset_window": None}, {"spend_reset_window": {"not": window}}]},
-        ]
-    }
-
-
-# Membership rows written before total_spend existed (migration 20260421135425, default 0) hold their
-# history only in spend. Zeroing spend would erase it, so the floor lands in the same batch, ahead of the reset.
-_TEAM_MEMBERSHIP_TOTAL_SPEND_REPAIR_SQL: Final = """
-UPDATE "LiteLLM_TeamMembership"
-SET total_spend = spend
-WHERE budget_id = ANY($1::text[]) AND spend > total_spend
-"""
-
-
-@dataclass(frozen=True, slots=True)
-class TeamMembershipSpendResetWrites:
-    resets: LinkedSpendResetWrites
-    batch: PrismaBatch
-
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None:
-        self.resets.queue_spend_zero(where)
-
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None:
-        self.resets.queue_spend_decrement(where, amount)
-
-    def queue_total_spend_repair(self, budget_ids: Sequence[str]) -> None:
-        self.batch.execute_raw(_TEAM_MEMBERSHIP_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
-
-
-_LOCK_BUDGET_ORGS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_OrganizationTable" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY organization_id COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_MEMBERSHIPS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_TeamMembership" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY team_id COLLATE "C", user_id COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_KEYS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY token COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_PROJECTS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_ProjectTable" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY project_id COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_TAGS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_TagTable" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY tag_name COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_ACCESS_GROUPS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_ModelAccessGroupBudgetTable" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY access_group_name COLLATE "C" FOR UPDATE'
-)
-_LOCK_BUDGET_CUSTOMER_ORGS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_CustomerOrganizationTable" WHERE budget_id = ANY($1::text[]) '
-    'ORDER BY customer_org_id COLLATE "C" FOR UPDATE'
-)
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetLinkedRowLocks:
-    batch: PrismaBatch
-
-    def queue_row_locks(self, budget_ids: Sequence[str]) -> None:
-        """Locks every row a cascade may reset, in the shared row lock order, before the filtered resets run."""
-        self.batch.execute_raw(_LOCK_BUDGET_ORGS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_MEMBERSHIPS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_KEYS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_PROJECTS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_TAGS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_ACCESS_GROUPS_SQL, list(budget_ids))
-        self.batch.execute_raw(_LOCK_BUDGET_CUSTOMER_ORGS_SQL, list(budget_ids))
+    def queue_page(self, ids: Sequence[str], cap: float | None, window: str | None) -> None:
+        self.rows.extend({"row_id": key, "cap": cap, "closed_window": window} for key in ids)
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetWindowWrites:
-    table: BatchTable
-    batch: PrismaBatch
+    windows: deque[Mapping[str, object]] = field(default_factory=deque)
+    credit_windows: deque[tuple[str, bool, str, str | None, str]] = field(default_factory=deque)
 
     def queue_window_advance(self, budget_id: str, budget_reset_at: datetime) -> None:
-        """``update_many`` so a tier deleted between the read and the commit is a
-        no-op row count instead of a P2025 that aborts the whole chunk. The
-        count names the tier's windows for the end-user reset stamps."""
-        self.table.update_many(
-            where={"budget_id": budget_id},
-            data={"budget_reset_at": budget_reset_at, "budget_reset_count": {"increment": 1}},
-        )
+        self.windows.append({"budget_id": budget_id, "reset_at": _reset_timestamp(utc(budget_reset_at))})
 
     def queue_member_credit_window_advance(
         self,
@@ -408,75 +198,88 @@ class BudgetWindowWrites:
         expected_reset_at: datetime | None,
         expected_duration: str,
     ) -> None:
-        self.batch.execute_raw(
-            _MEMBER_CREDIT_WINDOW_RESET_SQL,
-            budget_id,
-            carry_overage,
-            _reset_timestamp(budget_reset_at),
-            _reset_timestamp(expected_reset_at),
-            expected_duration,
+        reset_at: Final = _reset_timestamp(budget_reset_at)
+        assert reset_at is not None
+        self.credit_windows.append(
+            (budget_id, carry_overage, reset_at, _reset_timestamp(expected_reset_at), expected_duration)
         )
 
 
 @dataclass(frozen=True, slots=True)
 class SpendResetUnitOfWork:
-    keys: KeySpendResetWrites
-    users: UserSpendResetWrites
-    teams: TeamSpendResetWrites
+    keys: KeySpendResetWrites = field(default_factory=KeySpendResetWrites)
+    users: UserSpendResetWrites = field(default_factory=UserSpendResetWrites)
+    teams: TeamSpendResetWrites = field(default_factory=TeamSpendResetWrites)
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetCascadeUnitOfWork:
-    """Every write a budget-tier reset performs in its final batch.
-
-    The dependent spend rows and the budget rows' ``budget_reset_at`` advance
-    must land together: advancing the window without zeroing the spend it
-    gates leaves the dependents pinned at their cap until the next window.
-    End users are the exception, paged and committed ahead of this batch by
-    ``enduser_spend_reset_unit_of_work`` because one tier can gate millions.
-    """
-
-    row_locks: BudgetLinkedRowLocks
-    team_memberships: TeamMembershipSpendResetWrites
-    keys: LinkedSpendResetWrites
-    organizations: LinkedSpendResetWrites
-    tags: LinkedSpendResetWrites
-    model_access_groups: LinkedSpendResetWrites
-    projects: LinkedSpendResetWrites
-    customer_organizations: LinkedSpendResetWrites
-    budgets: BudgetWindowWrites
+    budget_ids: tuple[str, ...]
+    organizations: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    team_memberships: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    keys: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    projects: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    tags: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    model_access_groups: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    customer_organizations: LinkedSpendResetWrites = field(default_factory=LinkedSpendResetWrites)
+    budgets: BudgetWindowWrites = field(default_factory=BudgetWindowWrites)
 
 
 @asynccontextmanager
-async def spend_reset_unit_of_work(new_batch: Callable[[], PrismaBatch]) -> AsyncGenerator[SpendResetUnitOfWork, None]:
-    batch = new_batch()
-    yield SpendResetUnitOfWork(
-        keys=KeySpendResetWrites(table=batch.litellm_verificationtoken, batch=batch),
-        users=UserSpendResetWrites(table=batch.litellm_usertable, batch=batch),
-        teams=TeamSpendResetWrites(table=batch.litellm_teamtable, batch=batch),
-    )
-    await batch.commit()
+async def spend_reset_unit_of_work(client: object) -> AsyncGenerator[SpendResetUnitOfWork, None]:
+    batch: Final = SpendResetUnitOfWork()
+    yield batch
+    async with transactions.transaction(client, timeout_ms=30000) as tx:
+        if batch.keys.rows:
+            await database_rows.KeyLookupRowsRepository(tx).reset_spend_page(_encode(batch.keys.rows))
+        if batch.users.rows:
+            await database_rows.UserRowsRepository(tx).reset_spend_page(_encode(batch.users.rows))
+        if batch.teams.rows:
+            await database_rows.TeamRowsRepository(tx).reset_spend_page(_encode(batch.teams.rows))
 
 
 @asynccontextmanager
 async def budget_cascade_unit_of_work(
-    new_batch: Callable[[], PrismaBatch],
+    client: object, budget_ids: Sequence[str]
 ) -> AsyncGenerator[BudgetCascadeUnitOfWork, None]:
-    batch = new_batch()
-    yield BudgetCascadeUnitOfWork(
-        row_locks=BudgetLinkedRowLocks(batch=batch),
-        team_memberships=TeamMembershipSpendResetWrites(
-            resets=LinkedSpendResetWrites(table=batch.litellm_teammembership), batch=batch
-        ),
-        keys=LinkedSpendResetWrites(table=batch.litellm_verificationtoken),
-        organizations=LinkedSpendResetWrites(table=batch.litellm_organizationtable),
-        tags=LinkedSpendResetWrites(table=batch.litellm_tagtable),
-        model_access_groups=LinkedSpendResetWrites(table=batch.litellm_modelaccessgroupbudgettable),
-        projects=LinkedSpendResetWrites(table=batch.litellm_projecttable),
-        customer_organizations=LinkedSpendResetWrites(table=batch.litellm_customerorganizationtable),
-        budgets=BudgetWindowWrites(table=batch.litellm_budgettable, batch=batch),
-    )
-    await batch.commit()
+    batch: Final = BudgetCascadeUnitOfWork(tuple(budget_ids))
+    yield batch
+    async with transactions.transaction(client, timeout_ms=30000) as tx:
+        organizations: Final = database_rows.OrganizationRowsRepository(tx)
+        team_memberships: Final = database_rows.TeamMembershipRowsRepository(tx)
+        keys: Final = database_rows.KeyLookupRowsRepository(tx)
+        projects: Final = database_rows.ProjectRowsRepository(tx)
+        tags: Final = database_rows.TagRowsRepository(tx)
+        model_access_groups: Final = database_rows.ModelAccessGroupBudgetRowsRepository(tx)
+        customer_organizations: Final = database_rows.CustomerOrganizationRowsRepository(tx)
+        await organizations.lock_reset_rows(batch.budget_ids)
+        await team_memberships.lock_reset_rows(batch.budget_ids)
+        await keys.lock_reset_rows(batch.budget_ids)
+        await projects.lock_reset_rows(batch.budget_ids)
+        await tags.lock_reset_rows(batch.budget_ids)
+        await model_access_groups.lock_reset_rows(batch.budget_ids)
+        await customer_organizations.lock_reset_rows(batch.budget_ids)
+        if batch.organizations.rows:
+            await organizations.reset_linked_spend(_encode(batch.organizations.rows))
+        await team_memberships.repair_member_spend(batch.budget_ids)
+        if batch.team_memberships.rows:
+            await team_memberships.reset_linked_spend(_encode(batch.team_memberships.rows))
+        if batch.keys.rows:
+            await keys.reset_linked_spend(_encode(batch.keys.rows))
+        if batch.projects.rows:
+            await projects.reset_linked_spend(_encode(batch.projects.rows))
+        if batch.tags.rows:
+            await tags.reset_linked_spend(_encode(batch.tags.rows))
+        if batch.model_access_groups.rows:
+            await model_access_groups.reset_linked_spend(_encode(batch.model_access_groups.rows))
+        if batch.customer_organizations.rows:
+            await customer_organizations.reset_linked_spend(_encode(batch.customer_organizations.rows))
+
+        budgets: Final = database_rows.BudgetRowsRepository(tx)
+        if batch.budgets.windows:
+            await budgets.advance_reset_windows(_encode(batch.budgets.windows))
+        for window in batch.budgets.credit_windows:
+            await budgets.advance_member_credit_window(*window)
 
 
 CustomerSpendTable: TypeAlias = Literal["litellm_customerteamtable", "litellm_customermembertable"]
@@ -484,25 +287,20 @@ CustomerSpendTable: TypeAlias = Literal["litellm_customerteamtable", "litellm_cu
 
 @asynccontextmanager
 async def customer_spend_reset_unit_of_work(
-    new_batch: Callable[[], PrismaBatch], table: CustomerSpendTable
+    client: object, table: CustomerSpendTable
 ) -> AsyncGenerator[WindowedSpendResetWrites, None]:
-    """One page of customer team or member spend resets, committed on its own like end users: an aliased request
-    can register a member, so the rows a template governs are unbounded."""
-    batch: Final = new_batch()
-    yield WindowedSpendResetWrites(
-        table=batch.litellm_customerteamtable
-        if table == "litellm_customerteamtable"
-        else batch.litellm_customermembertable
-    )
-    await batch.commit()
+    batch: Final = WindowedSpendResetWrites()
+    yield batch
+    async with transactions.transaction(client, timeout_ms=30000) as tx:
+        if table == "litellm_customerteamtable":
+            await database_rows.CustomerTeamRowsRepository(tx).reset_window_spend(_encode(batch.rows))
+        else:
+            await database_rows.CustomerMemberRowsRepository(tx).reset_window_spend(_encode(batch.rows))
 
 
 @asynccontextmanager
-async def enduser_spend_reset_unit_of_work(
-    new_batch: Callable[[], PrismaBatch],
-) -> AsyncGenerator[WindowedSpendResetWrites, None]:
-    """One page of end-user spend resets, committed on its own so a statement
-    never grows with the end-user population."""
-    batch: Final = new_batch()
-    yield WindowedSpendResetWrites(table=batch.litellm_endusertable)
-    await batch.commit()
+async def enduser_spend_reset_unit_of_work(client: object) -> AsyncGenerator[WindowedSpendResetWrites, None]:
+    batch: Final = WindowedSpendResetWrites()
+    yield batch
+    async with transactions.transaction(client, timeout_ms=30000) as tx:
+        await database_rows.EndUserRowsRepository(tx).reset_window_spend(_encode(batch.rows))

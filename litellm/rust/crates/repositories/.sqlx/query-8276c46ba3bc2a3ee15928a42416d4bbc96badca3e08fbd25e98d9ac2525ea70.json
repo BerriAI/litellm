@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH budget AS (\n    UPDATE \"LiteLLM_BudgetTable\"\n    SET budget_reset_at = $3::text::timestamp, budget_reset_count = budget_reset_count + 1,\n        updated_at = (NOW() AT TIME ZONE 'UTC')\n    WHERE budget_id = $1 AND budget_reset_at IS NOT DISTINCT FROM $4::text::timestamp AND budget_duration = $5::text\n    RETURNING budget_id, max_budget,\n        CASE WHEN max_budget > 0 AND rollover_max_budget > max_budget\n            AND rollover_max_budget < 'Infinity'::double precision\n            THEN rollover_max_budget - max_budget END AS credit_room\n)\nUPDATE \"LiteLLM_TeamMembership\" AS member\nSET rollover_credit = CASE WHEN credit_room IS NOT NULL THEN\n        LEAST(credit_room, GREATEST(0, budget.max_budget\n            + LEAST(credit_room, GREATEST(0, COALESCE(member.rollover_credit, 0))) - member.spend)) END,\n    spend = CASE WHEN $2::boolean AND ABS(budget.max_budget) < 'Infinity'::double precision THEN\n        GREATEST(0, member.spend - budget.max_budget\n            - LEAST(COALESCE(credit_room, 0), GREATEST(0, COALESCE(member.rollover_credit, 0))))\n        ELSE 0 END\nFROM budget\nWHERE member.budget_id = budget.budget_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8276c46ba3bc2a3ee15928a42416d4bbc96badca3e08fbd25e98d9ac2525ea70"
+}

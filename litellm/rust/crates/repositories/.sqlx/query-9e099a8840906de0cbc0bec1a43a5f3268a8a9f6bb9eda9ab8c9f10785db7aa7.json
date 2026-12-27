@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT token, budget_limits FROM \"LiteLLM_VerificationToken\"\nWHERE budget_limits IS NOT NULL AND token > $1\nORDER BY token LIMIT $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9e099a8840906de0cbc0bec1a43a5f3268a8a9f6bb9eda9ab8c9f10785db7aa7"
+}

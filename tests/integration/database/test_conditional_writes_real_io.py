@@ -413,3 +413,104 @@ async def test_guardrail_overview_and_detail_keep_run_counts_before_latency_and_
             detail: Final = await guardrails_usage_detail("word-filter", date, date, admin)
             assert [(r.requestsEvaluated, r.avgLatency) for r in overview.rows if r.id == "word-filter"] == [(4, None)]
             assert (detail.requestsEvaluated, detail.avgLatency, detail.usage_units) == (4, None, {})
+
+
+@pytest.mark.asyncio
+async def test_a_failed_window_advance_rolls_back_linked_spend_but_replaying_a_paid_page_preserves_new_spend(
+    writer: str,
+) -> None:
+    from litellm.repositories.unit_of_work import budget_cascade_unit_of_work, enduser_spend_reset_unit_of_work
+
+    budget: Final = uuid.uuid4().hex
+    team: Final = uuid.uuid4().hex
+    user: Final = uuid.uuid4().hex
+    closed: Final = f"{budget}:1"
+    next_reset: Final = datetime.now(timezone.utc) + timedelta(days=1)
+    write_rows(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by,budget_reset_count) '
+        "VALUES (%s, %s, %s, 2147483647)",
+        (budget, user, user),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_TeamMembership" (user_id,team_id,budget_id,spend,total_spend) VALUES (%s,%s,%s,15,3)',
+        (user, team, budget),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_EndUserTable" (user_id,budget_id,spend) VALUES (%s,%s,15)',
+        (user, budget),
+        database_url=writer,
+    )
+    membership: Final = 'SELECT spend,total_spend FROM "LiteLLM_TeamMembership" WHERE user_id=%s AND team_id=%s'
+    async with connected_proxy_database(writer) as client:
+
+        async def reset() -> None:
+            async with enduser_spend_reset_unit_of_work(client) as page:
+                page.queue_page((user,), 10, closed)
+            async with budget_cascade_unit_of_work(client, (budget,)) as batch:
+                batch.team_memberships.queue_resets((budget,), {budget: 10})
+                batch.budgets.queue_window_advance(budget, next_reset)
+                batch.budgets.queue_window_advance(uuid.uuid4().hex, next_reset)
+
+        with pytest.raises(transactions.QueryFailure) as failure:
+            await reset()
+        assert failure.value.sqlstate == "22003"
+        assert read_rows(membership, (user, team), database_url=writer) == [{"spend": 15, "total_spend": 3}]
+        write_rows('UPDATE "LiteLLM_EndUserTable" SET spend=spend+11 WHERE user_id=%s', (user,), database_url=writer)
+        write_rows(
+            'UPDATE "LiteLLM_BudgetTable" SET budget_reset_count=0 WHERE budget_id=%s', (budget,), database_url=writer
+        )
+        await reset()
+    assert read_rows(membership, (user, team), database_url=writer) == [{"spend": 5, "total_spend": 15}]
+    assert read_rows(
+        'SELECT budget_reset_count FROM "LiteLLM_BudgetTable" WHERE budget_id=%s', (budget,), database_url=writer
+    ) == [{"budget_reset_count": 1}]
+    assert read_rows(
+        'SELECT spend,spend_reset_window FROM "LiteLLM_EndUserTable" WHERE user_id=%s', (user,), database_url=writer
+    ) == [{"spend": 16, "spend_reset_window": closed}]
+
+
+@pytest.mark.asyncio
+async def test_customer_spend_uses_the_active_override_clock_and_skips_already_closed_pages(writer: str) -> None:
+    from litellm.repositories.rows import CustomerTeamRowsRepository
+    from litellm.repositories.unit_of_work import customer_spend_reset_unit_of_work
+
+    template: Final = uuid.uuid4().hex
+    override: Final = uuid.uuid4().hex
+    parent: Final = uuid.uuid4().hex
+    for budget in (template, override):
+        write_rows(
+            'INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by,budget_duration,max_budget) '
+            "VALUES (%s,%s,%s,'1d',10)",
+            (budget, parent, parent),
+            database_url=writer,
+        )
+    write_rows(
+        'INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id,created_by,updated_by) VALUES (%s,%s,%s)',
+        (parent, parent, parent),
+        database_url=writer,
+    )
+    for identity, expires in (("active", "2030-02-02"), ("expired", "2030-01-01")):
+        write_rows(
+            'INSERT INTO "LiteLLM_CustomerTeamTable" (customer_team_id,parent_org_id,created_by,updated_by,budget_id,budget_override_id,budget_override_expires_at,spend) VALUES (%s,%s,%s,%s,%s,%s,%s::timestamp,17)',
+            (identity + parent, parent, parent, parent, template, override, expires),
+            database_url=writer,
+        )
+    now: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        teams: Final = CustomerTeamRowsRepository(client)
+        due: Final = await teams.customer_reset_page((template,), now, "", 10)
+        assert [r.customer_team_id for r in due] == ["expired" + parent]
+        assert due[0].budget is not None and due[0].budget.max_budget == 10
+        own: Final = await teams.customer_reset_page((override,), now, "", 10)
+        assert [r.customer_team_id for r in own] == ["active" + parent]
+        assert not await teams.customer_reset_page((override,), now, own[0].customer_team_id, 10)
+        for _ in range(2):
+            async with customer_spend_reset_unit_of_work(client, "litellm_customerteamtable") as page:
+                page.queue_page((own[0].customer_team_id,), 10, override)
+    assert read_rows(
+        'SELECT spend FROM "LiteLLM_CustomerTeamTable" WHERE parent_org_id=%s ORDER BY customer_team_id',
+        (parent,),
+        database_url=writer,
+    ) == [{"spend": 7}, {"spend": 17}]

@@ -195,3 +195,19 @@ class CustomerOrganizationRowsRepository:
 
     async def increment_spend(self, customer_org_id: str, cost: float) -> int:
         return await self._repository.increment_spend(customer_org_id, cost)
+
+    async def rows_for_spend_reset(
+        self, budget_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_CustomerOrganizationTable]":
+        from prisma.models import LiteLLM_CustomerOrganizationTable
+
+        stored: Final = await self._repository.rows_for_spend_reset(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_CustomerOrganizationTable.model_validate_json(row) for row in stored]
+
+    async def reset_linked_spend(self, budgets: str) -> int:
+        return await self._repository.reset_linked_spend(budgets)
+
+    async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
+        await self._repository.lock_reset_rows(list(budget_ids))

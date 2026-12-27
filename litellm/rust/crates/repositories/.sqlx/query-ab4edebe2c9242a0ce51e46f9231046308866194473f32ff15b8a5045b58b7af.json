@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BudgetWindowSpend\" AS stored SET window_start = pending.window_start, spend = 0, updated_at = ($5::text::timestamptz AT TIME ZONE 'UTC') FROM (SELECT duration, starts::timestamptz AT TIME ZONE 'UTC' AS window_start FROM unnest($3::text[], $4::text[]) AS windows(duration, starts)) AS pending WHERE stored.entity_type = $1 AND stored.entity_id = $2 AND stored.window_duration = pending.duration AND stored.window_start < pending.window_start\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ab4edebe2c9242a0ce51e46f9231046308866194473f32ff15b8a5045b58b7af"
+}

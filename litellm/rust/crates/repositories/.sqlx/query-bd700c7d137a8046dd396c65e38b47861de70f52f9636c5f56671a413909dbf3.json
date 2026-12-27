@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CustomerMemberTable\" AS r\nSET spend = CASE WHEN due.cap IS NULL OR r.spend <= due.cap THEN 0 ELSE r.spend - due.cap END,\n    spend_reset_window = COALESCE(due.closed_window, r.spend_reset_window),\n    updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS due(row_id text, cap double precision, closed_window text)\nWHERE r.customer_member_id = due.row_id AND r.spend > 0\n    AND (due.closed_window IS NULL OR due.closed_window IS DISTINCT FROM r.spend_reset_window)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd700c7d137a8046dd396c65e38b47861de70f52f9636c5f56671a413909dbf3"
+}

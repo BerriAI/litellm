@@ -59,6 +59,11 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
     if isinstance(client, DirectClient):
         yield client
         return
+    if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
+        batch: Final = client.db.batch_()
+        yield DirectClient(batch)
+        await batch.commit()
+        return
     candidate: Final = (
         getattr(client, "writer_db", None)
         if not isinstance(client, Mock) or getattr_static(client, "writer_db", None) is not None
@@ -545,6 +550,10 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 
 
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+    from tests.unit import row_resets
+
+    if name in row_resets.METHODS:
+        return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":
         from prisma.errors import TableNotFoundError
 

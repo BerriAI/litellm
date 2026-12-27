@@ -165,6 +165,39 @@ pub(super) async fn charge_user(
     )
 }
 
+pub(super) async fn reset_window_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/end_user/queries/reset_window_spend.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn end_user_reset_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: &str,
+    budget_ids: &[String],
+    include_unlinked: bool,
+    only_spent: bool,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/end_user_reset_page.sql",
+        cursor,
+        budget_ids,
+        include_unlinked,
+        only_spent,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

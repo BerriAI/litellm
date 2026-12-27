@@ -628,6 +628,59 @@ pub(super) async fn records_by_email_insensitive(
     )
 }
 
+pub(super) async fn window_limits_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/window_limits_page.sql", cursor, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn current_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/current_window_limits.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn compare_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+    expected_json: &str,
+    updated_json: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/compare_window_limits.sql",
+        row_id,
+        expected_json,
+        updated_json
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn reset_spend_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/reset_spend_page.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

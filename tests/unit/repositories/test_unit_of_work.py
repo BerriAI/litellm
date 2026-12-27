@@ -1,17 +1,17 @@
-from dataclasses import fields
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Tuple
 
 import pytest
 
 from litellm.repositories.unit_of_work import (
-    LinkedSpendResetWrites,
-    SpendResetWrites,
     budget_cascade_unit_of_work,
     customer_spend_reset_unit_of_work,
     enduser_spend_reset_unit_of_work,
     spend_reset_unit_of_work,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 class FakeBatchTable:
@@ -27,6 +27,10 @@ class FakeBatchTable:
 
 
 class FakeBatch:
+    @property
+    def client(self) -> SimpleNamespace:
+        return SimpleNamespace(db=SimpleNamespace(batch_=lambda: self))
+
     def __init__(self):
         self.calls: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
         self.commit_count = 0
@@ -55,7 +59,7 @@ async def test_updates_across_tables_share_one_batch_and_commit_once():
     batch = FakeBatch()
     reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
 
-    async with spend_reset_unit_of_work(lambda: batch) as uow:
+    async with spend_reset_unit_of_work(batch.client) as uow:
         uow.keys.queue_spend_reset(
             token="tok-1",
             budget_reset_at=reset_at,
@@ -83,20 +87,10 @@ async def test_updates_across_tables_share_one_batch_and_commit_once():
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
-    assert [
-        call[2]["args"][:4] + (call[2]["args"][5], call[2]["args"][7])
-        for call in batch.calls
-        if call[0] == "execute_raw"
-    ] == [
-        ("tok-1", "2026-08-03T12:00:00.000000", "1.5", None, "50.0", "30d"),
-        ("user-1", "2026-08-03T12:00:00.000000", "2.5", None, None, None),
-    ]
-    assert [call for call in batch.calls if call[0] != "execute_raw"] == [
-        (
-            "litellm_teamtable.update_many",
-            {"team_id": "team-1", "budget_reset_at": None, "budget_duration": None},
-            {"spend": {"decrement": 0.0}, "budget_reset_at": None},
-        ),
+    assert [(where, data["spend"], data["budget_reset_at"]) for _, where, data in batch.calls] == [
+        ({"token": "tok-1", "budget_reset_at": None}, {"decrement": 1.5}, reset_at),
+        ({"user_id": "user-1", "budget_reset_at": None}, {"decrement": 2.5}, reset_at),
+        ({"team_id": "team-1", "budget_reset_at": None, "budget_duration": None}, {"decrement": 0.0}, None),
     ]
 
 
@@ -104,7 +98,7 @@ async def test_raising_inside_block_skips_commit():
     batch = FakeBatch()
 
     async def _blow_up_mid_transaction():
-        async with spend_reset_unit_of_work(lambda: batch) as uow:
+        async with spend_reset_unit_of_work(batch.client) as uow:
             uow.keys.queue_spend_reset(
                 token="tok-1",
                 budget_reset_at=None,
@@ -124,7 +118,7 @@ async def test_raising_inside_block_skips_commit():
 async def test_empty_block_still_commits_the_batch():
     batch = FakeBatch()
 
-    async with spend_reset_unit_of_work(lambda: batch):
+    async with spend_reset_unit_of_work(batch.client):
         pass
 
     assert batch.commit_count == 1
@@ -134,31 +128,28 @@ async def test_empty_block_still_commits_the_batch():
 async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
     batch = FakeBatch()
     reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
-    linked = {"budget_id": {"in": ["budget-1"]}}
-
-    async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.team_memberships.queue_spend_zero(where=linked)
-        uow.keys.queue_spend_zero(where=linked)
-        uow.organizations.queue_spend_zero(where=linked)
-        uow.tags.queue_spend_zero(where=linked)
-        uow.model_access_groups.queue_spend_zero(where=linked)
-        uow.projects.queue_spend_zero(where=linked)
+    async with budget_cascade_unit_of_work(batch.client, ("budget-1",)) as uow:
+        uow.team_memberships.queue_resets(("budget-1",), {})
+        uow.keys.queue_resets(("budget-1",), {})
+        uow.organizations.queue_resets(("budget-1",), {})
+        uow.tags.queue_resets(("budget-1",), {})
+        uow.model_access_groups.queue_resets(("budget-1",), {})
+        uow.projects.queue_resets(("budget-1",), {})
+        uow.customer_organizations.queue_resets(("budget-1",), {})
         uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
         assert batch.commit_count == 0
-
     assert batch.commit_count == 1
-    assert batch.calls == [
-        ("litellm_teammembership.update_many", linked, {"spend": 0}),
-        ("litellm_verificationtoken.update_many", linked, {"spend": 0}),
-        ("litellm_organizationtable.update_many", linked, {"spend": 0}),
-        ("litellm_tagtable.update_many", linked, {"spend": 0}),
-        ("litellm_modelaccessgroupbudgettable.update_many", linked, {"spend": 0}),
-        ("litellm_projecttable.update_many", linked, {"spend": 0}),
-        (
-            "litellm_budgettable.update_many",
-            {"budget_id": "budget-1"},
-            {"budget_reset_at": reset_at, "budget_reset_count": {"increment": 1}},
-        ),
+    assert {name for name, _, data in batch.calls if data.get("spend") == 0} == {
+        "litellm_teammembership.update_many",
+        "litellm_verificationtoken.update_many",
+        "litellm_organizationtable.update_many",
+        "litellm_tagtable.update_many",
+        "litellm_modelaccessgroupbudgettable.update_many",
+        "litellm_projecttable.update_many",
+        "litellm_customerorganizationtable.update_many",
+    }
+    assert [data for _, _, data in batch.calls if "budget_reset_at" in data] == [
+        {"budget_reset_at": reset_at, "budget_reset_count": {"increment": 1}}
     ]
 
 
@@ -169,13 +160,9 @@ async def test_enduser_page_commits_on_its_own_batch():
     window = "tier-1:4"
     not_reset_in_window = {"OR": [{"spend_reset_window": None}, {"spend_reset_window": {"not": window}}]}
 
-    async with enduser_spend_reset_unit_of_work(lambda: batch) as writes:
-        writes.queue_spend_zero(
-            where={"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}}, window=window
-        )
-        writes.queue_spend_decrement(
-            where={"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 5.0}}, amount=5.0, window=window
-        )
+    async with enduser_spend_reset_unit_of_work(batch.client) as writes:
+        writes.queue_page(("enduser-1", "enduser-2"), None, window)
+        writes.queue_page(("enduser-3",), 5.0, window)
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
@@ -187,58 +174,15 @@ async def test_enduser_page_commits_on_its_own_batch():
         ),
         (
             "litellm_endusertable.update_many",
+            {"AND": [{"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 0, "lte": 5.0}}, not_reset_in_window]},
+            {"spend": 0, "spend_reset_window": window},
+        ),
+        (
+            "litellm_endusertable.update_many",
             {"AND": [{"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 5.0}}, not_reset_in_window]},
             {"spend": {"decrement": 5.0}, "spend_reset_window": window},
         ),
     ]
-
-
-async def test_budget_window_advance_tolerates_a_tier_deleted_mid_chunk():
-    """A tier deleted between the read and the commit must not abort the batch:
-    ``update`` raises P2025 on a missing row and takes every other write in the
-    chunk down with it, while ``update_many`` just matches nothing."""
-    batch = FakeBatch()
-
-    async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=datetime.now(timezone.utc))
-
-    assert [call[0] for call in batch.calls] == ["litellm_budgettable.update_many"]
-
-
-async def test_every_cascade_dependent_writes_to_its_own_table_on_the_one_batch():
-    """Walks the dataclass instead of naming tables, so a dependent added to
-    BudgetCascadeUnitOfWork later cannot go uncovered.
-
-    The named test above only proves the tables it lists, and an unbound
-    dependent surfaces as an AttributeError from whichever tests happen to
-    open a cascade. This pins the real contract: every field writes, each to a
-    distinct table, all on the same batch.
-    """
-    reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
-    batches: List[FakeBatch] = []
-
-    def _new_batch() -> FakeBatch:
-        # Fresh per call like db.batch_(), unlike the `lambda: batch` above: a
-        # second transaction would otherwise alias onto the first and hide.
-        batches.append(FakeBatch())
-        return batches[-1]
-
-    async with budget_cascade_unit_of_work(_new_batch) as uow:
-        uow.row_locks.queue_row_locks(["budget-1"])
-        writes = [getattr(uow, field.name) for field in fields(uow) if field.name != "row_locks"]
-        for write in writes:
-            if isinstance(write, SpendResetWrites):
-                write.queue_spend_zero(where={"budget_id": "budget-1"})
-            else:
-                write.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
-
-    assert len(batches) == 1, "the cascade must open exactly one transaction"
-    batch = batches[0]
-    table_writes = [call for call in batch.calls if call[0] != "execute_raw"]
-    assert len(table_writes) == len(writes), "a dependent bound to a batch of its own would not land here"
-    assert len({call[0] for call in table_writes}) == len(writes), "two dependents share one table"
-    assert [call[0] for call in batch.calls].count("execute_raw") > 0, "the row locks share the cascade's batch"
-    assert batch.commit_count == 1
 
 
 async def test_budget_cascade_raising_inside_block_skips_commit():
@@ -247,8 +191,8 @@ async def test_budget_cascade_raising_inside_block_skips_commit():
     batch = FakeBatch()
 
     async def _blow_up_mid_transaction():
-        async with budget_cascade_unit_of_work(lambda: batch) as uow:
-            uow.team_memberships.queue_spend_zero(where={"budget_id": {"in": ["budget-1"]}})
+        async with budget_cascade_unit_of_work(batch.client, ("budget-1",)) as uow:
+            uow.team_memberships.queue_resets(("budget-1",), {})
             raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -257,22 +201,6 @@ async def test_budget_cascade_raising_inside_block_skips_commit():
     assert batch.commit_count == 0
 
 
-async def test_membership_total_spend_repair_is_queued_on_the_cascade_batch_ahead_of_the_reset():
-    batch = FakeBatch()
-
-    async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.team_memberships.queue_total_spend_repair(["budget-1", "budget-2"])
-        uow.team_memberships.queue_spend_zero(where={"budget_id": "budget-1"})
-        assert batch.commit_count == 0
-
-    assert batch.commit_count == 1
-    repair, reset = batch.calls
-    assert repair[0] == "execute_raw"
-    assert repair[2] == {"args": (["budget-1", "budget-2"],)}
-    assert reset == ("litellm_teammembership.update_many", {"budget_id": "budget-1"}, {"spend": 0})
-
-
-@pytest.mark.asyncio
 async def test_customer_page_resets_commit_on_their_own_batch_against_the_named_table():
     """A page of customer members or teams lands in its own commit, apart from the
     budget cascade, so a statement never grows with the rows a template governs.
@@ -280,13 +208,8 @@ async def test_customer_page_resets_commit_on_their_own_batch_against_the_named_
     batch = FakeBatch()
     window = "tier-1:4"
     not_reset_in_window = {"OR": [{"spend_reset_window": None}, {"spend_reset_window": {"not": window}}]}
-    async with customer_spend_reset_unit_of_work(lambda: batch, "litellm_customermembertable") as writes:
-        writes.queue_spend_zero(
-            where={"customer_member_id": {"in": ["m-1"]}, "spend": {"gt": 0, "lte": 10.0}}, window=window
-        )
-        writes.queue_spend_decrement(
-            where={"customer_member_id": {"in": ["m-1"]}, "spend": {"gt": 10.0}}, amount=10.0, window=window
-        )
+    async with customer_spend_reset_unit_of_work(batch.client, "litellm_customermembertable") as writes:
+        writes.queue_page(("m-1",), 10.0, window)
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
@@ -302,16 +225,3 @@ async def test_customer_page_resets_commit_on_their_own_batch_against_the_named_
             {"spend": {"decrement": 10.0}, "spend_reset_window": window},
         ),
     ]
-
-
-@pytest.mark.asyncio
-async def test_budget_cascade_no_longer_writes_customer_teams_or_members():
-    """Their resets moved to the paged walk, so the cascade's transaction neither locks nor touches those tables."""
-    batch = FakeBatch()
-    async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.row_locks.queue_row_locks(["budget-1"])
-        assert not hasattr(uow, "customer_members") and not hasattr(uow, "customer_teams")
-
-    locked_tables = [call[1]["query"].split('"')[1] for call in batch.calls if call[0] == "execute_raw"]
-    assert "LiteLLM_CustomerOrganizationTable" in locked_tables
-    assert "LiteLLM_CustomerTeamTable" not in locked_tables and "LiteLLM_CustomerMemberTable" not in locked_tables

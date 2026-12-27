@@ -54,6 +54,8 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 LIMITS: Final = (
     BudgetLimit(budget_duration="1mo", max_budget=10),
     BudgetLimit(budget_duration="12mo", max_budget=100),
@@ -118,10 +120,14 @@ def test_shared_template_reset_is_not_advanced_by_a_member():
 @pytest.mark.parametrize("duration", ("daily", "weekly", "1w", "01h", "1mo", "12mo", "2d"))
 async def test_accounting_snapshot_keeps_the_admitted_window_key(duration: str) -> None:
     now: Final = datetime(2026, 11, 2, 1, 30, tzinfo=timezone.utc)
-    scope: Final = CustomerScopeAuth(key="app", entity_id="app", budget_limits=(
-        AppDurationLimit(budget_duration=duration, max_budget=10),
-        BudgetLimit(budget_duration="15m", max_budget=1, reset_at=now),
-    ))
+    scope: Final = CustomerScopeAuth(
+        key="app",
+        entity_id="app",
+        budget_limits=(
+            AppDurationLimit(budget_duration=duration, max_budget=10),
+            BudgetLimit(budget_duration="15m", max_budget=1, reset_at=now),
+        ),
+    )
     restored: Final = CustomerScopeAuth.model_validate_json(scope.model_dump_json())
     assert restored.model_dump() == scope.model_dump()
     assert customer_window_counters("app", "app", restored.budget_limits, now=now) == customer_window_counters(
@@ -139,10 +145,8 @@ async def test_cold_counter_reseeds_exact_scope_without_scanning_logs(
 ):
     _, _, prisma = accounting_state
     counter: Final = customer_window_counters(scope, "member:one", LIMITS)[0]
-    rust_auth_stores.budget_window_spend.reader[
-        (counter.entity_type, counter.entity_id, counter.window_duration)
-    ] = BudgetWindowSpend(
-        window_start=counter.window_start, spend=4.0
+    rust_auth_stores.budget_window_spend.reader[(counter.entity_type, counter.entity_id, counter.window_duration)] = (
+        BudgetWindowSpend(window_start=counter.window_start, spend=4.0)
     )
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) == 4.0
     assert rust_auth_stores.budget_window_spend.lookups == [((scope, "member:one", "1mo"), False)]
@@ -156,9 +160,9 @@ async def test_missing_period_is_zero_but_database_failure_remains_unknown(
     _, _, prisma = accounting_state
     counter: Final = customer_window_counters("customer_member", "member", LIMITS)[0]
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) == 0.0
-    rust_auth_stores.budget_window_spend.reader[
-        (counter.entity_type, counter.entity_id, counter.window_duration)
-    ] = ConnectionError("unavailable")
+    rust_auth_stores.budget_window_spend.reader[(counter.entity_type, counter.entity_id, counter.window_duration)] = (
+        ConnectionError("unavailable")
+    )
     assert await SpendCounterReseed.from_db(prisma, counter.counter_key) is None
 
 
@@ -317,9 +321,7 @@ async def test_outer_callback_resolves_cached_hierarchy_into_accounting(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("moved_member", (False, True))
-async def test_accounting_retains_stamped_parent_ids(
-    accounting_state, moved_member, rust_auth_stores: RustAuthStores
-):
+async def test_accounting_retains_stamped_parent_ids(accounting_state, moved_member, rust_auth_stores: RustAuthStores):
     cache: Final = UserApiKeyCache()
     if moved_member:
         await cache.async_set_cache(

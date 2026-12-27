@@ -219,6 +219,40 @@ pub(super) async fn change_project(
     .await?)
 }
 
+pub(super) async fn rows_for_spend_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/rows_for_spend_reset.sql", budget_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn reset_linked_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    budgets: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/project/queries/reset_linked_spend.sql",
+        sqlx::types::Json(budgets) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn lock_reset_rows(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/project/queries/lock_reset_rows.sql", budget_ids)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

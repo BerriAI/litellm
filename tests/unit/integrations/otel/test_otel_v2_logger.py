@@ -68,6 +68,8 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
 )
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # --------------------------------------------------------------------------- #
 #  Fixtures
 # --------------------------------------------------------------------------- #

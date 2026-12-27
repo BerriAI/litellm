@@ -292,6 +292,80 @@ pub(super) async fn due_tier_windows(
     .await?)
 }
 
+pub(super) async fn window_limits_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/window_limits_page.sql", cursor, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn current_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/current_window_limits.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn compare_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+    expected_json: &str,
+    updated_json: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget/queries/compare_window_limits.sql",
+        row_id,
+        expected_json,
+        updated_json
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn advance_member_credit_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+    carry_overage: bool,
+    reset_at: &str,
+    expected_reset_at: Option<&str>,
+    expected_duration: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget/queries/advance_member_credit_window.sql",
+        budget_id,
+        carry_overage,
+        reset_at,
+        expected_reset_at,
+        expected_duration
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn advance_reset_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    windows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget/queries/advance_reset_windows.sql",
+        sqlx::types::Json(windows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

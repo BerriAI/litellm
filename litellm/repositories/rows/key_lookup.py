@@ -334,3 +334,37 @@ class KeyLookupRowsRepository:
 
     async def delete_for_organization(self, organization_id: str) -> int:
         return await self._repository.delete_for_organization(organization_id)
+
+    async def window_limits_page(
+        self, cursor: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.window_limits_page(
+            cursor, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def current_window_limits(self, row_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.current_window_limits(row_id)
+        return rust_database.raw_rows(stored)
+
+    async def compare_window_limits(self, row_id: str, expected_json: str, updated_json: str) -> int:
+        return await self._repository.compare_window_limits(row_id, expected_json, updated_json)
+
+    async def rows_for_spend_reset(
+        self, budget_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.rows_for_spend_reset(
+            list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def reset_linked_spend(self, budgets: str) -> int:
+        return await self._repository.reset_linked_spend(budgets)
+
+    async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
+        await self._repository.lock_reset_rows(list(budget_ids))
+
+    async def reset_spend_page(self, rows: str) -> int:
+        return await self._repository.reset_spend_page(rows)

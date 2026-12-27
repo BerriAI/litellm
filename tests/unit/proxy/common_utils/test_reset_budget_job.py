@@ -195,33 +195,6 @@ class MockTable:
         return {"count": 1}
 
 
-def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | None:
-    if "CASE WHEN ABS(spend -" not in query:
-        return None
-    table, column = {
-        "LiteLLM_VerificationToken": ("key", "token"),
-        "LiteLLM_UserTable": ("user", "user_id"),
-        "LiteLLM_TeamTable": ("team", "team_id"),
-    }[query.split('"')[1]]
-    identity, reset_at, decrement, expected_reset_at, *_ = args
-    assert isinstance(identity, str) and isinstance(reset_at, str) and isinstance(decrement, str)
-    assert expected_reset_at is None or isinstance(expected_reset_at, str)
-    return {
-        "table": table,
-        "op": "update_many",
-        "where": {
-            column: identity,
-            "budget_reset_at": datetime.fromisoformat(expected_reset_at).replace(tzinfo=timezone.utc)
-            if expected_reset_at is not None
-            else None,
-        },
-        "data": {
-            "spend": {"decrement": float(decrement)},
-            "budget_reset_at": datetime.fromisoformat(reset_at).replace(tzinfo=timezone.utc),
-        },
-    }
-
-
 class MockBatcher:
     """Captures the writes queued on one `db.batch_()` and whether it committed.
 
@@ -263,9 +236,7 @@ class MockBatcher:
         self.litellm_customermembertable = _Table("customer_member", self)
 
     def execute_raw(self, query: str, *args: object) -> None:
-        self.calls.append(
-            _raw_reset_write(query, args) or {"table": "raw", "op": "execute_raw", "query": query, "args": args}
-        )
+        self.calls.append({"table": "raw", "op": "execute_raw", "query": query, "args": args})
 
     async def commit(self):
         self.committed = True
@@ -5543,12 +5514,6 @@ def _wire_batcher_for_test(prisma_client, fail_commit=False):
         batcher.litellm_tagtable = _Table("tag")
         batcher.litellm_endusertable = _Table("enduser")
 
-        def execute_raw(query: str, *args: object) -> None:
-            write: Final = _raw_reset_write(query, args)
-            if write is not None:
-                queued.append(write)
-
-        batcher.execute_raw = execute_raw
         batcher.commit = commit
         return batcher
 

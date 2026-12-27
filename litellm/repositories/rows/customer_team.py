@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -162,3 +163,20 @@ class CustomerTeamRowsRepository:
 
     async def increment_spend(self, customer_team_id: str, cost: float) -> int:
         return await self._repository.increment_spend(customer_team_id, cost)
+
+    async def reset_window_spend(self, rows: str) -> int:
+        return await self._repository.reset_window_spend(rows)
+
+    async def customer_reset_page(
+        self, budget_ids: Sequence[str], now: datetime, cursor: str, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_CustomerTeamTable]":
+        from prisma.models import LiteLLM_CustomerTeamTable
+
+        stored: Final = await self._repository.customer_reset_page(
+            list(budget_ids),
+            rust_database.utc(now),
+            cursor,
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_CustomerTeamTable.model_validate_json(row) for row in stored]

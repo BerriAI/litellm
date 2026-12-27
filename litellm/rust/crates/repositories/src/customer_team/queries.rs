@@ -222,3 +222,34 @@ pub(super) async fn increment_spend(
     .await?
     .rows_affected())
 }
+
+pub(super) async fn reset_window_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/customer_team/queries/reset_window_spend.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn customer_reset_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+    cursor: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_team/queries/customer_reset_page.sql",
+        budget_ids,
+        now,
+        cursor,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}

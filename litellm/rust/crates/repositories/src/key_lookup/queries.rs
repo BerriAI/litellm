@@ -600,6 +600,96 @@ pub(super) async fn delete_for_organization(
     .rows_affected())
 }
 
+pub(super) async fn window_limits_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/window_limits_page.sql",
+        cursor,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn current_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/current_window_limits.sql", row_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn compare_window_limits(
+    executor: impl sqlx::PgExecutor<'_>,
+    row_id: &str,
+    expected_json: &str,
+    updated_json: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/compare_window_limits.sql",
+        row_id,
+        expected_json,
+        updated_json
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn rows_for_spend_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/rows_for_spend_reset.sql",
+        budget_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn reset_linked_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    budgets: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/reset_linked_spend.sql",
+        sqlx::types::Json(budgets) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn lock_reset_rows(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/key_lookup/queries/lock_reset_rows.sql", budget_ids)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn reset_spend_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/reset_spend_page.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BudgetTable\" AS b\nSET budget_reset_at = due.reset_at,\n    budget_reset_count = b.budget_reset_count + 1,\n    updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS due(budget_id text, reset_at timestamp)\nWHERE b.budget_id = due.budget_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6ec2ae75a4e44fe39d7c91e2a6c7be499017b2a8c5e68580357dc1aae97af4f6"
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"locked!\" FROM (\n    SELECT 1 AS locked FROM \"LiteLLM_CustomerOrganizationTable\" WHERE budget_id = ANY($1::text[]) ORDER BY customer_org_id COLLATE \"C\" FOR UPDATE\n) AS locked_rows\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "238932f513123158dc2cfee14a05ffbeed87feee6a2fd8588030e9754be9eeda"
+}

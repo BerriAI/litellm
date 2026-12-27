@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BudgetTable\" SET budget_limits = $3::text::jsonb, updated_at = (NOW() AT TIME ZONE 'UTC')\nWHERE \"budget_id\" = $1::text\n    AND COALESCE(budget_limits::jsonb, 'null'::jsonb) = $2::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2106280e323a7279b1b44925e40da1f50dccb0f8711f556cb9f97a29ee017c53"
+}

@@ -7,6 +7,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 BudgetLimitsTable: TypeAlias = Literal[
     "LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_UserTable", "LiteLLM_BudgetTable"
@@ -32,18 +34,41 @@ class BudgetLimitsTransaction(Protocol):
 
 
 async def compare_and_swap_budget_limits(
-    transaction: BudgetLimitsTransaction,
+    transaction: database_transactions.QueryTransaction,
     table: str,
     row_id: str,
     expected_json: str,
     updated_json: str,
 ) -> bool:
-    query: Final = (
-        f"UPDATE \"{table}\" SET budget_limits = $3::text::jsonb, updated_at = (NOW() AT TIME ZONE 'UTC')"
-        f' WHERE "{_ID_COLUMNS[table]}" = $1::text'
-        " AND COALESCE(budget_limits::jsonb, 'null'::jsonb) = $2::text::jsonb"
-    )
-    return await transaction.execute_raw(query, row_id, expected_json, updated_json) == 1
+    if table == "LiteLLM_UserTable":
+        return (
+            await database_rows.UserRowsRepository(transaction).compare_window_limits(
+                row_id, expected_json, updated_json
+            )
+            == 1
+        )
+    if table == "LiteLLM_VerificationToken":
+        return (
+            await database_rows.KeyLookupRowsRepository(transaction).compare_window_limits(
+                row_id, expected_json, updated_json
+            )
+            == 1
+        )
+    if table == "LiteLLM_TeamTable":
+        return (
+            await database_rows.TeamRowsRepository(transaction).compare_window_limits(
+                row_id, expected_json, updated_json
+            )
+            == 1
+        )
+    if table == "LiteLLM_BudgetTable":
+        return (
+            await database_rows.BudgetRowsRepository(transaction).compare_window_limits(
+                row_id, expected_json, updated_json
+            )
+            == 1
+        )
+    raise ValueError(f"Unsupported budget table {table}")
 
 
 async def lock_budget_limits(

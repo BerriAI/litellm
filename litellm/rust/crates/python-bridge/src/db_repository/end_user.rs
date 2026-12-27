@@ -234,4 +234,59 @@ impl RustEndUserRepository {
             })?,
         )
     }
+
+    fn reset_window_spend<'py>(
+        &self,
+        py: Python<'py>,
+        rows: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let rows = super::json_document("rows", rows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .reset_window_spend(&rows)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (cursor, budget_ids, include_unlinked, only_spent, take, *, use_writer=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each argument is one keyword of the Python call"
+    )]
+    fn end_user_reset_page<'py>(
+        &self,
+        py: Python<'py>,
+        cursor: String,
+        budget_ids: Vec<String>,
+        include_unlinked: bool,
+        only_spent: bool,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .end_user_reset_page(
+                        &cursor,
+                        &budget_ids,
+                        include_unlinked,
+                        only_spent,
+                        take,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

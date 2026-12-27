@@ -196,6 +196,39 @@ impl BudgetWindowSpendRepository {
             })
             .await
     }
+    pub async fn roll_spend_windows(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        durations: &[String],
+        starts: &[String],
+        written_at: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::roll_spend_windows(
+                            db,
+                            entity_type,
+                            entity_id,
+                            durations,
+                            starts,
+                            written_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

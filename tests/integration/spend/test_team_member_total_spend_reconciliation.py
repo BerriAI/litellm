@@ -14,10 +14,9 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.utils import PrismaClient, ProxyLogging
 from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
 from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.integration._support.provider import PROVIDER_URL, SharedProvider
 from tests.integration._support.wire import Reply
 
@@ -239,23 +238,15 @@ def test_an_admin_reset_racing_a_flush_ends_with_the_lifetime_equal_to_old_cycle
 
 def _expire_member_budget(user_id: str, team_id: str, *, budget_duration: str) -> None:
     write_rows(
-        "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration = %s, budget_reset_at = NOW() - INTERVAL '1 hour' "
+        "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration = %s, budget_reset_at = (now() AT TIME ZONE 'UTC') - INTERVAL '1 hour' "
         'WHERE budget_id = (SELECT budget_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s)',
         (budget_duration, user_id, team_id),
     )
 
 
 async def _run_scheduled_reset() -> None:
-    client: Final = PrismaClient(
-        database_url=os.environ["DATABASE_URL"], proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    )
-    await client.connect()
-    try:
-        await ResetBudgetJob(
-            ProxyLogging(user_api_key_cache=UserApiKeyCache()), client
-        ).reset_budget_for_litellm_budget_table()
-    finally:
-        await client.db.disconnect()
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+        await ResetBudgetJob(client.proxy_logging_obj, client).reset_budget_for_litellm_budget_table()
 
 
 @pytest.mark.parametrize(

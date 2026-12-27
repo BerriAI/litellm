@@ -14,11 +14,11 @@ import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.process import OwnedState, owned_proxy
-from prisma import Prisma
 from psycopg import sql
 from redis import Redis
 
 from litellm.repositories.unit_of_work import spend_reset_unit_of_work
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -55,7 +55,7 @@ def _team_spend(team: str) -> float:
 def _make_team_budget_due(team: str, spend: float) -> None:
     with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
         connection.execute(
-            "UPDATE \"LiteLLM_TeamTable\" SET spend = %s, budget_reset_at = now() - interval '1 day' "
+            "UPDATE \"LiteLLM_TeamTable\" SET spend = %s, budget_reset_at = (now() AT TIME ZONE 'UTC') - interval '1 day' "
             "WHERE team_id = %s",
             (spend, team),
         )
@@ -124,7 +124,7 @@ def _blocked_reset_updates(table: str) -> int:
 def _reset_committed(table: str, column: str, identity: str) -> bool:
     with psycopg.connect(os.environ["DATABASE_URL"]) as observer:
         row: Final = observer.execute(
-            sql.SQL("SELECT budget_reset_at > now() FROM {} WHERE {} = %s").format(
+            sql.SQL("SELECT budget_reset_at > (now() AT TIME ZONE 'UTC') FROM {} WHERE {} = %s").format(
                 sql.Identifier(table), sql.Identifier(column)
             ),
             (identity,),
@@ -190,8 +190,8 @@ def test_scheduled_reset_preserves_new_spend_and_never_leaves_roundoff(
         with psycopg.connect(os.environ["DATABASE_URL"]) as gate:
             gate.execute(
                 sql.SQL(
-                    "UPDATE {} SET spend = %s, budget_reset_at = now() - interval '1 day',"
-                    " updated_at = now() - interval '1 day' WHERE {} = %s"
+                    "UPDATE {} SET spend = %s, budget_reset_at = (now() AT TIME ZONE 'UTC') - interval '1 day',"
+                    " updated_at = (now() AT TIME ZONE 'UTC') - interval '1 day' WHERE {} = %s"
                 ).format(sql.Identifier(table), sql.Identifier(column)),
                 (spend, identity),
             )
@@ -230,7 +230,7 @@ def test_scheduled_reset_preserves_new_spend_and_never_leaves_roundoff(
                     with psycopg.connect(os.environ["DATABASE_URL"]) as observer:
                         result: Final = observer.execute(
                             sql.SQL(
-                                "SELECT spend, budget_reset_at > now(), updated_at > now() - interval '1 hour'"
+                                "SELECT spend, budget_reset_at > (now() AT TIME ZONE 'UTC'), updated_at > (now() AT TIME ZONE 'UTC') - interval '1 hour'"
                                 " FROM {} WHERE {} = %s"
                             ).format(sql.Identifier(table), sql.Identifier(column)),
                             (identity,),
@@ -272,13 +272,13 @@ def test_stale_zero_reset_cannot_erase_another_workers_rollover(gateway: Gateway
                 sql.SQL("UPDATE {} SET spend = %s, budget_reset_at = %s WHERE {} = %s").format(
                     sql.Identifier(table), sql.Identifier(column)
                 ),
-                (40.0 + carry, previous_reset, identity),
+                (40.0 + carry, previous_reset.replace(tzinfo=None), identity),
             )
 
         async def commit_winner_then_stale_reset() -> None:
-            async with Prisma() as client:
+            async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
                 for spend_after_reset in (carry, 0.0):
-                    async with spend_reset_unit_of_work(client.batch_) as writes:
+                    async with spend_reset_unit_of_work(client) as writes:
                         writer: Final = {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity]
                         writer.queue_spend_reset(
                             identity,
@@ -345,7 +345,7 @@ def test_reset_read_before_a_budget_edit_leaves_spend_for_the_next_sweep(
                 sql.SQL("UPDATE {} SET spend = 40, max_budget = %s, budget_reset_at = %s WHERE {} = %s").format(
                     sql.Identifier(table), sql.Identifier(column)
                 ),
-                (stored_max_budget, previous_reset, identity),
+                (stored_max_budget, previous_reset.replace(tzinfo=None), identity),
             )
             if edited_column is not None:
                 connection.execute(
@@ -356,8 +356,8 @@ def test_reset_read_before_a_budget_edit_leaves_spend_for_the_next_sweep(
                 )
 
         async def reset_with_the_budget_read_before_the_edit() -> None:
-            async with Prisma() as client:
-                async with spend_reset_unit_of_work(client.batch_) as writes:
+            async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+                async with spend_reset_unit_of_work(client) as writes:
                     {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity].queue_spend_reset(
                         identity,
                         next_reset,
@@ -369,7 +369,7 @@ def test_reset_read_before_a_budget_edit_leaves_spend_for_the_next_sweep(
 
         asyncio.run(reset_with_the_budget_read_before_the_edit())
         assert read_rows(
-            sql.SQL("SELECT spend, budget_reset_at < now() AS still_due FROM {} WHERE {} = %s")
+            sql.SQL("SELECT spend, budget_reset_at < (now() AT TIME ZONE 'UTC') AS still_due FROM {} WHERE {} = %s")
             .format(sql.Identifier(table), sql.Identifier(column))
             .as_string(),
             (identity,),
@@ -398,8 +398,8 @@ def test_reset_starts_the_window_of_a_row_that_never_had_a_reset_time(gateway: G
             )
 
         async def reset() -> None:
-            async with Prisma() as client:
-                async with spend_reset_unit_of_work(client.batch_) as writes:
+            async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+                async with spend_reset_unit_of_work(client) as writes:
                     (writes.users if entity == "user" else writes.teams).queue_spend_reset(
                         identity, next_reset, 40.0, None, expected_max_budget=100.0, expected_budget_duration="1d"
                     )
@@ -436,12 +436,12 @@ def test_reset_after_a_manual_spend_reset_never_goes_negative(
                 sql.SQL("UPDATE {} SET spend = 0, budget_reset_at = %s WHERE {} = %s").format(
                     sql.Identifier(table), sql.Identifier(column)
                 ),
-                (previous_reset, identity),
+                (previous_reset.replace(tzinfo=None), identity),
             )
 
         async def reset_with_the_spend_read_before_the_manual_reset() -> None:
-            async with Prisma() as client:
-                async with spend_reset_unit_of_work(client.batch_) as writes:
+            async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+                async with spend_reset_unit_of_work(client) as writes:
                     {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity].queue_spend_reset(
                         identity,
                         next_reset,

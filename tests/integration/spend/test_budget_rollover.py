@@ -1,3 +1,4 @@
+import os
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from pydantic import JsonValue, TypeAdapter
 from litellm.models.budget import LiteLLM_BudgetTableFull
 from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
 from litellm.repositories.budget_repository import BudgetRepository
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _FAST_RESET_TICK: Final = MappingProxyType(
     {"PROXY_BUDGET_RESCHEDULER_MIN_TIME": "2", "PROXY_BUDGET_RESCHEDULER_MAX_TIME": "2"}
@@ -37,13 +38,13 @@ def rollover_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
 
 def _personal_close_period(proxy: Gateway, user_id: str, spend: str) -> None:
     write_rows(
-        "UPDATE \"LiteLLM_UserTable\" SET spend = %s, budget_reset_at = now() - interval '1 minute' WHERE user_id = %s",
+        "UPDATE \"LiteLLM_UserTable\" SET spend = %s, budget_reset_at = (now() AT TIME ZONE 'UTC') - interval '1 minute' WHERE user_id = %s",
         (spend, user_id),
         database_url=proxy.database_url,
     )
     eventually(
         lambda: proxy.rows(
-            'SELECT (budget_reset_at > now()) AS advanced FROM "LiteLLM_UserTable" WHERE user_id = %s',
+            "SELECT (budget_reset_at > (now() AT TIME ZONE 'UTC')) AS advanced FROM \"LiteLLM_UserTable\" WHERE user_id = %s",
             (user_id,),
         ),
         lambda rows: rows == [{"advanced": True}],
@@ -53,13 +54,13 @@ def _personal_close_period(proxy: Gateway, user_id: str, spend: str) -> None:
 
 def _member_close_period(proxy: Gateway, budget_id: str) -> None:
     write_rows(
-        "UPDATE \"LiteLLM_BudgetTable\" SET budget_reset_at = now() - interval '1 minute' WHERE budget_id = %s",
+        "UPDATE \"LiteLLM_BudgetTable\" SET budget_reset_at = (now() AT TIME ZONE 'UTC') - interval '1 minute' WHERE budget_id = %s",
         (budget_id,),
         database_url=proxy.database_url,
     )
     eventually(
         lambda: proxy.rows(
-            'SELECT (budget_reset_at > now()) AS advanced FROM "LiteLLM_BudgetTable" WHERE budget_id = %s',
+            "SELECT (budget_reset_at > (now() AT TIME ZONE 'UTC')) AS advanced FROM \"LiteLLM_BudgetTable\" WHERE budget_id = %s",
             (budget_id,),
         ),
         lambda rows: rows == [{"advanced": True}],
@@ -156,10 +157,10 @@ async def test_a_capped_member_reset_does_not_overwrite_a_newer_period_edit(
             (team, member),
         )
         write_rows(
-            """UPDATE "LiteLLM_BudgetTable" SET budget_reset_at = now() + interval '6 hours' WHERE budget_id = %s""",
+            """UPDATE "LiteLLM_BudgetTable" SET budget_reset_at = (now() AT TIME ZONE 'UTC') + interval '6 hours' WHERE budget_id = %s""",
             (budget_id,),
         )
-        async with connected_proxy_prisma() as client:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
             job: Final = ResetBudgetJob(client.proxy_logging_obj, client)
             rows: Final = await BudgetRepository(client).table.find_many(where={"budget_id": budget_id})
             budgets: Final = tuple(LiteLLM_BudgetTableFull.model_validate(row, from_attributes=True) for row in rows)

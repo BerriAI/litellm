@@ -77,3 +77,28 @@ class EndUserRowsRepository:
 
     async def charge_user(self, user_id: str, cost: float) -> int:
         return await self._repository.charge_user(user_id, cost)
+
+    async def reset_window_spend(self, rows: str) -> int:
+        return await self._repository.reset_window_spend(rows)
+
+    async def end_user_reset_page(
+        self,
+        cursor: str,
+        budget_ids: Sequence[str],
+        include_unlinked: bool,
+        only_spent: bool,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_EndUserTable]":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.end_user_reset_page(
+            cursor,
+            list(budget_ids),
+            include_unlinked,
+            only_spent,
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_EndUserTable.model_validate_json(row) for row in stored]

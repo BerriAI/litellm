@@ -13,9 +13,8 @@ from pydantic import BaseModel, JsonValue
 from redis import Redis
 
 from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import team_member_counter
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 
 def _python_isoformat(value: datetime) -> str:
@@ -1050,16 +1049,8 @@ def _budget_reset_at(budget_id: str) -> str:
 
 
 async def _run_scheduled_budget_reset() -> None:
-    client: Final = PrismaClient(
-        database_url=os.environ["DATABASE_URL"], proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    )
-    await client.connect()
-    try:
-        await ResetBudgetJob(
-            ProxyLogging(user_api_key_cache=UserApiKeyCache()), client
-        ).reset_budget_for_litellm_budget_table()
-    finally:
-        await client.db.disconnect()
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
+        await ResetBudgetJob(client.proxy_logging_obj, client).reset_budget_for_litellm_budget_table()
 
 
 def test_temp_budget_increase_on_a_team_default_member_keeps_the_team_reset_schedule(
@@ -1112,7 +1103,7 @@ def test_temp_budget_increase_on_a_team_default_member_keeps_the_team_reset_sche
         assert _budget_state(team, untouched)[0].budget_id == default_budget_id
 
         write_rows(
-            "UPDATE \"LiteLLM_BudgetTable\" SET budget_reset_at = NOW() - INTERVAL '1 hour' WHERE budget_id IN (%s, %s)",
+            "UPDATE \"LiteLLM_BudgetTable\" SET budget_reset_at = (now() AT TIME ZONE 'UTC') - INTERVAL '1 hour' WHERE budget_id IN (%s, %s)",
             (default_budget_id, topped_up_budget_id),
         )
         asyncio.run(_run_scheduled_budget_reset())

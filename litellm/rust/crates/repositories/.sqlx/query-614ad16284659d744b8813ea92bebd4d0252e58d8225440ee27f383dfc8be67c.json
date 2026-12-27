@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamMembership\" AS r\nSET spend = CASE WHEN due.cap IS NULL OR r.spend <= due.cap THEN 0 ELSE r.spend - due.cap END\nFROM jsonb_to_recordset($1::jsonb) AS due(budget_id text, cap double precision)\nWHERE r.budget_id = due.budget_id AND (due.cap IS NULL OR r.spend > 0)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "614ad16284659d744b8813ea92bebd4d0252e58d8225440ee27f383dfc8be67c"
+}

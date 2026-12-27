@@ -75,3 +75,10 @@ class BudgetWindowSpendRowsRepository:
             (rust_database.utc(window_start), opening_spend, increment),
             rust_database.utc(written_at),
         )
+
+    async def roll_spend_windows(
+        self, entity_type: str, entity_id: str, durations: Sequence[str], starts: Sequence[str], written_at: str
+    ) -> int:
+        return await self._repository.roll_spend_windows(
+            entity_type, entity_id, list(durations), list(starts), written_at
+        )

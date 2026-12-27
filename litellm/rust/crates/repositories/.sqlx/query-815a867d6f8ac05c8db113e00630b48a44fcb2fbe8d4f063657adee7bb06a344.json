@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamMembership\"\nSET total_spend = spend\nWHERE budget_id = ANY($1::text[]) AND spend > total_spend\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "815a867d6f8ac05c8db113e00630b48a44fcb2fbe8d4f063657adee7bb06a344"
+}

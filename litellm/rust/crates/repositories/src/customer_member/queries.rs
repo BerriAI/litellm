@@ -319,6 +319,55 @@ pub(super) async fn increment_spend(
     .rows_affected())
 }
 
+pub(super) async fn reset_window_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/customer_member/queries/reset_window_spend.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn customer_reset_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+    cursor: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_member/queries/customer_reset_page.sql",
+        budget_ids,
+        now,
+        cursor,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn affected_members_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: Option<&str>,
+    teams: bool,
+    identities: &[String],
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/customer_member/queries/affected_members_page.sql",
+        cursor,
+        teams,
+        identities,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

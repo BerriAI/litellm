@@ -562,4 +562,77 @@ impl RustCustomerMemberRepository {
             })?,
         )
     }
+
+    fn reset_window_spend<'py>(
+        &self,
+        py: Python<'py>,
+        rows: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let rows = super::json_document("rows", rows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .reset_window_spend(&rows)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_ids, now, cursor, take, *, use_writer=false))]
+    fn customer_reset_page<'py>(
+        &self,
+        py: Python<'py>,
+        budget_ids: Vec<String>,
+        now: chrono::DateTime<chrono::Utc>,
+        cursor: String,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .customer_reset_page(&budget_ids, now, &cursor, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (cursor, teams, identities, take, *, use_writer=false))]
+    fn affected_members_page<'py>(
+        &self,
+        py: Python<'py>,
+        cursor: Option<String>,
+        teams: bool,
+        identities: Vec<String>,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .affected_members_page(
+                        cursor.as_deref(),
+                        teams,
+                        &identities,
+                        take,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

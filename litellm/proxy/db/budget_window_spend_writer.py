@@ -22,7 +22,6 @@ from itertools import chain, groupby
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import float_of
@@ -39,17 +38,6 @@ from litellm.repositories.budget_window_spend_repository import BudgetWindowSpen
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
-
-
-_ROLL_WINDOW_SPEND_ROWS_SQL: Final = (
-    'UPDATE "LiteLLM_BudgetWindowSpend" AS stored SET '
-    "window_start = pending.window_start, spend = 0, "
-    "updated_at = ($5::text::timestamptz AT TIME ZONE 'UTC') "
-    "FROM (SELECT duration, starts::timestamptz AT TIME ZONE 'UTC' AS window_start "
-    "FROM unnest($3::text[], $4::text[]) AS windows(duration, starts)) AS pending "
-    "WHERE stored.entity_type = $1 AND stored.entity_id = $2 "
-    "AND stored.window_duration = pending.duration AND stored.window_start < pending.window_start"
-)
 
 
 class CommittedWindowSpend(BaseModel):
@@ -77,10 +65,6 @@ def _with_charged_reset(
         else row
         for row in rows
     )
-
-
-class WindowSpendRollTransaction(Protocol):
-    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,7 +379,7 @@ async def roll_window_spend_row(
 
 
 async def roll_window_spend_rows(
-    transaction: WindowSpendRollTransaction,
+    transaction: database_transactions.QueryTransaction,
     entity_type: str,
     entity_id: str,
     windows: Sequence[tuple[str, datetime]],
@@ -409,12 +393,11 @@ async def roll_window_spend_rows(
         for duration, entries in groupby(sorted(normalized), key=lambda window: window[0])
     )
     async with db_span("roll_window_spend_row", "LiteLLM_BudgetWindowSpend"):
-        await transaction.execute_raw(
-            _ROLL_WINDOW_SPEND_ROWS_SQL,
+        await database_rows.BudgetWindowSpendRowsRepository(transaction).roll_spend_windows(
             entity_type,
             entity_id,
-            tuple(duration for duration, _ in unique),
-            tuple(start.replace(tzinfo=timezone.utc).isoformat() for _, start in unique),
+            tuple((duration for duration, _ in unique)),
+            tuple((start.replace(tzinfo=timezone.utc).isoformat() for _, start in unique)),
             datetime.now(timezone.utc).isoformat(),
         )
 

@@ -439,4 +439,114 @@ impl RustBudgetRepository {
             })?,
         )
     }
+    #[pyo3(signature = (cursor, take, *, use_writer=false))]
+    fn window_limits_page<'py>(
+        &self,
+        py: Python<'py>,
+        cursor: String,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .window_limits_page(&cursor, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn current_window_limits<'py>(
+        &self,
+        py: Python<'py>,
+        row_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .current_window_limits(&row_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn compare_window_limits<'py>(
+        &self,
+        py: Python<'py>,
+        row_id: String,
+        expected_json: String,
+        updated_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .compare_window_limits(&row_id, &expected_json, &updated_json)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_id, carry_overage, reset_at, expected_reset_at, expected_duration))]
+    fn advance_member_credit_window<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id: String,
+        carry_overage: bool,
+        reset_at: String,
+        expected_reset_at: Option<String>,
+        expected_duration: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .advance_member_credit_window(
+                        &budget_id,
+                        carry_overage,
+                        &reset_at,
+                        expected_reset_at.as_deref(),
+                        &expected_duration,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn advance_reset_windows<'py>(
+        &self,
+        py: Python<'py>,
+        windows: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let windows = super::json_document("windows", windows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .advance_reset_windows(&windows)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }
