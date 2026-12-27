@@ -89,7 +89,7 @@ pub(super) async fn find_user(
 }
 
 /// A user whose email matches `user_email` ignoring case, the lowest id first; with `unlinked_only`, only one no
-/// sign-in has linked yet
+/// sign-in has linked yet, or else one SCIM provisioned, whose SSO id is the directory's `externalId`
 pub(super) async fn find_user_by_email(
     executor: impl PgExecutor<'_>,
     user_email: &str,
@@ -283,7 +283,7 @@ mod tests {
     use crate::database::Connections;
     use crate::test_support::{OneTransaction, database_pool, insert_budget, leave_utc};
     use crate::user::repository::{
-        NewUserDefaults, SignIn, backfill_once, insert_once, resolve_once,
+        NewUserDefaults, SignIn, backfill_once, find_once, insert_once, resolve_once,
     };
 
     async fn insert_user(
@@ -307,6 +307,31 @@ mod tests {
         .bind(user_id)
         .bind(user_email)
         .bind(sso_user_id)
+        .execute(&mut **tx)
+        .await;
+        result.map(|_| ())
+    }
+
+    /// A row a SCIM directory provisioned, whose SSO id is the directory's `externalId`
+    async fn insert_scim_user(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+        user_email: &str,
+        external_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        insert_user(tx, user_id, Some(user_email), Some(external_id)).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture updates are outside the compile-checked query set"
+        )]
+        let result = sqlx::query(
+            r#"
+            UPDATE "LiteLLM_UserTable"
+            SET metadata = '{"scim_active": false, "scim_metadata": {"givenName": "Pat"}}'
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
         .execute(&mut **tx)
         .await;
         result.map(|_| ())
@@ -798,6 +823,83 @@ mod tests {
         assert!(
             updated_at_drift < 1.0,
             "updated_at is {updated_at_drift}s from UTC now"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::scim_row_matches(false, "SCIM@example.com", Some("scim"))]
+    #[case::unlinked_row_is_preferred(true, "scim@example.com", Some("unlinked"))]
+    #[case::linked_row_without_scim_is_skipped(false, "taken@example.com", None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn unlinked_only_email_match_reaches_a_scim_row(
+        #[case] with_unlinked_row: bool,
+        #[case] lookup: &str,
+        #[case] expected: Option<&str>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_scim_user(&mut tx, "scim", "scim@example.com", "directory-nickname").await?;
+        insert_user(
+            &mut tx,
+            "taken",
+            Some("taken@example.com"),
+            Some("sso-taken"),
+        )
+        .await?;
+        insert_user(&mut tx, "a-linked", Some("scim@example.com"), Some("sso-a")).await?;
+        if with_unlinked_row {
+            insert_user(&mut tx, "unlinked", Some("scim@example.com"), None).await?;
+        }
+
+        let found = super::find_user_by_email(&mut *tx, lookup, true).await?;
+
+        assert_eq!(user_ids(found).as_deref(), expected);
+        Ok(())
+    }
+
+    /// A sign-in under an id the directory no longer stores still reaches its SCIM provisioned account, deactivated
+    /// or not, and the directory's `externalId` stays in place
+    #[rstest]
+    #[case::resolve(false)]
+    #[case::read_only(true)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn sign_in_under_another_sso_id_reaches_its_scim_account(
+        #[case] read_only: bool,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_scim_user(&mut tx, "scim", "scim@example.com", "directory-nickname").await?;
+        let sign_in = sign_in(
+            "oid-1",
+            Some("oid-1"),
+            Some("scim@example.com"),
+            Some(true),
+            false,
+        );
+
+        let mut connections = OneTransaction(&mut tx);
+        let (user, linked) = if read_only {
+            (
+                find_once(&mut connections, &sign_in, Side::Read).await?,
+                false,
+            )
+        } else {
+            let resolved = resolve_once(&mut connections, &sign_in, Side::Read).await?;
+            (resolved.user, resolved.linked)
+        };
+
+        assert_eq!(
+            user.map(|user| (user.user_id, user.sso_user_id, linked)),
+            Some((
+                "scim".to_owned(),
+                Some("directory-nickname".to_owned()),
+                false
+            ))
         );
         Ok(())
     }

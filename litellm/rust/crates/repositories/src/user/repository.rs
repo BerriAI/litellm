@@ -415,7 +415,8 @@ fn email_match(sign_in: &SignIn) -> Option<(&str, bool)> {
 }
 
 /// A user with no row for the requested id or SSO id, found by email unless the email is unverified. With an SSO
-/// id, only an unlinked row matches, and it is linked only if no other sign-in linked that SSO id first.
+/// id, an unlinked row matches, and it is linked only if no other sign-in linked that SSO id first. Failing that,
+/// a SCIM provisioned row matches and keeps the SSO id its directory wrote.
 async fn resolve_by_email(
     connections: &mut impl Connections,
     sign_in: &SignIn,
@@ -442,6 +443,9 @@ async fn resolve_by_email(
         });
     }
     if let Some(mut user) = by_email {
+        if user.sso_user_id.is_some() {
+            return Ok(Some(user).into());
+        }
         let linked = connections
             .with(Side::Writer, async |db| {
                 queries::link_null_sso_user_id(db, &user.user_id, sso_user_id).await
