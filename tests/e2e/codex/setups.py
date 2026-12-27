@@ -9,6 +9,9 @@ from typing import Final, Literal
 
 import pytest
 from _pytest.mark.structures import ParameterSet
+from cli_harness.expected_failures import MissingFeature as MissingFeature
+from cli_harness.expected_failures import require_feature as _require_feature
+from cli_harness.expected_failures import with_expected_failures as _with_expected_failures
 from cli_harness.rate_limiter import RateBucket
 from codex.harness import CodexCatalog
 from codex.run import CodexRun
@@ -155,25 +158,12 @@ SETUPS: Final = (
 )
 
 
-class MissingFeature(AssertionError):
-    pass
-
-
 def require_feature(present: bool, run: CodexRun) -> None:
-    if not present:
-        raise MissingFeature(run)
+    _require_feature(present, run)
 
 
 def with_expected_failures(reasons: Mapping[SetupId, str]) -> tuple[ParameterSet, ...]:
-    return tuple(_expected_to_fail(setup, reasons) for setup in SETUPS)
-
-
-def _expected_to_fail(setup: ParameterSet, reasons: Mapping[SetupId, str]) -> ParameterSet:
-    reason: Final = next((reason for setup_id, reason in reasons.items() if setup_id == setup.id), None)
-    if reason is None:
-        return setup
-    expected_failure: Final = pytest.mark.xfail(strict=True, raises=MissingFeature, reason=reason)
-    return pytest.param(*setup.values, id=setup.id, marks=(*setup.marks, expected_failure))
+    return _with_expected_failures(SETUPS, reasons)
 
 
 def with_fallbacks() -> tuple[ParameterSet, ...]:

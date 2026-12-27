@@ -329,16 +329,14 @@ def test_default_fallbacks_given_as_a_string_raise_type_error(make_core: MakeCor
         _one(make_core, default_fallbacks="b")
 
 
-def test_default_fallbacks_are_appended_to_the_process_fallbacks_list_itself(
+def test_default_fallbacks_follow_the_process_fallbacks_without_changing_the_process_list(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    """Oddity: with no ``fallbacks`` argument the router adopts the process list object and appends the
-    star entry to it, so the process setting is changed too."""
     process_fallbacks: Final[list[object]] = [{"g": ["e"]}]
     host.set_dynamic(fallbacks=process_fallbacks)
     core: Final = _one(make_core, default_fallbacks=["c"])
     assert core.settings().fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
-    assert process_fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
+    assert process_fallbacks == [{"g": ["e"]}]
 
 
 # --- validation --------------------------------------------------------------------------------

@@ -199,6 +199,18 @@ describe("AllModelsTab", () => {
     expect(screen.getByTestId("pagination-range")).toHaveTextContent("Showing 1-50 of 137");
   });
 
+  it("tells an unlicensed proxy that the creator is an Enterprise feature", async () => {
+    vi.spyOn(useAuthorizedModule, "default").mockReturnValue({ ...MOCK_AUTHORIZED, premiumUser: false });
+    setModelsInfo([makeRow({ model_info: { created_by: undefined, created_at: undefined } })], 1);
+    const user = userEvent.setup();
+    renderWithProviders(<AllModelsTab {...defaultProps} />);
+
+    await user.click(await screen.findByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+
+    expect(await screen.findByText("Enterprise feature")).toBeInTheDocument();
+  });
+
   it("does not re-query after the mount-time debounced search settles unchanged", async () => {
     renderWithProviders(<AllModelsTab {...defaultProps} />);
     const callsAfterMount = modelsInfoCalls.length;

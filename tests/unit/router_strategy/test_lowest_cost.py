@@ -1,11 +1,13 @@
 import asyncio, copy, importlib, os, time
 from datetime import datetime
+from typing import Final
 
 import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -168,6 +170,60 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
     )
 
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
+
+
+def _chat_response_with_fifteen_tokens() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="gpt-5.5",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_log_success_event_counts_no_tpm_or_rpm_for_a_response_cache_hit(use_async: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
+
+    for kwargs in (KWARGS, {**KWARGS, "cache_hit": True}, {**KWARGS, "cache_hit": True}):
+        if use_async:
+            await handler.async_log_success_event(kwargs, _chat_response_with_fifteen_tokens(), start, end)
+        else:
+            handler.log_success_event(kwargs, _chat_response_with_fifteen_tokens(), start, end)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 15, "rpm": 1}
+
+
+def test_request_supplied_cache_hit_still_counts_the_provider_call() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.5",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=start,
+        litellm_call_id="request-supplied-cache-hit",
+        function_id="request-supplied-cache-hit",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.5",
+        optional_params={"cache_hit": True},
+        custom_llm_provider="openai",
+        litellm_params=KWARGS["litellm_params"],
+    )
+    response: Final = _chat_response_with_fifteen_tokens()
+    logging_obj.prepare_response_cost(response, end)
+
+    logging_obj._success_handler_helper_fn(result=response, start_time=start, end_time=end)
+    handler.log_success_event(logging_obj.model_call_details, response, start, end)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 15, "rpm": 1}
 
 
 @pytest.fixture()

@@ -7,6 +7,7 @@
 ## Reject a call / response if it contains certain keywords
 
 
+import locale
 from typing import Literal
 import litellm
 from litellm.caching.caching import DualCache
@@ -19,6 +20,19 @@ from litellm.proxy.guardrails._content_utils import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm._logging import verbose_proxy_logger
 from fastapi import HTTPException
+
+
+def _read_keyword_file(path: str) -> str:
+    """
+    The locale encoding goes first so every file that loaded before is read exactly as it was,
+    and UTF-8 only takes over for a file the locale encoding cannot decode.
+    """
+    try:
+        with open(path, encoding=locale.getpreferredencoding(False)) as file:
+            return file.read()
+    except UnicodeDecodeError:
+        with open(path, encoding="utf-8-sig") as file:
+            return file.read()
 
 
 class ENTERPRISE_BannedKeywords(CustomLogger):
@@ -37,9 +51,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
         if isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
-                with open(banned_keywords_list, "r") as file:
-                    data = file.read()
-                    self.banned_keywords_list = data.split("\n")
+                self.banned_keywords_list = _read_keyword_file(banned_keywords_list).split("\n")
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
@@ -60,6 +72,8 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
     def test_violation(self, test_str: str):
         for word in self.banned_keywords_list:
+            if word in ("", None):
+                continue
             if word in test_str.lower():
                 raise HTTPException(
                     status_code=400,
@@ -105,9 +119,9 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             if not isinstance(choice, litellm.utils.Choices):
                 continue
             message = getattr(choice, "message", None)
-            content = getattr(message, "content", None)
-            if isinstance(content, str):
-                self.test_violation(test_str=content)
+            for text in (getattr(message, "content", None), getattr(message, "refusal", None)):
+                if isinstance(text, str):
+                    self.test_violation(test_str=text)
 
     async def async_post_call_streaming_hook(
         self,

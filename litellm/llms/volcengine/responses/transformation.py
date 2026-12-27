@@ -3,7 +3,7 @@ from types import UnionType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Union, get_args, get_origin
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic import fields as pyd_fields
 
 import litellm
@@ -46,6 +46,11 @@ class _EventModelClass(Protocol):
     def model_fields(self) -> Mapping[str, pyd_fields.FieldInfo]: ...
 
     def model_validate(self, obj: Mapping[str, object]) -> ResponsesAPIStreamingResponse: ...
+
+    def model_construct(
+        self,
+        **values: object,  # kwargs-ok: mirrors pydantic's BaseModel.model_construct, which takes the raw event fields
+    ) -> ResponsesAPIStreamingResponse: ...
 
 
 class _ModelFieldsCarrier(Protocol):
@@ -245,7 +250,13 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
         patched_chunk = self._fill_missing_fields(chunk, event_pydantic_model)
 
-        return event_pydantic_model.model_validate(patched_chunk)
+        try:
+            return event_pydantic_model.model_validate(patched_chunk)
+        except ValidationError:
+            verbose_logger.debug(
+                "Volcengine Responses API: falling back to model_construct for %s stream event.", event_type
+            )
+            return event_pydantic_model.model_construct(**chunk)
 
     def transform_response_api_response(
         self,

@@ -226,22 +226,6 @@ def generate_container_endpoints() -> dict[str, Callable[..., object]]:
     return endpoints
 
 
-def get_all_endpoint_names() -> list[str]:
-    """Get all endpoint names (sync and async) from config."""
-    config: Final = _load_endpoints_config()
-    names: Final[list[str]] = []
-    for endpoint in config["endpoints"]:
-        names.append(endpoint["name"])
-        names.append(endpoint["async_name"])
-    return names
-
-
-def get_async_endpoint_names() -> list[str]:
-    """Get all async endpoint names for router registration."""
-    config: Final = _load_endpoints_config()
-    return [endpoint["async_name"] for endpoint in config["endpoints"]]
-
-
 # Generate endpoints on module load
 _generated_endpoints: Final = generate_container_endpoints()
 

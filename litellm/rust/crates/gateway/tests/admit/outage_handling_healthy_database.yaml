@@ -1,7 +1,7 @@
 # With allow_requests_on_db_unavailable on in front of Python and a database the gateway reads and
-# that answers every read, a key's own token and the master key are served in Rust. A JWT caller
-# and a caller with a budget still go to Python whatever the database's health, since the Rust
-# app does not serve their outage handling yet. With the setting off they are served in Rust.
+# that answers every read, the master key, a key's own token, a JWT and a key a JWT maps to are
+# served in Rust, as with the setting off. A caller with a budget still goes to Python whatever the
+# database's health, since the Rust app does not serve its outage handling yet.
 enterprise: true
 
 config:
@@ -15,6 +15,8 @@ config:
     enable_jwt_auth: true
     litellm_jwtauth:
       admin_allowed_routes: [/v1/messages]
+      user_id_jwt_field: sub
+      virtual_key_claim_field: client_id
     disable_budget_reservation: true
     allow_requests_on_db_unavailable: true
 
@@ -23,6 +25,17 @@ database: true
 keys:
   sk-plain: {}
   sk-budget: {max_budget: 10.0}
+  sk-mapped: {models: [claude]}
+
+mappings:
+  client_id:
+    svc-mapped: sk-mapped
+
+teams:
+  team-1: {members_with_roles: [{user_id: user-1, role: user}]}
+
+users:
+  user-1: {sso_user_id: user-1, teams: [team-1]}
 
 rows:
   - LiteLLM_Config: {param_name: customer_app_definition, param_value: {auto_create_customers_without_app: false}}
@@ -41,16 +54,18 @@ requests:
   - name: a proxy admin JWT
     jwt: {claims: {scope: litellm_proxy_admin}}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: jwt
+    expect: rust
 
-  - name: a user JWT with no team
-    jwt: {claims: {sub: user-123, iss: "https://idp.example"}}
+  - name: a proxy admin JWT naming a user the database holds, in a team it chooses
+    jwt: {claims: {scope: litellm_proxy_admin, sub: user-1}}
+    headers: {x-litellm-team-id: team-1}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: jwt
+    expect: rust
+
+  - name: a JWT the database maps to a key
+    jwt: {claims: {client_id: svc-mapped}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
 
   - name: a key with a max budget
     headers: {authorization: Bearer sk-budget}

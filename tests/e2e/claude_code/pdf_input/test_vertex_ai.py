@@ -28,8 +28,8 @@ from claude_code.cli_driver import (
 
 VERTEX_AI_MODELS = [
     "claude-haiku-5-5-vertex",
-    "claude-sonnet-5-5-vertex",
-    "claude-opus-5-5-vertex",
+    "claude-sonnet-5-6-vertex",
+    "claude-opus-5-6-vertex",
 ]
 
 PDF_MARKER = "PONG"

@@ -53,6 +53,7 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
     """
 
     _named_tool_choice_conflicts_with_thinking: bool = False
+    _rejects_empty_text: bool = False
 
     def __init__(self, **kwargs):
         AmazonInvokeConfig.__init__(self, **kwargs)

@@ -497,6 +497,44 @@ async def test_langfuse_e2e_sync(langfuse_export: tuple[respx.Route, str]) -> No
     assert _exported_spans(route)
 
 
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://images.invalid/red-square.png"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_langfuse_generation_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    langfuse_export: tuple[respx.Route, str],
+    monkeypatch: pytest.MonkeyPatch,
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    route, trace_id = langfuse_export
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    await litellm.acompletion(
+        model="gpt-3.5-turbo",
+        messages=[{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+        mock_response="A red square.",
+        metadata={"trace_id": trace_id},
+    )
+    await _flush_langfuse()
+
+    trace_span_attributes: Final = tuple(
+        TypeAdapter(dict[str, object]).validate_python(span["attributes"])
+        for span in _exported_spans(route)
+        if span["trace_id"] == resolve_trace_id(trace_id)
+    )
+    generation_inputs: Final = tuple(
+        attributes["langfuse.observation.input"]
+        for attributes in trace_span_attributes
+        if attributes.get("langfuse.observation.type") == "generation"
+    )
+    assert generation_inputs == ({"messages": [{"role": "user", "content": logged_content}]},)
+
+
 def test_langfuse_chat_usage_keeps_cache_token_reads() -> None:
     usage: Final = litellm.Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cache_read_input_tokens=4)
     assert _chat_usage(usage) is usage
