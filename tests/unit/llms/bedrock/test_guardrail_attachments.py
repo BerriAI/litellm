@@ -731,10 +731,10 @@ def test_decisions_images_bedrock_cannot_scan_are_left_to_the_model_while_png_an
 @pytest.mark.parametrize(
     "image_url",
     [
-        f"data:image/png;base64,{OVERSIZE_PNG_B64}",
-        "data:image/jpeg;base64,not base64!",
-        f"data:image/png,{PNG_B64}",
-        "data:image/png;base64,R0lGODlh",
+        pytest.param(f"data:image/png;base64,{OVERSIZE_PNG_B64}", id="png-over-4mb"),
+        pytest.param("data:image/jpeg;base64,not base64!", id="jpeg-invalid-base64"),
+        pytest.param(f"data:image/png,{PNG_B64}", id="png-not-base64"),
+        pytest.param("data:image/png;base64,R0lGODlh", id="png-mime-with-gif-bytes"),
     ],
 )
 @pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
