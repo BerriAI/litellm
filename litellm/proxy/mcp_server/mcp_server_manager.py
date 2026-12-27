@@ -1921,6 +1921,21 @@ def _extract_upstream_auth_failure(
     return upstream_auth_challenge(exc)
 
 
+_TOKEN_RECHECK_SECONDS: Final = 5.0
+
+
+async def _upstream_still_lists_tools(client: MCPClient) -> bool:
+    """Whether the upstream answers a fresh listing with the token it just refused on one tool call.
+
+    A server that refuses a single tool with 401 has not rejected the token, so signing in again cannot help."""
+    try:
+        with anyio.fail_after(_TOKEN_RECHECK_SECONDS):
+            await client.list_tools_page(PaginatedRequestParams())
+    except Exception:  # noqa: BLE001  # a recheck that fails for any reason keeps the sign-in challenge
+        return False
+    return True
+
+
 def _upstream_failure_suffix(exc: BaseException) -> str:
     detail: Final = describe_upstream_http_failure(exc)
     return f"\n  upstream exchange: {detail}" if detail else ""
@@ -7891,7 +7906,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
-                            client_reauth=True,
+                            client_reauth=not await _upstream_still_lists_tools(client),
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)

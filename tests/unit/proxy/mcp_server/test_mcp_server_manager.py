@@ -2788,6 +2788,7 @@ class TestMCPServerManager:
         manager = MCPServerManager()
         mock_client = AsyncMock()
         mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, challenge))
+        mock_client.list_tools_page = AsyncMock(side_effect=self._upstream_status_error(401, challenge))
         manager.create_mcp_client = AsyncMock(return_value=mock_client)
 
         with pytest.raises(MCPUpstreamAuthError) as exc_info:
@@ -2795,7 +2796,23 @@ class TestMCPServerManager:
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.www_authenticate == challenge
+        assert exc_info.value.client_reauth is True
         assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("auth_type", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
+    async def test_a_tool_refusing_a_token_the_upstream_still_accepts_asks_for_no_new_sign_in(self, auth_type):
+        server = self._passthrough_call_server(auth_type)
+        manager = MCPServerManager()
+        mock_client = AsyncMock()
+        mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, "Bearer"))
+        mock_client.list_tools_page = AsyncMock(return_value=ListToolsResult(tools=[]))
+        manager.create_mcp_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(MCPUpstreamAuthError) as exc_info:
+            await self._run_call_regular(manager, server)
+
+        assert (exc_info.value.status_code, exc_info.value.client_reauth) == (401, False)
 
     @pytest.mark.asyncio
     async def test_managed_scope_challenge_requires_reauthorization_without_retry(self):
