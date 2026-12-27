@@ -87,6 +87,7 @@ from litellm.proxy.spend_tracking.spend_log_api_key_scope import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team,
     get_spend_by_team_and_customer,
+    spend_log_equality_filters,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
 from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
@@ -1612,14 +1613,15 @@ async def get_global_spend_report(
         if premium_user is not True:
             verbose_proxy_logger.debug("accessing /spend/report but not a premium user")
             raise ValueError("/spend/report endpoint " + CommonProxyErrors.not_premium_user.value)
-        team_filter: Final = team_id or None
         customer_filter: Final = customer_id or None
+        filters_from_3: Final = spend_log_equality_filters(team_id or None, customer_filter, first_param=3)
+        filters_from_4: Final = spend_log_equality_filters(team_id or None, customer_filter, first_param=4)
         db_response: Sequence[Mapping[str, object]] | None
         if api_key is not None:
             verbose_proxy_logger.debug("Getting /spend for api_key: [set=%s]", api_key is not None)
             if api_key.startswith("sk-"):
                 api_key = hash_token(token=api_key)
-            sql_query = """
+            sql_query = f"""
                 WITH SpendByModelApiKey AS (
                     SELECT
                         sl.api_key,
@@ -1633,8 +1635,7 @@ async def get_global_spend_report(
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
                         AND sl.api_key = $3
-                        AND ($4::text IS NULL OR sl.team_id = $4)
-                        AND ($5::text IS NULL OR sl.end_user = $5)
+                        {filters_from_4.sql}
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1658,12 +1659,12 @@ async def get_global_spend_report(
                     total_cost DESC;
             """
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, api_key, team_filter, customer_filter
+                prisma_client, sql_query, start_date_obj, end_date_obj, api_key, *filters_from_4.params
             )
             return db_response
         elif internal_user_id is not None:
             verbose_proxy_logger.debug("Getting /spend for internal_user_id: %s", internal_user_id)
-            sql_query = """
+            sql_query = f"""
                 WITH SpendByModelApiKey AS (
                     SELECT
                         sl.api_key,
@@ -1677,8 +1678,7 @@ async def get_global_spend_report(
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
                         AND sl.user = $3
-                        AND ($4::text IS NULL OR sl.team_id = $4)
-                        AND ($5::text IS NULL OR sl.end_user = $5)
+                        {filters_from_4.sql}
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1702,7 +1702,7 @@ async def get_global_spend_report(
                     total_cost DESC;
             """
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id, team_filter, customer_filter
+                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id, *filters_from_4.params
             )
             return db_response
         # Beside the other one, a blank team or customer has always selected the spend that has none.
@@ -1714,7 +1714,7 @@ async def get_global_spend_report(
             return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client, customer_filter)
 
         elif group_by == "customer":
-            sql_query = """
+            sql_query = f"""
 
             WITH SpendByModelApiKey AS (
                 SELECT
@@ -1729,8 +1729,7 @@ async def get_global_spend_report(
                 WHERE
                     sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                     AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-                    AND ($3::text IS NULL OR sl.team_id = $3)
-                    AND ($4::text IS NULL OR sl.end_user = $4)
+                    {filters_from_3.sql}
                 GROUP BY
                     date_trunc('day', sl."startTime"),
                     customer,
@@ -1769,11 +1768,11 @@ async def get_global_spend_report(
                 """
 
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, team_filter, customer_filter
+                prisma_client, sql_query, start_date_obj, end_date_obj, *filters_from_3.params
             )
             return db_response
         elif group_by == "api_key":
-            sql_query = """
+            sql_query = f"""
                 WITH SpendByModelApiKey AS (
                     SELECT
                         sl.api_key,
@@ -1786,8 +1785,7 @@ async def get_global_spend_report(
                     WHERE
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-                        AND ($3::text IS NULL OR sl.team_id = $3)
-                        AND ($4::text IS NULL OR sl.end_user = $4)
+                        {filters_from_3.sql}
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1811,7 +1809,7 @@ async def get_global_spend_report(
                     total_cost DESC;
             """
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, team_filter, customer_filter
+                prisma_client, sql_query, start_date_obj, end_date_obj, *filters_from_3.params
             )
             return db_response
 
