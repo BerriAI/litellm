@@ -39,7 +39,7 @@ _KEYS: Final = (
     (key_window_counter("88dc28d0", "30d"), "spend:key:88dc28d0:window:30d"),
     (team_counter("team-a"), "spend:team:team-a"),
     (team_window_counter("team-a", "1h"), "spend:team:team-a:window:1h"),
-    (team_member_counter("user:with:colons", "team-a"), "spend:team_member:user:with:colons:team-a"),
+    (team_member_counter("user@example.com", "team-a"), "spend:team_member:user@example.com:team-a"),
     (user_counter("user@example.com"), "spend:user:user@example.com"),
     (end_user_counter("customer é 1"), "spend:end_user:customer é 1"),
     (org_counter("org-1"), "spend:org:org-1"),
@@ -90,6 +90,19 @@ def test_a_team_member_counter_is_stored_under_the_key_older_releases_wrote(
     assert team_member_counter("u", team_id) == built
     assert store.snapshot() == {stored: 1.5}
     assert store.get_local(built) == 1.5
+
+
+def test_members_whose_unescaped_keys_would_match_keep_separate_counters() -> None:
+    """A colon in the user id would make the unescaped key match another member's, so that member is stored with
+    both ids escaped."""
+    store: Final = SpendCounters(None)
+
+    store.set_local(team_member_counter("u", "a:b"), 1.5)
+    store.set_local(team_member_counter("u:a", "b"), 2.5)
+
+    assert store.snapshot() == {"spend:team_member:u:a:b": 1.5, "spend:team_member:u%3Aa:b": 2.5}
+    assert store.get_local(team_member_counter("u", "a:b")) == 1.5
+    assert store.get_local(team_member_counter("u:a", "b")) == 2.5
 
 
 @pytest.mark.parametrize(
