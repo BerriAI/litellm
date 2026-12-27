@@ -3998,7 +3998,7 @@ if MCP_AVAILABLE:
 
     @functools.lru_cache(maxsize=1)
     def _load_openapi_registry() -> dict[str, object]:
-        with open(_OPENAPI_REGISTRY_PATH, "r") as f:
+        with open(_OPENAPI_REGISTRY_PATH, "r", encoding="utf-8") as f:
             data: Final = _OPENAPI_REGISTRY_ADAPTER.validate_python(json.load(f))
         return data
 
