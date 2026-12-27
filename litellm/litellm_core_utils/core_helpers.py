@@ -156,12 +156,14 @@ def completion_start_time_of_last_provider_call(kwargs: Mapping[str, object]) ->
 def start_of_generation_time(kwargs: Mapping[str, object]) -> datetime | float | str | None:
     """The instant that, subtracted from the request's end, leaves the time its provider calls spent streaming output.
 
-    That is the first chunk of the last provider call, moved back by how long the earlier calls streamed."""
+    After a tool round that is the first chunk of the last provider call, moved back by how long the earlier
+    calls streamed. Any other request streams from its first chunk."""
     last_call_started: Final = kwargs.get("last_provider_call_completion_start_time")
     earlier_calls_streamed_for: Final = kwargs.get("earlier_provider_calls_generation_seconds")
     if isinstance(last_call_started, datetime) and isinstance(earlier_calls_streamed_for, float):
         return last_call_started - timedelta(seconds=earlier_calls_streamed_for)
-    return completion_start_time_of_last_provider_call(kwargs)
+    first_chunk: Final = kwargs.get("completion_start_time")
+    return first_chunk if isinstance(first_chunk, (datetime, float, str)) else None
 
 
 def as_str_mapping(value: object) -> Mapping[str, object] | None:

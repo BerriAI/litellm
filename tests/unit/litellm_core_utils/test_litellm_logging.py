@@ -21691,3 +21691,18 @@ def test_output_speed_of_a_stream_with_a_tool_round_counts_the_time_both_provide
     assert start_of_generation_time(logging_obj.model_call_details) == datetime.datetime(2026, 1, 1, 0, 0, 5), (
         "the two seconds round one streamed for were dropped, or the five second tool wait was counted"
     )
+
+
+def test_output_speed_of_a_stream_a_fallback_continued_is_measured_from_the_first_token_of_the_request(
+    logging_obj: LitellmLogging,
+) -> None:
+    from litellm.litellm_core_utils.core_helpers import start_of_generation_time
+
+    first_token_at: Final = datetime.datetime(2026, 1, 1, 0, 0, 1)
+
+    logging_obj.record_first_streamed_token(first_token_at)
+    logging_obj.record_first_streamed_token(datetime.datetime(2026, 1, 1, 0, 0, 6))
+
+    assert start_of_generation_time(logging_obj.model_call_details) == first_token_at, (
+        "the tokens streamed before the fallback took over were counted without the time they took"
+    )
