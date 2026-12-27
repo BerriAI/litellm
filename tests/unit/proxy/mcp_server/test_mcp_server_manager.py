@@ -2815,6 +2815,20 @@ class TestMCPServerManager:
         assert (exc_info.value.status_code, exc_info.value.client_reauth) == (401, False)
 
     @pytest.mark.asyncio
+    async def test_a_refused_tool_call_with_no_time_left_to_recheck_the_token_still_asks_for_sign_in(self):
+        server = self._passthrough_call_server(MCPAuth.oauth_delegate).model_copy(update={"timeout": 1.0})
+        manager = MCPServerManager()
+        mock_client = AsyncMock()
+        mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, "Bearer"))
+        mock_client.list_tools_page = AsyncMock(return_value=ListToolsResult(tools=[]))
+        manager.create_mcp_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(MCPUpstreamAuthError) as exc_info:
+            await self._run_call_regular(manager, server)
+
+        assert (exc_info.value.client_reauth, mock_client.list_tools_page.await_count) == (True, 0)
+
+    @pytest.mark.asyncio
     async def test_managed_scope_challenge_requires_reauthorization_without_retry(self):
         server = MCPServer(
             server_id="managed-scope",
