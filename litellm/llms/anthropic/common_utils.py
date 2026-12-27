@@ -2,6 +2,7 @@
 This file contains common utils for anthropic calls.
 """
 
+import base64
 import copy
 import json
 import os
@@ -242,6 +243,42 @@ def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
 
 def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
     return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
+
+
+_SIGNED_MODEL_NAME_RE: Final = re.compile(rb"\x32([\x07-\x7f])(claude-[a-zA-Z0-9.@-]+)")
+
+
+def _decoded_signature(thinking_block: object) -> bytes | None:
+    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
+    if not isinstance(signature, str):
+        return None
+    try:
+        return base64.b64decode(signature)
+    except ValueError:
+        return None
+
+
+def thinking_block_writer(thinking_block: object) -> str | None:
+    """
+    Claude signs a thinking block with a protobuf message whose field 6 is the
+    name of the model that wrote it, stored as a length byte then the name.
+    Newer models encrypt that part, so their blocks give ``None``.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    name: Final = None if signed is None else _SIGNED_MODEL_NAME_RE.search(signed)
+    return None if name is None else name[2][: name[1][0]].decode()
+
+
+_SIGNED_NARRATION_KIND: Final = b"\x42\x09narration"
+
+
+def is_narration_block(thinking_block: object) -> bool:
+    """
+    Field 8 of the signature is the kind of block. Claude 5.6 writes a
+    ``narration`` block straight after a ``thinking`` one, with no step between.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    return signed is not None and _SIGNED_NARRATION_KIND in signed
 
 
 _UNSIGNED_THINKING_DOMAINS: Final = (
@@ -2262,7 +2299,8 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment
     are returned as written, and so is a model id the model map lists under Anthropic unless a model group has
     exactly that name: an alias or a wildcard route never replaces it. A name that only looks like a Claude id is a
-    proxy name like any other.
+    proxy name like any other, and so is one written with a provider prefix, even when a deployment's
+    ``litellm_provider`` has put that prefixed name in the model map.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2278,7 +2316,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
             lambda: _named_group_deployments(registry, advisor_model, request),
             lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
-        if advisor_model in litellm.anthropic_models
+        if advisor_model in litellm.anthropic_models and declared_provider(advisor_model) is None
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),
