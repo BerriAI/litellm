@@ -6676,8 +6676,8 @@ class ProxyConfig:
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
         self._warned_unreadable_db_general_settings: bool = False
-        # Held by the periodic pass-through reload from its row read through its serve, and by every other serve, so
-        # a reload that read the row before an admin save landed cannot serve the old list after the save's.
+        # Held by the periodic pass-through reload from its row read through its serve, and by every admin save from its
+        # settings store update through its serve, so a reload that read the row first cannot leave the old list behind.
         self.pass_through_serve_lock: Final = asyncio.Lock()
         self._db_config_callback_entries: Mapping[tuple[str, str], _DbCallbackRegistration] = MappingProxyType({})
         self._settings_stores: Final[Mapping[Section, SettingsStore]] = MappingProxyType(
@@ -23551,11 +23551,11 @@ async def update_config_general_settings(
         },
     )
     await invalidate_config_param("general_settings")
-    proxy_config.settings.apply_db_row("general_settings", general_settings)
-    _bind_general_settings_store(proxy_config.settings)
-    if is_resource_list("general_settings", data.field_name):
-        stored_endpoints: Final = general_settings.get("pass_through_endpoints")
-        async with proxy_config.pass_through_serve_lock:
+    async with proxy_config.pass_through_serve_lock:
+        proxy_config.settings.apply_db_row("general_settings", general_settings)
+        _bind_general_settings_store(proxy_config.settings)
+        if is_resource_list("general_settings", data.field_name):
+            stored_endpoints: Final = general_settings.get("pass_through_endpoints")
             await proxy_config.serve_pass_through_endpoints(
                 stored_endpoints if isinstance(stored_endpoints, list) else ()
             )
@@ -24220,11 +24220,11 @@ async def delete_config_general_settings(
         },
     )
     await invalidate_config_param("general_settings")
-    proxy_config.settings.apply_db_row("general_settings", remaining)
-    _bind_general_settings_store(proxy_config.settings)
-    if is_resource_list("general_settings", data.field_name):
-        stored_endpoints: Final = remaining.get("pass_through_endpoints")
-        async with proxy_config.pass_through_serve_lock:
+    async with proxy_config.pass_through_serve_lock:
+        proxy_config.settings.apply_db_row("general_settings", remaining)
+        _bind_general_settings_store(proxy_config.settings)
+        if is_resource_list("general_settings", data.field_name):
+            stored_endpoints: Final = remaining.get("pass_through_endpoints")
             await proxy_config.serve_pass_through_endpoints(
                 stored_endpoints if isinstance(stored_endpoints, list) else ()
             )

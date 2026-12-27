@@ -1506,19 +1506,25 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("admin_write", ["save team b", "delete the field"])
+@pytest.mark.parametrize("admin_write", ["save team b", "delete the field", "require a key on team a"])
 async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_saved_list_served(
-    monkeypatch: pytest.MonkeyPatch, admin_write: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, admin_write: str
 ) -> None:
+    from fastapi import Request
+
     from litellm.proxy._types import ConfigFieldDelete, ConfigFieldUpdate, LitellmUserRoles
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         InitPassThroughEndpointHelpers,
         _registered_pass_through_routes,
     )
     from litellm.proxy.proxy_server import delete_config_general_settings, update_config_general_settings
 
-    team_a: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example/decide"}
+    team_a: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example/decide", "auth": False}
     team_b: Final = {"id": "team-b", "path": "/team-b/decide", "target": "https://team-b.example/decide"}
+    saved: Final = {"save team b": [team_b], "require a key on team a": [{**team_a, "auth": True}]}
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings: {}\n")
     reload_read_started: Final = asyncio.Event()
     finish_reload_read: Final = asyncio.Event()
 
@@ -1542,9 +1548,17 @@ async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_s
     monkeypatch.setattr(proxy_server_module, "app", FastAPI())
     monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", None)
     monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
     monkeypatch.setattr(litellm, "store_audit_logs", False)
     admin: Final = UserAPIKeyAuth(api_key="k", user_id="a", user_role=LitellmUserRoles.PROXY_ADMIN)
     saved_registry: Final = dict(_registered_pass_through_routes)
+
+    def team_a_open_to_a_caller_with_no_key() -> bool:
+        endpoints: Final = worker_config.settings.get("pass_through_endpoints")
+        request: Final = Request({"type": "http", "method": "GET", "path": team_a["path"], "headers": []})
+        return pass_through_request_is_open(
+            endpoints if isinstance(endpoints, list) else [], team_a["path"], request, default_auth=True
+        )
 
     try:
         reload: Final = asyncio.create_task(worker_config.reload_pass_through_endpoints_from_db())
@@ -1552,11 +1566,11 @@ async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_s
         save: Final = asyncio.create_task(
             update_config_general_settings(
                 data=ConfigFieldUpdate(
-                    field_name="pass_through_endpoints", field_value=[team_b], config_type="general_settings"
+                    field_name="pass_through_endpoints", field_value=saved[admin_write], config_type="general_settings"
                 ),
                 user_api_key_dict=admin,
             )
-            if admin_write == "save team b"
+            if admin_write in saved
             else delete_config_general_settings(
                 data=ConfigFieldDelete(field_name="pass_through_endpoints", config_type="general_settings"),
                 user_api_key_dict=admin,
@@ -1568,11 +1582,17 @@ async def test_a_pass_through_reload_that_read_before_an_admin_save_leaves_the_s
         served: Final = tuple(
             InitPassThroughEndpointHelpers.is_registered_pass_through_route(team["path"]) for team in (team_a, team_b)
         )
+        await worker_config.get_config(config_file_path=str(config_file))
+        open_after_an_admin_read_back: Final = team_a_open_to_a_caller_with_no_key()
     finally:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
 
-    assert served == ((False, True) if admin_write == "save team b" else (False, False))
+    assert (served, open_after_an_admin_read_back) == {
+        "save team b": ((False, True), False),
+        "delete the field": ((False, False), False),
+        "require a key on team a": ((True, False), False),
+    }[admin_write]
 
 
 @pytest.mark.asyncio
