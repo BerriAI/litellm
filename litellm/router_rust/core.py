@@ -5568,7 +5568,7 @@ class _Driver:
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
         shaped: Final = shape_attempt_kwargs(
-            self._without_unverifiable_signed_reasoning(shape, deployment, call.kwargs), deployment
+            self._without_unverifiable_signed_reasoning(deployment, call.kwargs), deployment
         )
         # The walk's metadata for the attempt's level (retries, fallback hops) and its hop kwargs.
         call.kwargs = self._walk.stamp(step, shaped, shape) if self._plan.stamps_walk else shaped
@@ -5620,10 +5620,8 @@ class _Driver:
 
     @staticmethod
     def _without_unverifiable_signed_reasoning(
-        shape: "AttemptShape", deployment: Mapping[str, object], kwargs: Mapping[str, object]
+        deployment: Mapping[str, object], kwargs: Mapping[str, object]
     ) -> Mapping[str, object]:
-        if not shape.is_fallback:
-            return kwargs
         from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
             without_signed_reasoning_the_target_cannot_verify,
         )

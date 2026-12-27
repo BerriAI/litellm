@@ -207,6 +207,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
             litellm_logging_obj,
             model=request_fields.get("model"),
+            metadata_keys=("metadata", "litellm_metadata"),
         )
 
         structured_messages: Final = self.get_structured_messages(data)

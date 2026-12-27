@@ -28,11 +28,7 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, REPLAYED_REASONING_SKIPPED_AS_SIGNED
 from litellm.integrations.custom_guardrail import guardrail_scope
-from litellm.litellm_core_utils.core_helpers import (
-    as_object_list,
-    as_str_mapping,
-    get_metadata_variable_name_from_kwargs,
-)
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import strip_encrypted_reasoning_from_messages
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
@@ -938,17 +934,23 @@ class ReasoningScan:
 class _SkippedSignedText(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    entry: int
-    path: tuple[str | int, ...]
+    container: str
     field: str
     sha256: str
 
 
 _SKIPPED_SIGNED_TEXTS: Final = TypeAdapter(tuple[_SkippedSignedText, ...])
+_REMOVED: Final = object()
 
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _skipped_signed_text(item: ReplayedReasoningText) -> _SkippedSignedText:
+    return _SkippedSignedText(
+        container=str(item.path[0]) if item.path else "", field=item.field, sha256=_digest(item.text)
+    )
 
 
 def _skipped_signed_texts(metadata: object) -> tuple[_SkippedSignedText, ...]:
@@ -963,64 +965,84 @@ def _skipped_signed_texts(metadata: object) -> tuple[_SkippedSignedText, ...]:
 def _record_skipped_as_signed(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     skipped: Sequence[ReplayedReasoningText],
+    metadata_keys: Sequence[str],
 ) -> None:
-    metadata: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
-    if not skipped or not isinstance(metadata, _ItemAssignable):
+    if not skipped:
         return
-    recorded: Final = _skipped_signed_texts(metadata)
-    added: Final = tuple(
-        _SkippedSignedText(entry=item.msg_idx, path=item.path, field=item.field, sha256=_digest(item.text))
-        for item in skipped
+    added: Final = tuple(map(_skipped_signed_text, skipped))
+    for metadata in (request_data.get(key) for key in metadata_keys):
+        if isinstance(metadata, _ItemAssignable):
+            metadata[REPLAYED_REASONING_SKIPPED_AS_SIGNED] = _merged_records(metadata, added)
+
+
+def _merged_records(
+    metadata: object, added: Sequence[_SkippedSignedText]
+) -> list[dict[str, object]]:  # mutable-ok: request metadata holds JSON
+    return [record.model_dump() for record in dict.fromkeys((*_skipped_signed_texts(metadata), *added))]
+
+
+@dataclass(frozen=True, slots=True)
+class _Skipped:
+    texts: frozenset[_SkippedSignedText]
+    kinds: frozenset[tuple[str, str]]
+
+    def has(self, container: str, field: str, text: object) -> bool:
+        return (
+            (container, field) in self.kinds
+            and isinstance(text, str)
+            and _SkippedSignedText(container=container, field=field, sha256=_digest(text)) in self.texts
+        )
+
+
+def _without_skipped_items(container: str, value: object, skipped: _Skipped) -> object:
+    items: Final = as_object_list(value)
+    fields: Final = tuple(field for kind, field in skipped.kinds if kind == container)
+    if items is None or not fields:
+        return value
+    kept: Final = [
+        item
+        for item in items
+        if not any(skipped.has(container, field, (as_str_mapping(item) or _NO_FIELDS).get(field)) for field in fields)
+    ]
+    return kept if len(kept) != len(items) else value
+
+
+def _without_skipped_value(key: str, value: object, skipped: _Skipped) -> object:
+    if skipped.has("", key, value):
+        return _REMOVED
+    if key == "encrypted_content" and any(
+        skipped.has("encrypted_content", "thinking", text) for text in thinking_block_texts(value).values()
+    ):
+        return _REMOVED
+    return _without_skipped_items(key, value, skipped)
+
+
+def _has_content(content: object) -> bool:
+    if isinstance(content, str):
+        return bool(content)
+    parts: Final = as_object_list(content)
+    return parts is not None and any(
+        (as_str_mapping(part) or _NO_FIELDS).get("type") != "text" or (as_str_mapping(part) or _NO_FIELDS).get("text")
+        for part in parts
     )
-    merged: Final = tuple(dict.fromkeys((*recorded, *added)))
-    metadata[REPLAYED_REASONING_SKIPPED_AS_SIGNED] = [record.model_dump() for record in merged]
 
 
-def _matches(value: object, record: _SkippedSignedText) -> bool:
-    return isinstance(value, str) and _digest(value) == record.sha256
+def _sendable(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+    if entry.get("type") == "reasoning" and not entry.get("encrypted_content"):
+        return entry if ResponsesAPIRequestUtils.readable_reasoning(entry) is not None else None
+    if entry.get("role") != "assistant" or _has_content(entry.get("content")):
+        return entry
+    if entry.get("tool_calls") or entry.get("function_call"):
+        return {**entry, "content": None}
+    return None
 
 
-def _without_skipped(entry: object, record: _SkippedSignedText) -> Mapping[str, object] | None:
+def _entry_without_skipped(entry: object, skipped: _Skipped) -> object | None:
     fields: Final = as_str_mapping(entry) or _NO_FIELDS
-    match record.path:
-        case ():
-            return _without_key(fields, record.field) if _matches(fields.get(record.field), record) else None
-        case ("encrypted_content", int(block_idx)):
-            minted: Final = thinking_block_texts(fields.get("encrypted_content")).get(block_idx)
-            return _without_key(fields, "encrypted_content") if _matches(minted, record) else None
-        case (str(key), int()):
-            items: Final = as_object_list(fields.get(key)) or ()
-            kept: Final = tuple(
-                item for item in items if not _matches((as_str_mapping(item) or _NO_FIELDS).get(record.field), record)
-            )
-            return {**fields, key: list(kept)} if len(kept) != len(items) else None
-        case _:
-            return None
-
-
-def _without_key(fields: Mapping[str, object], key: str) -> Mapping[str, object]:
-    return {name: value for name, value in fields.items() if name != key}
-
-
-def _entries_without(entries: tuple[object, ...], record: _SkippedSignedText) -> tuple[object, ...]:
-    order: Final = (
-        *((record.entry,) if 0 <= record.entry < len(entries) else ()),
-        *(index for index in range(len(entries)) if index != record.entry),
-    )
-    found: Final = next(
-        ((index, rewritten) for index in order if (rewritten := _without_skipped(entries[index], record)) is not None),
-        None,
-    )
-    if found is None:
-        return entries
-    return tuple(found[1] if index == found[0] else entry for index, entry in enumerate(entries))
-
-
-def _readable(entry: object) -> bool:
-    fields: Final = as_str_mapping(entry)
-    if fields is None or fields.get("type") != "reasoning" or fields.get("encrypted_content"):
-        return True
-    return ResponsesAPIRequestUtils.readable_reasoning(fields) is not None
+    values: Final = {key: _without_skipped_value(key, value, skipped) for key, value in fields.items()}
+    if all(values[key] is value for key, value in fields.items()):
+        return entry
+    return _sendable({key: value for key, value in values.items() if value is not _REMOVED})
 
 
 def verifies_claude_signatures(deployment: Mapping[str, object]) -> bool:
@@ -1034,14 +1056,14 @@ def verifies_claude_signatures(deployment: Mapping[str, object]) -> bool:
 def without_signed_reasoning_the_target_cannot_verify(
     kwargs: Mapping[str, object], deployment: Mapping[str, object]
 ) -> Mapping[str, object]:
-    records: Final = (
-        *_skipped_signed_texts(kwargs.get("metadata")),
-        *_skipped_signed_texts(kwargs.get("litellm_metadata")),
+    records: Final = frozenset(
+        (*_skipped_signed_texts(kwargs.get("metadata")), *_skipped_signed_texts(kwargs.get("litellm_metadata")))
     )
     if not records or verifies_claude_signatures(deployment):
         return kwargs
+    skipped: Final = _Skipped(records, frozenset((record.container, record.field) for record in records))
     rewritten: Final = {
-        key: [entry for entry in reduce(_entries_without, records, tuple(entries)) if _readable(entry)]
+        key: [kept for kept in (_entry_without_skipped(entry, skipped) for entry in entries) if kept is not None]
         for key in ("messages", "input")
         if (entries := as_object_list(kwargs.get(key))) is not None
     }
@@ -1055,8 +1077,9 @@ def start_reasoning_scan(
     logging_obj: "LiteLLMLoggingObj | None",
     *,
     model: object,
+    metadata_keys: Sequence[str] = ("litellm_metadata",),
 ) -> ReasoningScan:
-    _record_skipped_as_signed(request_data, reasoning.skipped_as_signed)
+    _record_skipped_as_signed(request_data, reasoning.skipped_as_signed, metadata_keys)
     texts: Final = reasoning.sent
     if not texts:
         return ReasoningScan(texts, None)

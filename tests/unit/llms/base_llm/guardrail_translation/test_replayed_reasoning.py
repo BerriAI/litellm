@@ -12,6 +12,7 @@ import litellm
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
@@ -1692,6 +1693,8 @@ class AttemptCapture(CustomLogger):
 CLAUDE_MODEL: Final = "anthropic/claude-sonnet-4-5"
 KIMI_MODEL: Final = "anthropic/kimi-k2.5"
 BACKUP_CLAUDE_MODEL: Final = "anthropic/claude-haiku-5-5"
+DEEPSEEK_MODEL: Final = "deepseek/deepseek-v4-pro"
+OPENAI_MODEL: Final = "openai/gpt-5.5"
 
 
 def _hop_router(fallback: str) -> litellm.Router:
@@ -1702,6 +1705,8 @@ def _hop_router(fallback: str) -> litellm.Router:
             {"model_name": "claude-healthy", "litellm_params": {"model": CLAUDE_MODEL, **answered}},
             {"model_name": "kimi-anthropic", "litellm_params": {**DEPLOYMENTS["kimi-anthropic"], **answered}},
             {"model_name": "claude-backup", "litellm_params": {"model": BACKUP_CLAUDE_MODEL, **answered}},
+            {"model_name": "deepseek", "litellm_params": {"model": DEEPSEEK_MODEL, **answered}},
+            {"model_name": "openai", "litellm_params": {"model": OPENAI_MODEL, **answered}},
         ],
         fallbacks=[{"claude": [fallback]}, {"claude-healthy": [fallback]}],
         num_retries=0,
@@ -1803,3 +1808,187 @@ async def test_a_fallback_hop_routes_a_request_whose_skip_record_is_malformed_un
     await _hop_router("kimi-anthropic").acompletion(**data)
 
     assert CANARY in capture.requests[KIMI_MODEL]
+
+
+def _same_group_router() -> litellm.Router:
+    down: Final = {"mock_response": Exception("down")}
+    answered: Final = {"mock_response": "ok"}
+    return litellm.Router(
+        model_list=[
+            {"model_name": "claude-then-kimi", "litellm_params": {"model": CLAUDE_MODEL, "order": 1, **down}},
+            {
+                "model_name": "claude-then-kimi",
+                "litellm_params": {**DEPLOYMENTS["kimi-anthropic"], "order": 2, **answered},
+            },
+            {"model_name": "claude-or-kimi", "litellm_params": {"model": CLAUDE_MODEL, **down}},
+            {"model_name": "claude-or-kimi", "litellm_params": {**DEPLOYMENTS["kimi-anthropic"], **answered}},
+        ],
+        num_retries=1,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+
+
+async def _routed_chat(router: litellm.Router, group: str, capture: AttemptCapture) -> None:
+    data: Final = {**_chat_request(group, _signed_copy_turn(SIGNATURE)), "metadata": {}}
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+    capture.requests.clear()
+    await router.acompletion(**data)
+
+
+@pytest.mark.asyncio
+async def test_a_request_sent_straight_to_kimi_while_claude_cools_down_carries_no_skipped_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _same_group_router()
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    await _routed_chat(router, "claude-then-kimi", capture)
+    await _routed_chat(router, "claude-then-kimi", capture)
+
+    assert list(capture.requests) == [KIMI_MODEL]
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_kimi_picked_inside_a_mixed_claude_group_never_gets_the_skipped_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    await _routed_chat(_same_group_router(), "claude-or-kimi", capture)
+
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+class DuringCallCanaryBlockingGuardrail(CanaryBlockingGuardrail):
+    def __init__(self) -> None:
+        CustomGuardrail.__init__(
+            self, guardrail_name="canary-block-during-call", event_hook=GuardrailEventHooks.during_call, default_on=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_during_call_guardrail_on_chat_keeps_the_skipped_reasoning_off_a_kimi_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    router: Final = _hop_router("kimi-anthropic")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {**_chat_request("claude", _signed_copy_turn(SIGNATURE)), "metadata": {}}
+    routed: Final = dict(data)
+
+    await UnifiedLLMGuardrails().async_moderation_hook(
+        data={**data, "guardrail_to_apply": DuringCallCanaryBlockingGuardrail()},
+        user_api_key_dict=UserAPIKeyAuth(token="hashed-token", user_id="user-1"),
+        call_type="acompletion",
+    )
+    await router.acompletion(**routed)
+
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+def _messages_sent(request: str) -> list[dict[str, object]]:
+    return json.loads(request)
+
+
+def _every_turn_has_content(messages: list[dict[str, object]]) -> bool:
+    return all(message.get("content") or message.get("tool_calls") for message in messages)
+
+
+THINKING_ONLY_CHAT_TURN: Final = {
+    "role": "assistant",
+    "content": [{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}],
+}
+NULL_CONTENT_CHAT_TURN: Final = {**_signed_copy_turn(SIGNATURE), "content": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [("deepseek", DEEPSEEK_MODEL), ("openai", OPENAI_MODEL)])
+@pytest.mark.parametrize("assistant_turn", [THINKING_ONLY_CHAT_TURN, NULL_CONTENT_CHAT_TURN])
+async def test_a_chat_turn_left_with_nothing_but_skipped_reasoning_is_dropped_for_the_fallback(
+    fallback: tuple[str, str], assistant_turn: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _hop_router(fallback[0])
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {**_chat_request("claude", deepcopy(assistant_turn)), "metadata": {}}
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    response: Final = await router.acompletion(**data)
+
+    sent: Final = _messages_sent(capture.requests[fallback[1]])
+    assert response.choices[0].message.content == "ok"
+    assert [message["role"] for message in sent] == ["user", "user"]
+    assert _every_turn_has_content(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_left_with_only_tool_calls_keeps_them_for_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _hop_router("deepseek")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    data: Final = {
+        "model": "claude",
+        "metadata": {},
+        "messages": [
+            {"role": "user", "content": "Look it up."},
+            {**NULL_CONTENT_CHAT_TURN, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+        ],
+    }
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.acompletion(**data)
+
+    sent: Final = _messages_sent(capture.requests[DEEPSEEK_MODEL])
+    assert [message["role"] for message in sent] == ["user", "assistant", "tool"]
+    assert sent[1]["tool_calls"] == [tool_call]
+    assert CANARY not in json.dumps(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [("deepseek", DEEPSEEK_MODEL), ("openai", OPENAI_MODEL)])
+async def test_a_messages_turn_left_with_nothing_but_skipped_thinking_is_dropped_for_the_fallback(
+    fallback: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _hop_router(fallback[0])
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {
+        **_messages_request("claude", {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}),
+        "litellm_metadata": {},
+    }
+    data["messages"][1]["content"] = data["messages"][1]["content"][:1]
+    await _messages_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.aanthropic_messages(**data)
+
+    sent: Final = _messages_sent(capture.requests[fallback[1]])
+    assert [message["role"] for message in sent] == ["user", "user"]
+    assert _every_turn_has_content(sent)
+
+
+@pytest.mark.asyncio
+async def test_kimi_picked_inside_a_mixed_claude_group_gets_neither_claudes_summary_nor_its_minted_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _same_group_router()
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {**_responses_request("claude-or-kimi", deepcopy(CLAUDE_REASONING_ITEM)), "litellm_metadata": {}}
+    await _responses_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.aresponses(**data)
+
+    assert CANARY not in capture.requests[KIMI_MODEL]
