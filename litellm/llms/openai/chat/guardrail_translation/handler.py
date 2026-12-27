@@ -46,12 +46,14 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+    CHAT_METADATA_KEYS,
     DeploymentLookup,
     FallbackSettings,
     ProbedReasoning,
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
+    record_skipped_chat_reasoning,
     sent_chat_reasoning,
     start_reasoning_scan,
 )
@@ -150,6 +152,21 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             return None
         return cast(list[AllMessageValues], messages)
 
+    def record_skipped_signed_reasoning(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+        guardrail_to_apply: "CustomGuardrail",
+    ) -> None:
+        messages: Final = as_object_list(data.get("messages"))
+        if messages is None or role_out_of_guardrail_scope(
+            "assistant",
+            skip_system_message=effective_skip_system_message_for_guardrail(guardrail_to_apply),
+            skip_tool_message=effective_skip_tool_message_for_guardrail(guardrail_to_apply),
+            scan_only_tool_results=effective_scan_only_tool_results_for_guardrail(guardrail_to_apply),
+        ):
+            return
+        record_skipped_chat_reasoning(data, messages, self._reasoning_lookups)
+
     async def process_input_messages(
         self,
         data: dict,
@@ -207,7 +224,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
             litellm_logging_obj,
             model=request_fields.get("model"),
-            metadata_keys=("metadata", "litellm_metadata"),
+            metadata_keys=CHAT_METADATA_KEYS,
         )
 
         structured_messages: Final = self.get_structured_messages(data)

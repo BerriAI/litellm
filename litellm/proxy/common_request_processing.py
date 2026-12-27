@@ -4838,6 +4838,10 @@ class ProxyBaseLLMRequestProcessing:
             logging_obj.defer_async_logging = True
 
         tasks: Final = []
+        proxy_logging_obj.record_reasoning_skips_before_dispatch(
+            data=cast("dict[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
+            call_type=route_type,
+        )
         # Start the moderation check (during_call_hook) as early as possible
         # This gives it a head start to mask/validate input while the proxy handles routing
         tasks.append(

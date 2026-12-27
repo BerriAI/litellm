@@ -588,6 +588,31 @@ def _probed_in_thread(probed: _Probed, request: Mapping[str, object], body: _Bod
     return asyncio.run(_probed(probed, request, body))
 
 
+def _without_skipped_markers(
+    texts: Sequence[ReplayedReasoningText], skipped_as_signed: Sequence[ReplayedReasoningText]
+) -> Callable[[str], str]:
+    skipped_texts: Final = frozenset(skipped_as_signed)
+    records: Final = frozenset(
+        _skipped_signed_text(ReplayedReasoningText(item.msg_idx, item.path, item.field, _marker(index)))
+        for index, item in enumerate(texts)
+        if item in skipped_texts
+    )
+    if not records:
+        return _unchanged
+    skipped: Final = _Skipped(records, frozenset((record.container, record.field) for record in records))
+
+    def without(skeleton_json: str) -> str:
+        entries: Final = _JSON_LIST.validate_json(skeleton_json)
+        kept: Final = (_entry_without_skipped(entry, skipped) for entry in entries)
+        return json.dumps(tuple(entry for entry in kept if entry is not None), default=str)
+
+    return without
+
+
+def _unchanged(skeleton_json: str) -> str:
+    return skeleton_json
+
+
 def _stripped_skeleton(skeleton_json: str) -> str | None:
     entries: Final = _JSON_LIST.validate_json(skeleton_json)
     ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(entries)
@@ -626,18 +651,24 @@ async def _sent_texts(
     skeleton_json: Final = _skeleton_json(entries, texts)
     stripped_json: Final = _stripped_skeleton(skeleton_json)
     pinned_to_origin: Final = EncryptedContentAffinityCheck.encrypted_reasoning_origin(entries, entries) is not None
+    signed_free: Final = _without_skipped_markers(texts, skipped_as_signed)
     with_skeletons: Final = tuple(
         (
             target,
             scannable,
-            (skeleton_json, stripped_json)
-            if stripped_json is not None
-            and (
-                target.fallback_hop
-                or pinned_to_origin
-                or (strips_on_rejection is not None and strips_on_rejection(target))
-            )
-            else (skeleton_json,),
+            tuple(
+                skeleton if target.verifies_signatures else signed_free(skeleton)
+                for skeleton in (
+                    (skeleton_json, stripped_json)
+                    if stripped_json is not None
+                    and (
+                        target.fallback_hop
+                        or pinned_to_origin
+                        or (strips_on_rejection is not None and strips_on_rejection(target))
+                    )
+                    else (skeleton_json,)
+                )
+            ),
         )
         for target, scannable in probed
     )
@@ -1045,6 +1076,46 @@ def _entry_without_skipped(entry: object, skipped: _Skipped) -> object | None:
     return _sendable({key: value for key, value in values.items() if value is not _REMOVED})
 
 
+CHAT_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+_METADATA_KEYS: Final = ("litellm_metadata",)
+
+
+def _record_skips(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    entries: Sequence[object],
+    texts_of_entry: Callable[[int, Mapping[str, object]], Iterator[ReplayedReasoningText]],
+    lookups: ReasoningLookups,
+    metadata_keys: Sequence[str],
+) -> None:
+    signed: Final = tuple(item for item in _texts_of(entries, texts_of_entry) if item.signed)
+    if signed and any(target.verifies_signatures for target in _targets(request_data, lookups) if target.primary):
+        _record_skipped_as_signed(request_data, signed, metadata_keys)
+
+
+def record_skipped_chat_reasoning(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    messages: Sequence[object],
+    lookups: ReasoningLookups,
+) -> None:
+    _record_skips(request_data, messages, _chat_message_texts, lookups, CHAT_METADATA_KEYS)
+
+
+def record_skipped_messages_thinking(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    messages: Sequence[object],
+    lookups: ReasoningLookups,
+) -> None:
+    _record_skips(request_data, messages, _assistant_thinking_texts, lookups, _METADATA_KEYS)
+
+
+def record_skipped_responses_reasoning(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    input_items: Sequence[object],
+    lookups: ReasoningLookups,
+) -> None:
+    _record_skips(request_data, input_items, _reasoning_item_texts, lookups, _METADATA_KEYS)
+
+
 def verifies_claude_signatures(deployment: Mapping[str, object]) -> bool:
     return _target(
         as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
@@ -1077,7 +1148,7 @@ def start_reasoning_scan(
     logging_obj: "LiteLLMLoggingObj | None",
     *,
     model: object,
-    metadata_keys: Sequence[str] = ("litellm_metadata",),
+    metadata_keys: Sequence[str] = _METADATA_KEYS,
 ) -> ReasoningScan:
     _record_skipped_as_signed(request_data, reasoning.skipped_as_signed, metadata_keys)
     texts: Final = reasoning.sent

@@ -1992,3 +1992,186 @@ async def test_kimi_picked_inside_a_mixed_claude_group_gets_neither_claudes_summ
     await router.aresponses(**data)
 
     assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+def _long_signed_chat(turns: int) -> list[dict[str, object]]:
+    return [
+        *chain.from_iterable(
+            (
+                {"role": "user", "content": f"Question {turn}"},
+                _signed_copy_turn(SIGNATURE) if turn % 2 else _turn(reasoning_content=f"Unsigned plan {turn}"),
+            )
+            for turn in range(turns)
+        ),
+        {"role": "user", "content": "Go on."},
+    ]
+
+
+def _long_signed_messages(turns: int) -> list[dict[str, object]]:
+    signed: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    return [
+        *chain.from_iterable(
+            (
+                {"role": "user", "content": [{"type": "text", "text": f"Question {turn}"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        signed if turn % 2 else {"type": "thinking", "thinking": f"Unsigned plan {turn}"},
+                        {"type": "text", "text": "Done."},
+                    ],
+                },
+            )
+            for turn in range(turns)
+        ),
+        {"role": "user", "content": [{"type": "text", "text": "Go on."}]},
+    ]
+
+
+def _long_signed_input(turns: int) -> list[dict[str, object]]:
+    return [
+        *chain.from_iterable(
+            (
+                {"role": "user", "content": f"Question {turn}"},
+                deepcopy(CLAUDE_REASONING_ITEM) if turn % 2 else _summary_item(f"Unsigned plan {turn}"),
+                {"role": "assistant", "content": "Done."},
+            )
+            for turn in range(turns)
+        ),
+        {"role": "user", "content": "Go on."},
+    ]
+
+
+ROUTES_WITH_SIGNED_HISTORY: Final = [
+    ("acompletion", "/v1/chat/completions", {"messages": _long_signed_chat(40)}),
+    ("anthropic_messages", "/v1/messages", {"max_tokens": 64, "messages": _long_signed_messages(40)}),
+    ("aresponses", "/v1/responses", {"input": _long_signed_input(30)}),
+]
+
+
+class ToolResultsOnlyDuringCallGuardrail(DuringCallCanaryBlockingGuardrail):
+    scan_only_tool_results = True
+
+
+async def _served_through_the_proxy(
+    route_type: str, path: str, body: dict[str, object], guardrail: CustomGuardrail, monkeypatch: pytest.MonkeyPatch
+) -> AttemptCapture:
+    from fastapi import Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    router: Final = _hop_router("kimi-anthropic")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, capture])
+
+    await ProxyBaseLLMRequestProcessing(data={"model": "claude", **deepcopy(body)}).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="user-1"),
+        route_type=route_type,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={},
+        proxy_config=proxy_server.ProxyConfig(),
+        llm_router=router,
+    )
+    return capture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), ROUTES_WITH_SIGNED_HISTORY)
+async def test_a_during_call_guardrail_records_its_skips_before_the_router_commits_the_first_attempt(
+    route_type: str, path: str, body: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = await _served_through_the_proxy(
+        route_type, path, body, DuringCallCanaryBlockingGuardrail(), monkeypatch
+    )
+
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), ROUTES_WITH_SIGNED_HISTORY)
+async def test_a_during_call_guardrail_scoped_to_tool_results_leaves_signed_reasoning_on_the_request(
+    route_type: str, path: str, body: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = await _served_through_the_proxy(
+        route_type, path, body, ToolResultsOnlyDuringCallGuardrail(), monkeypatch
+    )
+
+    assert CANARY in capture.requests[KIMI_MODEL]
+
+
+@pytest.mark.parametrize(("call_type", "body"), [("aembedding", {"input": ["hi"]}), ("asearch", {"query": "hi"})])
+def test_a_during_call_guardrail_on_a_route_without_replayed_reasoning_records_nothing(
+    call_type: str, body: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [DuringCallCanaryBlockingGuardrail()])
+    data: Final = {"model": "claude", "metadata": {}, "litellm_metadata": {}, **body}
+
+    ProxyLogging(user_api_key_cache=UserApiKeyCache()).record_reasoning_skips_before_dispatch(data, call_type)
+
+    assert data == {"model": "claude", "metadata": {}, "litellm_metadata": {}, **body}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["kimi-anthropic", "deepseek"])
+async def test_reasoning_content_beside_a_block_signed_over_other_text_is_scanned_for_a_fallback_that_reads_it(
+    fallback: str,
+) -> None:
+    turn: Final = _turn(
+        reasoning_content=f"Plan {CANARY}",
+        thinking_blocks=[{"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}],
+    )
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(_hop_router(fallback)).process_input_messages(
+            data={**_chat_request("claude", turn), "metadata": {}}, guardrail_to_apply=CanaryBlockingGuardrail()
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_reasoning_item_left_with_nothing_to_read_is_not_sent_to_a_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _hop_router("kimi-anthropic")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {**_responses_request("claude", deepcopy(CLAUDE_REASONING_ITEM)), "litellm_metadata": {}}
+    await _responses_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    await router.aresponses(**data)
+
+    sent: Final = _messages_sent(capture.requests[KIMI_MODEL])
+    assert [item.get("type", item.get("role")) for item in sent] == ["user", "assistant", "user"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["kimi-anthropic", "deepseek"])
+async def test_an_unsigned_block_beside_a_signed_one_is_scanned_for_a_fallback_that_reads_it_on_messages(
+    fallback: str,
+) -> None:
+    data: Final = {
+        **_messages_request("claude", {"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}),
+        "litellm_metadata": {},
+    }
+    data["messages"][1]["content"].insert(1, {"type": "thinking", "thinking": f"Plan {CANARY}"})
+
+    with pytest.raises(GuardrailRaisedException):
+        await _messages_handler(_hop_router(fallback)).process_input_messages(
+            data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+        )
