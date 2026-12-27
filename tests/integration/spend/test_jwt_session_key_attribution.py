@@ -649,7 +649,7 @@ def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_
         assert {user: [response.status_code for response in responses] for user, responses in sent.items()} == {
             alice: [200, 200],
             bob: [200],
-        }, [response.text for responses in sent.values() for response in responses]
+        }, {user: [response.text for response in responses] for user, responses in sent.items()}
         hashed_user_id: Final = f"sha256:{hashlib.sha256(hashed_key_user.encode()).hexdigest()}"
         hashed_key_call: Final = proxy.request(
             "POST",
