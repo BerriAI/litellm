@@ -328,6 +328,24 @@ describe("AccessGroupEditModal submit payload", () => {
     expect(variables().params.mcp_tool_permissions).toStrictEqual({ "srv-1": [] });
   });
 
+  it("sends an emptied tool checklist when another field is changed and put back before saving", async () => {
+    const user = setup();
+    renderModal({ ...accessGroup, mcp_tool_permissions: {} });
+    await screen.findByDisplayValue("Engineering");
+
+    await user.click(screen.getByRole("tab", { name: /MCP Servers/ }));
+    await user.click(await screen.findByRole("radio", { name: "Flat List" }));
+    await user.click(await screen.findByRole("checkbox", { name: "read_file" }));
+    await user.click(await screen.findByRole("checkbox", { name: "write_file" }));
+    await user.click(screen.getByRole("tab", { name: /General/ }));
+    fireEvent.change(await screen.findByDisplayValue("Engineering"), { target: { value: "Engineering 2" } });
+    fireEvent.change(screen.getByDisplayValue("Engineering 2"), { target: { value: "Engineering" } });
+    await save(user);
+
+    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    expect(variables().params.mcp_tool_permissions).toStrictEqual({ "srv-1": [] });
+  });
+
   it("renders each selected MCP server as its own removable chip and drops one on remove", async () => {
     const user = setup();
     renderModal();
