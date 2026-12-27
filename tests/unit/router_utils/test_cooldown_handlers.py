@@ -3908,6 +3908,25 @@ def test_a_remote_oidc_key_reference_is_read_only_from_the_token_cache(
         oidc_cache.delete_cache(key=reference)
 
 
+@pytest.mark.parametrize(
+    ("model", "header", "call_type"),
+    [
+        pytest.param("openai/gpt-6.2-sol", "Authorization", "acompletion", id="openai_chat"),
+        pytest.param("openai/gpt-6.2-sol", "Authorization", "aembedding", id="openai_embeddings"),
+        pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "acompletion", id="gemini_chat"),
+    ],
+)
+@pytest.mark.parametrize("api_key", ["oidc/env/QA_UNSET_DEPLOYMENT_KEY", "os.environ/QA_UNSET_DEPLOYMENT_KEY"])
+def test_a_deployment_key_reference_that_cannot_be_read_keeps_the_deployment_blamed(
+    model: str, header: str, call_type: str, api_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("QA_UNSET_DEPLOYMENT_KEY", raising=False)
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={"model": model, "api_key": api_key})
+    details: Final = {"litellm_params": {"extra_headers": {header: "caller-key"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )

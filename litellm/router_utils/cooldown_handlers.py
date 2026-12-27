@@ -1225,11 +1225,13 @@ def _sends_its_own_credential(
     from litellm.secret_managers.main import get_secret_bool
 
     sources: Final = _configured_by_precedence(deployment, router_defaults)
+    own_keys: Final = _call_api_keys(deployment, router_defaults)
     return (
         any(source.get("oauth_client_credentials") is True for source in sources)
         or any(not WIF_SECRET_BEARING_KEYS.isdisjoint(source) for source in sources)
         or any(source.get("anthropic_auth_type") == "claude_subscription" for source in sources)
-        or (provider == "anthropic" and any(map(_is_claude_oauth_token, _call_api_keys(deployment, router_defaults))))
+        or any(map(_is_unreadable_key, own_keys))
+        or (provider == "anthropic" and any(map(_is_claude_oauth_token, own_keys)))
         or (provider in _OPENAI_PROVIDERS and _uses_openai_workload_identity(sources))
         or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
         or (
@@ -1252,24 +1254,32 @@ def _call_api_keys(deployment: Deployment, router_defaults: Mapping[str, object]
     )
 
 
+def _is_unreadable_key(api_key: object) -> bool:
+    """A key reference that cannot be read fails the call before it reaches the provider, so the deployment's own
+    setup is at fault whatever headers the caller sent."""
+    return isinstance(api_key, str) and _read_key(api_key) is None
+
+
 def _is_claude_oauth_token(api_key: object) -> bool:
-    """Key references are read without network I/O on this failure path: an ``oidc/`` reference only from a local
-    kind or the token cache. One that cannot be read that way counts as a token, keeping the old cooldown."""
     if not isinstance(api_key, str):
         return False
+    own_key: Final = _read_key(api_key)
+    return own_key is not None and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+
+
+def _read_key(api_key: str) -> str | None:
+    """The key a reference names, read without network I/O on this failure path (an ``oidc/`` reference only from a
+    local kind or the token cache), or None when it cannot be read that way or reads as empty."""
     reference: Final = (
         api_key.removeprefix(_ENV_REFERENCE_PREFIX)
         if api_key.startswith(_ENV_REFERENCE_PREFIX + _OIDC_REFERENCE_PREFIX)
         else api_key
     )
-    own_key: Final = (
-        _local_oidc_secret(reference)
-        if reference.startswith(_OIDC_REFERENCE_PREFIX)
-        else _env_secret(reference)
-        if reference.startswith(_ENV_REFERENCE_PREFIX)
-        else reference
-    )
-    return own_key is None or own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+    if reference.startswith(_OIDC_REFERENCE_PREFIX):
+        return _local_oidc_secret(reference)
+    if reference.startswith(_ENV_REFERENCE_PREFIX):
+        return _env_secret(reference)
+    return reference
 
 
 def _local_oidc_secret(reference: str) -> str | None:
@@ -1285,7 +1295,7 @@ def _env_secret(reference: str) -> str | None:
     from litellm.secret_managers.main import get_secret_str
 
     try:
-        return get_secret_str(reference) or ""
+        return get_secret_str(reference) or None
     except Exception:  # noqa: BLE001  # a secret manager failure keeps the old cooldown
         return None
 
