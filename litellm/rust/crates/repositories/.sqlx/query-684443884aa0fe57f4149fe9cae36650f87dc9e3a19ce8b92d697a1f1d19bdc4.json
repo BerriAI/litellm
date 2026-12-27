@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT revision, published_revision, initial_equivalent, retired, history\nFROM \"LiteLLM_AutoRouterBaselineComparison\" WHERE scope = $1 FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "684443884aa0fe57f4149fe9cae36650f87dc9e3a19ce8b92d697a1f1d19bdc4"
+}

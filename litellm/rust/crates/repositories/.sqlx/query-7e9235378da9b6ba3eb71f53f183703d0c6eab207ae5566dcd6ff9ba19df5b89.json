@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (SELECT scope FROM \"LiteLLM_AutoRouterBaselineComparison\" WHERE NOT retired AND updated_at < $1::timestamptz ORDER BY updated_at LIMIT $2::int FOR UPDATE SKIP LOCKED) UPDATE \"LiteLLM_AutoRouterBaselineComparison\" AS comparison SET retired=TRUE, history=NULL FROM expired WHERE comparison.scope=expired.scope\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7e9235378da9b6ba3eb71f53f183703d0c6eab207ae5566dcd6ff9ba19df5b89"
+}

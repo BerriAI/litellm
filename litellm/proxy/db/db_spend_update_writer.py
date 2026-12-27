@@ -36,6 +36,7 @@ from litellm.constants import (
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     JWT_SESSION_KEY_PREFIX,
+    SPEND_ROLLUP_LOCK_TIMEOUT_MS,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
@@ -64,10 +65,10 @@ from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
-    build_bulk_upsert,
     conflict_key,
     daily_spend_entity_ids,
     merge_by_conflict_key,
+    write_daily_spend,
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
@@ -115,6 +116,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.prisma_protocols import BatchTable
@@ -3408,13 +3410,13 @@ class DBSpendUpdateWriter:
                             merged_batch = merge_by_conflict_key(
                                 table=table, transactions=tuple(transactions_to_process.values())
                             )
-                            sql, params = build_bulk_upsert(
-                                table=table,
-                                batch=merged_batch,
-                                defaulted_key_columns=defaulted_key_columns,
-                            )
-                            async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
-                                await transaction.execute_raw(sql, *params)
+                            async with (
+                                db_span("upsert_daily_spend", table.name),
+                                database_transactions.transaction(
+                                    prisma_client, timeout_ms=60000, lock_timeout_ms=SPEND_ROLLUP_LOCK_TIMEOUT_MS
+                                ) as transaction,
+                            ):
+                                await write_daily_spend(transaction, table, merged_batch, defaulted_key_columns)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:

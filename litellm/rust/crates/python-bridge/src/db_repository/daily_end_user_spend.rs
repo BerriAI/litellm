@@ -36,4 +36,23 @@ impl RustDailyEndUserSpendRepository {
             })?,
         )
     }
+
+    fn upsert_daily_end_user<'py>(
+        &self,
+        py: Python<'py>,
+        rows: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let rows = super::json_document("rows", rows)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_daily_end_user(&rows)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

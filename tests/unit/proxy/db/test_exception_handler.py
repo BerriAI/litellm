@@ -23,6 +23,7 @@ from prisma.errors import (
 import litellm
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent, db_write_refused
+from litellm.repositories.transactions import QueryFailure
 
 
 # Test is_database_connection_error method
@@ -1214,3 +1215,27 @@ def test_connect_error_is_still_a_database_outage_when_prisma_is_not_installed(
     monkeypatch.setitem(sys.modules, "prisma", None)
 
     assert classifier(httpx.ConnectError("connection refused")) is True
+
+
+@pytest.mark.parametrize(
+    ("state", "safe", "expired", "never_sent"),
+    [
+        (None, True, False, True),
+        (None, False, False, False),
+        (None, True, True, False),
+        ("55P03", True, False, False),
+        ("57014", True, False, False),
+        ("57P01", True, False, False),
+        ("57P03", True, False, True),
+        ("53300", True, False, True),
+        ("23505", False, False, False),
+    ],
+)
+def test_native_write_replay_requires_proof_the_statement_never_ran(
+    state: str | None, safe: bool, expired: bool, never_sent: bool
+) -> None:
+    failure: Final = QueryFailure("write failed")
+    failure.sqlstate = state
+    failure.requeue_safe = safe
+    failure.transaction_expired = expired
+    assert db_write_never_sent(failure) is never_sent

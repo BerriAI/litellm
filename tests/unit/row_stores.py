@@ -111,6 +111,12 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "DailyTagSpendRowsRepository": ("litellm_dailytagspend", MappingProxyType({})),
+        "DailyAgentSpendRowsRepository": ("litellm_dailyagentspend", MappingProxyType({})),
+        "DailyOrganizationSpendRowsRepository": ("litellm_dailyorganizationspend", MappingProxyType({})),
+        "DailyUserSpendRowsRepository": ("litellm_dailyuserspend", MappingProxyType({})),
+        "DailyCustomerMemberSpendRowsRepository": ("litellm_dailycustomermemberspend", MappingProxyType({})),
+        "AutoRouterBaselineObservationRowsRepository": ("litellm_autorouterbaselineobservation", MappingProxyType({})),
         "BackgroundInteractionSettlementRowsRepository": (
             "litellm_backgroundinteractionsettlement",
             MappingProxyType({}),

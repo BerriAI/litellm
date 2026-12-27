@@ -33,4 +33,90 @@ impl AutoRouterSessionRepository {
             })
             .await
     }
+    pub async fn record_turn(&self, input: RecordTurnParams<'_>) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::record_turn(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn record_user_turn(
+        &self,
+        input: RecordUserTurnParams<'_>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::record_user_turn(db, input).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RecordTurnParams<'a> {
+    pub api_key: &'a str,
+    pub session_id: &'a str,
+    pub router_name: &'a str,
+    pub router_type: &'a str,
+    pub model: &'a str,
+    pub turn_at: &'a str,
+    pub total_tokens: i64,
+    pub spend: f64,
+    pub saved_spend: f64,
+    pub classifier_cost: f64,
+    pub covered: i32,
+    pub cache_hit: i32,
+    pub cache_ttl_seconds: Option<i32>,
+    pub cache_touched: i32,
+    pub tier: Option<&'a str>,
+    pub baseline_model: Option<&'a str>,
+    pub savings_estimated_turns: i32,
+    pub savings_estimated_actual_spend: f64,
+    pub savings_estimated_saved_spend: f64,
+    pub user_id: &'a str,
+    pub token_counts_recorded: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct RecordUserTurnParams<'a> {
+    pub api_key: &'a str,
+    pub session_id: &'a str,
+    pub router_name: &'a str,
+    pub router_type: &'a str,
+    pub model: &'a str,
+    pub turn_at: &'a str,
+    pub total_tokens: i64,
+    pub spend: f64,
+    pub saved_spend: f64,
+    pub classifier_cost: f64,
+    pub covered: i32,
+    pub cache_hit: i32,
+    pub cache_ttl_seconds: Option<i32>,
+    pub cache_touched: i32,
+    pub tier: Option<&'a str>,
+    pub baseline_model: Option<&'a str>,
+    pub savings_estimated_turns: i32,
+    pub savings_estimated_actual_spend: f64,
+    pub savings_estimated_saved_spend: f64,
+    pub user_id: &'a str,
+    pub token_counts_recorded: i32,
 }

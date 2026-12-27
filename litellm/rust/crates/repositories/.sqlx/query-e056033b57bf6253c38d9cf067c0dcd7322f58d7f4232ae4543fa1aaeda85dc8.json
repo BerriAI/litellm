@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_AutoRouterBaselineObservation\" WHERE request_id IN (SELECT event.request_id FROM \"LiteLLM_AutoRouterBaselineObservation\" AS event JOIN \"LiteLLM_AutoRouterBaselineComparison\" AS comparison USING (scope) WHERE comparison.retired AND comparison.updated_at < $1::timestamptz LIMIT $2::int)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e056033b57bf6253c38d9cf067c0dcd7322f58d7f4232ae4543fa1aaeda85dc8"
+}

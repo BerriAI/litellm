@@ -14,6 +14,32 @@ pub(super) async fn records_by_api_key_and_date(
     .await?)
 }
 
+pub(super) async fn upsert_daily_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/upsert_daily_team.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn upsert_daily_team_wide(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/daily_team_spend/queries/upsert_daily_team_wide.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

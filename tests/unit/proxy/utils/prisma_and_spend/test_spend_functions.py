@@ -22,8 +22,6 @@ import pytest
 
 from litellm.constants import REDIS_SPEND_LOGS_BUFFER_KEY
 from litellm.proxy.db.autorouter_session_rollup import (
-    UPSERT_AUTOROUTER_SESSION_SQL,
-    UPSERT_AUTOROUTER_USER_SESSION_SQL,
     AutoRouterTurnTransaction,
 )
 from litellm.proxy.utils import (
@@ -36,6 +34,8 @@ from litellm.proxy.utils import (
     update_spend,
     update_spend_logs_job,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio
@@ -1443,7 +1443,7 @@ async def test_unsent_autorouter_turns_go_back_ahead_of_newer_turns_and_stop_the
     queued while the flush ran, and the turn already written is not queued again."""
     written, unsent, dependent, newer = (_autorouter_turn(second) for second in range(4))
     error: Final = _client_not_connected()
-    turn_statements: Final = frozenset({UPSERT_AUTOROUTER_SESSION_SQL, UPSERT_AUTOROUTER_USER_SESSION_SQL})
+    turn_statements: Final = frozenset({"record_turn", "record_user_turn"})
 
     async def execute_raw(sql: str, *params: object) -> int:
         if sql not in turn_statements:
@@ -1475,8 +1475,8 @@ async def test_unsent_autorouter_turns_go_back_ahead_of_newer_turns_and_stop_the
     } == {
         "raised": error,
         "turn_writes": [
-            (UPSERT_AUTOROUTER_SESSION_SQL, written.turn_at.isoformat()),
-            (UPSERT_AUTOROUTER_SESSION_SQL, unsent.turn_at.isoformat()),
+            ("record_turn", written.turn_at.isoformat()),
+            ("record_turn", unsent.turn_at.isoformat()),
         ],
         "queue_after": [unsent, dependent, newer],
     }

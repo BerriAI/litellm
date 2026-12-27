@@ -18,6 +18,10 @@ from typing import Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter
 
+from litellm.proxy.db.destructive_migrations import WIDE_TEAM_SPEND_KEY_COLUMNS
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
+
 DailySpendEntity: TypeAlias = Literal["user", "team", "org", "tag", "end_user", "agent", "customer_member"]
 
 SqlValue = str | int | float | None
@@ -293,3 +297,39 @@ def build_bulk_upsert(
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )
     return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))
+
+
+async def write_daily_spend(
+    db: transactions.QueryTransaction,
+    table: DailySpendTable,
+    batch: Sequence[tuple[tuple[str, ...], SpendRow]],
+    defaulted_key_columns: tuple[str, ...] = (),
+) -> int:
+    if not batch:
+        return 0
+    columns: Final = _insert_columns(table)
+    encoded: Final = dumps(
+        tuple(dict(zip(columns, _row_params(table, key, row), strict=True)) for key, row in batch),
+        separators=(",", ":"),
+    )
+    if defaulted_key_columns:
+        if table.name != "LiteLLM_DailyTeamSpend" or defaulted_key_columns != WIDE_TEAM_SPEND_KEY_COLUMNS:
+            raise ValueError("Unsupported daily spend conflict columns")
+        return await database_rows.DailyTeamSpendRowsRepository(db).upsert_daily_team_wide(encoded)
+    match table.name:
+        case "LiteLLM_DailyCustomerMemberSpend":
+            return await database_rows.DailyCustomerMemberSpendRowsRepository(db).upsert_daily_customer_member(encoded)
+        case "LiteLLM_DailyUserSpend":
+            return await database_rows.DailyUserSpendRowsRepository(db).upsert_daily_user(encoded)
+        case "LiteLLM_DailyTeamSpend":
+            return await database_rows.DailyTeamSpendRowsRepository(db).upsert_daily_team(encoded)
+        case "LiteLLM_DailyOrganizationSpend":
+            return await database_rows.DailyOrganizationSpendRowsRepository(db).upsert_daily_org(encoded)
+        case "LiteLLM_DailyEndUserSpend":
+            return await database_rows.DailyEndUserSpendRowsRepository(db).upsert_daily_end_user(encoded)
+        case "LiteLLM_DailyAgentSpend":
+            return await database_rows.DailyAgentSpendRowsRepository(db).upsert_daily_agent(encoded)
+        case "LiteLLM_DailyTagSpend":
+            return await database_rows.DailyTagSpendRowsRepository(db).upsert_daily_tag(encoded)
+        case _:
+            raise ValueError("Unsupported daily spend table")

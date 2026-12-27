@@ -15,23 +15,21 @@ day rows, so spend and savings count only requests on the selected UTC days.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import hashlib
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, groupby
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
-from litellm.proxy.db.create_views import SupportsExecuteRaw
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import db_write_never_sent
+from litellm.repositories import rows as database_rows
+from litellm.repositories.transactions import QueryFailure
 
 if TYPE_CHECKING:
     from litellm.proxy._types import SpendLogsPayload
@@ -343,196 +341,47 @@ def build_autorouter_turn_transaction(
     )
 
 
-_UPSERT_PARAM_FIELDS: Final = tuple(field.name for field in dataclasses.fields(AutoRouterTurnTransaction))
-
-
-def _p(field_name: str) -> str:
-    """Positional placeholder for a transaction field, numbered by the dataclass's own
-    field order so the SQL and the argument tuple cannot disagree; typos fail at import."""
-    return f"${_UPSERT_PARAM_FIELDS.index(field_name) + 1}"
-
-
-_MODEL: Final = _p("model")
-_TURN_AT: Final = _p("turn_at")
-_COVERED: Final = _p("covered")
-_CACHE_HIT: Final = _p("cache_hit")
-_CACHE_TTL: Final = _p("cache_ttl_seconds")
-_TOUCHED: Final = _p("cache_touched")
-_TIER: Final = f"{_p('tier')}::text"
-_TIER_DELTA: Final = f"(CASE WHEN {_TIER} IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object({_TIER}, 1) END)"
-_BASELINE: Final = f"{_p('baseline_model')}::text"
-_BASELINE_DELTA: Final = (
-    f"(CASE WHEN {_BASELINE} IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object({_BASELINE}, 1) END)"
-)
-_ESTIMATED_BASELINE: Final = f"{_p('savings_estimated_turns')}::int = 1 AND {_BASELINE} IS NOT NULL"
-_ESTIMATED_BASELINE_DELTA: Final = (
-    f"(CASE WHEN {_ESTIMATED_BASELINE} THEN jsonb_build_object({_BASELINE}, 1) ELSE '{{}}'::jsonb END)"
-)
-
-_IN_ORDER: Final = f"{_TURN_AT}::timestamp >= t.last_turn_at"
-_SAME: Final = f"{_IN_ORDER} AND t.last_model = {_MODEL}"
-_FIRST: Final = f"{_IN_ORDER} AND NOT t.models ? {_MODEL}"
-_RETURN: Final = f"{_IN_ORDER} AND t.models ? {_MODEL} AND t.last_model <> {_MODEL}"
-_RETURN_MISS: Final = (
-    f"{_RETURN} AND {_COVERED}::int = 1 AND {_CACHE_HIT}::int = 0 AND (t.models -> {_MODEL} ->> 'ttl') IS NOT NULL"
-)
-_IDLE_SECONDS: Final = f"EXTRACT(EPOCH FROM {_TURN_AT}::timestamp) - (t.models -> {_MODEL} ->> 'at')::float8"
-_CACHE_TOUCHED: Final = f"{_TOUCHED}::int = 1"
-
-
-def _session_upsert_sql(*, user_scoped: bool) -> str:
-    table_name: Final = "LiteLLM_AutoRouterUserSession" if user_scoped else "LiteLLM_AutoRouterSession"
-    user_column: Final = "user_id, " if user_scoped else ""
-    user_value: Final = f"{_p('user_id')}::text, " if user_scoped else ""
-    required_identity: Final = _p("user_id" if user_scoped else "api_key")
-    return f"""
-INSERT INTO "{table_name}" AS t (
-    {user_column}{_SESSION_COLUMNS}
-)
-SELECT
-    {user_value}{_p("api_key")}, {_p("session_id")}, {_p("router_name")}, {_p("router_type")}, {_TURN_AT}::timestamp, {_TURN_AT}::timestamp,
-    {_MODEL}, jsonb_build_object({_MODEL}, jsonb_build_object('at', EXTRACT(EPOCH FROM {_TURN_AT}::timestamp), 'ttl', {_CACHE_TTL}::int)),
-    1, 0, {_COVERED}::int, {_CACHE_HIT}::int,
-    0, 0, 1, {_CACHE_HIT}::int,
-    0, 0, 0, 0,
-    (CASE WHEN {_CACHE_TTL}::int = {CACHE_TTL_5M_SECONDS} THEN 1 ELSE 0 END),
-    (CASE WHEN {_CACHE_TTL}::int = {CACHE_TTL_1H_SECONDS} THEN 1 ELSE 0 END),
-    {_p("total_tokens")}::bigint, {_p("spend")}::float8, {_p("saved_spend")}::float8,
-    {_p("classifier_cost")}::float8, 1, {_TIER_DELTA}, {_BASELINE_DELTA},
-    {_p("savings_estimated_turns")}::int, {_p("savings_estimated_actual_spend")}::float8,
-    {_p("savings_estimated_saved_spend")}::float8, {_ESTIMATED_BASELINE_DELTA}
-WHERE {required_identity}::text <> '' AND {_p("session_id")}::text <> ''
-ON CONFLICT ({user_column}api_key, session_id, router_name) DO UPDATE SET
-    turns = t.turns + 1,
-    total_tokens = t.total_tokens + EXCLUDED.total_tokens,
-    spend = t.spend + EXCLUDED.spend,
-    saved_spend = t.saved_spend + EXCLUDED.saved_spend,
-    savings_estimated_turns = t.savings_estimated_turns + EXCLUDED.savings_estimated_turns,
-    savings_estimated_actual_spend = t.savings_estimated_actual_spend + EXCLUDED.savings_estimated_actual_spend,
-    savings_estimated_saved_spend = t.savings_estimated_saved_spend + EXCLUDED.savings_estimated_saved_spend,
-    classifier_cost = t.classifier_cost + EXCLUDED.classifier_cost,
-    classifier_cost_recorded_turns = t.classifier_cost_recorded_turns + 1,
-    covered_turns = t.covered_turns + EXCLUDED.covered_turns,
-    cache_hits = t.cache_hits + EXCLUDED.cache_hits,
-    ttl_5m_turns = t.ttl_5m_turns + EXCLUDED.ttl_5m_turns,
-    ttl_1h_turns = t.ttl_1h_turns + EXCLUDED.ttl_1h_turns,
-    unordered_turns = t.unordered_turns + (CASE WHEN NOT ({_IN_ORDER}) THEN 1 ELSE 0 END),
-    same_model_turns = t.same_model_turns + (CASE WHEN {_SAME} THEN 1 ELSE 0 END),
-    same_model_hits = t.same_model_hits + (CASE WHEN {_SAME} AND {_CACHE_HIT}::int = 1 THEN 1 ELSE 0 END),
-    first_visit_turns = t.first_visit_turns + (CASE WHEN {_FIRST} THEN 1 ELSE 0 END),
-    first_visit_hits = t.first_visit_hits + (CASE WHEN {_FIRST} AND {_CACHE_HIT}::int = 1 THEN 1 ELSE 0 END),
-    return_turns = t.return_turns + (CASE WHEN {_RETURN} THEN 1 ELSE 0 END),
-    return_hits = t.return_hits + (CASE WHEN {_RETURN} AND {_CACHE_HIT}::int = 1 THEN 1 ELSE 0 END),
-    return_expired_misses = t.return_expired_misses
-        + (CASE WHEN {_RETURN_MISS} AND {_IDLE_SECONDS} > (t.models -> {_MODEL} ->> 'ttl')::float8 THEN 1 ELSE 0 END),
-    return_within_ttl_misses = t.return_within_ttl_misses
-        + (CASE WHEN {_RETURN_MISS} AND {_IDLE_SECONDS} <= (t.models -> {_MODEL} ->> 'ttl')::float8 THEN 1 ELSE 0 END),
-    models = t.models || jsonb_build_object({_MODEL}, jsonb_build_object(
-        'at', (CASE WHEN {_CACHE_TOUCHED}
-               THEN GREATEST(COALESCE((t.models -> {_MODEL} ->> 'at')::float8, 0), EXTRACT(EPOCH FROM {_TURN_AT}::timestamp))
-               ELSE COALESCE((t.models -> {_MODEL} ->> 'at')::float8, EXTRACT(EPOCH FROM {_TURN_AT}::timestamp)) END),
-        'ttl', (CASE WHEN {_IN_ORDER}
-                THEN COALESCE({_CACHE_TTL}::int, (t.models -> {_MODEL} ->> 'ttl')::int)
-                ELSE COALESCE((t.models -> {_MODEL} ->> 'ttl')::int, {_CACHE_TTL}::int) END)
-    )),
-    last_model = (CASE WHEN {_IN_ORDER} THEN {_MODEL} ELSE t.last_model END),
-    tier_turns = (CASE WHEN {_TIER} IS NOT NULL AND t.router_type = {_p("router_type")}
-        THEN t.tier_turns || jsonb_build_object({_TIER}, COALESCE((t.tier_turns ->> {_TIER})::int, 0) + 1)
-        ELSE t.tier_turns END),
-    baseline_models = (CASE WHEN {_BASELINE} IS NOT NULL
-        THEN t.baseline_models || jsonb_build_object({_BASELINE}, COALESCE((t.baseline_models ->> {_BASELINE})::int, 0) + 1)
-        ELSE t.baseline_models END),
-    savings_estimated_baseline_models = (CASE WHEN {_ESTIMATED_BASELINE}
-        THEN t.savings_estimated_baseline_models || jsonb_build_object(
-            {_BASELINE}, COALESCE((t.savings_estimated_baseline_models ->> {_BASELINE})::int, 0) + 1)
-        ELSE t.savings_estimated_baseline_models END),
-    first_turn_at = LEAST(t.first_turn_at, EXCLUDED.first_turn_at),
-    last_turn_at = GREATEST(t.last_turn_at, EXCLUDED.last_turn_at)
-"""
-
-
-_DAY_UPSERT_SQL: Final = f"""
-day_rollup AS (
-    INSERT INTO "LiteLLM_AutoRouterDailySpend" AS d (
-        date, api_key, user_id, router_name, router_type, turns, total_tokens, token_recorded_turns,
-        spend, saved_spend, savings_estimated_turns,
-        savings_estimated_actual_spend, savings_estimated_saved_spend, classifier_cost, classifier_cost_recorded_turns
-    )
-    VALUES (
-        ({_TURN_AT}::timestamp)::date::text, {_p("api_key")}::text, {_p("user_id")}::text, {_p("router_name")},
-        {_p("router_type")}, 1, {_p("total_tokens")}::bigint, {_p("token_counts_recorded")}::int,
-        {_p("spend")}::float8, {_p("saved_spend")}::float8, {_p("savings_estimated_turns")}::int,
-        {_p("savings_estimated_actual_spend")}::float8, {_p("savings_estimated_saved_spend")}::float8,
-        {_p("classifier_cost")}::float8, 1
-    )
-    ON CONFLICT (date, api_key, user_id, router_name, router_type) DO UPDATE SET
-        turns = d.turns + 1,
-        total_tokens = d.total_tokens + EXCLUDED.total_tokens,
-        token_recorded_turns = d.token_recorded_turns + EXCLUDED.token_recorded_turns,
-        spend = d.spend + EXCLUDED.spend,
-        saved_spend = d.saved_spend + EXCLUDED.saved_spend,
-        savings_estimated_turns = d.savings_estimated_turns + EXCLUDED.savings_estimated_turns,
-        savings_estimated_actual_spend = d.savings_estimated_actual_spend + EXCLUDED.savings_estimated_actual_spend,
-        savings_estimated_saved_spend = d.savings_estimated_saved_spend + EXCLUDED.savings_estimated_saved_spend,
-        classifier_cost = d.classifier_cost + EXCLUDED.classifier_cost,
-        classifier_cost_recorded_turns = d.classifier_cost_recorded_turns + 1
-    RETURNING 1
-)
-"""
-
-UPSERT_AUTOROUTER_SESSION_SQL: Final = f"""
-WITH key_rollup AS (
-    {_session_upsert_sql(user_scoped=False)}
-    RETURNING 1
-), {_DAY_UPSERT_SQL}
-{_session_upsert_sql(user_scoped=True)}
-"""
-
-UPSERT_AUTOROUTER_USER_SESSION_SQL: Final = f"""
-WITH {_DAY_UPSERT_SQL}
-{_session_upsert_sql(user_scoped=True)}
-"""
-
-_SESSION_TABLE_BY_STATEMENT: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        UPSERT_AUTOROUTER_SESSION_SQL: "LiteLLM_AutoRouterSession",
-        UPSERT_AUTOROUTER_USER_SESSION_SQL: "LiteLLM_AutoRouterUserSession",
-    }
-)
-
-
-def _as_sql_param(value: object) -> object:
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return value
-
-
-def _upsert_params(transaction: AutoRouterTurnTransaction) -> tuple[object, ...]:
-    return tuple(_as_sql_param(attribute_or_none(transaction, name)) for name in _UPSERT_PARAM_FIELDS)
-
-
-async def write_autorouter_turn(
-    db: SupportsExecuteRaw,
-    transaction: AutoRouterTurnTransaction,
-    statement: str = UPSERT_AUTOROUTER_SESSION_SQL,
-) -> None:
-    async with db_span("write_autorouter_turn", _SESSION_TABLE_BY_STATEMENT.get(statement)):
-        await db.execute_raw(statement, *_upsert_params(transaction))
+async def write_autorouter_turn(db: object, transaction: AutoRouterTurnTransaction, user_scoped: bool = False) -> None:
+    table: Final = "LiteLLM_AutoRouterUserSession" if user_scoped else "LiteLLM_AutoRouterSession"
+    async with db_span("write_autorouter_turn", table):
+        store: Final = database_rows.AutoRouterSessionRowsRepository(db)
+        write: Final = store.record_user_turn if user_scoped else store.record_turn
+        await write(
+            transaction.api_key,
+            transaction.session_id,
+            transaction.router_name,
+            transaction.router_type,
+            transaction.model,
+            transaction.turn_at.isoformat(),
+            transaction.total_tokens,
+            transaction.spend,
+            transaction.saved_spend,
+            transaction.classifier_cost,
+            int(transaction.covered),
+            int(transaction.cache_hit),
+            transaction.cache_ttl_seconds,
+            int(transaction.cache_touched),
+            transaction.tier,
+            transaction.baseline_model,
+            transaction.savings_estimated_turns,
+            transaction.savings_estimated_actual_spend,
+            transaction.savings_estimated_saved_spend,
+            transaction.user_id,
+            int(transaction.token_counts_recorded),
+        )
 
 
 async def _upsert_turn_with_retry(
     prisma_client: PrismaClient,
     transaction: AutoRouterTurnTransaction,
     n_retry_times: int,
-    statement: str,
+    user_scoped: bool,
 ) -> None:
     for attempt in range(n_retry_times + 1):
         try:
-            await write_autorouter_turn(prisma_client.db, transaction, statement)
-        except DB_RETRY_SAFE_ERROR_TYPES:
-            if attempt >= n_retry_times:
+            await write_autorouter_turn(prisma_client.db, transaction, user_scoped)
+        except (*DB_RETRY_SAFE_ERROR_TYPES, QueryFailure) as error:
+            if attempt >= n_retry_times or not db_write_never_sent(error):
                 raise
             await asyncio.sleep(2.0**attempt + random.uniform(0, 1))
         else:
@@ -560,11 +409,11 @@ async def _drain_session_partition(
     prisma_client: PrismaClient,
     transactions: tuple[AutoRouterTurnTransaction, ...],
     n_retry_times: int,
-    statement: str,
+    user_scoped: bool,
 ) -> _StoppedPartition | None:
     for position, transaction in enumerate(transactions):
         try:
-            await _upsert_turn_with_retry(prisma_client, transaction, n_retry_times, statement)
+            await _upsert_turn_with_retry(prisma_client, transaction, n_retry_times, user_scoped)
         except Exception as flush_err:  # noqa: BLE001  # the caller keeps or drops the stopped turns
             return _StoppedPartition(transactions[position:], flush_err)
     return None
@@ -586,9 +435,7 @@ async def _flush_session_partition(
     transactions: tuple[AutoRouterTurnTransaction, ...],
     n_retry_times: int,
 ) -> UnwrittenTurns | None:
-    stopped: Final = await _drain_session_partition(
-        prisma_client, transactions, n_retry_times, UPSERT_AUTOROUTER_SESSION_SQL
-    )
+    stopped: Final = await _drain_session_partition(prisma_client, transactions, n_retry_times, user_scoped=False)
     if stopped is None:
         return None
     if db_write_never_sent(stopped.error):
@@ -611,7 +458,7 @@ async def _flush_session_partition(
     for user_partition in user_partitions:
         if (
             projection_stopped := await _drain_session_partition(
-                prisma_client, user_partition, n_retry_times, UPSERT_AUTOROUTER_USER_SESSION_SQL
+                prisma_client, user_partition, n_retry_times, user_scoped=True
             )
         ) is not None:
             _log_dropped_turns(projection_stopped, len(user_partition))

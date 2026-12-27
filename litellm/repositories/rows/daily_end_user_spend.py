@@ -14,3 +14,6 @@ class DailyEndUserSpendRowsRepository:
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.customers_for_key_defaults(list(user_ids), list(budget_ids))
         return rust_database.raw_rows(stored)
+
+    async def upsert_daily_end_user(self, rows: str) -> int:
+        return await self._repository.upsert_daily_end_user(rows)

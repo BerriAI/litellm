@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT 1 AS present FROM \"LiteLLM_AutoRouterBaselineObservation\" WHERE scope = $1 AND revision > $2::bigint AND started_at <= $3::float8 LIMIT 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "89e268dc2d718935d6b8a3ac1b1dddfce82b09bde2f4b83fc0a6606e1889cb41"
+}

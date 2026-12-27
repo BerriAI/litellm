@@ -20,3 +20,79 @@ class AutoRouterSessionRowsRepository:
             api_key, session_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_AutoRouterSession, row)
+
+    async def record_turn(
+        self,
+        api_key: str,
+        session_id: str,
+        router_name: str,
+        router_type: str,
+        model: str,
+        turn_at: str,
+        total_tokens: int,
+        spend: float,
+        saved_spend: float,
+        classifier_cost: float,
+        covered: int,
+        cache_hit: int,
+        cache_ttl_seconds: int | None,
+        cache_touched: int,
+        tier: str | None,
+        baseline_model: str | None,
+        savings_estimated_turns: int,
+        savings_estimated_actual_spend: float,
+        savings_estimated_saved_spend: float,
+        user_id: str,
+        token_counts_recorded: int,
+    ) -> int:
+        return await self._repository.record_turn(
+            (api_key, session_id, router_name, router_type, model, turn_at),
+            (total_tokens, spend, saved_spend, classifier_cost),
+            (covered, cache_hit, cache_ttl_seconds, cache_touched),
+            (
+                tier,
+                baseline_model,
+                savings_estimated_turns,
+                savings_estimated_actual_spend,
+                savings_estimated_saved_spend,
+            ),
+            (user_id, token_counts_recorded),
+        )
+
+    async def record_user_turn(
+        self,
+        api_key: str,
+        session_id: str,
+        router_name: str,
+        router_type: str,
+        model: str,
+        turn_at: str,
+        total_tokens: int,
+        spend: float,
+        saved_spend: float,
+        classifier_cost: float,
+        covered: int,
+        cache_hit: int,
+        cache_ttl_seconds: int | None,
+        cache_touched: int,
+        tier: str | None,
+        baseline_model: str | None,
+        savings_estimated_turns: int,
+        savings_estimated_actual_spend: float,
+        savings_estimated_saved_spend: float,
+        user_id: str,
+        token_counts_recorded: int,
+    ) -> int:
+        return await self._repository.record_user_turn(
+            (api_key, session_id, router_name, router_type, model, turn_at),
+            (total_tokens, spend, saved_spend, classifier_cost),
+            (covered, cache_hit, cache_ttl_seconds, cache_touched),
+            (
+                tier,
+                baseline_model,
+                savings_estimated_turns,
+                savings_estimated_actual_spend,
+                savings_estimated_saved_spend,
+            ),
+            (user_id, token_counts_recorded),
+        )

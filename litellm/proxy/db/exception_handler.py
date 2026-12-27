@@ -877,6 +877,8 @@ def db_write_never_sent(e: Exception) -> bool:
     """Whether the database could not take the write at all, because the client had no query engine to send it
     to (ClientNotConnectedError, NotConnectedError, ConnectError), it was unreachable (P1001), refusing connections
     (57P03) or full (53300, P2024), so even a non-idempotent write can be sent again."""
+    if isinstance(e, RustDatabaseFailure):
+        return e.sqlstate in {"53300", "57P03"} or (e.sqlstate is None and e.requeue_safe and not e.transaction_expired)
     if isinstance(e, DB_RETRY_SAFE_ERROR_TYPES):
         return True
     try:

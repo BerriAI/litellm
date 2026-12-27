@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime
 from functools import reduce
 from itertools import groupby
 from time import monotonic
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from typing_extensions import Self
@@ -20,17 +20,15 @@ from litellm.proxy.db.autorouter_session_rollup import (
     AutoRouterTurnTransaction,
     write_autorouter_turn,
 )
-from litellm.proxy.db.create_views import SupportsRawQueries
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     DailySpendEntity,
     SpendRow,
-    build_bulk_upsert,
     merge_by_conflict_key,
+    write_daily_spend,
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.spend_tracking.baseline_accounting import (
     BaselineEstimate,
     BaselineHistory,
@@ -38,6 +36,8 @@ from litellm.proxy.spend_tracking.baseline_accounting import (
     advance_baseline_history,
 )
 from litellm.proxy.spend_tracking.savings import BaselineCosts, BaselineCostSnapshot, price_baseline_comparison
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -189,155 +189,11 @@ class _Change(LiteLLMBaseModel):
     router_type: str | None = None
 
 
-class _TransactionManager(Protocol):
-    async def __aenter__(self) -> SupportsRawQueries: ...
-
-    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool | None: ...
-
-
-class _TransactionalDatabase(Protocol):
-    def tx(self, *, timeout: timedelta) -> _TransactionManager: ...
-
-
 _COMPARISONS: Final = TypeAdapter(tuple[_Comparison, ...])
 _RECORDS: Final = TypeAdapter(tuple[_StoredRecord, ...])
 _HISTORY: Final = TypeAdapter(BaselineHistory)
 _PAGE_TIMESTAMPS: Final = 128
-_TRANSACTION_TIMEOUT: Final = timedelta(seconds=10)
-
-_CREATE_COMPARISON: Final = """
-INSERT INTO "LiteLLM_AutoRouterBaselineComparison"
-    (scope, api_key, session_id, router_name, initial_equivalent)
-VALUES ($1, $2, $3, $4, NOT EXISTS (
-    SELECT 1 FROM "LiteLLM_AutoRouterSession"
-    WHERE api_key = $2 AND session_id = $3 AND router_name = $4
-)) ON CONFLICT (scope) DO NOTHING
-"""
-_LOCK_COMPARISON: Final = """
-SELECT revision, published_revision, initial_equivalent, retired, history
-FROM "LiteLLM_AutoRouterBaselineComparison" WHERE scope = $1 FOR UPDATE
-"""
-_INSERT_RECORD: Final = """
-INSERT INTO "LiteLLM_AutoRouterBaselineObservation"
-    (request_id, scope, started_at, revision, data)
-VALUES ($1, $2, $3::float8, $4::bigint, $5)
-ON CONFLICT (request_id) DO NOTHING
-"""
-_MARK_CONFLICT: Final = """
-UPDATE "LiteLLM_AutoRouterBaselineObservation"
-SET conflicted = TRUE, revision = $4::bigint
-WHERE request_id = $1 AND scope = $2 AND NOT conflicted
-  AND (data::jsonb #- '{turn,turn_at}') <> ($3::jsonb #- '{turn,turn_at}')
-"""
-_READ_PAGE: Final = """
-WITH times AS (
-    SELECT DISTINCT started_at FROM "LiteLLM_AutoRouterBaselineObservation"
-    WHERE scope = $1 AND revision > $2::bigint
-      AND ($3::float8 IS NULL OR started_at > $3::float8)
-      AND ($5::float8 IS NULL OR (
-          started_at >= $5::float8 AND publication::jsonb->>'status' = 'estimated'
-      ))
-    ORDER BY started_at LIMIT $4::int
-)
-SELECT data, publication, conflicted, started_at
-FROM "LiteLLM_AutoRouterBaselineObservation"
-WHERE scope = $1 AND revision > $2::bigint
-  AND started_at IN (SELECT started_at FROM times)
-  AND ($5::float8 IS NULL OR publication::jsonb->>'status' = 'estimated')
-ORDER BY started_at, request_id
-"""
 _PUBLISHED_LOG_FIELDS: Final = ("autorouter_savings_estimate", "autorouter_savings")
-_UPDATE_LOGS: Final = """
-WITH changes AS (
-    SELECT request_id, publication::jsonb AS publication
-    FROM jsonb_to_recordset($1::jsonb) AS x(request_id text, publication jsonb)
-)
-UPDATE "LiteLLM_SpendLogs" AS logs
-SET metadata = (COALESCE(logs.metadata::jsonb, '{}'::jsonb) - 'autorouter_baseline_observation') || (jsonb_build_object(
-    'autorouter_savings_estimate', changes.publication,
-    'autorouter_savings', CASE WHEN changes.publication->>'status' = 'estimated' THEN
-        (changes.publication->>'baseline_spend')::float8 - (changes.publication->>'actual_spend')::float8
-        ELSE NULL END
-) - ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))
-FROM changes WHERE logs.request_id = changes.request_id
-"""
-_UPDATE_PUBLICATIONS: Final = """
-UPDATE "LiteLLM_AutoRouterBaselineObservation" AS observations
-SET publication = x.publication::text
-FROM jsonb_to_recordset($1::jsonb) AS x(request_id text, publication jsonb)
-WHERE observations.request_id = x.request_id
-"""
-
-
-def _session_correction_sql(*, user_scoped: bool) -> str:
-    table_name: Final = "LiteLLM_AutoRouterUserSession" if user_scoped else "LiteLLM_AutoRouterSession"
-    identity_columns: Final = ("user_id, " if user_scoped else "") + "api_key, session_id, router_name"
-    user_filter: Final = "WHERE user_id <> ''" if user_scoped else ""
-    user_match: Final = "session.user_id = totals.user_id AND " if user_scoped else ""
-    return f"""
-WITH changes AS (
-    SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-        user_id text, api_key text, session_id text, router_name text, baseline_model text,
-        covered_delta int, actual_delta float8, savings_delta float8
-    )
-    {user_filter}
-), totals AS (
-    SELECT {identity_columns}, SUM(covered_delta)::int AS covered_delta,
-        SUM(actual_delta) AS actual_delta, SUM(savings_delta) AS savings_delta
-    FROM changes GROUP BY {identity_columns}
-), models AS (
-    SELECT {identity_columns}, jsonb_object_agg(baseline_model, delta) AS deltas
-    FROM (
-        SELECT {identity_columns}, baseline_model, SUM(covered_delta)::int AS delta
-        FROM changes GROUP BY {identity_columns}, baseline_model
-    ) grouped GROUP BY {identity_columns}
-)
-UPDATE "{table_name}" AS session
-SET saved_spend = session.saved_spend + totals.savings_delta,
-    savings_estimated_turns = session.savings_estimated_turns + totals.covered_delta,
-    savings_estimated_actual_spend = session.savings_estimated_actual_spend + totals.actual_delta,
-    savings_estimated_saved_spend = session.savings_estimated_saved_spend + totals.savings_delta,
-    savings_estimated_baseline_models = (
-        SELECT COALESCE(jsonb_object_agg(key, value), '{{}}'::jsonb) FROM (
-            SELECT key, SUM(value::int)::int AS value FROM (
-                SELECT * FROM jsonb_each_text(session.savings_estimated_baseline_models)
-                UNION ALL SELECT * FROM jsonb_each_text(models.deltas)
-            ) combined GROUP BY key HAVING SUM(value::int) > 0
-        ) counts
-    )
-FROM totals JOIN models USING ({identity_columns})
-WHERE {user_match}session.api_key = totals.api_key AND session.session_id = totals.session_id
-    AND session.router_name = totals.router_name
-"""
-
-
-_UPDATE_SESSIONS: Final = _session_correction_sql(user_scoped=False)
-_UPDATE_USER_SESSIONS: Final = _session_correction_sql(user_scoped=True)
-_UPDATE_DAYS: Final = """
-WITH totals AS (
-    SELECT date, api_key, user_id, router_name, router_type, SUM(covered_delta)::int AS covered_delta,
-        SUM(actual_delta) AS actual_delta, SUM(savings_delta) AS savings_delta
-    FROM jsonb_to_recordset($1::jsonb) AS x(
-        date text, api_key text, user_id text, router_name text, router_type text,
-        covered_delta int, actual_delta float8, savings_delta float8
-    )
-    WHERE date IS NOT NULL
-    GROUP BY date, api_key, user_id, router_name, router_type
-)
-UPDATE "LiteLLM_AutoRouterDailySpend" AS day
-SET saved_spend = day.saved_spend + totals.savings_delta,
-    savings_estimated_turns = day.savings_estimated_turns + totals.covered_delta,
-    savings_estimated_actual_spend = day.savings_estimated_actual_spend + totals.actual_delta,
-    savings_estimated_saved_spend = day.savings_estimated_saved_spend + totals.savings_delta
-FROM totals
-WHERE day.date = totals.date AND day.api_key = totals.api_key AND day.user_id = totals.user_id
-    AND day.router_name = totals.router_name AND day.router_type = totals.router_type
-"""
-
-
-def _primary_transaction(client: PrismaClient) -> _TransactionManager:
-    primary: Final = cast(_TransactionalDatabase, writer_wrapper(client.db))
-    return primary.tx(timeout=_TRANSACTION_TIMEOUT)
 
 
 def _serialized(model: BaseModel) -> str:
@@ -397,7 +253,7 @@ def _project_group(
     return advanced, (*prior_changes, *changes)
 
 
-async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
+async def _publish(db: transactions.QueryTransaction, changes: Sequence[_Change]) -> None:
     if not changes:
         return
     serialized: Final = json.dumps(tuple(change.model_dump(mode="json") for change in changes), separators=(",", ":"))
@@ -405,11 +261,11 @@ async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
 
     fields: Final = configured_spend_logs_metadata_fields()
     unstored: Final = tuple(name for name in _PUBLISHED_LOG_FIELDS if fields is not None and not fields.keeps(name))
-    await db.execute_raw(_UPDATE_LOGS, serialized, json.dumps(unstored))
-    await db.execute_raw(_UPDATE_SESSIONS, serialized)
+    await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_logs(serialized, json.dumps(unstored))
+    await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_sessions(serialized)
     if any(change.user_id for change in changes):
-        await db.execute_raw(_UPDATE_USER_SESSIONS, serialized)
-    await db.execute_raw(_UPDATE_DAYS, serialized)
+        await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_user_sessions(serialized)
+    await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_days(serialized)
     for entity, table in DAILY_SPEND_TABLES.items():
         if adjustments := tuple(
             change.daily.adjustment(target, change.savings_delta, change.request_id)
@@ -418,27 +274,36 @@ async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
             for target in change.daily.targets
             if target.entity == entity
         ):
-            statement, values = build_bulk_upsert(
+            await write_daily_spend(
+                db,
                 table,
                 merge_by_conflict_key(table, adjustments),
                 destructive_migration_runner.defaulted_key_columns(table.name),
             )
-            await db.execute_raw(statement, *values)
-    await db.execute_raw(_UPDATE_PUBLICATIONS, serialized)
+    await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_observations(serialized)
 
 
 class BaselineAccountingStore:
-    def __init__(self, transaction: Callable[[], _TransactionManager]) -> None:
-        self.transaction: Final = transaction
+    def __init__(
+        self, transaction: Callable[[int, int | None], AbstractAsyncContextManager[transactions.QueryTransaction]]
+    ) -> None:
+        self._transaction: Final = transaction
+
+    def transaction(
+        self, statement_timeout_ms: int = 5000, lock_timeout_ms: int | None = 1000
+    ) -> AbstractAsyncContextManager[transactions.QueryTransaction]:
+        return self._transaction(statement_timeout_ms, lock_timeout_ms)
 
     @classmethod
     def for_client(cls, client: PrismaClient) -> BaselineAccountingStore:
         @asynccontextmanager
-        async def transaction() -> AsyncGenerator[SupportsRawQueries]:
+        async def transaction(statement_ms: int, lock_ms: int | None) -> AsyncGenerator[transactions.QueryTransaction]:
             try:
                 async with (
                     db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
-                    _primary_transaction(client) as db,
+                    transactions.transaction(
+                        client, timeout_ms=10000, statement_timeout_ms=statement_ms, lock_timeout_ms=lock_ms
+                    ) as db,
                 ):
                     yield db
             except Exception as write_error:
@@ -452,41 +317,39 @@ class BaselineAccountingStore:
     ) -> Literal["recorded", "retired", "conflict", "unavailable"]:
         try:
             async with self.transaction() as db:
-                await db.execute_raw("SET LOCAL statement_timeout = 5000")
-                await db.execute_raw("SET LOCAL lock_timeout = 1000")
-                await db.execute_raw(
-                    _CREATE_COMPARISON, record.scope, record.api_key, record.session_id, record.router_name
+                await database_rows.AutoRouterBaselineObservationRowsRepository(db).create_comparison(
+                    record.scope, record.api_key, record.session_id, record.router_name
                 )
-                rows: Final = _COMPARISONS.validate_python(tuple(await db.query_raw(_LOCK_COMPARISON, record.scope)))
+                rows: Final = _COMPARISONS.validate_python(
+                    tuple(
+                        await database_rows.AutoRouterBaselineObservationRowsRepository(db).lock_comparison(
+                            record.scope
+                        )
+                    )
+                )
                 if not rows:
                     return "unavailable"
                 revision: Final = rows[0].revision + 1
                 data: Final = _serialized(record)
-                inserted: Final = await db.execute_raw(
-                    _INSERT_RECORD,
-                    record.observation.request_id,
-                    record.scope,
-                    record.observation.started_at,
-                    revision,
-                    data,
+                inserted: Final = await database_rows.AutoRouterBaselineObservationRowsRepository(
+                    db
+                ).append_observation(
+                    record.observation.request_id, record.scope, record.observation.started_at, revision, data
                 )
                 if inserted and record.turn is not None:
                     await write_autorouter_turn(db, record.turn)
                 conflicted: Final = (
                     0
                     if inserted
-                    else await db.execute_raw(
-                        _MARK_CONFLICT, record.observation.request_id, record.scope, data, revision
+                    else await database_rows.AutoRouterBaselineObservationRowsRepository(db).flag_conflict(
+                        record.observation.request_id, record.scope, data, revision
                     )
                 )
                 canonical: Final = (
                     _RECORDS.validate_python(
                         tuple(
-                            await db.query_raw(
-                                'SELECT data, publication, conflicted, started_at FROM "LiteLLM_AutoRouterBaselineObservation" '
-                                "WHERE request_id=$1 AND scope=$2",
-                                record.observation.request_id,
-                                record.scope,
+                            await database_rows.AutoRouterBaselineObservationRowsRepository(db).read_conflict(
+                                record.observation.request_id, record.scope
                             )
                         )
                     )
@@ -522,11 +385,8 @@ class BaselineAccountingStore:
                     await self._withdraw(
                         db, record.scope, canonical[0].started_at if canonical else record.observation.started_at
                     )
-                    await db.execute_raw(
-                        'UPDATE "LiteLLM_AutoRouterBaselineComparison" SET revision = $2::bigint, '
-                        "updated_at = CURRENT_TIMESTAMP, attempted_at = NULL WHERE scope = $1",
-                        record.scope,
-                        revision,
+                    await database_rows.AutoRouterBaselineObservationRowsRepository(db).advance_revision(
+                        record.scope, revision
                     )
             return "recorded"
         except Exception:  # noqa: BLE001  # accounting failure must not change inference or actual billing
@@ -534,16 +394,20 @@ class BaselineAccountingStore:
             return "unavailable"
 
     async def _pages(
-        self, db: SupportsRawQueries, scope: str, after_revision: int, withdraw_from: float | None = None
+        self, db: transactions.QueryTransaction, scope: str, after_revision: int, withdraw_from: float | None = None
     ) -> AsyncIterator[tuple[_StoredRecord, ...]]:
         cursor: float | None = None  # rebind-ok: keyset pagination advances after each complete timestamp group
         while page := _RECORDS.validate_python(
-            tuple(await db.query_raw(_READ_PAGE, scope, after_revision, cursor, _PAGE_TIMESTAMPS, withdraw_from))
+            tuple(
+                await database_rows.AutoRouterBaselineObservationRowsRepository(db).observation_page(
+                    scope, after_revision, cursor, _PAGE_TIMESTAMPS, withdraw_from
+                )
+            )
         ):
             yield page
             cursor = page[-1].started_at
 
-    async def _withdraw(self, db: SupportsRawQueries, scope: str, started_at: float) -> None:
+    async def _withdraw(self, db: transactions.QueryTransaction, scope: str, started_at: float) -> None:
         async for page in self._pages(db, scope, 0, withdraw_from=started_at):
             await _publish(
                 db,
@@ -565,41 +429,20 @@ class BaselineAccountingStore:
             )
 
     async def retire_before(self, cutoff: datetime, batch_size: int, timeout_ms: int) -> None:
-        async with self.transaction() as db:
-            await db.execute_raw(f"SET LOCAL statement_timeout = {max(1, timeout_ms)}")
-            await db.execute_raw(f"SET LOCAL lock_timeout = {max(1, timeout_ms)}")
-            await db.execute_raw(
-                'WITH expired AS (SELECT scope FROM "LiteLLM_AutoRouterBaselineComparison" '
-                "WHERE NOT retired AND updated_at < $1::timestamptz ORDER BY updated_at "
-                "LIMIT $2::int FOR UPDATE SKIP LOCKED) "
-                'UPDATE "LiteLLM_AutoRouterBaselineComparison" AS comparison '
-                "SET retired=TRUE, history=NULL FROM expired WHERE comparison.scope=expired.scope",
-                cutoff,
-                batch_size,
-            )
-            await db.execute_raw(
-                'DELETE FROM "LiteLLM_AutoRouterBaselineObservation" WHERE request_id IN ('
-                'SELECT event.request_id FROM "LiteLLM_AutoRouterBaselineObservation" AS event '
-                'JOIN "LiteLLM_AutoRouterBaselineComparison" AS comparison USING (scope) '
-                "WHERE comparison.retired AND comparison.updated_at < $1::timestamptz "
-                "LIMIT $2::int)",
-                cutoff,
-                batch_size,
-            )
+        async with self.transaction(max(1, timeout_ms), max(1, timeout_ms)) as db:
+            await database_rows.AutoRouterBaselineObservationRowsRepository(db).retire_scopes(cutoff, batch_size)
+            await database_rows.AutoRouterBaselineObservationRowsRepository(db).remove_observations(cutoff, batch_size)
 
     async def project(self, scope: str) -> Literal["published", "unchanged", "unavailable"]:
         try:
             async with self.transaction() as db:
-                await db.execute_raw("SET LOCAL statement_timeout = 5000")
-                await db.execute_raw("SET LOCAL lock_timeout = 1000")
-                rows: Final = _COMPARISONS.validate_python(tuple(await db.query_raw(_LOCK_COMPARISON, scope)))
+                rows: Final = _COMPARISONS.validate_python(
+                    tuple(await database_rows.AutoRouterBaselineObservationRowsRepository(db).lock_comparison(scope))
+                )
                 if not rows or rows[0].retired or rows[0].revision == rows[0].published_revision:
                     return "unchanged"
-                missing_log: Final = await db.query_raw(
-                    'SELECT 1 FROM "LiteLLM_AutoRouterBaselineObservation" AS observation '
-                    'WHERE scope=$1 AND publication IS NULL AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogs" AS log '
-                    "WHERE log.request_id=observation.request_id) LIMIT 1",
-                    scope,
+                missing_log: Final = await database_rows.AutoRouterBaselineObservationRowsRepository(db).unpublished(
+                    scope
                 )
                 if missing_log:
                     return "unavailable"
@@ -609,12 +452,8 @@ class BaselineAccountingStore:
                     if state.history is not None
                     else BaselineHistory(equivalent=state.initial_equivalent)
                 )
-                changed: Final = await db.query_raw(
-                    'SELECT 1 FROM "LiteLLM_AutoRouterBaselineObservation" '
-                    "WHERE scope = $1 AND revision > $2::bigint AND started_at <= $3::float8 LIMIT 1",
-                    scope,
-                    state.published_revision,
-                    checkpoint.last_at,
+                changed: Final = await database_rows.AutoRouterBaselineObservationRowsRepository(db).changed_since(
+                    scope, state.published_revision, checkpoint.last_at
                 )
                 history = BaselineHistory(equivalent=state.initial_equivalent) if changed else checkpoint
                 async for page in self._pages(db, scope, 0 if changed else state.published_revision):
@@ -624,11 +463,8 @@ class BaselineAccountingStore:
                         (history, ()),
                     )
                     await _publish(db, updates)
-                await db.execute_raw(
-                    'UPDATE "LiteLLM_AutoRouterBaselineComparison" '
-                    "SET published_revision = revision, history = $2 WHERE scope = $1",
-                    scope,
-                    _HISTORY.dump_json(history).decode(),
+                await database_rows.AutoRouterBaselineObservationRowsRepository(db).publish_revision(
+                    scope, _HISTORY.dump_json(history).decode()
                 )
             return "published"
         except Exception:  # noqa: BLE001  # rollback leaves the durable revision dirty for a later flush
@@ -642,17 +478,6 @@ class _Scope(LiteLLMBaseModel):
 
 _SCOPES: Final = TypeAdapter(tuple[_Scope, ...])
 _RECOVERY_INTERVAL_SECONDS: Final = 5.0
-_CLAIM_DIRTY: Final = """
-WITH candidates AS (
-    SELECT scope FROM "LiteLLM_AutoRouterBaselineComparison"
-    WHERE NOT retired AND revision <> published_revision
-      AND (attempted_at IS NULL OR attempted_at < CURRENT_TIMESTAMP - INTERVAL '30 seconds')
-    ORDER BY attempted_at NULLS FIRST, updated_at, scope LIMIT 32 FOR UPDATE SKIP LOCKED
-)
-UPDATE "LiteLLM_AutoRouterBaselineComparison" AS comparison
-SET attempted_at = CURRENT_TIMESTAMP FROM candidates
-WHERE comparison.scope = candidates.scope RETURNING comparison.scope
-"""
 
 
 async def _flush_records(
@@ -702,9 +527,10 @@ async def _flush_baseline_batch(
     if more_queued and len(remaining) < len(batch):
         request_spend_log_flush(client)
     try:
-        async with store.transaction() as db:
-            await db.execute_raw("SET LOCAL statement_timeout = 1000")
-            scopes: Final = _SCOPES.validate_python(tuple(await db.query_raw(_CLAIM_DIRTY)))
+        async with store.transaction(1000, None) as db:
+            scopes: Final = _SCOPES.validate_python(
+                tuple(await database_rows.AutoRouterBaselineObservationRowsRepository(db).claim_dirty())
+            )
         slots: Final = asyncio.Semaphore(4)
 
         async def project(item: _Scope) -> str:

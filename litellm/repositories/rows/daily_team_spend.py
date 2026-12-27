@@ -21,3 +21,9 @@ class DailyTeamSpendRowsRepository:
             api_key, start, end, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_DailyTeamSpend.model_validate_json(row) for row in rows]
+
+    async def upsert_daily_team(self, rows: str) -> int:
+        return await self._repository.upsert_daily_team(rows)
+
+    async def upsert_daily_team_wide(self, rows: str) -> int:
+        return await self._repository.upsert_daily_team_wide(rows)

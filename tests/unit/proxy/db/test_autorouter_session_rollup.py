@@ -17,14 +17,14 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm.proxy.db.autorouter_session_rollup import (
-    UPSERT_AUTOROUTER_SESSION_SQL,
-    UPSERT_AUTOROUTER_USER_SESSION_SQL,
     AutoRouterTurnTransaction,
     build_autorouter_turn_transaction,
     flush_autorouter_turn_transactions,
     write_autorouter_turn,
 )
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _client_not_connected() -> Exception:
@@ -100,8 +100,10 @@ class TestBuildTransaction:
             metadata=_metadata(
                 routing_decision={**ROUTING_DECISION, "savings_baseline_model": "anthropic/claude-opus-5"},
                 usage_object={
-                    "prompt_tokens": 90, "completion_tokens": 10,
-                    "cache_read_input_tokens": 5, "cache_creation_input_tokens": 7,
+                    "prompt_tokens": 90,
+                    "completion_tokens": 10,
+                    "cache_read_input_tokens": 5,
+                    "cache_creation_input_tokens": 7,
                 },
             )
         )
@@ -231,7 +233,9 @@ class TestBuildTransaction:
     @pytest.mark.parametrize(
         "usage, recorded",
         [
-            (None, False), ({}, False), ({"prompt_tokens": 90}, False),
+            (None, False),
+            ({}, False),
+            ({"prompt_tokens": 90}, False),
             ({"prompt_tokens": 90, "completion_tokens": 10}, True),
             ({"prompt_tokens": 0, "completion_tokens": 0}, True),
             ({"prompt_tokens": -1, "completion_tokens": 10}, False),
@@ -358,7 +362,7 @@ class TestFlush:
         client = _FakeClient()
         asyncio.run(flush_autorouter_turn_transactions(client, [_transaction(user_id="canonical-user")]))
         sql, params = client.db.calls[0]
-        assert sql == UPSERT_AUTOROUTER_SESSION_SQL
+        assert sql == "record_turn"
         assert params == (
             "k1",
             "s1",
@@ -421,11 +425,7 @@ class TestFlush:
         assert asyncio.run(flush_autorouter_turn_transactions(client, tuple(reversed(turns)))) is None
 
         assert client.db.attempts == client.db.calls
-        assert [
-            (params[0], params[19], params[5])
-            for sql, params in client.db.calls
-            if sql == UPSERT_AUTOROUTER_SESSION_SQL
-        ] == [
+        assert [(params[0], params[19], params[5]) for sql, params in client.db.calls if sql == "record_turn"] == [
             ("k1", "b-healthy", "2026-08-01T12:00:00"),
             ("k1", "a-failed", "2026-08-01T12:00:01"),
             ("k2", "z-other", "2026-08-01T12:00:10"),
@@ -434,9 +434,7 @@ class TestFlush:
         assert [params[19] for _, params in client.db.attempts].count("c-failed") == 1
         for user, seconds in (("b-healthy", (2, 4)), ("c-failed", (3,)), ("d-healthy", (5, 7))):
             assert [
-                (params[0], params[5])
-                for sql, params in client.db.calls
-                if sql != UPSERT_AUTOROUTER_SESSION_SQL and params[19] == user
+                (params[0], params[5]) for sql, params in client.db.calls if sql != "record_turn" and params[19] == user
             ] == [("k1", f"2026-08-01T12:00:{second:02d}") for second in seconds]
 
     def test_a_connect_error_retries_the_same_statement(self):
@@ -480,8 +478,8 @@ class TestFlush:
 
         assert asyncio.run(flush_autorouter_turn_transactions(client, unwritten.turns)) is None
         assert [(sql, params[0], params[5]) for sql, params in client.db.calls] == [
-            (UPSERT_AUTOROUTER_SESSION_SQL, "k1", f"2026-08-01T12:00:0{second}") for second in range(3)
-        ] + [(UPSERT_AUTOROUTER_SESSION_SQL, "k2", "2026-08-01T12:00:03")]
+            ("record_turn", "k1", f"2026-08-01T12:00:0{second}") for second in range(3)
+        ] + [("record_turn", "k2", "2026-08-01T12:00:03")]
 
     def test_an_empty_batch_writes_nothing(self):
         client = _FakeClient()
@@ -492,19 +490,26 @@ class TestFlush:
 class TestEnqueueSeam:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("classifier_cost", [0.005, 0.0, None])
-    @pytest.mark.parametrize("estimate, covered, saved", [
-        ({"version": 1, "status": "estimated"}, 1, -0.003),
-        ({"version": 1, "status": "estimated"}, 1, 0.0),
-        ({"version": 2, "status": "estimated"}, 1, 0.0),
-        ({"version": 3, "status": "estimated"}, 1, -0.003),
-        ({"version": 1, "status": "unknown"}, 0, 0.0),
-        ({"version": 0, "status": "estimated"}, 0, 0.0),
-        ({"version": 4, "status": "estimated"}, 0, 0.0),
-        ({"version": True, "status": "estimated"}, 0, 0.0),
-        (None, 0, -0.003),
-    ])
+    @pytest.mark.parametrize(
+        "estimate, covered, saved",
+        [
+            ({"version": 1, "status": "estimated"}, 1, -0.003),
+            ({"version": 1, "status": "estimated"}, 1, 0.0),
+            ({"version": 2, "status": "estimated"}, 1, 0.0),
+            ({"version": 3, "status": "estimated"}, 1, -0.003),
+            ({"version": 1, "status": "unknown"}, 0, 0.0),
+            ({"version": 0, "status": "estimated"}, 0, 0.0),
+            ({"version": 4, "status": "estimated"}, 0, 0.0),
+            ({"version": True, "status": "estimated"}, 0, 0.0),
+            (None, 0, -0.003),
+        ],
+    )
     async def test_update_database_seam_enqueues_only_auto_routed_success(
-        self, classifier_cost: float | None, estimate: dict[str, object] | None, covered: int, saved: float,
+        self,
+        classifier_cost: float | None,
+        estimate: dict[str, object] | None,
+        covered: int,
+        saved: float,
     ) -> None:
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 
@@ -514,7 +519,8 @@ class TestEnqueueSeam:
         )
         metadata: Final = _metadata(
             routing_decision={**ROUTING_DECISION, "classifier_cost": classifier_cost},
-            autorouter_savings=saved if covered else -0.003, autorouter_savings_estimate=estimate,
+            autorouter_savings=saved if covered else -0.003,
+            autorouter_savings_estimate=estimate,
         )
         for payload in (
             _payload(metadata=json.dumps(metadata)),
@@ -563,12 +569,12 @@ def test_internal_call_origin_never_reaches_the_rollup():
 @pytest.mark.parametrize(
     ("statement", "span_name"),
     (
-        (UPSERT_AUTOROUTER_SESSION_SQL, "postgres.upsert LiteLLM_AutoRouterSession"),
-        (UPSERT_AUTOROUTER_USER_SESSION_SQL, "postgres.upsert LiteLLM_AutoRouterUserSession"),
+        (False, "postgres.upsert LiteLLM_AutoRouterSession"),
+        (True, "postgres.upsert LiteLLM_AutoRouterUserSession"),
     ),
 )
 async def test_the_turn_upsert_span_names_the_session_table_its_statement_writes(
-    statement: str, span_name: str, postgres_span_names
+    statement: bool, span_name: str, postgres_span_names
 ) -> None:
     db: Final = SimpleNamespace(execute_raw=engine_call())
 

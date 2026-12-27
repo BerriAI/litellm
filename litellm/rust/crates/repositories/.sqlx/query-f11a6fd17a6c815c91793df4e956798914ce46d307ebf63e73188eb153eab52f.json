@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AutoRouterBaselineObservation\"\nSET conflicted = TRUE, revision = $4::bigint\nWHERE request_id = $1 AND scope = $2 AND NOT conflicted\n  AND (data::jsonb #- '{turn,turn_at}') <> ($3::jsonb #- '{turn,turn_at}')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f11a6fd17a6c815c91793df4e956798914ce46d307ebf63e73188eb153eab52f"
+}

@@ -36,6 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS, SHIPPED_NEWEST_MIGRATION
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+from litellm.repositories.transactions import QueryFailure
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -123,6 +124,8 @@ def destructive_migrations_enabled() -> bool:
 
 def is_conflict_key_mismatch(error: Exception) -> bool:
     """True when Postgres rejected an upsert before writing because its conflict target matches no unique index."""
+    if isinstance(error, QueryFailure):
+        return error.sqlstate == "42P10"
     return "no unique or exclusion constraint matching the ON CONFLICT specification" in str(error)
 
 

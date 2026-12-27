@@ -21,6 +21,8 @@ from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 TAG_TABLE = DAILY_SPEND_TABLES["tag"]
 USER_TABLE = DAILY_SPEND_TABLES["user"]
 TEAM_TABLE = DAILY_SPEND_TABLES["team"]
@@ -208,7 +210,7 @@ async def test_writer_issues_one_statement_per_batch_not_one_per_key():
 
     # 250 keys at a batch size of 100 is three statements, one per batch.
     assert len(prisma_client.db.statements) == 3
-    assert [statement.count("ON CONFLICT") for statement, _ in prisma_client.db.statements] == [1, 1, 1]
+    assert [len(json.loads(args[0])) for _, args in prisma_client.db.statements] == [100, 100, 50]
     assert transactions == {}
 
 
@@ -230,7 +232,12 @@ async def test_writer_survives_a_transaction_whose_key_columns_are_null():
 
     assert len(prisma_client.db.statements) == 1
     _, params = prisma_client.db.statements[0]
-    assert None not in params[:9]
+    rows: Final = json.loads(params[0])
+    assert {row["mcp_namespaced_tool_name"] for row in rows} == {"", "server/tool"}
+    assert all(
+        all(row[key] is not None for row in rows)
+        for key in ("api_key", "tag", "model", "custom_llm_provider", "endpoint", "mcp_namespaced_tool_name")
+    )
     assert transactions == {}
 
 
@@ -343,9 +350,8 @@ async def test_old_and_new_queue_keys_flush_once_to_the_same_ungrouped_customer_
     )
 
     assert len(prisma_client.db.statements) == 1
-    sql, params = prisma_client.db.statements[0]
-    columns: Final = tuple(re.findall(r'"([^"]+)"', sql.split("\nVALUES")[0]))[1:-1]
-    row: Final = dict(zip(columns, params, strict=True))
+    _, params = prisma_client.db.statements[0]
+    (row,) = json.loads(params[0])
     assert row["id"] == hashed_row_id(legacy_table, conflict_key(legacy_table, legacy))
     assert row["app_group_id"] == ""
     assert row["spend"] == pytest.approx(1.0)

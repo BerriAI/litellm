@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AutoRouterBaselineComparison\" SET published_revision = revision, history = $2 WHERE scope = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "315d869150cd0e0e1eb2b06cf5568b43d8d34aa0a066e70a617d63d5861ee8fe"
+}

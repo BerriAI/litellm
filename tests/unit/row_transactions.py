@@ -42,6 +42,7 @@ def _translate_failure() -> Iterator[None]:
             raise
         failure: Final = transactions.QueryFailure(str(error))
         failure.transaction_expired = expired
+        failure.requeue_safe = expired or state in {"55P03", "57014"}
         failure.sqlstate = state
         failure.unavailable = expired
         from litellm.proxy.management_helpers.user_invitation import _INVITER_FOREIGN_KEYS
@@ -75,7 +76,11 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         async with owner.tx(**converted) as db:
             for key in ("statement_timeout", "lock_timeout"):
                 if limit := options.get(f"{key}_ms"):
-                    await db.execute_raw(f"SET LOCAL {key} = '{limit}ms'")
+                    await db.execute_raw(
+                        f"SET LOCAL {key} = {limit}"
+                        if options.get("timeout_ms") == 60000
+                        else f"SET LOCAL {key} = '{limit}ms'"
+                    )
             yield DirectClient(db)
 
 
@@ -146,6 +151,32 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "observation_page": ("auto_router_baseline_observation", "client", False),
+        "create_comparison": ("auto_router_baseline_observation", "client", True),
+        "lock_comparison": ("auto_router_baseline_observation", "client", False),
+        "append_observation": ("auto_router_baseline_observation", "client", True),
+        "flag_conflict": ("auto_router_baseline_observation", "client", True),
+        "read_conflict": ("auto_router_baseline_observation", "client", False),
+        "advance_revision": ("auto_router_baseline_observation", "client", True),
+        "unpublished": ("auto_router_baseline_observation", "client", False),
+        "changed_since": ("auto_router_baseline_observation", "client", False),
+        "publish_revision": ("auto_router_baseline_observation", "client", True),
+        "retire_scopes": ("auto_router_baseline_observation", "client", True),
+        "remove_observations": ("auto_router_baseline_observation", "client", True),
+        "claim_dirty": ("auto_router_baseline_observation", "client", False),
+        "publish_logs": ("auto_router_baseline_observation", "client", True),
+        "publish_sessions": ("auto_router_baseline_observation", "client", True),
+        "publish_user_sessions": ("auto_router_baseline_observation", "client", True),
+        "publish_days": ("auto_router_baseline_observation", "client", True),
+        "publish_observations": ("auto_router_baseline_observation", "client", True),
+        "upsert_daily_customer_member": ("daily_customer_member_spend", "client", True),
+        "upsert_daily_user": ("daily_user_spend", "client", True),
+        "upsert_daily_team": ("daily_team_spend", "client", True),
+        "upsert_daily_team_wide": ("daily_team_spend", "client", True),
+        "upsert_daily_org": ("daily_organization_spend", "client", True),
+        "upsert_daily_end_user": ("daily_end_user_spend", "client", True),
+        "upsert_daily_agent": ("daily_agent_spend", "client", True),
+        "upsert_daily_tag": ("daily_tag_spend", "client", True),
         "alert_history": ("alert", "writer", False),
         "latest_alert_id": ("alert", "writer", False),
         "alert_recipients": ("alert", "writer", False),
@@ -488,6 +519,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             order={"id": "desc"},
             take=take,
         )
+    if name in {"record_turn", "record_user_turn"}:
+        return await _target(client, "client", use_writer).execute_raw(name, *args)
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

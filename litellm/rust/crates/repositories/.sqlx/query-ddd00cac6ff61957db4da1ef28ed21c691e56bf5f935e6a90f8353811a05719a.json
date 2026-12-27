@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH times AS (\n    SELECT DISTINCT started_at FROM \"LiteLLM_AutoRouterBaselineObservation\"\n    WHERE scope = $1 AND revision > $2::bigint\n      AND ($3::float8 IS NULL OR started_at > $3::float8)\n      AND ($5::float8 IS NULL OR (\n          started_at >= $5::float8 AND publication::jsonb->>'status' = 'estimated'\n      ))\n    ORDER BY started_at LIMIT $4::int\n)\nSELECT data, publication, conflicted, started_at\nFROM \"LiteLLM_AutoRouterBaselineObservation\"\nWHERE scope = $1 AND revision > $2::bigint\n  AND started_at IN (SELECT started_at FROM times)\n  AND ($5::float8 IS NULL OR publication::jsonb->>'status' = 'estimated')\nORDER BY started_at, request_id\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Float8",
+        "Int4",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ddd00cac6ff61957db4da1ef28ed21c691e56bf5f935e6a90f8353811a05719a"
+}

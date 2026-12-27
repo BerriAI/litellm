@@ -13,6 +13,8 @@ from litellm.proxy.db.baseline_accounting import (
 )
 from litellm.proxy.db.destructive_migrations import WIDE_TEAM_SPEND_KEY_COLUMNS, destructive_migration_runner
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _RecordingDatabase:
     def __init__(self) -> None:

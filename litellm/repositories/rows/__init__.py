@@ -11,6 +11,9 @@ from .app_group import AppGroupRowsRepository as AppGroupRowsRepository
 from .app_group_customer_org import AppGroupCustomerOrgRowsRepository as AppGroupCustomerOrgRowsRepository
 from .artifact import ArtifactRowsRepository as ArtifactRowsRepository
 from .audit_log import AuditLogRowsRepository as AuditLogRowsRepository
+from .auto_router_baseline_observation import (
+    AutoRouterBaselineObservationRowsRepository as AutoRouterBaselineObservationRowsRepository,
+)
 from .auto_router_session import AutoRouterSessionRowsRepository as AutoRouterSessionRowsRepository
 from .background_interaction_settlement import (
     BackgroundInteractionSettlementRowsRepository as BackgroundInteractionSettlementRowsRepository,
@@ -40,6 +43,10 @@ from .customer_budget_increase_request import (
 from .customer_member import CustomerMemberRowsRepository as CustomerMemberRowsRepository
 from .customer_organization import CustomerOrganizationRowsRepository as CustomerOrganizationRowsRepository
 from .customer_team import CustomerTeamRowsRepository as CustomerTeamRowsRepository
+from .daily_agent_spend import DailyAgentSpendRowsRepository as DailyAgentSpendRowsRepository
+from .daily_customer_member_spend import (
+    DailyCustomerMemberSpendRowsRepository as DailyCustomerMemberSpendRowsRepository,
+)
 from .daily_end_user_spend import DailyEndUserSpendRowsRepository as DailyEndUserSpendRowsRepository
 from .daily_gateway_failed_requests import (
     DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
@@ -48,9 +55,12 @@ from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as Dail
 from .daily_guardrail_usage_units import (
     DailyGuardrailUsageUnitsRowsRepository as DailyGuardrailUsageUnitsRowsRepository,
 )
+from .daily_organization_spend import DailyOrganizationSpendRowsRepository as DailyOrganizationSpendRowsRepository
 from .daily_policy_metrics import DailyPolicyMetricsRowsRepository as DailyPolicyMetricsRowsRepository
 from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
+from .daily_tag_spend import DailyTagSpendRowsRepository as DailyTagSpendRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
+from .daily_user_spend import DailyUserSpendRowsRepository as DailyUserSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
 from .deleted_verification_token import DeletedVerificationTokenRowsRepository as DeletedVerificationTokenRowsRepository
 from .deprecated_verification_token import (

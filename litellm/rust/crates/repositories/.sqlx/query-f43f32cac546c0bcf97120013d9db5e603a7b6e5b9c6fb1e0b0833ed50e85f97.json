@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AutoRouterBaselineComparison\" SET revision = $2::bigint, updated_at = CURRENT_TIMESTAMP, attempted_at = NULL WHERE scope = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f43f32cac546c0bcf97120013d9db5e603a7b6e5b9c6fb1e0b0833ed50e85f97"
+}

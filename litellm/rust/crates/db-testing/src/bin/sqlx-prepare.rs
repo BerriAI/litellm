@@ -4,10 +4,12 @@ use std::{
 };
 
 use litellm_db_testing::{Error, MigratedPostgres};
+use sqlx::Executor;
 
 #[tokio::main]
 async fn main() -> Result<ExitCode, Error> {
     let postgres = MigratedPostgres::start().await?;
+    add_legacy_team_spend_key(&postgres).await?;
     let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["sqlx", "prepare"])
         .args(env::args().skip(1))
@@ -23,4 +25,19 @@ async fn main() -> Result<ExitCode, Error> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+async fn add_legacy_team_spend_key(postgres: &MigratedPostgres) -> Result<(), Error> {
+    postgres
+        .pool()
+        .execute(
+            r#"ALTER TABLE "LiteLLM_DailyTeamSpend"
+               ADD COLUMN IF NOT EXISTS user_id text NOT NULL DEFAULT '',
+               ADD COLUMN IF NOT EXISTS ai_tool text NOT NULL DEFAULT '';
+           CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_DailyTeamSpend_dimensions_key"
+               ON "LiteLLM_DailyTeamSpend" (team_id, date, api_key, model, custom_llm_provider,
+                   mcp_namespaced_tool_name, endpoint, user_id, ai_tool)"#,
+        )
+        .await?;
+    Ok(())
 }

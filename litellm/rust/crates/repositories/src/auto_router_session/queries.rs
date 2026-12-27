@@ -6,6 +6,118 @@ pub(super) async fn first_record_by_api_key_and_session_id_by_last_turn_at_desc(
     Ok(sqlx::query_file_scalar!("src/auto_router_session/queries/first_record_by_api_key_and_session_id_by_last_turn_at_desc.sql", api_key, session_id).fetch_optional(executor).await?)
 }
 
+pub(super) async fn record_turn(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::RecordTurnParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::RecordTurnParams {
+        api_key,
+        session_id,
+        router_name,
+        router_type,
+        model,
+        turn_at,
+        total_tokens,
+        spend,
+        saved_spend,
+        classifier_cost,
+        covered,
+        cache_hit,
+        cache_ttl_seconds,
+        cache_touched,
+        tier,
+        baseline_model,
+        savings_estimated_turns,
+        savings_estimated_actual_spend,
+        savings_estimated_saved_spend,
+        user_id,
+        token_counts_recorded,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/auto_router_session/queries/record_turn.sql",
+        api_key,
+        session_id,
+        router_name,
+        router_type,
+        model,
+        turn_at,
+        total_tokens,
+        spend,
+        saved_spend,
+        classifier_cost,
+        covered,
+        cache_hit,
+        cache_ttl_seconds,
+        cache_touched,
+        tier,
+        baseline_model,
+        savings_estimated_turns,
+        savings_estimated_actual_spend,
+        savings_estimated_saved_spend,
+        user_id,
+        token_counts_recorded
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn record_user_turn(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::RecordUserTurnParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::RecordUserTurnParams {
+        api_key,
+        session_id,
+        router_name,
+        router_type,
+        model,
+        turn_at,
+        total_tokens,
+        spend,
+        saved_spend,
+        classifier_cost,
+        covered,
+        cache_hit,
+        cache_ttl_seconds,
+        cache_touched,
+        tier,
+        baseline_model,
+        savings_estimated_turns,
+        savings_estimated_actual_spend,
+        savings_estimated_saved_spend,
+        user_id,
+        token_counts_recorded,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/auto_router_session/queries/record_user_turn.sql",
+        api_key,
+        session_id,
+        router_name,
+        router_type,
+        model,
+        turn_at,
+        total_tokens,
+        spend,
+        saved_spend,
+        classifier_cost,
+        covered,
+        cache_hit,
+        cache_ttl_seconds,
+        cache_touched,
+        tier,
+        baseline_model,
+        savings_estimated_turns,
+        savings_estimated_actual_spend,
+        savings_estimated_saved_spend,
+        user_id,
+        token_counts_recorded
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

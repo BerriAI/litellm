@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH changes AS (\n    SELECT request_id, publication::jsonb AS publication\n    FROM jsonb_to_recordset($1::jsonb) AS x(request_id text, publication jsonb)\n)\nUPDATE \"LiteLLM_SpendLogs\" AS logs\nSET metadata = (COALESCE(logs.metadata::jsonb, '{}'::jsonb) - 'autorouter_baseline_observation') || (jsonb_build_object(\n    'autorouter_savings_estimate', changes.publication,\n    'autorouter_savings', CASE WHEN changes.publication->>'status' = 'estimated' THEN\n        (changes.publication->>'baseline_spend')::float8 - (changes.publication->>'actual_spend')::float8\n        ELSE NULL END\n) - ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))\nFROM changes WHERE logs.request_id = changes.request_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "947baa8782877f182620ff2f28720b7df3cef091714cb16177e9e03bddf31e47"
+}
