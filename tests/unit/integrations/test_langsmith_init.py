@@ -1125,3 +1125,44 @@ def test_an_upload_cut_off_by_its_closing_loop_is_sent_by_the_next_one(
 
     assert _sent_names(route)[-1] == ["first", "second"]
     assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_event", ["async_log_success_event", "async_log_failure_event"])
+async def test_runs_logged_during_an_upload_are_sent_right_after_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, log_event: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    first_upload_started: Final = asyncio.Event()
+    first_upload_may_finish: Final = asyncio.Event()
+
+    async def hold_the_first_upload(request: httpx.Request) -> httpx.Response:
+        if not first_upload_started.is_set():
+            first_upload_started.set()
+            await first_upload_may_finish.wait()
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(
+        side_effect=hold_the_first_upload
+    )
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.batch_size = 2
+
+    def log(name: str) -> asyncio.Task[None]:
+        return asyncio.create_task(getattr(logger, log_event)(_sync_event(name), None, datetime.now(), datetime.now()))
+
+    try:
+        full_batch: Final = [log("a"), log("b")]
+        await first_upload_started.wait()
+        late: Final = log("late")
+        await asyncio.sleep(0)
+        first_upload_may_finish.set()
+        await asyncio.gather(*full_batch, late)
+
+        assert _sent_names(route) == [["a", "b"], ["late"]]
+        assert logger.log_queue == []
+    finally:
+        if logger._flush_task is not None:
+            logger._flush_task.cancel()
+            await asyncio.gather(logger._flush_task, return_exceptions=True)

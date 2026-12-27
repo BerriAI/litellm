@@ -422,8 +422,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async success event.")
 
@@ -459,8 +458,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async failure event.")
 
@@ -740,6 +738,11 @@ class LangsmithLogger(CustomBatchLogger):
         with self._queue_lock:
             self.log_queue[:0] = queue_objects
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
+
+    async def _flush_when_due(self) -> None:
+        # An upload takes its runs out of the queue first, so a run logged during it follows it instead of the timer
+        if len(self.log_queue) >= self.batch_size or self.flush_lock.locked():
+            await self.flush_queue()
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:
