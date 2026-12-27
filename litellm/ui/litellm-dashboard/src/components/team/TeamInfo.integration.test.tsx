@@ -77,6 +77,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({
@@ -505,6 +509,27 @@ describe("TeamInfoView - member budget reset prompt", () => {
       expect.objectContaining({ teamID: "123", ownerUserID: "dev-example" }),
     );
     expect(networking.teamMemberUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("offers access-group models alongside the team's own models in a member's Allowed Models", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4o", "claude-haiku-4-5"],
+        access_group_models: ["claude-haiku-4-5", "gemini-2.5-pro"],
+      }) as TeamData,
+    );
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    await user.click(await screen.findByPlaceholderText("Leave empty to inherit all team models"));
+
+    expect(await screen.findByRole("option", { name: "gemini-2.5-pro" })).toBeInTheDocument();
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "gpt-4o",
+      "claude-haiku-4-5",
+      "gemini-2.5-pro",
+    ]);
   });
 
   it("holds the save behind the prompt when the default changes while a member has a custom budget", async () => {

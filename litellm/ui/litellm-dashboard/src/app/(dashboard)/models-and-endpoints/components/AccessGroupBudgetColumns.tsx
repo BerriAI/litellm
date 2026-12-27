@@ -22,11 +22,10 @@ import i18n from "@/i18n/i18n";
 const budgetDecimals = (maxBudget: number | null | undefined): number =>
   maxBudget != null && maxBudget > 0 && maxBudget < 0.01 ? 5 : 2;
 
-/**
- * A group name is a free-text path segment on the budget routes, so a `/` in it splits the path and
- * no encoding recovers it. Such a group is listed but its budget is unreachable.
- */
-export const isBudgetAddressable = (accessGroup: string): boolean => !accessGroup.includes("/");
+export const isBudgetAddressable = (accessGroup: string): boolean => {
+  if (!accessGroup.trim()) return false;
+  return accessGroup.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+};
 
 const writeBlockedReason = (
   accessGroup: ModelAccessGroup,
@@ -35,7 +34,7 @@ const writeBlockedReason = (
 ): string | undefined => {
   if (!canWrite) return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.notAdmin");
   if (!isBudgetAddressable(accessGroup.access_group)) {
-    return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.slashInName");
+    return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.unsafePathSegment");
   }
   return undefined;
 };

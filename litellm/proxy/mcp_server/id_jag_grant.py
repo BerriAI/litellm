@@ -73,7 +73,7 @@ def granted_scope(claim: object, *, mcp_resource: bool) -> GrantedScope | Subjec
     no claim is the full credential. With the MCP resource (``{base}/mcp``) as ``aud`` or as every
     ``resource``, the identity provider named that resource, so the credential is ceilinged to the
     MCP routes whatever the claim says: ``litellm:llm`` cannot be granted and is refused."""
-    if claim is not None and not isinstance(claim, str):
+    if claim is not None and (not isinstance(claim, str) or not claim.strip()):
         return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     requested: Final = frozenset(claim.split()) if claim else frozenset[str]()
     if any(scope.startswith("litellm:") and scope not in SCOPE_ROUTE_GROUPS for scope in requested):

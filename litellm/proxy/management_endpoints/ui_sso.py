@@ -92,6 +92,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
+    effective_user_role,
     email_belongs_to_another_user,
     find_sso_user_read_only,
     get_team_object,
@@ -113,6 +114,7 @@ from litellm.proxy.common_utils.admin_ui_utils import (
     is_admin_ui_disabled,
     show_missing_vars_in_env,
 )
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.html_forms.jwt_display_template import (
     jwt_display_template,
 )
@@ -642,7 +644,8 @@ def build_cli_sso_attribution_metadata(
         if not _is_safe_cli_sso_scalar_claim_value(raw_value):
             continue
 
-        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=raw_value)
+        value = raw_value.replace("\x00", "") if isinstance(raw_value, str) else raw_value
+        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=value)
 
     return metadata
 
@@ -693,7 +696,7 @@ async def _persist_cli_sso_user_metadata(
         )
         await _user_meta_db(UserRepository(prisma_client)).update_many(
             where={"user_id": user_id},
-            data={"metadata": merged_metadata},
+            data={"metadata": json.dumps(merged_metadata)},
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
@@ -1256,7 +1259,7 @@ async def _iap_dashboard_login(request: Request, return_to: str | None) -> Redir
         login_method="iap",
         premium_user=premium_user,
         auth_header_name=auth_header,
-        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(),
+        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(role),
         server_root_path=get_server_root_path(),
         password_reset_required=False,
     )
@@ -2152,6 +2155,17 @@ async def add_missing_team_member(
     if not missing_teams:
         return
     existing: Final = await existing_team_ids(missing_teams)
+    skipped_teams: Final = (
+        ()
+        if existing is None
+        else tuple(team_id for team_id in missing_teams if team_id not in existing and team_id != team_id_to_upsert)
+    )
+    if skipped_teams:
+        verbose_proxy_logger.warning(
+            "SSO login for user %s skipped IdP groups with no matching LiteLLM team: %s",
+            user_info.user_id,
+            skipped_teams,
+        )
     teams_to_add: Final = (
         missing_teams
         if existing is None
@@ -2163,13 +2177,24 @@ async def add_missing_team_member(
         await add_team_member(team_id, user_info)
 
 
-def get_disabled_non_admin_personal_key_creation():
+def get_disabled_non_admin_personal_key_creation(user_role: str | None) -> bool:
     key_generation_settings: Final = litellm.key_generation_settings
     if key_generation_settings is None:
         return False
     personal_key_generation: Final = key_generation_settings.get("personal_key_generation") or {}
     allowed_user_roles: Final = personal_key_generation.get("allowed_user_roles") or []
-    return bool("proxy_admin" in allowed_user_roles)
+    if "proxy_admin" not in allowed_user_roles:
+        return False
+    return user_role is None or user_role not in allowed_user_roles
+
+
+async def _role_enforced_on_key_creation(
+    prisma_client: PrismaClient, user_id: str | None, session_user_role: str, experimental_token_role: str | None
+) -> str:
+    if experimental_token_role is not None:
+        return experimental_token_role
+    stored_user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(user_id) if user_id else None
+    return session_user_role if stored_user is None else effective_user_role(stored_user.user_role).value
 
 
 async def get_existing_user_info_from_db(
@@ -2202,12 +2227,17 @@ async def get_existing_user_info_from_db(
     return user_info
 
 
-def sso_lookup_user_ids(alternate_user_id: str | None, provider_id: str | None) -> tuple[str, ...]:
-    """The nonblank ids an SSO sign-in can match an existing account by, the alternate id first"""
+def sso_lookup_user_ids(
+    alternate_user_id: str | None, provider_id: str | None, mapped_user_id: str | None = None
+) -> tuple[str, ...]:
+    """The nonblank ids an SSO sign-in can match an existing account by, the alternate id first and the id a
+    custom SSO handler mapped it to last"""
     return tuple(
-        user_id
-        for user_id in (alternate_user_id, provider_id)
-        if user_id is not None and not _is_blank_sso_user_id(user_id)
+        dict.fromkeys(
+            user_id
+            for user_id in (alternate_user_id, provider_id, mapped_user_id)
+            if user_id is not None and not _is_blank_sso_user_id(user_id)
+        )
     )
 
 
@@ -2239,7 +2269,9 @@ async def get_user_info_from_db(
     try:
         provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
         potential_user_ids: Final = sso_lookup_user_ids(
-            alternate_user_id, provider_id if isinstance(provider_id, str) else None
+            alternate_user_id,
+            provider_id if isinstance(provider_id, str) else None,
+            mapped_user_id if isinstance(mapped_user_id, str) else None,
         )
 
         user_email = normalize_email(
@@ -2263,6 +2295,11 @@ async def get_user_info_from_db(
             )
             if user_info is not None:
                 break
+        found_by_mapped_id_only: Final = (
+            user_info is not None
+            and user_info.user_id == mapped_user_id
+            and mapped_user_id not in (alternate_user_id, provider_id)
+        )
 
         verbose_proxy_logger.debug(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
@@ -2286,7 +2323,11 @@ async def get_user_info_from_db(
             user_defined_values=new_user_values,
             prisma_client=prisma_client,
             raise_database_outage=resolved_by_database_only,
+            role_from_handler=found_by_mapped_id_only,
         )
+        if user_info is not None and user_info.user_id is not None:
+            # auth serves the cached user, so a role this sign-in just changed must not outlive the update
+            await evict_and_broadcast(cache_keys=(user_info.user_id,), user_api_key_cache=user_api_key_cache)
 
         await SSOAuthenticationHandler.add_user_to_teams_from_sso_response(
             result=result,
@@ -2380,6 +2421,15 @@ def _build_sso_user_update_data(
             verbose_proxy_logger.info("Updating user %s role from SSO: %s", user_id, sso_role_str)
 
     return update_data
+
+
+def _with_handler_role(update_data: Mapping[str, object], handler_role: str | None) -> Mapping[str, object]:
+    """The update for an account a custom SSO handler mapped: its role is the handler's, never the provider's"""
+    role: Final = handler_role.value if isinstance(handler_role, LitellmUserRoles) else handler_role
+    return {
+        **{field: value for field, value in update_data.items() if field != "user_role"},
+        **({"user_role": role} if _should_use_role_from_sso_response(role) else {}),
+    }
 
 
 async def _sync_admitted_cli_sso_user(
@@ -4177,6 +4227,7 @@ class SSOAuthenticationHandler:
         user_defined_values: SSOUserDefinedValues | None,
         prisma_client: PrismaClient,
         raise_database_outage: bool = False,
+        role_from_handler: bool = False,
     ):
         """
         Connects the SSO Users to the User Table in LiteLLM DB
@@ -4187,11 +4238,16 @@ class SSOAuthenticationHandler:
         try:
             if user_info is not None:
                 user_id: Final = user_info.user_id
-                update_data: Final = _build_sso_user_update_data(
+                sso_update_data: Final = _build_sso_user_update_data(
                     result=result,
                     user_email=user_email,
                     user_id=user_id,
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
+                )
+                update_data: Final = (
+                    _with_handler_role(sso_update_data, user_defined_values.get("user_role"))
+                    if role_from_handler and user_defined_values is not None
+                    else sso_update_data
                 )
 
                 await _user_meta_db(UserRepository(prisma_client)).update_many(
@@ -4599,7 +4655,17 @@ class SSOAuthenticationHandler:
             await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
             await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
-        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+        session_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
+            await _role_enforced_on_key_creation(
+                prisma_client,
+                user_id if isinstance(user_id, str) else None,
+                session_user_role,
+                (user_defined_values["user_role"] or session_user_role)
+                if get_secret_bool("EXPERIMENTAL_UI_LOGIN")
+                else None,
+            )
+        )
         litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
 
         if get_secret_bool("EXPERIMENTAL_UI_LOGIN"):
@@ -4623,7 +4689,7 @@ class SSOAuthenticationHandler:
             user_id=cast(str, user_id),
             key=key,
             user_email=user_email,
-            user_role=user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            user_role=session_user_role,
             login_method="sso",
             premium_user=premium_user,
             auth_header_name=general_settings.get("litellm_key_header_name", "Authorization"),

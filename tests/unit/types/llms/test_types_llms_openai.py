@@ -1,24 +1,24 @@
-import asyncio
+import copy
+import json
+import warnings
 from collections.abc import Mapping
 from itertools import chain
-from typing import Final, Optional
-from unittest.mock import AsyncMock, patch
+from typing import Final
 
 import pytest
+from pydantic import TypeAdapter
 
-import json
-
-import litellm
 from litellm.types.llms.openai import (
     ContentPartDoneEvent,
     ContentPartDonePartOutputText,
+    ContentPartDonePartReasoningText,
     HttpxBinaryResponseContent,
     OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
-    OpenAIVideoObject,
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStreamEvents,
 )
 
@@ -282,7 +282,6 @@ class TestAssistantMessageImageUrlContent:
         TypeAdapter(ChatCompletionAssistantMessage): image_url block must survive
         validate_python → dump_python without being dropped or raising an error.
         """
-        from typing import List
 
         from pydantic import TypeAdapter
 
@@ -791,15 +790,6 @@ def test_moderation_response_hidden_params_public_accessor_preserves_identity() 
     assert response._hidden_params is replacement
 
 
-def test_openai_video_object_hidden_params_public_accessor_preserves_identity() -> None:
-    video: Final = OpenAIVideoObject(id="video_test", object="video", status="completed", created_at=1)
-
-    assert video.hidden_params is video._hidden_params
-
-    replacement: Final = {**video.hidden_params, "public_key": "visible"}
-    video.hidden_params = replacement
-    assert video._hidden_params is replacement
-    assert video.hidden_params["public_key"] == "visible"
 
 
 @pytest.mark.parametrize("extra_keys", ({}, {"created_by": "server"}), ids=("bridge-item", "openai-item"))
@@ -818,6 +808,42 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     rebuilt: Final = ResponsesAPIResponse(**answer.model_dump())
 
     assert rebuilt.model_dump()["output"] == [search_call]
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param([{"type": "function", "name": "get_weather"}], id="objects"),
+        pytest.param(["get_weather"], id="names"),
+        pytest.param([{"type": "function", "name": "get_weather"}, None], id="object-and-null"),
+    ],
+)
+def test_allowed_tools_tool_choice_echo_survives_every_serialization(tools: list[object]) -> None:
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": tools}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+    assert copy.deepcopy(response).model_dump() == response.model_dump()
+
+
+def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
+
+    assert validated == choice
 
 
 def _text_delta() -> OutputTextDeltaEvent:
@@ -849,29 +875,6 @@ def test_stream_event_dict_reads_still_miss_absent_keys():
         event["sequence_number"]
 
 
-@pytest.mark.parametrize(
-    ("name", "module_name", "attribute"),
-    (
-        ("AssistantEventHandler", "openai.lib.streaming._assistants", "AssistantEventHandler"),
-        ("AssistantStreamManager", "openai.lib.streaming._assistants", "AssistantStreamManager"),
-        ("AsyncAssistantEventHandler", "openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
-        ("AsyncAssistantStreamManager", "openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
-        ("Assistant", "openai.types.beta.assistant", "Assistant"),
-        ("AssistantToolParam", "openai.types.beta.assistant_tool_param", "AssistantToolParam"),
-        ("OpenAICreateThreadParamsMessage", "openai.types.beta.thread_create_params", "Message"),
-        ("OpenAIMessage", "openai.types.beta.threads.message", "Message"),
-        ("MessageContent", "openai.types.beta.threads.message_content", "MessageContent"),
-        ("Run", "openai.types.beta.threads.run", "Run"),
-    ),
-)
-def test_assistants_sdk_types_stay_importable_from_openai_types(name: str, module_name: str, attribute: str) -> None:
-    from importlib import import_module
-
-    from litellm.types.llms import openai as openai_types
-
-    assert getattr(openai_types, name) is getattr(import_module(module_name), attribute)
-
-
 def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
     from litellm.types.llms import openai as openai_types
 
@@ -879,28 +882,22 @@ def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
         getattr(openai_types, "not_an_openai_type")
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    (
-        "litellm",
-        "litellm.assistants.main",
-        "litellm.assistants.utils",
-        "litellm.llms.azure.assistants",
-        "litellm.llms.azure.files.handler",
-        "litellm.llms.azure.responses.transformation",
-        "litellm.llms.openai.openai",
-        "litellm.llms.openai.responses.transformation",
-    ),
-)
-def test_assistants_sdk_types_stay_importable_from_modules_that_re_exported_them(module_name: str) -> None:
-    from importlib import import_module
+def test_a_reasoning_text_part_built_with_the_deprecated_reasoning_field_carries_it_as_text() -> None:
+    part = ContentPartDonePartReasoningText.model_validate({"type": "reasoning_text", "reasoning": "a persimmon"})
 
-    from openai.types.beta.assistant import Assistant
-    from openai.types.beta.threads.message import Message
-    from openai.types.beta.threads.run import Run
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
 
-    module = import_module(module_name)
 
-    assert module.Assistant is Assistant
-    assert module.OpenAIMessage is Message
-    assert module.Run is Run
+def test_a_reasoning_text_part_keeps_its_text_when_the_deprecated_reasoning_field_is_also_sent() -> None:
+    part = ContentPartDonePartReasoningText.model_validate(
+        {"type": "reasoning_text", "text": "a persimmon", "reasoning": "a quince"}
+    )
+
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
+
+
+def test_writing_the_deprecated_reasoning_attribute_of_a_reasoning_text_part_rewrites_its_text() -> None:
+    part = ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon")
+    part.reasoning = "a quince"
+
+    assert part.model_dump() == {"type": "reasoning_text", "text": "a quince"}

@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -160,6 +161,7 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
+import { isRefusal, oauthClientMissingError } from "@/components/mcp_tools/types";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -240,6 +242,9 @@ export const getProxyBaseUrl = (): string => {
   const browserLocation = getWindowLocation();
   return browserLocation?.origin ?? "";
 };
+
+export const getServingProxyBaseUrl = (): string =>
+  controlPlaneProxyOrigin() ?? discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "";
 
 export const getRuntimeBackendBaseUrl = (): string | null => runtimeBackendBaseUrl;
 
@@ -380,12 +385,20 @@ export interface ProviderCredentialFieldMetadata {
 }
 
 export interface ProviderCreateInfo {
+  logo?: string | null;
   provider: string;
   provider_display_name: string;
   litellm_provider: string;
   default_model_placeholder?: string | null;
   credential_fields: ProviderCredentialFieldMetadata[];
 }
+
+export interface PluginProviderInfo extends ProviderCreateInfo {
+  models: string[];
+}
+
+export const getProviderPlugins = (accessToken: string) =>
+  gatewayApiClient.get<PluginProviderInfo[]>("/model/provider_plugins", { accessToken });
 
 export interface AgentCredentialFieldMetadata {
   key: string;
@@ -432,6 +445,7 @@ export interface LiteLLMWellKnownUiConfig {
   gateway_base_url?: string | null;
   auto_redirect_to_sso: boolean;
   admin_ui_disabled: boolean;
+  agent_discovery_enabled?: boolean;
   sso_configured: boolean;
   hide_default_credentials_hint?: boolean;
   is_control_plane?: boolean;
@@ -1197,6 +1211,7 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
@@ -1704,7 +1719,7 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean } = {},
+  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1712,14 +1727,14 @@ export const modelInfoCall = async (
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/v2/model/info` : `/v2/model/info`;
     const params = new URLSearchParams();
-    params.append("include_team_models", "true");
+    params.append("include_team_models", options.includeTeamModels === false ? "false" : "true");
     params.append("page", page.toString());
     params.append("size", size.toString());
     if (search && search.trim()) {
       params.append("search", search.trim());
     }
     if (modelName && modelName.trim()) {
-      params.append("model", modelName.trim());
+      params.append("model", modelName);
     }
     if (modelId && modelId.trim()) {
       params.append("modelId", modelId.trim());
@@ -1740,7 +1755,7 @@ export const modelInfoCall = async (
       params.append("exclude_auto_routers", "true");
     }
     if (accessGroup && accessGroup.trim()) {
-      params.append("access_group", accessGroup.trim());
+      params.append("access_group", accessGroup);
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
@@ -1763,7 +1778,7 @@ export const modelInfoCall = async (
     if (!response.ok) {
       let errorData = await response.text();
       errorData += `error shown=${ModelListerrorShown}`;
-      if (!ModelListerrorShown) {
+      if (!options.suppressToast && !ModelListerrorShown) {
         if (errorData.includes("No model list passed")) {
           errorData = i18n.t("networking.noModelsExist");
         }
@@ -2466,12 +2481,14 @@ export const credentialListCall = async (accessToken: string) => {
   }
 };
 
+const credentialNamePath = (credentialName: string) => credentialName.split("/").map(encodeURIComponent).join("/");
+
 export const credentialGetCall = async (accessToken: string, credentialName: string | null, modelId: string | null) => {
   try {
     let path = `/credentials`;
 
     if (credentialName) {
-      path += `/by_name/${credentialName}`;
+      path += `/by_name/${credentialNamePath(credentialName)}`;
     } else if (modelId) {
       path += `/by_model/${modelId}`;
     }
@@ -2487,7 +2504,7 @@ export const credentialGetCall = async (accessToken: string, credentialName: str
 
 export const credentialDeleteCall = async (accessToken: string, credentialName: string) => {
   try {
-    const data = await apiClient.delete(`/credentials/${credentialName}`, { accessToken });
+    const data = await apiClient.delete(`/credentials/${credentialNamePath(credentialName)}`, { accessToken });
     return data;
     // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
@@ -2564,7 +2581,7 @@ export const credentialUpdateCall = async (
       }
     }
 
-    const data = await apiClient.patch(`/credentials/${credentialName}`, {
+    const data = await apiClient.patch(`/credentials/${credentialNamePath(credentialName)}`, {
       accessToken,
       body: {
         ...formValues, // Include formValues in the request body
@@ -3585,9 +3602,9 @@ export const testMCPSemanticFilter = async (accessToken: string, model: string, 
   }
 };
 
-export const getGuardrailsList = async (accessToken: string) => {
+const fetchGuardrailsList = async (accessToken: string, query: string) => {
   try {
-    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list` : `/v2/guardrails/list`;
+    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list${query}` : `/v2/guardrails/list${query}`;
     const response = await fetch(v2Url, {
       method: "GET",
       headers: {
@@ -3627,6 +3644,11 @@ export const getGuardrailsList = async (accessToken: string) => {
     }
   }
 };
+
+export const getGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "");
+
+/** The guardrails that run for the person, which is what a picker offers. A role can read more than these. */
+export const getUsableGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "?usable_only=true");
 
 // Team guardrail submissions (admin)
 export interface GuardrailSubmissionItem {
@@ -4648,6 +4670,24 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   }
 };
 
+export const installMCPServers = async (
+  accessToken: string,
+  payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
+): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    if (isRefusal(error)) {
+      return {
+        imported: [],
+        skipped: [],
+        errors: payload.servers.map((name) => ({ name, error: error.message })),
+      };
+    }
+    return null;
+  }
+};
+
 export const updateMCPServer = async (accessToken: string, formValues: Record<string, any>) => {
   try {
     return await apiClient.put(`/v1/mcp/server`, { accessToken, body: formValues });
@@ -4764,9 +4804,13 @@ export const revokeMCPServerUserCredential = async (
   });
 };
 
-export const approveMCPServer = async (accessToken: string, serverId: string) => {
+const seenQuery = (seenAt?: string) => (seenAt ? `?expected_updated_at=${encodeURIComponent(seenAt)}` : "");
+
+export const approveMCPServer = async (accessToken: string, serverId: string, seenAt?: string) => {
   try {
-    const url = (proxyBaseUrl ? `${proxyBaseUrl}` : "") + `/v1/mcp/server/${encodeURIComponent(serverId)}/approve`;
+    const url =
+      (proxyBaseUrl ? `${proxyBaseUrl}` : "") +
+      `/v1/mcp/server/${encodeURIComponent(serverId)}/approve${seenQuery(seenAt)}`;
     const response = await fetch(url, {
       method: HTTP_REQUEST.PUT,
       headers: {
@@ -4777,7 +4821,7 @@ export const approveMCPServer = async (accessToken: string, serverId: string) =>
       const errorData = await response.json().catch(() => ({}));
       const errorMessage = deriveErrorMessage(errorData);
       handleError(errorMessage);
-      throw new Error(errorMessage);
+      throw new ApiError(errorMessage, response.status, errorData);
     }
     return response.json();
   } catch (error) {
@@ -4786,9 +4830,11 @@ export const approveMCPServer = async (accessToken: string, serverId: string) =>
   }
 };
 
-export const rejectMCPServer = async (accessToken: string, serverId: string, reviewNotes?: string) => {
+export const rejectMCPServer = async (accessToken: string, serverId: string, reviewNotes?: string, seenAt?: string) => {
   try {
-    const url = (proxyBaseUrl ? `${proxyBaseUrl}` : "") + `/v1/mcp/server/${encodeURIComponent(serverId)}/reject`;
+    const url =
+      (proxyBaseUrl ? `${proxyBaseUrl}` : "") +
+      `/v1/mcp/server/${encodeURIComponent(serverId)}/reject${seenQuery(seenAt)}`;
     const response = await fetch(url, {
       method: HTTP_REQUEST.PUT,
       headers: {
@@ -5863,32 +5909,7 @@ export const patchAgentCall = async (
     access_group_ids?: string[];
     kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
   },
-) => {
-  try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/v1/agents/${agentId}` : `/v1/agents/${agentId}`;
-
-    const response = await fetch(url, {
-      method: "PATCH",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(updateData),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      throw new Error("Failed to patch agent");
-    }
-
-    const data = await response.json();
-    return data;
-  } catch (error) {
-    console.error("Failed to update guardrail:", error);
-    throw error;
-  }
-};
+) => apiClient.patch(`/v1/agents/${agentId}`, { accessToken, body: updateData });
 
 export const updateGuardrailCall = async (
   accessToken: string,
@@ -6477,6 +6498,8 @@ export const registerMcpOAuthClient = async (
 
   const data = await response.json();
   if (!response.ok) {
+    const clientMissing = oauthClientMissingError(data);
+    if (clientMissing) throw clientMissing;
     const errorMessage = deriveErrorMessage(data) || data?.detail || "Failed to register OAuth client";
     throw new Error(errorMessage);
   }

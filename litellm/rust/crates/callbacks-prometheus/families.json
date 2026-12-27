@@ -633,7 +633,7 @@
     },
     {
       "declared": "litellm_overhead_latency_metric",
-      "documentation": "Latency overhead (milliseconds) added by LiteLLM processing",
+      "documentation": "Latency overhead (seconds) added by LiteLLM processing",
       "kind": "histogram",
       "labelnames": [
         "model_group",
@@ -1084,6 +1084,16 @@
         "requested_model",
         "model",
         "model_id",
+        "api_provider",
+        "reason"
+      ]
+    },
+    {
+      "declared": "litellm_provider_filtered_responses_total",
+      "documentation": "Successful responses whose output the provider's content filter blocked or cut short, by the provider's finish or block reason (content_filter when it gives no known one)",
+      "kind": "counter",
+      "labelnames": [
+        "model",
         "api_provider",
         "reason"
       ]
@@ -1846,6 +1856,11 @@
       "requested_model",
       "model",
       "model_id",
+      "api_provider",
+      "reason"
+    ],
+    "litellm_provider_filtered_responses_total": [
+      "model",
       "api_provider",
       "reason"
     ],

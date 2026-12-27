@@ -163,17 +163,18 @@ class LicenseCheck:
         seat_limit: Final = self.user_seat_limit()
         return seat_limit is not None and total_users > seat_limit
 
+    def team_limit(self) -> int | None:
+        if self.airgapped_license_data is None:
+            return None
+        max_teams: Final = self.airgapped_license_data.get("max_teams")
+        return max_teams if isinstance(max_teams, int) else None
+
     def is_team_count_over_limit(self, team_count: int) -> bool:
         """
         Check if the license is over the limit
         """
-        if self.airgapped_license_data is None:
-            return False
-
-        _max_teams_in_license: Final[int | None] = self.airgapped_license_data.get("max_teams")
-        if "max_teams" not in self.airgapped_license_data or not isinstance(_max_teams_in_license, int):
-            return False
-        return team_count > _max_teams_in_license
+        team_limit: Final = self.team_limit()
+        return team_limit is not None and team_count > team_limit
 
     def grants_feature(self, feature: str) -> bool:
         if self.airgapped_license_data is None:

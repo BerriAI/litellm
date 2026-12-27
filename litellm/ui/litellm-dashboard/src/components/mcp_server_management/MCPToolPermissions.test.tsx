@@ -197,6 +197,34 @@ describe("MCPToolPermissions", () => {
     );
   });
 
+  it.each([
+    ["the tool fetch fails", { tools: [], error: "auth_required", message: "Credentials required" }],
+    ["the server reports no tools", { tools: [], error: false }],
+  ])("should not offer Select All or Deselect All when %s", async (_case, toolsResponse) => {
+    const mockOnChange = vi.fn();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId, server_name: mockServerName, alias: mockServerName },
+    ]);
+    vi.mocked(networking.listMCPTools).mockResolvedValue(toolsResponse);
+
+    renderWithProviders(
+      <MCPToolPermissions
+        accessToken={mockAccessToken}
+        selectedServers={[mockServerId]}
+        toolPermissions={{}}
+        onChange={mockOnChange}
+      />,
+    );
+
+    expect(await screen.findByText(mockServerName)).toBeInTheDocument();
+    await waitFor(() => expect(networking.listMCPTools).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText("Loading tools...")).not.toBeInTheDocument());
+
+    expect(screen.queryByRole("button", { name: "Select All" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Deselect All" })).not.toBeInTheDocument();
+    expect(mockOnChange).not.toHaveBeenCalled();
+  });
+
   describe("wildcard all-tools grant", () => {
     const wildcardServerId = "server-1";
     const wildcardServer = { server_id: wildcardServerId, server_name: "Wildcard Server", alias: "Wildcard Server" };
