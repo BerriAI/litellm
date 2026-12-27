@@ -20,10 +20,8 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.core_helpers import (
     KeywordArguments,
-    attribute_or_none,
     dict_from_pairs,
     has_attributes,
-    require_attributes,
 )
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import (  # key request types; user request types; team request types; customer request types
@@ -158,18 +156,11 @@ def raise_budget_windows_unsupported() -> NoReturn:
 
 
 async def validate_scalar_budget_attachment(
-    prisma_client: PrismaClient, budget_id: str | None, tx: MemberWriteTx | None = None
+    prisma_client: PrismaClient, budget_id: str | None
 ) -> _PrismaBudgetRecord | None:
     if budget_id is None:
         return
-    table: Final = (
-        tx.litellm_budgettable
-        if tx is not None
-        else require_attributes(
-            attribute_or_none(prisma_client.writer_db, "litellm_budgettable"), _PrismaBudgetTable, "find_unique"
-        )
-    )
-    row: Final = await table.find_unique(where={"budget_id": budget_id})
+    row: Final = await database_rows.BudgetRowsRepository(prisma_client).record_by_budget_id(budget_id, use_writer=True)
     if row is not None:
         reject_budget_windows(row.model_dump())
     return row
@@ -363,8 +354,8 @@ async def handle_budget_for_entity(
             )
             new_budget_data: Final = prisma_client.jsonify_object({**budget_row.model_dump(exclude_none=True), **reset})
 
-            _budget: Final[_PrismaBudgetRecord] = await BudgetRepository(prisma_client).table.create(
-                data={
+            _budget: Final[_PrismaBudgetRecord] = await database_rows.BudgetRowsRepository(prisma_client).insert_values(
+                {
                     **new_budget_data,
                     "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,

@@ -1,4 +1,5 @@
 import math
+from typing import Protocol
 
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
@@ -652,7 +653,7 @@ async def update_organization(
     if reassigned_budget_id is not None:
         await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
 
-    updated_organization_row_json: Final = data.model_dump(exclude_none=True)
+    updated_organization_row_json: Final = data.model_dump(exclude_none=True, exclude={"organization_id"})
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
         existing_metadata: Final = existing_organization_row.metadata or {}
@@ -705,6 +706,11 @@ async def update_organization(
         await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
 
     return response
+
+
+class _ObjectPermissionRow(Protocol):
+    @property
+    def object_permission_id(self) -> str | None: ...
 
 
 async def handle_update_object_permission(

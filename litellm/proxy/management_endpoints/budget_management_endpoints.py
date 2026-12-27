@@ -356,7 +356,7 @@ async def update_budget(
         _WRITE_VALUES.validate_python(
             jsonify_object(
                 {
-                    **budget_obj.model_dump(exclude_unset=True),
+                    **budget_obj.model_dump(exclude_unset=True, exclude={"budget_id"}),
                     "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                 }
             )

@@ -863,7 +863,7 @@ async def _run_update_organization_v2(
     tx.litellm_budgettable = mock_prisma_client.db.litellm_budgettable
     tx.litellm_objectpermissiontable.upsert = AsyncMock()
     mock_prisma_client.db.tx = MagicMock(return_value=_FakeTxContext(tx))
-    mock_prisma_client.tx = tx
+    mock_prisma_client.transaction_rows = tx
 
     call_order = MagicMock()
     call_order.attach_mock(tx.litellm_objectpermissiontable.upsert, "permission_upsert")
@@ -1072,7 +1072,7 @@ async def test_v2_wires_object_permission_onto_org_write(monkeypatch):
         existing_object_permission_row=existing_row,
     )
 
-    upsert = prisma.tx.litellm_objectpermissiontable.upsert.await_args.kwargs
+    upsert = prisma.transaction_rows.litellm_objectpermissiontable.upsert.await_args.kwargs
     assert upsert["where"] == {"object_permission_id": "op-123"}
     assert upsert["data"]["update"]["mcp_servers"] == ["server-1"]
     assert upsert["data"]["update"]["vector_stores"] == ["vs-1"]
@@ -1091,10 +1091,10 @@ async def test_v2_object_permission_upsert_runs_inside_transaction(monkeypatch):
         existing_metadata={},
     )
 
-    prisma.tx.litellm_objectpermissiontable.upsert.assert_awaited_once()
+    prisma.transaction_rows.litellm_objectpermissiontable.upsert.assert_awaited_once()
     prisma.db.litellm_objectpermissiontable.upsert.assert_not_awaited()
 
-    upsert = prisma.tx.litellm_objectpermissiontable.upsert.await_args.kwargs
+    upsert = prisma.transaction_rows.litellm_objectpermissiontable.upsert.await_args.kwargs
     linked_id = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]["object_permission_id"]
     assert upsert["where"] == {"object_permission_id": linked_id}
     assert upsert["data"]["create"]["object_permission_id"] == linked_id
@@ -1113,7 +1113,7 @@ async def test_v2_clears_object_permission_when_sent_null(monkeypatch):
         existing_metadata={},
     )
 
-    prisma.tx.litellm_objectpermissiontable.upsert.assert_not_awaited()
+    prisma.transaction_rows.litellm_objectpermissiontable.upsert.assert_not_awaited()
     prisma.db.litellm_objectpermissiontable.find_unique.assert_not_awaited()
     write_data = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
     assert write_data["object_permission_id"] is None

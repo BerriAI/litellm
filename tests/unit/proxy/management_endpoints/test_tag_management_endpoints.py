@@ -17,6 +17,7 @@ from litellm.proxy.utils import PrismaClient
 from litellm.types.tag_management import TagNewRequest
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+from tests.unit.row_transactions import DirectClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -239,6 +240,29 @@ async def test_create_and_get_tag():
     finally:
         # Clean up dependency overrides
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_tag_deleted_during_an_edit_reports_not_found() -> None:
+    from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
+    from litellm.types.tag_management import TagUpdateRequest
+
+    tags: Final = SimpleNamespace(
+        find_unique=AsyncMock(return_value=SimpleNamespace(budget_id=None, models=[])),
+        update=AsyncMock(return_value=None),
+    )
+    client: Final = SimpleNamespace(db=SimpleNamespace(litellm_tagtable=tags))
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", client),
+        _tag_cache_doubles(),
+        pytest.raises(HTTPException) as error,
+    ):
+        await update_tag(
+            tag=TagUpdateRequest.model_validate({"name": "removed", "description": "new description"}),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    assert error.value.status_code == 404
+    assert "removed" in error.value.detail
 
 
 @pytest.mark.asyncio
@@ -1803,7 +1827,7 @@ async def test_add_tag_to_model_preserves_encrypted_fields():
         )
 
         # Call the function
-        await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag")
+        await _add_tag_to_model(DirectClient(mock_db), deployment.model_info.id, "test-tag")
 
         # Verify find_unique was called
         mock_db.litellm_proxymodeltable.find_unique.assert_called_once_with(where={"model_id": "model-123"})
@@ -1867,7 +1891,7 @@ async def test_add_tag_to_model_with_string_params():
         )
 
         # Call the function
-        await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag-2")
+        await _add_tag_to_model(DirectClient(mock_db), deployment.model_info.id, "test-tag-2")
 
         # Verify update was called
         update_call = mock_db.litellm_proxymodeltable.update.call_args
@@ -1919,7 +1943,7 @@ async def test_add_tag_to_model_no_duplicate_tags():
         )
 
         # Try to add an existing tag
-        await _add_tag_to_model(mock_db, deployment.model_info.id, "existing-tag")
+        await _add_tag_to_model(DirectClient(mock_db), deployment.model_info.id, "existing-tag")
 
         # Verify update was called
         update_call = mock_db.litellm_proxymodeltable.update.call_args
@@ -1959,7 +1983,7 @@ async def test_add_tag_to_model_model_not_found():
         )
 
         with pytest.raises(HTTPException) as exc_info:
-            await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag")
+            await _add_tag_to_model(DirectClient(mock_db), deployment.model_info.id, "test-tag")
 
         assert exc_info.value.status_code == 404
         assert "not found in database" in str(exc_info.value.detail)

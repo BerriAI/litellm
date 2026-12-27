@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 from litellm import Router
 from litellm.proxy import proxy_server
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
@@ -270,6 +269,7 @@ async def test_create_access_group_requires_model_names_or_model_ids():
     Test that creating an access group without model_names or model_ids fails.
     """
     from fastapi import HTTPException
+
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         create_model_group,
@@ -301,6 +301,7 @@ async def test_create_access_group_invalid_model_id_returns_400():
     Test that passing a non-existent model_id returns 400 error.
     """
     from fastapi import HTTPException
+
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         create_model_group,
@@ -494,6 +495,8 @@ async def test_delete_access_group_ignores_models_that_were_already_dead():
 async def test_create_access_group_read_through_recovers_model_created_on_sibling_replica():
     """Regression: an access group referencing a model that another replica just wrote
     to the DB must be created instead of 400ing until the periodic config reload."""
+    from types import SimpleNamespace
+
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         create_model_group,
@@ -501,8 +504,6 @@ async def test_create_access_group_read_through_recovers_model_created_on_siblin
     from litellm.types.proxy.management_endpoints.model_management_endpoints import (
         NewModelGroupRequest,
     )
-
-    from types import SimpleNamespace
 
     model_name = "e2e-ag-sibling-replica-model"
     db_row = SimpleNamespace(
@@ -1453,7 +1454,6 @@ async def test_updating_an_access_group_writes_only_the_deployments_that_join_or
     import json
 
     import litellm.proxy.proxy_server as proxy_server
-
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         update_access_group,
     )
@@ -2202,7 +2202,6 @@ async def test_updating_an_access_group_by_model_ids_reports_the_model_names_it_
 @pytest.mark.asyncio
 async def test_an_access_group_set_by_model_names_alone_reports_those_names_in_the_order_sent():
     import litellm.proxy.proxy_server as proxy_server
-
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import update_access_group
     from litellm.types.proxy.management_endpoints.model_management_endpoints import UpdateModelGroupRequest
 

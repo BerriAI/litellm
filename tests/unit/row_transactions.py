@@ -600,7 +600,20 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
-    db: Final = _target(client, "writer" if name in _CHANGES else "routed", use_writer)
+    routed: Final = name in {
+        "insert_permission",
+        "insert_membership",
+        "insert_project",
+        "assign_budget",
+        "change_project",
+        "change_permission",
+        "insert_organization",
+        "change_organization",
+        "insert_tag",
+        "change_tag",
+        "change_parameters",
+    }
+    db: Final = _target(client, "writer" if name in _CHANGES and not routed else "routed", use_writer)
     if (
         name.startswith("lock_")
         and name != "lock_app_definition"

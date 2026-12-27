@@ -9,23 +9,22 @@ This prevents teams within an organization from collectively exceeding the
 organization's budget limit.
 """
 
-import asyncio
-from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 import litellm
+from litellm.caching.caching import DualCache
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
+    Litellm_EntityType,
     LiteLLM_OrganizationTable,
+    LiteLLM_ProjectTableCachedObj,
+    LiteLLM_TagTable,
     LiteLLM_TeamTable,
     UserAPIKeyAuth,
 )
-from litellm.caching.caching import DualCache
-from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, LiteLLM_TagTable, Litellm_EntityType
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.hooks.model_max_budget_limiter import (
@@ -33,6 +32,8 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_spend_cache_key,
 )
 from litellm.proxy.utils import ProxyLogging
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio

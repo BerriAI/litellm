@@ -1,3 +1,5 @@
+import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -7,6 +9,8 @@ from litellm.proxy._types import DailyTagSpendTransaction
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import update_daily_tag_spend
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio
@@ -119,6 +123,7 @@ async def test_daily_tag_spend_retries_then_succeeds():
         }
     }
 
+    original: Final = dict(daily_spend_transactions["k"])
     with (
         patch("asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
         patch("random.uniform", return_value=0),
@@ -130,11 +135,14 @@ async def test_daily_tag_spend_retries_then_succeeds():
             daily_spend_transactions=daily_spend_transactions,
         )
 
-    upsert_attempts = [c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != rollup_lock_timeout_sql()]
+    upsert_attempts = [
+        c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != rollup_lock_timeout_sql()
+    ]
     assert len(upsert_attempts) == 4
     assert sleep_mock.await_count == 3
-    # The batch is one statement, so the successful attempt is a single call carrying
-    # the row rather than one call per key.
-    final_sql = prisma_client.db.execute_raw.await_args.args[0]
-    assert final_sql.count("ON CONFLICT") == 1
-    assert "prod-tag" in prisma_client.db.execute_raw.await_args.args[1:]
+    (committed,) = json.loads(upsert_attempts[-1].args[1])
+    assert (committed["tag"], committed["spend"], committed["api_requests"]) == (
+        original["tag"],
+        original["spend"],
+        original["api_requests"],
+    )

@@ -431,10 +431,11 @@ async def update_tag(
             **({"budget_id": budget_id} if budget_id != existing_tag.budget_id else {}),
         }
 
-        # Update tag in database
         updated_tag_record: Final = await database_rows.TagRowsRepository(prisma_client).change_tag(
             tag.name, update_data
         )
+        if updated_tag_record is None:
+            raise HTTPException(status_code=404, detail=f"Tag {tag.name} not found")
 
         await _evict_tag_cache_keys((AuthObject.tag(tag.name).key,))
 
