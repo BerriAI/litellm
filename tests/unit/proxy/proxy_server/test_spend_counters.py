@@ -26,6 +26,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
+from litellm.models.budget_window_spend import BudgetWindowSpend
+from litellm.proxy._types import Litellm_EntityType
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -277,7 +280,7 @@ async def test_get_current_spend_end_user_without_a_row_keeps_the_cached_spend(m
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_floors_window_against_spend_logs(monkeypatch):
+async def test_get_current_spend_floors_window_against_spend_logs(monkeypatch, rust_auth_stores: RustAuthStores):
     """Per-window counters have no DB row but aggregate from spend logs. A
     stale-low window counter is floored to (and repaired up to) the logged
     window spend, even though the caller's fallback is 0."""
@@ -304,9 +307,8 @@ async def test_get_current_spend_floors_window_against_spend_logs(monkeypatch):
     assert spend.commands[-1] == f"SETMAX {counter_key} 15.0"
 
 
-def _make_window_spend_prisma(row=None, spend_logs_total=0.0):
+def _make_window_spend_prisma(spend_logs_total: float) -> MagicMock:
     prisma = MagicMock()
-    prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=row)
     prisma.db.litellm_spendlogs.group_by = AsyncMock(
         return_value=[{"api_key": "tok", "_sum": {"spend": spend_logs_total}}]
     )
@@ -314,17 +316,16 @@ def _make_window_spend_prisma(row=None, spend_logs_total=0.0):
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_floors_window_against_maintained_row(monkeypatch):
+async def test_get_current_spend_floors_window_against_maintained_row(monkeypatch, rust_auth_stores: RustAuthStores):
     """The floor re-check runs every few seconds per pod, so the window branch
     must read the maintained row and leave the unindexed spend-logs scan alone."""
     from datetime import timezone
-    from types import SimpleNamespace
 
-    window_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    fake_prisma = _make_window_spend_prisma(
-        row=SimpleNamespace(window_start=window_start, spend=15.0),
-        spend_logs_total=100.0,
+    window_start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rust_auth_stores.budget_window_spend.reader[(Litellm_EntityType.KEY.value, "tok", "7d")] = BudgetWindowSpend(
+        window_start=window_start, spend=15.0
     )
+    fake_prisma: Final = _make_window_spend_prisma(spend_logs_total=100.0)
     counter_key = "spend:key:tok:window:7d"
     spend = _spend_counters(monkeypatch, redis={counter_key: 2.0})
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
@@ -346,17 +347,16 @@ async def test_get_current_spend_floors_window_against_maintained_row(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_floors_window_against_logs_when_row_stale(monkeypatch):
+async def test_get_current_spend_floors_window_against_logs_when_row_stale(monkeypatch, rust_auth_stores: RustAuthStores):
     """A row left behind at a crossed window boundary must not be read as the
     current window's spend; the aggregate stays the fallback."""
     from datetime import timedelta, timezone
-    from types import SimpleNamespace
 
-    window_start = datetime(2026, 1, 8, tzinfo=timezone.utc)
-    fake_prisma = _make_window_spend_prisma(
-        row=SimpleNamespace(window_start=window_start - timedelta(days=7), spend=999.0),
-        spend_logs_total=15.0,
+    window_start: Final = datetime(2026, 1, 8, tzinfo=timezone.utc)
+    rust_auth_stores.budget_window_spend.reader[(Litellm_EntityType.KEY.value, "tok", "7d")] = BudgetWindowSpend(
+        window_start=window_start - timedelta(days=7), spend=999.0
     )
+    fake_prisma: Final = _make_window_spend_prisma(spend_logs_total=15.0)
     _spend_counters(monkeypatch, redis_default=2.0)
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
 

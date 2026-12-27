@@ -9962,6 +9962,7 @@ async def test_reseed_spend_from_db_skips_window_variant_keys():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_window_spend_counter_reseeds_from_spend_logs_on_counter_miss():
     from litellm.proxy.proxy_server import _apply_spend_counter_increments
     from litellm.proxy.spend_tracking.legacy_spend_counters import _prepare_window_spend_counter_increment
@@ -9969,7 +9970,6 @@ async def test_window_spend_counter_reseeds_from_spend_logs_on_counter_miss():
     counter_cache = SpendCounterStore(connect(None).spend_counters())
     window_start = datetime.now(timezone.utc) - timedelta(hours=1)
     fake_prisma = MagicMock()
-    fake_prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(
         return_value=[{"api_key": "key-window", "_sum": {"spend": 2.25}}]
     )
@@ -10029,6 +10029,7 @@ async def test_init_spend_counter_redis_clean_miss_skips_stale_in_memory(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_window_spend_counter_redis_clean_miss_skips_stale_in_memory(monkeypatch):
     import litellm.proxy.proxy_server as ps
 
@@ -10036,7 +10037,6 @@ async def test_window_spend_counter_redis_clean_miss_skips_stale_in_memory(monke
     spend = FakeSpendCounters(memory={counter_key: 100.0})
     window_start = datetime.now(timezone.utc) - timedelta(hours=1)
     fake_prisma = MagicMock()
-    fake_prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(
         return_value=[{"api_key": "key-window-stale-local", "_sum": {"spend": 2.25}}]
     )
@@ -10066,6 +10066,7 @@ async def test_window_spend_counter_redis_clean_miss_skips_stale_in_memory(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_window_spend_counter_seed_asks_the_store_to_increment_a_lost_seed(monkeypatch):
     """A window seed that loses SET NX to a counter which then vanishes is added with INCRBYFLOAT, so a racing
     pod's seed is never dropped; the primary counters answer with the seed instead."""
@@ -10081,7 +10082,6 @@ async def test_window_spend_counter_seed_asks_the_store_to_increment_a_lost_seed
 
     spend = RecordingSeeds()
     fake_prisma = MagicMock()
-    fake_prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(
         return_value=[{"api_key": "key-window-concurrent-seed", "_sum": {"spend": 2.25}}]
     )

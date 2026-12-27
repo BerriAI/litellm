@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -238,32 +237,6 @@ async def test_reservation_holds_cost_against_cached_org_and_project_budgets(spe
     ]
     assert spend_counter_store.get_local("spend:org:org-budgeted") == pytest.approx(reserved_cost)
     assert spend_counter_store.get_local("spend:project:project-budgeted") == pytest.approx(reserved_cost)
-
-
-class _AnnualWindowDatabase:
-    def __init__(self) -> None:
-        self.db = self
-        self.litellm_budgetwindowspend = self
-        self.litellm_spendlogs = self
-        self.start: datetime | None = None
-        self.spend = 0.0
-        self.scans = 0
-
-    async def execute_raw(self, sql: str, *parameters: object) -> int:
-        start: Final = parameters[3]
-        assert isinstance(start, datetime)
-        self.start = start
-        self.spend = 0.0
-        return 1
-
-    async def find_unique(self, **query: object) -> SimpleNamespace:
-        return SimpleNamespace(window_start=self.start, spend=self.spend)
-
-    async def group_by(self, **query: object) -> list[dict[str, object]]:
-        self.scans += 1
-        return [{"api_key": "calendar-key", "_sum": {"spend": 0.0}}]
-
-
 
 
 LEGACY_KEY: Final = "spend:key:legacy"

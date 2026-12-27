@@ -719,30 +719,6 @@ def test_legacy_window_start_uses_database_millisecond_precision(duration: str, 
     assert get_budget_window_start(window) == start.replace(microsecond=123000)
 
 
-class _AnnualWindowDatabase:
-    def __init__(self) -> None:
-        self.db = self
-        self.litellm_budgetwindowspend = self
-        self.litellm_spendlogs = self
-        self.start: datetime | None = None
-        self.spend = 0.0
-        self.scans = 0
-
-    async def execute_raw(self, sql: str, *parameters: object) -> int:
-        start: Final = parameters[3]
-        assert isinstance(start, datetime)
-        self.start = start
-        self.spend = 0.0
-        return 1
-
-    async def find_unique(self, **query: object) -> SimpleNamespace:
-        return SimpleNamespace(window_start=self.start, spend=self.spend)
-
-    async def group_by(self, **query: object) -> list[dict[str, object]]:
-        self.scans += 1
-        return [{"api_key": "calendar-key", "_sum": {"spend": 0.0}}]
-
-
 @pytest.mark.asyncio
 async def test_reservation_counts_a_pdf_with_the_deployment_behind_a_gpt_named_group() -> None:
     from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_model

@@ -714,6 +714,7 @@ async def test_dashboard_batches_require_own_model_grants(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_dashboard_admitted_team_reservation_does_not_deny_same_team_fallback(
     monkeypatch: pytest.MonkeyPatch, teams: None
 ) -> None:
@@ -725,7 +726,6 @@ async def test_dashboard_admitted_team_reservation_does_not_deny_same_team_fallb
     owner: Final = LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=[limited.team_id])
     _billing_database(monkeypatch, owner)
     counter: Final = auth_checks.team_window_counter(limited.team_id, "30d")
-    proxy_server.prisma_client.db.litellm_budgetwindowspend.find_unique = AsyncMock(return_value=None)
     proxy_server.prisma_client.db.litellm_spendlogs.group_by = AsyncMock(return_value=[])
     proxy_server.spend_counter_store.set_local(counter, 0.0)
     token: Final = UserAPIKeyAuth(
