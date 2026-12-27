@@ -489,29 +489,27 @@ class DeploymentAffinityCheck(CustomLogger):
     ) -> bool:
         """Whether the caller is already pinned, under the other name of a group mixing shared and
         team-scoped deployments, to a deployment still in that group. A second pin for the deployment a
-        failover reached would otherwise outrank the first one after its deployment recovers. A request
-        through a team's public name reads only that team's pin, so it is left alone."""
+        failover reached would otherwise outrank the first one after its deployment recovers. Only the
+        deployments the requested route reaches count, so a request through a team's public name, which
+        reads that team's pin alone, still saves it."""
         deployment_name: Final = self.get_served_deployment_name(request_kwargs)
         metadata_dicts: Final = self._iter_metadata_dicts(request_kwargs)
-        served_team_model: Final = self._team_model(request_kwargs.get("model_info"))
-        if self.deployments_named is None or deployment_name is None:
-            return False
-        public_name: Final = None if served_team_model is None else served_team_model[1]
         requested: Final = self._first_metadata_value(metadata_dicts, "model_group")
-        if public_name is not None and public_name != deployment_name and public_name == requested:
+        if self.deployments_named is None or self.registered_deployment_ids is None:
             return False
-        team_ids: Final = frozenset(
-            team_id
-            for team_id in (
-                self.get_served_team_id(request_kwargs),
-                self._first_metadata_value(metadata_dicts, "user_api_key_team_id"),
+        if deployment_name is None or requested is None:
+            return False
+        route_ids: Final = frozenset(
+            self.registered_deployment_ids(
+                requested,
+                self.get_served_team_id(request_kwargs)
+                or self._first_metadata_value(metadata_dicts, "user_api_key_team_id"),
             )
-            if team_id is not None
         )
         reachable: Final = tuple(
             deployment
             for deployment in self.deployments_named(deployment_name)
-            if (team_model := self._team_model(deployment.get("model_info"))) is None or team_model[0] in team_ids
+            if (as_str_mapping(deployment.get("model_info")) or {}).get("id") in route_ids
         )
         for other_group in self._get_stable_model_map_keys_from_deployments(reachable):
             if other_group == pin_group:

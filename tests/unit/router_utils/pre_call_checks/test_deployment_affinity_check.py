@@ -1830,8 +1830,10 @@ async def test_a_group_only_affinity_setting_pins_callers_served_by_the_team_dep
 
 
 @pytest.mark.asyncio
-async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_public_name():
+@pytest.mark.parametrize("requested", ["public-g", "an-alias-of-public-g"])
+async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_public_name(requested: str):
     router: Final = litellm.Router(
+        model_group_alias={"an-alias-of-public-g": "public-g"},
         model_list=[
             _mock_deployment("shared"),
             *({**MIXED_TEAM_DEPLOYMENT, "model_info": {**MIXED_TEAM_DEPLOYMENT["model_info"], "id": name}} for name in "ab"),
@@ -1846,7 +1848,7 @@ async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_publ
     served: Final = [
         (
             await router.acompletion(
-                model="public-g",
+                model=requested,
                 messages=[{"role": "user", "content": "hi"}],
                 metadata={"user_api_key_hash": "caller-1", "user_api_key_team_id": "team-1"},
             )
