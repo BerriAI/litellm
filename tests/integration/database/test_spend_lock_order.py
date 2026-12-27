@@ -3,21 +3,20 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Final
 
 import psycopg
 import pytest
 import pytest_asyncio
-from prisma import Prisma
 
 from litellm.proxy._types import DBSpendUpdateTransactions
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
-from litellm.proxy.utils import ProxyLogging
-from litellm.repositories import unit_of_work
+from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories import transactions, unit_of_work
 from tests.integration._support.database import scratch_database
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
 _KEY: Final = "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683"
@@ -47,7 +46,7 @@ _SEED: Final = (
     "INSERT INTO \"LiteLLM_TeamMembership\" (team_id, user_id, budget_id) VALUES ('team', 'user', 'budget')",
     "INSERT INTO \"LiteLLM_OrganizationMembership\" (organization_id, user_id) VALUES ('org', 'user')",
     f"INSERT INTO \"LiteLLM_VerificationToken\" (token, budget_id) VALUES ('{_KEY}', 'budget')",
-    "INSERT INTO \"LiteLLM_ProjectTable\" (project_id, budget_id, created_by, updated_by) "
+    'INSERT INTO "LiteLLM_ProjectTable" (project_id, budget_id, created_by, updated_by) '
     "VALUES ('project', 'budget', 't', 't')",
     "INSERT INTO \"LiteLLM_TagTable\" (tag_name, budget_id) VALUES ('tag', 'budget')",
     "INSERT INTO \"LiteLLM_ModelAccessGroupBudgetTable\" (access_group_name, budget_id) VALUES ('group', 'budget')",
@@ -57,8 +56,18 @@ _SEED: Final = (
 @pytest.fixture(scope="module")
 def schema_sql() -> str:
     return subprocess.run(
-        [sys.executable, "-I", "-m", "prisma", "migrate", "diff", "--from-empty", "--to-schema-datamodel",
-         str(_ROOT / "litellm/schema.prisma"), "--script"],
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "prisma",
+            "migrate",
+            "diff",
+            "--from-empty",
+            "--to-schema-datamodel",
+            str(_ROOT / "litellm/schema.prisma"),
+            "--script",
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -76,39 +85,40 @@ def database(schema_sql: str) -> Iterator[str]:
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def ledger(database: str) -> AsyncIterator[Prisma]:
-    client: Final = Prisma(datasource={"url": database})
-    await client.connect()
-    try:
+async def ledger(database: str) -> AsyncIterator[PrismaClient]:
+    async with connected_proxy_database(database) as client:
         yield client
-    finally:
-        await client.disconnect()
 
 
-async def _apply_charges(client: Prisma, updates: DBSpendUpdateTransactions = _CHARGES) -> None:
-    async with client.tx() as transaction:
-        await DBSpendUpdateWriter().apply_accounting_entities(client, ProxyLogging(UserApiKeyCache()), transaction, updates)
+async def _apply_charges(client: PrismaClient, updates: DBSpendUpdateTransactions = _CHARGES) -> None:
+    async with transactions.transaction(client) as transaction:
+        await DBSpendUpdateWriter().apply_accounting_entities(
+            client, ProxyLogging(UserApiKeyCache()), transaction, updates
+        )
 
 
-async def _ledger_waits_for_a_lock(url: str, blocker: int) -> None:
+async def _waiting_writer(url: str, blocker: int) -> int:
     with psycopg.connect(url, autocommit=True) as observer:
         for _ in range(200):
-            if observer.execute(
-                "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+            if waiter := observer.execute(
+                "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
                 (blocker,),
             ).fetchone():
-                return
+                return int(waiter[0])
             await asyncio.sleep(0.05)
-    raise AssertionError("the ledger never waited on the other writer")
+    raise AssertionError("the concurrent writer never waited for its lock")
 
 
 def _spend(url: str) -> Sequence[object]:
     with psycopg.connect(url) as connection:
-        return connection.execute(
-            'SELECT (SELECT spend FROM "LiteLLM_UserTable"), (SELECT spend FROM "LiteLLM_TeamTable"), '
-            '(SELECT spend FROM "LiteLLM_TeamMembership"), (SELECT spend FROM "LiteLLM_VerificationToken"), '
-            '(SELECT spend FROM "LiteLLM_OrganizationTable"), (SELECT spend FROM "LiteLLM_ProjectTable")'
-        ).fetchone() or ()
+        return (
+            connection.execute(
+                'SELECT (SELECT spend FROM "LiteLLM_UserTable"), (SELECT spend FROM "LiteLLM_TeamTable"), '
+                '(SELECT spend FROM "LiteLLM_TeamMembership"), (SELECT spend FROM "LiteLLM_VerificationToken"), '
+                '(SELECT spend FROM "LiteLLM_OrganizationTable"), (SELECT spend FROM "LiteLLM_ProjectTable")'
+            ).fetchone()
+            or ()
+        )
 
 
 _Writer = Callable[[psycopg.Connection[tuple[object, ...]]], None]
@@ -120,7 +130,9 @@ def _roster_first(connection: psycopg.Connection[tuple[object, ...]]) -> None:
 
 def _roster_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
     connection.execute("SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = 'user' FOR UPDATE")
-    connection.execute("UPDATE \"LiteLLM_TeamTable\" SET members_with_roles = members_with_roles WHERE team_id = 'team'")
+    connection.execute(
+        "UPDATE \"LiteLLM_TeamTable\" SET members_with_roles = members_with_roles WHERE team_id = 'team'"
+    )
 
 
 def _access_group_first(connection: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -128,33 +140,37 @@ def _access_group_first(connection: psycopg.Connection[tuple[object, ...]]) -> N
 
 
 def _access_group_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
-    connection.execute(f"UPDATE \"LiteLLM_VerificationToken\" SET access_group_ids = ARRAY['ag'] WHERE token = '{_KEY}'")
+    connection.execute(
+        f"UPDATE \"LiteLLM_VerificationToken\" SET access_group_ids = ARRAY['ag'] WHERE token = '{_KEY}'"
+    )
 
 
-def _cascade_first(connection: psycopg.Connection[tuple[object, ...]]) -> None:
-    connection.execute(unit_of_work._LOCK_BUDGET_ORGS_SQL.replace("$1", "%s"), (["budget"],))
+@pytest.mark.asyncio(loop_scope="function")
+async def test_a_cascade_waiting_on_a_tag_commits_before_a_concurrent_charge(
+    database: str, ledger: PrismaClient
+) -> None:
+    async def reset() -> None:
+        async with unit_of_work.budget_cascade_unit_of_work(ledger, ("budget",)) as batch:
+            batch.tags.queue_resets(("budget",), {})
 
-
-def _cascade_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
-    for statement in (
-        unit_of_work._LOCK_BUDGET_MEMBERSHIPS_SQL,
-        unit_of_work._LOCK_BUDGET_KEYS_SQL,
-        unit_of_work._LOCK_BUDGET_PROJECTS_SQL,
-        unit_of_work._LOCK_BUDGET_TAGS_SQL,
-        unit_of_work._LOCK_BUDGET_ACCESS_GROUPS_SQL,
-    ):
-        connection.execute(statement.replace("$1", "%s"), (["budget"],))
-    connection.execute("UPDATE \"LiteLLM_TagTable\" SET spend = 0 WHERE budget_id = 'budget'")
+    async with asyncio.TaskGroup() as tasks:
+        with psycopg.connect(database) as gate:
+            gate.execute('SELECT 1 FROM "LiteLLM_TagTable" WHERE budget_id=%s FOR UPDATE', ("budget",))
+            tasks.create_task(reset())
+            reset_pid: Final = await _waiting_writer(database, gate.info.backend_pid)
+            tasks.create_task(_apply_charges(ledger))
+            await _waiting_writer(database, reset_pid)
+    assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
 
 @pytest.mark.parametrize(
     ("first", "rest"),
-    [(_roster_first, _roster_rest), (_access_group_first, _access_group_rest), (_cascade_first, _cascade_rest)],
-    ids=["team_roster", "access_group", "budget_cascade"],
+    [(_roster_first, _roster_rest), (_access_group_first, _access_group_rest)],
+    ids=["team_roster", "access_group"],
 )
 @pytest.mark.asyncio(loop_scope="function")
 async def test_charges_wait_for_a_concurrent_writer_instead_of_deadlocking(
-    database: str, ledger: Prisma, first: _Writer, rest: _Writer
+    database: str, ledger: PrismaClient, first: _Writer, rest: _Writer
 ) -> None:
     """The other writer takes its first lock, the ledger starts and must block holding nothing the other writer
     needs next, so the other writer finishes and the charge lands once after it."""
@@ -162,7 +178,7 @@ async def test_charges_wait_for_a_concurrent_writer_instead_of_deadlocking(
         writer.execute("SET lock_timeout = '10s'")
         first(writer)
         charges: Final = asyncio.create_task(_apply_charges(ledger))
-        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        await _waiting_writer(database, writer.info.backend_pid)
         await asyncio.to_thread(rest, writer)
         writer.commit()
     await asyncio.wait_for(charges, timeout=20)
@@ -171,7 +187,9 @@ async def test_charges_wait_for_a_concurrent_writer_instead_of_deadlocking(
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_deleting_a_customer_organization_does_not_deadlock_with_accounting(database: str, ledger: Prisma) -> None:
+async def test_deleting_a_customer_organization_does_not_deadlock_with_accounting(
+    database: str, ledger: PrismaClient
+) -> None:
     with psycopg.connect(database) as seed:
         seed.execute(
             'INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id, created_by, updated_by) '
@@ -198,7 +216,7 @@ async def test_deleting_a_customer_organization_does_not_deadlock_with_accountin
                 ("customer",),
             )
             _ = tasks.create_task(_apply_charges(ledger, charges))
-            await _ledger_waits_for_a_lock(database, deleting.info.backend_pid)
+            await _waiting_writer(database, deleting.info.backend_pid)
             deleted: Final = await asyncio.to_thread(
                 deleting.execute,
                 'DELETE FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = %s',
@@ -209,9 +227,9 @@ async def test_deleting_a_customer_organization_does_not_deadlock_with_accountin
     assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
 
-async def _rename(client: Prisma) -> None:
+async def _rename(client: PrismaClient) -> None:
     await sync_model_allowlists_for_renamed_model(
-        SimpleNamespace(db=client),
+        client,
         model_id="deployment",
         old_name="old-model",
         new_name="new-model",
@@ -221,7 +239,9 @@ async def _rename(client: Prisma) -> None:
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_a_model_rename_waits_for_a_roster_change_instead_of_deadlocking(database: str, ledger: Prisma) -> None:
+async def test_a_model_rename_waits_for_a_roster_change_instead_of_deadlocking(
+    database: str, ledger: PrismaClient
+) -> None:
     """The roster change holds the team lock and the user row, so the rename must wait before it locks the team
     row the roster change updates next."""
     with psycopg.connect(database, autocommit=True) as seed:
@@ -232,7 +252,7 @@ async def test_a_model_rename_waits_for_a_roster_change_instead_of_deadlocking(d
         _roster_first(writer)
         writer.execute("SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = 'user' FOR UPDATE")
         rename: Final = asyncio.create_task(_rename(ledger))
-        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        await _waiting_writer(database, writer.info.backend_pid)
         await asyncio.to_thread(_roster_rest, writer)
         writer.commit()
     await asyncio.wait_for(rename, timeout=20)

@@ -16,7 +16,7 @@ from typing import (
     Literal,
     Protocol,
     TypeAlias,
-    TypeVar,  # noqa: TID251  # generated Prisma raw-query signatures need a structural protocol boundary
+    TypeVar,
 )
 
 from pydantic import TypeAdapter
