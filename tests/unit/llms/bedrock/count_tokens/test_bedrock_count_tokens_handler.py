@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 from typing import Final
 from unittest.mock import AsyncMock
@@ -90,20 +91,67 @@ async def test_handle_count_tokens_request_fetches_the_beta_settings_off_the_eve
         )
     )
 
+    model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    request_data: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+    }
+
     result = await BedrockCountTokensHandler().handle_count_tokens_request(
-        request_data={
-            "model": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "messages": [{"role": "user", "content": "hi"}],
-            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
-        },
+        request_data=request_data,
         litellm_params={"aws_region_name": "us-west-2"},
-        resolved_model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        resolved_model=model,
         client=client,
     )
 
     assert result == {"input_tokens": 7}
+    assert json.loads(
+        client.post.call_args.kwargs["data"]
+    ) == BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        request_data=request_data, model=model
+    ), "the count sent a different body than one shaped with the beta settings loaded"
     assert len(fetch_thread_ids) == 1, "the count never read the remote beta settings, so this proves nothing"
     assert fetch_thread_ids[0] != loop_thread_id, "the beta settings were fetched on the event loop thread"
+
+
+@pytest.mark.asyncio
+async def test_handle_count_tokens_request_without_a_beta_flag_never_fetches_the_beta_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain count needs no beta settings, so it must not wait on a fetch that can take the whole timeout."""
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
+    fetched_urls: Final[list[str]] = []
+
+    def record_fetch(url: str, timeout: float) -> httpx.Response:
+        fetched_urls.append(url)
+        raise httpx.ConnectTimeout("timed out", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(anthropic_beta_headers_manager.httpx, "get", record_fetch)
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    client.post = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"inputTokens": 7},
+            request=httpx.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/"),
+        )
+    )
+    model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+    result = await BedrockCountTokensHandler().handle_count_tokens_request(
+        request_data={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        litellm_params={"aws_region_name": "us-west-2"},
+        resolved_model=model,
+        client=client,
+    )
+
+    assert result == {"input_tokens": 7}
+    assert fetched_urls == []
 
 
 def _count_tokens_in_us_west_2(request: httpx.Request) -> httpx.Response:

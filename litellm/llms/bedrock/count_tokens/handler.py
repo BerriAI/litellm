@@ -4,6 +4,7 @@ AWS Bedrock CountTokens API handler.
 Simplified handler leveraging existing LiteLLM Bedrock infrastructure.
 """
 
+from functools import partial
 from typing import Any, Final
 
 import httpx
@@ -11,10 +12,9 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.anthropic_beta_headers_manager import aload_beta_headers_config
+from litellm.anthropic_beta_headers_manager import abuild_with_beta_headers_config
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.llms.anthropic.common_utils import is_claude_model_target
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.count_tokens.transformation import BedrockCountTokensConfig
@@ -140,11 +140,11 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
 
             verbose_logger.debug("Retrieved AWS region: %s", aws_region_name)
 
-            if is_claude_model_target("bedrock", resolved_model):
-                await aload_beta_headers_config()
             # Transform request to Bedrock format (supports both Converse and InvokeModel)
-            bedrock_request: Final = self.transform_anthropic_to_bedrock_count_tokens(
-                request_data=request_data, model=resolved_model
+            bedrock_request: Final = await abuild_with_beta_headers_config(
+                partial(
+                    self.transform_anthropic_to_bedrock_count_tokens, request_data=request_data, model=resolved_model
+                )
             )
 
             verbose_logger.debug("Transformed request: %s", bedrock_request)

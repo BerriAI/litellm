@@ -26,8 +26,9 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from functools import cache
 from importlib.resources import files
 from typing import Final, Literal, TypeAlias, TypeVar
@@ -44,6 +45,7 @@ _BETA_HEADERS_CONFIG: dict[str, object] | None = None
 _BETA_HEADERS_CONFIG_LOCK: Final = threading.Lock()
 _BETA_HEADERS_CONFIG_LOADER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-beta-headers-config")
 _BACKGROUND_LOAD_IN_FLIGHT: Final = threading.Lock()
+_LOADING_FORBIDDEN: Final[ContextVar[bool]] = ContextVar("litellm_beta_headers_config_loading_forbidden", default=False)
 
 BetaHeadersConfig: TypeAlias = Mapping[str, str | Mapping[str, str | None]]
 _BETA_HEADERS_CONFIG_ADAPTER: Final = TypeAdapter(BetaHeadersConfig)
@@ -52,6 +54,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 BetaPlacement: TypeAlias = Literal["header", "body"]
 _HEADER_ONLY_COLUMN_SUFFIX: Final = "_header_only"
 _HeadersT = TypeVar("_HeadersT", bound=MutableMapping[str, str])
+_BuiltT = TypeVar("_BuiltT")
 
 
 class GetAnthropicBetaHeadersConfig:
@@ -195,6 +198,9 @@ def _load_beta_headers_config() -> dict:
     if _BETA_HEADERS_CONFIG is not None:
         return _BETA_HEADERS_CONFIG
 
+    if _LOADING_FORBIDDEN.get():
+        raise BetaHeadersConfigNotLoadedError
+
     with _BETA_HEADERS_CONFIG_LOCK:
         if _BETA_HEADERS_CONFIG is not None:
             return _BETA_HEADERS_CONFIG
@@ -207,9 +213,27 @@ def _load_beta_headers_config() -> dict:
         return _BETA_HEADERS_CONFIG
 
 
+class BetaHeadersConfigNotLoadedError(Exception):
+    pass
+
+
 async def aload_beta_headers_config() -> None:
     if _BETA_HEADERS_CONFIG is None:
         await asyncio.get_running_loop().run_in_executor(_BETA_HEADERS_CONFIG_LOADER, _load_beta_headers_config)
+
+
+async def abuild_with_beta_headers_config(build: Callable[[], _BuiltT]) -> _BuiltT:
+    """Run `build` on the event loop. When it reads a config that is not loaded yet, load the config on the loader
+    thread and run `build` again, so the fetch never blocks the loop and a `build` that reads nothing never waits"""
+    token: Final = _LOADING_FORBIDDEN.set(True)
+    try:
+        return build()
+    except BetaHeadersConfigNotLoadedError:
+        _LOADING_FORBIDDEN.set(False)
+        await aload_beta_headers_config()
+        return build()
+    finally:
+        _LOADING_FORBIDDEN.reset(token)
 
 
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
