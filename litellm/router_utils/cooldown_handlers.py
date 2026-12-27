@@ -1244,7 +1244,9 @@ def _is_claude_oauth_token(api_key: object) -> bool:
     from litellm.secret_managers.main import get_secret_str
 
     own_key: Final = (
-        get_secret_str(api_key) if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX) else api_key
+        get_secret_str(api_key, default_value="")
+        if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX)
+        else api_key
     )
     return isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
 
@@ -1287,13 +1289,19 @@ def _call_credential_values(model_call_details: Mapping[str, object]) -> Mapping
 def _configured_by_precedence(
     deployment: Deployment, router_defaults: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
-    credential_name: Final = deployment.litellm_params.litellm_credential_name
+    """The router defaults, the deployment's params, and the named credentials either of them sets."""
+    default_credential_name: Final = router_defaults.get("litellm_credential_name")
     return (
         router_defaults,
         _CREDENTIAL_VALUES_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True)),
-        _CREDENTIAL_VALUES_ADAPTER.validate_python(
-            CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else {}
-        ),
+        _named_credential_values(deployment.litellm_params.litellm_credential_name),
+        _named_credential_values(default_credential_name if isinstance(default_credential_name, str) else None),
+    )
+
+
+def _named_credential_values(credential_name: str | None) -> Mapping[str, object]:
+    return _CREDENTIAL_VALUES_ADAPTER.validate_python(
+        CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else {}
     )
 
 
