@@ -352,7 +352,7 @@ class LLMCallEvent:
             operation=operation,
             provisional_span_name=f"{operation.value} {model}".strip(),
             time_to_first_chunk_seconds=time_to_first_chunk_seconds(kwargs),
-            completion_start_seconds=_epoch_seconds(kwargs.get("completion_start_time")),
+            completion_start_seconds=_completion_start_seconds(kwargs),
             trace=trace,
             session_id=caller_session_id(kwargs, trace),
             caller_user_id=caller_user_id_in_call(kwargs),
@@ -455,6 +455,19 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
     explicit: Final = as_str(params.get("litellm_session_id"))
     echoes_trace_id: Final = explicit is not None and any(as_str(body.get("trace_id")) == explicit for body in bodies)
     return (None if echoes_trace_id else explicit) or trace.session_id or None
+
+
+def _completion_start_seconds(kwargs: Mapping[str, object]) -> float | None:
+    """The first chunk a provider streamed, since a span never starts before its provider call.
+
+    An earlier round answered from the cache stamps a first chunk that predates the span.
+    """
+    first_chunk_came_from_cache: Final = kwargs.get("first_token_api_call_start_time", ...) is None
+    return _epoch_seconds(
+        core_helpers.completion_start_time_of_last_provider_call(kwargs)
+        if first_chunk_came_from_cache
+        else kwargs.get("completion_start_time")
+    )
 
 
 def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:

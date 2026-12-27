@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -105,8 +106,6 @@ def test_registry_parent_integrity_no_orphans():
         assert spec.role is role
         if spec.parent is not None:
             assert spec.parent in SPAN_REGISTRY
-
-
 
 
 def test_llm_call_span_name():
@@ -1877,3 +1876,24 @@ def test_upstream_address_port(resource, expected):
     origin yields nothing at all because the redactor rebuilds it without its brackets;
     both are why the mapper gates ``rpc.system`` on the complete pair."""
     assert _upstream_address_port(resource) == expected
+
+
+def test_a_span_opened_after_a_cached_first_round_reports_the_first_chunk_of_its_own_provider_call() -> None:
+    cached_first_chunk_at: Final = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    follow_up_call_started_at: Final = datetime(2026, 1, 1, 0, 0, 4, tzinfo=timezone.utc)
+    follow_up_first_chunk_at: Final = datetime(2026, 1, 1, 0, 0, 5, tzinfo=timezone.utc)
+
+    event: Final = LLMCallEvent.from_dict(
+        {
+            "completion_start_time": cached_first_chunk_at,
+            "first_token_api_call_start_time": None,
+            "api_call_start_time": follow_up_call_started_at,
+            "last_provider_call_completion_start_time": follow_up_first_chunk_at,
+        }
+    )
+
+    assert event.upstream_start_seconds == follow_up_call_started_at.timestamp()
+    assert event.completion_start_seconds == follow_up_first_chunk_at.timestamp(), (
+        "the first chunk predates the provider call the span starts at"
+    )
+    assert event.time_to_first_chunk_seconds is None
