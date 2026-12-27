@@ -2614,6 +2614,27 @@ async def test_lakera_error_keeps_lakeras_body_for_callbacks_that_read_the_respo
 
 
 @pytest.mark.asyncio
+async def test_lakera_error_with_an_empty_body_still_names_the_guardrail() -> None:
+    request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
+    empty_404: Final = httpx.HTTPStatusError(
+        "Lakera error", request=request, response=httpx.Response(404, request=request)
+    )
+    guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
+    guardrail.async_handler = MagicMock(post=AsyncMock(side_effect=empty_404))
+
+    with pytest.raises(BaseLLMException) as raised:
+        await guardrail.call_v2_guard(
+            messages=[{"role": "user", "content": "hello"}], request_data={"metadata": {}}, event_type="pre_call"
+        )
+
+    assert (raised.value.status_code, raised.value.message, raised.value.response.content) == (
+        400,
+        "Guardrail 'lakera-guard' failed: Lakera returned 404: ",
+        b"",
+    )
+
+
+@pytest.mark.asyncio
 async def test_repeated_lakera_rejections_raise_the_same_message() -> None:
     guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
     guardrail.async_handler = _rejected_key_handler(401)

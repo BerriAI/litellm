@@ -2758,7 +2758,7 @@ def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
     text_choices: Final = [
         text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
     ]
-    return text_choices if text_choices or not choices else [TextChoices()]
+    return text_choices or [TextChoices()]
 
 
 class TextCompletionResponse(OpenAIObject):
@@ -4970,6 +4970,7 @@ class LlmProviders(str, Enum):
     V0 = "v0"
     VISPARK = "vispark"
     MORPH = "morph"
+    OPENCODE = "opencode"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
     INCEPTION = "inception"
