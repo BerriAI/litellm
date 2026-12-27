@@ -1088,9 +1088,17 @@ async def test_opencode_2_offers_web_search_only_with_a_configured_provider(perm
     assert offered == [False, True, False]
 
 
-async def test_opencode_2_full_mode_allows_everything_but_web_search_without_a_provider() -> None:
-    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions="full"))
-    assert rules == {"*": "allow", "websearch": "deny"}
+@pytest.mark.parametrize(
+    ("config", "denied"),
+    [({}, {"question", "websearch"}), ({"websearch": {"provider": "exa"}}, {"question"})],
+    ids=["no_search_provider", "search_provider"],
+)
+async def test_opencode_2_full_mode_denies_only_tools_that_need_a_person_to_answer(
+    config: Mapping[str, object], denied: set[str]
+) -> None:
+    options: Final = OpenCodeOptions(config=config)
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions="full", options=options))
+    assert rules == {"*": "allow", **dict.fromkeys(denied, "deny")}
 
 
 @pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.2.7\n"])
