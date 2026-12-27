@@ -3410,6 +3410,7 @@ class TestGigachatProxyRoute:
         mock_user_api_key_dict.spend = 0.0
         mock_proxy_logging_obj = MagicMock()
         mock_proxy_logging_obj.during_call_hook = AsyncMock(return_value=None)
+        mock_proxy_logging_obj.record_unscanned_reasoning_before_dispatch = AsyncMock(return_value=None)
         mock_proxy_logging_obj.update_request_status = AsyncMock(return_value=None)
         mock_proxy_logging_obj.post_call_response_headers_hook = AsyncMock(
             return_value={"x-test-callback-header": "callback-value"}
