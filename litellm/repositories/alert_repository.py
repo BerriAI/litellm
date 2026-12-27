@@ -30,6 +30,7 @@ from litellm.models.alert import (
     AlertSummary,
     AlertSummaryGroup,
     AlertView,
+    MetricEvidence,
 )
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
 
@@ -57,6 +58,7 @@ class _HistoryRow(BaseModel):
     failed: int
     response_ms: int
     timed: int
+    gateway_http: bool = False
 
     def point(self, kind: str) -> AlertHistoryPoint | None:
         if self.date is None or (kind == "latency" and not self.timed) or (kind == "reliability" and not self.requests):
@@ -111,10 +113,23 @@ _HISTORY_SOURCES: Final[
 }
 
 
+# The edge counts redirects as failures. A client following a redirect sends a
+# second request, so exclude the redirect from both sides of the alert ratio.
+GATEWAY_HTTP_COUNTS: Final = """(
+    SELECT g.date, g.successful_requests,
+        GREATEST(0, g.failed_requests - COALESCE(redirects.total, 0)) AS failed_requests
+    FROM "LiteLLM_DailyGatewayRequests" g
+    LEFT JOIN LATERAL (
+        SELECT SUM(f.failed_requests) AS total FROM "LiteLLM_DailyGatewayFailedRequests" f
+        WHERE (f.date, f.category, f.route) = (g.date, g.category, g.route)
+          AND f.status_code BETWEEN 300 AND 399
+    ) redirects ON TRUE
+)"""
+
+
 def _history_sql(scope: AlertResourceType) -> LiteralString:
     table, resource, requests, metadata, name = _HISTORY_SOURCES[scope]
-    condition: Final = " AND r.type <> 'reliability'" if scope == "gateway" else ""
-    usage: Final = f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date,
+    usage: Final = f"""SELECT r.id, LEFT({name}, 1024) AS resource_name, d.date, FALSE AS gateway_http,
         COALESCE(SUM(d.spend), 0)::float8 AS spend,
         COALESCE(SUM(d.{requests}), 0)::bigint AS requests,
         COALESCE(SUM(d.failed_requests), 0)::bigint AS failed,
@@ -123,16 +138,16 @@ def _history_sql(scope: AlertResourceType) -> LiteralString:
     FROM requested r
     LEFT JOIN {table} d ON {resource} = r.resource_id AND d.date BETWEEN r.start AND r.day
     {metadata}
-    WHERE r.resource_type = '{scope}'{condition}
+    WHERE r.resource_type = '{scope}'
     GROUP BY r.id, LEFT({name}, 1024), d.date"""
     if scope != "gateway":
         return usage
     return f"""{usage} UNION ALL
-    SELECT r.id, 'Gateway' AS resource_name, d.date, 0::float8 AS spend,
+    SELECT r.id, 'Gateway' AS resource_name, d.date, TRUE AS gateway_http, 0::float8 AS spend,
         COALESCE(SUM(d.successful_requests + d.failed_requests), 0)::bigint AS requests,
         COALESCE(SUM(d.failed_requests), 0)::bigint AS failed, 0::bigint AS response_ms, 0::bigint AS timed
     FROM requested r
-    LEFT JOIN "LiteLLM_DailyGatewayRequests" d ON r.resource_id = 'gateway' AND d.date BETWEEN r.start AND r.day
+    LEFT JOIN {GATEWAY_HTTP_COUNTS} d ON r.resource_id = 'gateway' AND d.date BETWEEN r.start AND r.day
     WHERE r.resource_type = 'gateway' AND r.type = 'reliability'
     GROUP BY r.id, d.date"""
 
@@ -328,8 +343,29 @@ class AlertRepository:
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
 
 
-def _view(alert: Alert, rows: tuple[_HistoryRow, ...]) -> AlertView:
+def _history(alert: Alert, rows: tuple[_HistoryRow, ...]) -> tuple[_HistoryRow, ...]:
     history: Final = tuple(row for row in rows if row.id == alert.id)
+    if alert.resource_type != "gateway" or alert.type != "reliability":
+        return history
+
+    # Older alerts have no source tag. Keep the usage series only when it
+    # alone reproduces the saved sample size and failure rate.
+    evidence: Final = alert.evidence
+    matches: Final = {
+        row.gateway_http
+        for row in history
+        if isinstance(evidence, MetricEvidence)
+        and row.date == alert.window_start.date()
+        and row.requests == evidence.sample_size
+        and row.requests > 0
+        and min(1.0, row.failed / row.requests) == evidence.value
+    }
+    use_http: Final = matches != {False}
+    return tuple(row for row in history if row.gateway_http == use_http)
+
+
+def _view(alert: Alert, rows: tuple[_HistoryRow, ...]) -> AlertView:
+    history: Final = _history(alert, rows)
     points: Final = tuple(point for row in history if (point := row.point(alert.type)) is not None)
     return AlertView.model_validate(
         {

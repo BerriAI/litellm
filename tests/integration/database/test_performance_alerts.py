@@ -148,6 +148,7 @@ async def fixture() -> AsyncIterator[Fixture]:
                 (pattern, built.key("slow")),
             )
             write_rows('DELETE FROM "LiteLLM_DailyGatewayRequests" WHERE route LIKE %s', (pattern,))
+            write_rows('DELETE FROM "LiteLLM_DailyGatewayFailedRequests" WHERE route LIKE %s', (pattern,))
             write_rows('DELETE FROM "LiteLLM_DailyModelUsage" WHERE model_group LIKE %s', (pattern,))
             write_rows('DELETE FROM "LiteLLM_UserTable" WHERE user_id LIKE %s', (pattern,))
             write_rows(
@@ -190,6 +191,42 @@ async def test_tool_failures_only_alert_on_the_model_when_http_succeeds(fixture:
     await fixture.sweep()
     assert fixture.saved() == {(tool, "reliability"): ("model", "open")}
     assert _gateway_reliability(gateway) == ()
+
+
+@pytest.mark.asyncio
+async def test_gateway_excludes_redirects_from_both_counts(fixture: Fixture, gateway: Gateway) -> None:
+    _seed_http(fixture.prefix, successes=450, failures=550)
+    for status, failures in ((307, 500), (400, 25), (503, 25)):
+        write_rows(
+            'INSERT INTO "LiteLLM_DailyGatewayFailedRequests"'
+            " (date, category, route, status_code, failed_requests, updated_at) VALUES (%s, 'mcp', %s, %s, %s, now())",
+            (DAY.isoformat(), fixture.prefix, status, failures),
+        )
+    await fixture.sweep()
+    (alert,) = _gateway_reliability(gateway)
+    assert alert.evidence == MetricEvidence(value=0.1, baseline=0.01, unit="ratio", sample_size=500)
+    assert alert.history and alert.history[-1].value == 0.1
+
+
+@pytest.mark.asyncio
+async def test_previous_gateway_alert_keeps_matching_usage_history(fixture: Fixture, gateway: Gateway) -> None:
+    _seed("model", fixture.prefix, STEADY, Day(failed=750))
+    _seed_http(fixture.prefix, successes=1000, failures=0)
+    end: Final = datetime(2026, 1, 9, tzinfo=timezone.utc)
+    saved: Final = await fixture.alerts.record(
+        AlertDetection(
+            type="reliability",
+            resource_type="gateway",
+            resource_id="gateway",
+            window_start=end - timedelta(days=1),
+            window_end=end,
+            evidence=MetricEvidence(value=0.75, baseline=0.01, unit="ratio", sample_size=1000),
+        )
+    )
+    (alert,) = _gateway_reliability(gateway)
+    assert alert.evidence == saved.evidence
+    assert alert.history is not None
+    assert tuple(point.value for point in alert.history) == (0.01,) * 7 + (0.75,)
 
 
 @pytest.mark.asyncio

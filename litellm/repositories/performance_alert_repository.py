@@ -26,7 +26,7 @@ from litellm.models.performance_alert import (
     detect,
 )
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.repositories.alert_repository import record_alerts
+from litellm.repositories.alert_repository import GATEWAY_HTTP_COUNTS, record_alerts
 from litellm.repositories.config_repository import ConfigRepository
 
 if TYPE_CHECKING:
@@ -143,7 +143,7 @@ def _with_gateway_http_counts(usage: LiteralString) -> LiteralString:
             COALESCE(SUM(failed_requests) FILTER (WHERE date = $1), 0)::bigint AS failed,
             COALESCE(SUM(failed_requests) FILTER (WHERE date < $1), 0)::bigint AS base_failed,
             COUNT(DISTINCT date) FILTER (WHERE date < $1 AND successful_requests + failed_requests > 0) AS active_days
-        FROM "LiteLLM_DailyGatewayRequests"
+        FROM {GATEWAY_HTTP_COUNTS} counts
         WHERE date BETWEEN $2 AND $1
     ) http"""
 
