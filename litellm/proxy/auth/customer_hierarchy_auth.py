@@ -330,11 +330,7 @@ async def get_customer_scopes_for_accounting(
         ("customer_member", ids.customer_member_id),
     )
     scopes: Final = tuple(
-        [
-            await _accounting_scope(key, entity_id, known, now)
-            for key, entity_id in identities
-            if entity_id is not None
-        ]
+        [await _accounting_scope(key, entity_id, known, now) for key, entity_id in identities if entity_id is not None]
     )
     return tuple(scope for scope in scopes if scope is not None)
 
