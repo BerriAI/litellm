@@ -764,4 +764,24 @@ impl RustConfigRepository {
             })?,
         )
     }
+    #[pyo3(signature = (criteria, *, use_writer=false))]
+    fn first_matching_record<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .first_matching_record(&criteria, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

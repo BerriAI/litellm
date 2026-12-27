@@ -1110,6 +1110,157 @@ impl RustUserRepository {
             })?,
         )
     }
+    #[pyo3(signature = (sso_user_id, *, use_writer=false))]
+    fn record_by_sso_user_id_with_organization_memberships<'py>(
+        &self,
+        py: Python<'py>,
+        sso_user_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_sso_user_id_with_organization_memberships(
+                        &sso_user_id,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, *, use_writer=false))]
+    fn matching_users<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .matching_users(&criteria, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_email, *, use_writer=false))]
+    fn records_by_user_email<'py>(
+        &self,
+        py: Python<'py>,
+        user_email: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_user_email(&user_email, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (reset_at, take, *, use_writer=false))]
+    fn due_for_reset<'py>(
+        &self,
+        py: Python<'py>,
+        reset_at: chrono::DateTime<chrono::Utc>,
+        take: Option<i32>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .due_for_reset(reset_at, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (take, skip, *, use_writer=false))]
+    fn users_and_key_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        take: Option<i64>,
+        skip: Option<i64>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .users_and_key_aliases(take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, *, use_writer=false))]
+    fn first_matching_record<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .first_matching_record(&criteria, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn upsert_user<'py>(
+        &self,
+        py: Python<'py>,
+        insert_values: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let insert_values = super::json_document("insert_values", insert_values)?;
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_user(&insert_values, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (to_jsonb(r) - 'lens_self_opted_out' - 'lens_admin_excluded') || jsonb_build_object(\n    'budget_limits', r.\"budget_limits\"::text,\n    'last_breach_check_at', to_char(r.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'teams', COALESCE(to_jsonb(r.\"teams\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_cache_controls', COALESCE(to_jsonb(r.\"allowed_cache_controls\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'organization_memberships', (\n        SELECT COALESCE(jsonb_agg(to_jsonb(j0) || jsonb_build_object(\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )), '[]'::jsonb)\n        FROM \"LiteLLM_OrganizationMembership\" AS j0\n        WHERE j0.\"user_id\" = r.\"user_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_UserTable\" AS r\nWHERE r.\"sso_user_id\" IS NOT DISTINCT FROM $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "39f3baf978ff31a2e6dc72bda776300f03dd14bbc3e7820aa710c861fa64dcaa"
+}

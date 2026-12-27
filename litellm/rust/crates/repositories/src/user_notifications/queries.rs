@@ -8,6 +8,30 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn insert_request_if_new(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user_notifications/queries/insert_request_if_new.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_request_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    request_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user_notifications/queries/record_by_request_id.sql",
+        request_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

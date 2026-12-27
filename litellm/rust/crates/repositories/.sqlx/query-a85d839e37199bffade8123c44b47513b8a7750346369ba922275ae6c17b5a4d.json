@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SpendLogs\" AS r (\"request_id\", \"call_type\", \"api_key\", \"spend\", \"total_tokens\", \"prompt_tokens\", \"completion_tokens\", \"startTime\", \"endTime\", \"request_duration_ms\", \"completionStartTime\", \"model\", \"model_id\", \"model_group\", \"custom_llm_provider\", \"api_base\", \"user\", \"metadata\", \"cache_hit\", \"cache_key\", \"request_tags\", \"team_id\", \"organization_id\", \"end_user\", \"requester_ip_address\", \"messages\", \"response\", \"session_id\", \"status\", \"mcp_namespaced_tool_name\", \"billing_agent_id\", \"agent_id\", \"proxy_server_request\", \"litellm_call_id\", \"created_at\", \"updated_at\")\nSELECT v.\"request_id\",\n        v.\"call_type\",\n        CASE WHEN $1::jsonb ? 'api_key' THEN v.\"api_key\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        CASE WHEN $1::jsonb ? 'total_tokens' THEN v.\"total_tokens\" ELSE 0 END,\n        CASE WHEN $1::jsonb ? 'prompt_tokens' THEN v.\"prompt_tokens\" ELSE 0 END,\n        CASE WHEN $1::jsonb ? 'completion_tokens' THEN v.\"completion_tokens\" ELSE 0 END,\n        v.\"startTime\",\n        v.\"endTime\",\n        v.\"request_duration_ms\",\n        v.\"completionStartTime\",\n        CASE WHEN $1::jsonb ? 'model' THEN v.\"model\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'model_id' THEN v.\"model_id\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'model_group' THEN v.\"model_group\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'custom_llm_provider' THEN v.\"custom_llm_provider\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'api_base' THEN v.\"api_base\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'user' THEN v.\"user\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'metadata' THEN ($1::jsonb ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'cache_hit' THEN v.\"cache_hit\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'cache_key' THEN v.\"cache_key\" ELSE '' END,\n        CASE WHEN $1::jsonb ? 'request_tags' THEN ($1::jsonb ->> 'request_tags')::jsonb ELSE '[]'::jsonb END,\n        v.\"team_id\",\n        v.\"organization_id\",\n        v.\"end_user\",\n        v.\"requester_ip_address\",\n        CASE WHEN $1::jsonb ? 'messages' THEN ($1::jsonb ->> 'messages')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'response' THEN ($1::jsonb ->> 'response')::jsonb ELSE '{}'::jsonb END,\n        v.\"session_id\",\n        v.\"status\",\n        v.\"mcp_namespaced_tool_name\",\n        v.\"billing_agent_id\",\n        v.\"agent_id\",\n        CASE WHEN $1::jsonb ? 'proxy_server_request' THEN ($1::jsonb ->> 'proxy_server_request')::jsonb ELSE '{}'::jsonb END,\n        v.\"litellm_call_id\",\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\nFROM jsonb_populate_record(NULL::\"LiteLLM_SpendLogs\", $1::jsonb) AS v\nON CONFLICT (\"request_id\") DO NOTHING\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'startTime', to_char(r.\"startTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'endTime', to_char(r.\"endTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'completionStartTime', to_char(r.\"completionStartTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'metadata', r.\"metadata\"::text,\n    'request_tags', r.\"request_tags\"::text,\n    'messages', r.\"messages\"::text,\n    'response', r.\"response\"::text,\n    'proxy_server_request', r.\"proxy_server_request\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a85d839e37199bffade8123c44b47513b8a7750346369ba922275ae6c17b5a4d"
+}

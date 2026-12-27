@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('last_breach_check_at', to_char(result.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'budget_reset_at', to_char(result.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'updated_at', to_char(result.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT u.*, json_agg(v.key_alias) AS key_aliases\nFROM \"LiteLLM_UserTable\" AS u\nLEFT JOIN \"LiteLLM_VerificationToken\" AS v ON u.user_id = v.user_id\nGROUP BY u.user_id\nORDER BY u.spend DESC\nLIMIT $1 OFFSET $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4cf0ac64e7a871da0519b5ea4570ee5fab50b6a4fa84601a3f7ecbe8be9cfa1e"
+}

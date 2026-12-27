@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustEndUserRepository
 
 if TYPE_CHECKING:
@@ -117,3 +118,41 @@ class EndUserRowsRepository:
         return await self._repository.budget_metrics_count(
             include_default, use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def upsert_end_user(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_EndUserTable":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.upsert_end_user(
+            encode_fields(
+                insert_values,
+                (
+                    "user_id",
+                    "alias",
+                    "spend",
+                    "spend_reset_window",
+                    "allowed_model_region",
+                    "default_model",
+                    "models",
+                    "budget_id",
+                    "object_permission_id",
+                    "blocked",
+                ),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "alias",
+                    "spend",
+                    "spend_reset_window",
+                    "allowed_model_region",
+                    "default_model",
+                    "models",
+                    "budget_id",
+                    "object_permission_id",
+                    "blocked",
+                ),
+            ),
+        )
+        return LiteLLM_EndUserTable.model_validate_json(stored)

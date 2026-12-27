@@ -1044,6 +1044,104 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn lock_teams_for_delete(
+        &self,
+        teams: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_teams_for_delete(db, teams).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_selected_teams(&self, teams: &[String]) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_selected_teams(db, teams).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn due_for_reset(
+        &self,
+        reset_at: chrono::DateTime<chrono::Utc>,
+        take: Option<i32>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::due_for_reset(db, reset_at, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn insert_team_if_new(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_team_if_new(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn upsert_team(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_team(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

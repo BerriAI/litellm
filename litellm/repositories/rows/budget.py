@@ -231,3 +231,81 @@ class BudgetRowsRepository:
 
     async def advance_reset_windows(self, windows: str) -> int:
         return await self._repository.advance_reset_windows(windows)
+
+    async def due_for_reset(
+        self, reset_at: datetime, take: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_BudgetTable]":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.due_for_reset(
+            rust_database.utc(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_BudgetTable.model_validate_json(row) for row in stored]
+
+    async def upsert_budget(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_BudgetTable":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.upsert_budget(
+            encode_fields(
+                insert_values,
+                (
+                    "rollover_max_budget",
+                    "budget_id",
+                    "name",
+                    "max_budget",
+                    "soft_budget",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "model_max_budget",
+                    "model_tpm_limit",
+                    "model_rpm_limit",
+                    "budget_duration",
+                    "budget_limits",
+                    "cap_policy",
+                    "budget_reset_at",
+                    "budget_reset_count",
+                    "allowed_models",
+                    "temp_budget_increase",
+                    "temp_budget_expiry",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "rollover_max_budget",
+                    "name",
+                    "max_budget",
+                    "soft_budget",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "model_max_budget",
+                    "model_tpm_limit",
+                    "model_rpm_limit",
+                    "budget_duration",
+                    "budget_limits",
+                    "cap_policy",
+                    "budget_reset_at",
+                    "budget_reset_count",
+                    "allowed_models",
+                    "temp_budget_increase",
+                    "temp_budget_expiry",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+            ),
+        )
+        return LiteLLM_BudgetTable.model_validate_json(stored)

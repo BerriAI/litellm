@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserNotifications\" AS r (\"request_id\", \"user_id\", \"models\", \"justification\", \"status\")\nSELECT v.\"request_id\",\n        v.\"user_id\",\n        v.\"models\",\n        v.\"justification\",\n        v.\"status\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_UserNotifications\", $1::jsonb) AS v\nON CONFLICT (\"request_id\") DO NOTHING\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "250fbd90d56701d2d3c9040a6d2639f67e444ecf832e1e0d490b41dfd3ce313f"
+}

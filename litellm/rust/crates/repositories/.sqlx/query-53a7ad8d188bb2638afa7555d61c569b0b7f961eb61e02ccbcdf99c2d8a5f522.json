@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'startTime', to_char(r.\"startTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'endTime', to_char(r.\"endTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'completionStartTime', to_char(r.\"completionStartTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'metadata', r.\"metadata\"::text,\n    'request_tags', r.\"request_tags\"::text,\n    'messages', r.\"messages\"::text,\n    'response', r.\"response\"::text,\n    'proxy_server_request', r.\"proxy_server_request\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_SpendLogs\" AS r\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_each($1::jsonb) AS predicate(column_name, expected)\n    WHERE (to_jsonb(r) -> predicate.column_name) IS DISTINCT FROM predicate.expected\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53a7ad8d188bb2638afa7555d61c569b0b7f961eb61e02ccbcdf99c2d8a5f522"
+}

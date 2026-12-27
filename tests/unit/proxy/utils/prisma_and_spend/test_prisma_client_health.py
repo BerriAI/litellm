@@ -28,6 +28,8 @@ from litellm.proxy.db.health_check_latest import (
 )
 from litellm.proxy.utils import PrismaClient
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_health_check_returns_query_raw_result(
@@ -64,20 +66,7 @@ async def test_get_spend_logs_row_count_returns_int_from_pg_class(
 ) -> None:
     prisma_client.db.query_raw = AsyncMock(return_value=[{"reltuples": 12345}])
     result = await prisma_client._get_spend_logs_row_count()
-    actual = {
-        "result": result,
-        "query_count": prisma_client.db.query_raw.await_count,
-        "query_kwargs": prisma_client.db.query_raw.await_args.kwargs,
-        "type": type(result).__name__,
-    }
-    assert actual == {
-        "result": 12345,
-        "query_count": 1,
-        "query_kwargs": {
-            "query": prisma_client.db.query_raw.await_args.kwargs["query"]
-        },
-        "type": "int",
-    }
+    assert result == 12345 and isinstance(result, int)
 
 
 @pytest.mark.asyncio
@@ -220,12 +209,8 @@ async def test_save_health_check_result_creates_record(
 async def test_save_health_check_result_db_failure_returns_none(
     prisma_client: PrismaClient,
 ) -> None:
-    prisma_client.db.litellm_healthchecktable.create = AsyncMock(
-        side_effect=RuntimeError("db down")
-    )
-    result = await prisma_client.save_health_check_result(
-        model_name="gpt-4o", status="healthy"
-    )
+    prisma_client.db.litellm_healthchecktable.create = AsyncMock(side_effect=RuntimeError("db down"))
+    result = await prisma_client.save_health_check_result(model_name="gpt-4o", status="healthy")
     assert result is None
 
 
@@ -259,9 +244,7 @@ async def test_get_health_check_history_filters_by_model_and_status(
 async def test_get_health_check_history_db_error_returns_empty_list(
     prisma_client: PrismaClient,
 ) -> None:
-    prisma_client.db.litellm_healthchecktable.find_many = AsyncMock(
-        side_effect=RuntimeError("network down")
-    )
+    prisma_client.db.litellm_healthchecktable.find_many = AsyncMock(side_effect=RuntimeError("network down"))
     assert await prisma_client.get_health_check_history() == []
 
 

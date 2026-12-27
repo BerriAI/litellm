@@ -191,3 +191,12 @@ class ConfigRowsRepository:
 
     async def change_revision(self, param_name: str, value: str, revision: int) -> int:
         return await self._repository.change_revision(param_name, value, revision)
+
+    async def first_matching_record(
+        self, criteria: Mapping[str, object], *, use_writer: bool = False
+    ) -> ConfigRow | None:
+        stored: Final = await self._repository.first_matching_record(
+            encode_fields(criteria, ("param_name", "param_value", "last_run_at", "reload_revision")),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.decode(ConfigRow, stored)

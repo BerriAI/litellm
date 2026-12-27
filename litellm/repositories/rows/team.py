@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
@@ -303,3 +304,167 @@ class TeamRowsRepository:
 
         stored: Final = await self._repository.append_member(team_id, user_id)
         return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def lock_teams_for_delete(self, teams: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_teams_for_delete(list(teams))
+        return rust_database.raw_rows(stored)
+
+    async def remove_selected_teams(self, teams: Sequence[str]) -> int:
+        return await self._repository.remove_selected_teams(list(teams))
+
+    async def due_for_reset(
+        self, reset_at: datetime, take: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TeamTable]":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.due_for_reset(
+            rust_database.utc(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def insert_team_if_new(self, values: Mapping[str, object]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.insert_team_if_new(
+            encode_fields(
+                values,
+                (
+                    "team_id",
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "created_at",
+                    "updated_at",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "default_team_member_models",
+                    "budget_limits",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                ),
+                (
+                    "members_with_roles",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "budget_limits",
+                ),
+            )
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def upsert_team(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_TeamTable":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.upsert_team(
+            encode_fields(
+                insert_values,
+                (
+                    "team_id",
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "created_at",
+                    "updated_at",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "default_team_member_models",
+                    "budget_limits",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                ),
+                (
+                    "members_with_roles",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "budget_limits",
+                ),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "team_alias",
+                    "organization_id",
+                    "object_permission_id",
+                    "admins",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "max_budget",
+                    "soft_budget",
+                    "spend",
+                    "models",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "blocked",
+                    "created_at",
+                    "updated_at",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "team_member_permissions",
+                    "access_group_ids",
+                    "policies",
+                    "default_team_member_models",
+                    "budget_limits",
+                    "model_id",
+                    "allow_team_guardrail_config",
+                ),
+                (
+                    "members_with_roles",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "router_settings",
+                    "budget_limits",
+                ),
+            ),
+        )
+        return LiteLLM_TeamTable.model_validate_json(stored)

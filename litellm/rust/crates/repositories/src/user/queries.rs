@@ -843,6 +843,91 @@ pub(super) async fn lock_free_sso_seats(
     )
 }
 
+pub(super) async fn record_by_sso_user_id_with_organization_memberships(
+    executor: impl sqlx::PgExecutor<'_>,
+    sso_user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/record_by_sso_user_id_with_organization_memberships.sql",
+        sso_user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn matching_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/matching_users.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_user_email(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_email: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/records_by_user_email.sql", user_email)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn due_for_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+    reset_at: chrono::DateTime<chrono::Utc>,
+    take: Option<i32>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/due_for_reset.sql", reset_at, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn users_and_key_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: Option<i64>,
+    skip: Option<i64>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/users_and_key_aliases.sql", take, skip)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn first_matching_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/first_matching_record.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/upsert_user.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -158,8 +158,22 @@ async def test_insert_data_hashes_token_and_upserts(prisma_client: PrismaClient)
 
 
 @pytest.mark.asyncio
+async def test_insert_returns_the_new_row_when_the_winning_team_is_deleted_before_lookup(
+    prisma_client: PrismaClient,
+) -> None:
+    replacement: Final = SimpleNamespace(team_id="recreated-team")
+    teams: Final = prisma_client.db.litellm_teamtable
+    teams.upsert = AsyncMock(side_effect=(None, replacement))
+    teams.find_unique = AsyncMock(return_value=None)
+
+    result: Final = await prisma_client.insert_data(data={"team_id": replacement.team_id}, table_name="team")
+
+    assert result is replacement
+
+
+@pytest.mark.asyncio
 async def test_insert_data_strips_null_budget_limits(prisma_client: PrismaClient) -> None:
-    prisma_client.db.litellm_verificationtoken.upsert = AsyncMock(return_value=None)
+    prisma_client.db.litellm_verificationtoken.upsert = AsyncMock(return_value=SimpleNamespace(spend=0))
     await prisma_client.insert_data(data={"token": "sk-1", "budget_limits": None}, table_name="key")
     create_payload = prisma_client.db.litellm_verificationtoken.upsert.await_args.kwargs["data"]["create"]
     assert "budget_limits" not in create_payload

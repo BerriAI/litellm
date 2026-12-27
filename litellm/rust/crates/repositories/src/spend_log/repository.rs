@@ -1745,6 +1745,65 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn estimated_rows(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::estimated_rows(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn matching_spend_logs(
+        &self,
+        criteria: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::matching_spend_logs(db, criteria).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn insert_request_if_new(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_request_if_new(db, values).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

@@ -83,7 +83,7 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         return
     if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
         batch: Final = client.db.batch_()
-        if getattr_static(batch, "__aenter__", None) is not None:
+        if not isinstance(batch, Mock) and getattr_static(batch, "__aenter__", None) is not None:
             async with batch as queued:
                 yield DirectClient(queued)
             return
@@ -214,6 +214,11 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "estimated_rows": ("spend_log", "routed", False),
+        "lock_tokens_for_delete": ("key_lookup", "client", False),
+        "lock_teams_for_delete": ("team", "client", False),
+        "lock_team_keys_for_delete": ("key_lookup", "client", False),
+        "users_and_key_aliases": ("user", "routed", False),
         "lock_auth_profiles": ("mcp_server", "client", False),
         "save_auth_profiles": ("mcp_server", "client", True),
         "lock_server": ("mcp_server", "client", True),
@@ -851,6 +856,10 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             data={"create": {**location, **amounts}, "update": {k: {"increment": v} for k, v in amounts.items()}},
         )
         return 1
+    from tests.unit import row_client
+
+    if name in row_client.METHODS:
+        return await row_client.answer(getattr(_target(client, "routed", use_writer), table), name, args)
     if name == "drop_mcp_server":
         grants: Final = await _statement(
             _target(client, "client", True), "access_group", name, (json.dumps(args[0]),), False

@@ -1251,6 +1251,40 @@ pub(super) async fn tool_call_page(
     .await?)
 }
 
+pub(super) async fn estimated_rows(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/estimated_rows.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn matching_spend_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/matching_spend_logs.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn insert_request_if_new(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/insert_request_if_new.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

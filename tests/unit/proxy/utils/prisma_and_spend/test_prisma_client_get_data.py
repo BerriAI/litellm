@@ -23,6 +23,8 @@ from fastapi import HTTPException
 
 from litellm.proxy.utils import PrismaClient
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_hash_token_method_returns_sha256(prisma_client: PrismaClient) -> None:
     token = "sk-token-xyz"

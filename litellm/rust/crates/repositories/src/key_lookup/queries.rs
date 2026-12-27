@@ -829,6 +829,146 @@ pub(super) async fn insert_with_budget(
     .await?)
 }
 
+pub(super) async fn lock_tokens_for_delete(
+    executor: impl sqlx::PgExecutor<'_>,
+    tokens: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/lock_tokens_for_delete.sql", tokens)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn remove_owned_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    tokens: &[String],
+    owner: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/remove_owned_keys.sql",
+        tokens,
+        owner
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn lock_team_keys_for_delete(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/lock_team_keys_for_delete.sql",
+        teams
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn remove_team_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/key_lookup/queries/remove_team_keys.sql", teams)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn expiring_budget_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    expires: chrono::DateTime<chrono::Utc>,
+    reset_at: chrono::DateTime<chrono::Utc>,
+    take: Option<i32>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/expiring_budget_keys.sql",
+        expires,
+        reset_at,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn keys_by_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    tokens: Option<&[String]>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/keys_by_spend.sql", tokens)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn first_matching_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/first_matching_record.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn first_record_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/first_record_by_token.sql", token)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn insert_key_if_new(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/insert_key_if_new.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn change_with_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/change_with_permission.sql",
+        token,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn change_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/change_key.sql",
+        token,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

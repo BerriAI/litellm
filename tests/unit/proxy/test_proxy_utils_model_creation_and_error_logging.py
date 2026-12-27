@@ -34,6 +34,8 @@ from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stub
 
 from litellm.proxy.utils import get_custom_url, join_paths
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_get_custom_url(monkeypatch):
     monkeypatch.setenv("SERVER_ROOT_PATH", "/litellm")

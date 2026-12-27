@@ -664,6 +664,7 @@ _STORES: Final = MappingProxyType(
             "litellm_verificationtoken",
             MappingProxyType(
                 {
+                    "first_record_by_token": _Read("find_first", ("token",)),
                     "unblocked_keys_by_user": _Read("find_many", ("user_id",), unblocked=True),
                     "records_by_user_id_and_team_id": _Read("find_many", ("user_id", "team_id")),
                     "records_by_user_id_and_blocked": _Read("find_many", ("user_id", "blocked")),
@@ -1143,6 +1144,7 @@ _STORES: Final = MappingProxyType(
             "litellm_usernotifications",
             MappingProxyType(
                 {
+                    "record_by_request_id": _Read("find_unique", ("request_id",)),
                     "records": _Read("find_many"),
                 }
             ),
@@ -1164,6 +1166,10 @@ _STORES: Final = MappingProxyType(
             "litellm_usertable",
             MappingProxyType(
                 {
+                    "records_by_user_email": _Read("find_many", ("user_email",)),
+                    "record_by_sso_user_id_with_organization_memberships": _Read(
+                        "find_unique", ("sso_user_id",), include=("organization_memberships",)
+                    ),
                     "record_by_sso_user_id": _Read("find_unique", ("sso_user_id",)),
                     "count_scim_users": _Read("count", (), scim=True),
                     "scim_users": _Read(

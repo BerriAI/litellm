@@ -31,4 +31,23 @@ impl HealthCheckRepository {
             })
             .await
     }
+    pub async fn record_health_check(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_HealthCheckTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::record_health_check(db, values).await,
+                )
+            })
+            .await
+    }
 }

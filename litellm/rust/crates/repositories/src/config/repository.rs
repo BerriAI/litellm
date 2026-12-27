@@ -779,4 +779,23 @@ impl ConfigRepository {
             })
             .await
     }
+    pub async fn first_matching_record(
+        &self,
+        criteria: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_Config"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_matching_record(db, criteria).await
+                    })
+            })
+            .await
+    }
 }

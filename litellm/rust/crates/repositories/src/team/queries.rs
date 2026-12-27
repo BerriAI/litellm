@@ -749,6 +749,67 @@ pub(super) async fn append_member(
     )
 }
 
+pub(super) async fn lock_teams_for_delete(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_teams_for_delete.sql", teams)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn remove_selected_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/team/queries/remove_selected_teams.sql", teams)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn due_for_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+    reset_at: chrono::DateTime<chrono::Utc>,
+    take: Option<i32>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/due_for_reset.sql", reset_at, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn insert_team_if_new(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/insert_team_if_new.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/upsert_team.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

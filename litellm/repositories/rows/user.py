@@ -349,3 +349,215 @@ class UserRowsRepository:
     async def lock_free_sso_seats(self) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_free_sso_seats()
         return rust_database.raw_rows(stored)
+
+    async def record_by_sso_user_id_with_organization_memberships(
+        self, sso_user_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.record_by_sso_user_id_with_organization_memberships(
+            sso_user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def matching_users(
+        self, criteria: Mapping[str, object], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.matching_users(
+            encode_fields(
+                criteria,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_id",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+            ),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def records_by_user_email(
+        self, user_email: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_user_email(
+            user_email, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def due_for_reset(
+        self, reset_at: datetime, take: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.due_for_reset(
+            rust_database.utc(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def users_and_key_aliases(
+        self, take: int | None, skip: int | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.users_and_key_aliases(
+            take, skip, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored,
+            timestamp_columns=("last_breach_check_at", "budget_reset_at", "created_at", "updated_at"),
+            float_columns=("rollover_max_budget", "rollover_credit", "max_budget", "spend"),
+        )
+
+    async def first_matching_record(
+        self, criteria: Mapping[str, object], *, use_writer: bool = False
+    ) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.first_matching_record(
+            encode_fields(
+                criteria,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_id",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+            ),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def upsert_user(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_UserTable":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.upsert_user(
+            encode_fields(
+                insert_values,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_id",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+            ),
+        )
+        return LiteLLM_UserTable.model_validate_json(stored)

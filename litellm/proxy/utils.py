@@ -119,6 +119,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories.row_values import insert_or_read, without_identity
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import (
@@ -401,19 +402,9 @@ from litellm.proxy.v2_proxy_fields import (
 )
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.spend_log_insert import RejectedSpendLogRow
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
-from litellm.repositories.table_repositories import (
-    HealthCheckRepository,
-    UserNotificationsRepository,
-)
-from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
@@ -439,7 +430,7 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma.client import TransactionManager
     from prisma.errors import UniqueViolationError
-    from prisma.types import HttpConfig, LiteLLM_VerificationTokenInclude
+    from prisma.types import HttpConfig
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
@@ -450,7 +441,6 @@ if TYPE_CHECKING:
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
-    from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
@@ -489,37 +479,6 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
 _ViewSetupAttempt: TypeAlias = Literal["ready", "table_missing"] | Exception
-
-
-class _EndUserBatchTable(Protocol):
-    def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
-
-
-class _BatchUpdateTable(Protocol):
-    def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
-
-
-class _UpdateManyBatch(Protocol):
-    @property
-    def litellm_verificationtoken(self) -> _BatchUpdateTable: ...
-
-    @property
-    def litellm_usertable(self) -> _EndUserBatchTable: ...
-
-    @property
-    def litellm_endusertable(self) -> _EndUserBatchTable: ...
-
-    @property
-    def litellm_budgettable(self) -> _EndUserBatchTable: ...
-
-    @property
-    def litellm_teamtable(self) -> _EndUserBatchTable: ...
-
-    async def commit(self) -> None: ...
-
-
-def _update_many_batch(db: PrismaWrapper | RoutingPrismaWrapper) -> _UpdateManyBatch:
-    return db.batch_()
 
 
 def query_raw_rows(
@@ -7535,18 +7494,32 @@ class _StaleReadEngine:
         return self.wrapper is current and self.generation == current.engine_generation
 
 
-_LOCK_KEYS_BY_TOKEN_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) '
-    'ORDER BY token COLLATE "C" FOR UPDATE'
-)
-_LOCK_KEYS_BY_TEAM_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE team_id = ANY($1::text[]) '
-    'ORDER BY token COLLATE "C" FOR UPDATE'
-)
-_LOCK_TEAMS_BY_ID_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_TeamTable" WHERE team_id = ANY($1::text[]) '
-    'ORDER BY team_id COLLATE "C" FOR UPDATE'
-)
+def _invalid_query_field(path: str) -> NoReturn:
+    from prisma.errors import FieldNotFoundError
+
+    raise FieldNotFoundError(
+        {"user_facing_error": {"error_code": "P2009"}}, message=f"Could not find field at `{path}`"
+    )
+
+
+def _lookup_id(value: object, field: str) -> str:
+    if isinstance(value, str):
+        return value
+    from prisma.errors import MissingRequiredValueError
+
+    raise MissingRequiredValueError(
+        {"user_facing_error": {"error_code": "P2012"}}, message=f"`where.{field}`: A value is required but not set"
+    )
+
+
+def _deletion_token(value: str | None) -> str:
+    if value is not None:
+        return hash_token_if_needed(token=value)
+    from prisma.errors import MissingRequiredValueError
+
+    raise MissingRequiredValueError(
+        {"user_facing_error": {"error_code": "P2009"}}, message="A token list cannot contain null"
+    )
 
 
 def _unknown_organization(organization_id: object) -> HTTPException:
@@ -7972,14 +7945,20 @@ class PrismaClient:
 
         async def _do_query():
             if table_name == "users":
-                return await UserRepository(self).table.find_first(where={key: value})
-            elif table_name == "keys":
-                return await VerificationTokenRepository(self).table.find_first(where={key: value})
-            elif table_name == "config":
-                config_table: Final = cast(  # cast-ok: ConfigRepository.table is prisma's litellm_config actions object
-                    "TableActions[prisma_models.LiteLLM_Config]", ConfigRepository(self).table
-                )
-                return await config_table.find_first(where={key: value})
+                users: Final = database_rows.UserRowsRepository(self)
+                if key == "user_id" and isinstance(value, str):
+                    return await users.first_record_by_user_id(value)
+                return await users.first_matching_record({key: value})
+            if table_name == "keys":
+                keys: Final = database_rows.KeyLookupRowsRepository(self)
+                if key == "token" and isinstance(value, str):
+                    return await keys.first_record_by_token(value)
+                return await keys.first_matching_record({key: value})
+            if table_name == "config":
+                config: Final = database_rows.ConfigRowsRepository(self)
+                if key == "param_name" and isinstance(value, str):
+                    return await config.first_record_by_param_name(value)
+                return await config.first_matching_record({key: value})
             return None
 
         try:
@@ -8108,12 +8087,12 @@ class PrismaClient:
     @log_db_metrics
     async def get_data(
         self,
-        token: str | list | None = None,
+        token: str | list[str] | None = None,
         user_id: str | None = None,
         user_id_list: Sequence[str] | None = None,
         team_id: str | None = None,
         team_id_list: Sequence[str] | None = None,
-        key_val: dict | None = None,
+        key_val: Mapping[str, object] | None = None,
         table_name: Literal["user", "key", "config", "spend", "enduser", "budget", "team", "user_notification"]
         | None = None,
         query_type: Literal["find_unique", "find_all"] = "find_unique",
@@ -8174,43 +8153,22 @@ class PrismaClient:
                             r.expires = r.expires.isoformat()
                     response = team_tokens
                 elif query_type == "find_all" and expires is not None and reset_at is not None:
-                    budget_reset_tokens: Final = await VerificationTokenRepository(self).table.find_many(
-                        take=limit,
-                        where={
-                            "OR": [
-                                {"expires": None},
-                                {"expires": {"gt": expires}},
-                            ],
-                            "budget_reset_at": {"lt": reset_at},
-                            "NOT": {"budget_duration": None},
-                        },
+                    budget_reset_tokens: Final = await database_rows.KeyLookupRowsRepository(self).expiring_budget_keys(
+                        expires, reset_at, limit
                     )
                     for r in _expires_slots(budget_reset_tokens):
                         if isinstance(r.expires, datetime):
                             r.expires = r.expires.isoformat()
                     response = budget_reset_tokens
                 elif query_type == "find_all":
-                    where_filter: Final[dict[str, dict[str, Sequence[str]]]] = {}
-                    if token is not None:
-                        where_filter["token"] = {}
-                        if isinstance(token, str):
-                            token = hash_token_if_needed(token=token)
-                            where_filter["token"]["in"] = [token]
-                        elif isinstance(token, list):
-                            hashed_tokens: Final[list[str]] = []
-                            for t in token:
-                                assert isinstance(t, str)
-                                if t.startswith("sk-"):
-                                    new_token = self.hash_token(token=t)
-                                    hashed_tokens.append(new_token)
-                                else:
-                                    hashed_tokens.append(t)
-                            where_filter["token"]["in"] = hashed_tokens
-                    response = await VerificationTokenRepository(self).table.find_many(
-                        order={"spend": "desc"},
-                        where=where_filter,
-                        include={"litellm_budget_table": True},
+                    selected: Final = (
+                        None
+                        if token is None
+                        else tuple(
+                            hash_token_if_needed(token=t) for t in ((token,) if isinstance(token, str) else token)
+                        )
                     )
+                    response = await database_rows.KeyLookupRowsRepository(self).keys_by_spend(selected)
                 if response is not None:
                     return response
                 else:
@@ -8221,80 +8179,43 @@ class PrismaClient:
                     )
             elif (user_id is not None and table_name is None) or (table_name is not None and table_name == "user"):
                 if query_type == "find_unique":
-                    if key_val is None:
-                        key_val = {"user_id": user_id}
-
-                    response = await UserRepository(self).table.find_unique(
-                        where=key_val,
-                        include={"organization_memberships": True},
-                    )
-
+                    users: Final = database_rows.UserRowsRepository(self)
+                    criteria: Final = {"user_id": user_id} if key_val is None else key_val
+                    if criteria.keys() == {"user_id"}:
+                        response = await users.record_by_user_id_with_organization_memberships(
+                            _lookup_id(criteria["user_id"], "user_id")
+                        )
+                    elif criteria.keys() == {"sso_user_id"}:
+                        response = await users.record_by_sso_user_id_with_organization_memberships(
+                            _lookup_id(criteria["sso_user_id"], "sso_user_id")
+                        )
+                    else:
+                        _invalid_query_field("findUniqueLiteLLM_UserTable.where")
                 elif query_type == "find_all" and key_val is not None:
-                    response = await UserRepository(self).table.find_many(where=key_val)
+                    if key_val.keys() == {"user_email"} and isinstance(email := key_val["user_email"], str):
+                        response = await database_rows.UserRowsRepository(self).records_by_user_email(email)
+                    else:
+                        response = await database_rows.UserRowsRepository(self).matching_users(key_val)
                 elif query_type == "find_all" and reset_at is not None:
-                    response = await UserRepository(self).table.find_many(
-                        take=limit,
-                        where={
-                            # A user seeded from default_internal_user_params
-                            # (or created via /user/new without an explicit
-                            # budget_reset_at) has budget_duration set but
-                            # budget_reset_at = NULL. `{"lt": reset_at}` never
-                            # matches NULL, so such users would never be reset
-                            # and their spend would accumulate for the lifetime
-                            # of the row, silently exceeding max_budget. Treat a
-                            # NULL budget_reset_at with a non-NULL budget_duration
-                            # as due, matching the budget-table query below.
-                            "NOT": {"budget_duration": None},
-                            "OR": [
-                                {"budget_reset_at": None},
-                                {"budget_reset_at": {"lt": reset_at}},
-                            ],
-                        },
-                    )
+                    response = await database_rows.UserRowsRepository(self).due_for_reset(reset_at, limit)
                 elif query_type == "find_all" and user_id_list is not None:
                     response = await database_rows.UserRowsRepository(self).records_by_user_id_in(user_id_list)
                 elif query_type == "find_all":
                     if expires is not None:
-                        response = await UserRepository(self).table.find_many(
-                            order={"spend": "desc"},
-                            where={
-                                "OR": [
-                                    {"expires": None},
-                                    {"expires": {"gt": expires}},
-                                ],
-                            },
-                        )
-                    else:
-                        # return all users in the table, get their key aliases ordered by spend
-                        sql_query = """
-                        SELECT
-                            u.*,
-                            json_agg(v.key_alias) AS key_aliases
-                        FROM
-                            "LiteLLM_UserTable" u
-                        LEFT JOIN "LiteLLM_VerificationToken" v ON u.user_id = v.user_id
-                        GROUP BY
-                            u.user_id
-                        ORDER BY u.spend DESC
-                        LIMIT $1
-                        OFFSET $2
-                        """
-                        response = await query_raw_rows(self.db, sql_query, limit, offset)
+                        _invalid_query_field("findManyLiteLLM_UserTable.where.OR.expires")
+                    response = await database_rows.UserRowsRepository(self).users_and_key_aliases(limit, offset)
                 return response
             elif table_name == "spend":
                 verbose_proxy_logger.debug("PrismaClient: get_data: table_name == 'spend'")
                 if key_val is not None:
                     if query_type == "find_unique":
-                        response = await SpendLogsRepository(self).table.find_unique(
-                            where={
-                                key_val["key"]: key_val["value"],
-                            }
-                        )
+                        if key_val["key"] != "request_id":
+                            _invalid_query_field("findUniqueLiteLLM_SpendLogs.where")
+                        request_id: Final = _lookup_id(key_val["value"], "request_id")
+                        response = await database_rows.SpendLogRowsRepository(self).record_by_request_id(request_id)
                     elif query_type == "find_all":
-                        response = await SpendLogsRepository(self).table.find_many(
-                            where={
-                                key_val["key"]: key_val["value"],
-                            }
+                        response = await database_rows.SpendLogRowsRepository(self).matching_spend_logs(
+                            {_lookup_id(key_val["key"], "key"): key_val["value"]}
                         )
                     return response
                 else:
@@ -8302,16 +8223,7 @@ class PrismaClient:
                     return response
             elif table_name == "budget" and reset_at is not None:
                 if query_type == "find_all":
-                    response = await BudgetRepository(self).table.find_many(
-                        take=limit,
-                        where={
-                            "NOT": {"budget_duration": None},
-                            "OR": [
-                                {"budget_reset_at": None},
-                                {"budget_reset_at": {"lt": reset_at}},
-                            ],
-                        },
-                    )
+                    response = await database_rows.BudgetRowsRepository(self).due_for_reset(reset_at, limit)
                     return response
 
             elif table_name == "enduser" and budget_id_list is not None:
@@ -8320,28 +8232,15 @@ class PrismaClient:
                     return response
             elif table_name == "team":
                 if query_type == "find_unique":
-                    response = await database_rows.TeamRowsRepository(self).record_by_team_id_with_model(team_id)
+                    response = await database_rows.TeamRowsRepository(self).record_by_team_id_with_model(
+                        _lookup_id(team_id, "team_id")
+                    )
                 elif query_type == "find_all" and reset_at is not None:
-                    response = await TeamRepository(self).table.find_many(
-                        take=limit,
-                        where={
-                            # Same NULL budget_reset_at gap as the user query
-                            # above: a team with a budget_duration but no
-                            # initialized budget_reset_at would never be reset.
-                            "NOT": {"budget_duration": None},
-                            "OR": [
-                                {"budget_reset_at": None},
-                                {"budget_reset_at": {"lt": reset_at}},
-                            ],
-                        },
-                    )
+                    response = await database_rows.TeamRowsRepository(self).due_for_reset(reset_at, limit)
                 elif query_type == "find_all" and user_id is not None:
-                    response = await TeamRepository(self).table.find_many(
-                        where={
-                            "members": {"has": user_id},
-                        },
-                        include={"litellm_budget_table": True},
-                    )
+                    from prisma.errors import UnknownRelationalFieldError
+
+                    raise UnknownRelationalFieldError("LiteLLM_TeamTable", "litellm_budget_table")
                 elif query_type == "find_all" and team_id_list is not None:
                     response = await database_rows.TeamRowsRepository(self).records_by_team_id_in(team_id_list)
                 elif query_type == "find_all" and team_id_list is None:
@@ -8349,7 +8248,7 @@ class PrismaClient:
                 return response
             elif table_name == "user_notification":
                 if query_type == "find_unique":
-                    response = await UserNotificationsRepository(self).table.find_unique(where={"user_id": user_id})
+                    _invalid_query_field("findUniqueLiteLLM_UserNotifications.where")
                 elif query_type == "find_all":
                     response = await database_rows.UserNotificationsRowsRepository(self).records()
                 return response
@@ -8384,7 +8283,36 @@ class PrismaClient:
             db_data["budget_limits"] = json.dumps(db_data["budget_limits"])
         return db_data
 
-    # Define a retrying strategy with exponential backoff
+    async def _update_many(self, table_name: str, rows: Sequence[BaseModel]) -> None:
+        ordered: Final = sorted(rows, key=attrgetter("user_id")) if table_name == "user" else rows
+        async with database_transactions.transaction(self, timeout_ms=30000) as batcher:
+            for item in ordered:
+                await self._update_batch_item(batcher, table_name, item)
+
+    async def _update_batch_item(
+        self, batcher: database_transactions.QueryTransaction, table_name: str, item: BaseModel
+    ) -> None:
+        fields: Final = item.model_dump(exclude_none=True)
+        data_json: Final = (
+            self.jsonify_team_object(db_data=fields) if table_name == "team" else self.jsonify_object(data=fields)
+        )
+        if table_name == "key":
+            token: Final = hash_token_if_needed(token=_lookup_id(data_json.get("token"), "token"))
+            await database_rows.KeyLookupRowsRepository(batcher).change_key(
+                token, {key: v for key, v in data_json.items() if key != "token"}
+            )
+            return
+        key: Final = "team_id" if table_name == "team" else "budget_id" if table_name == "budget" else "user_id"
+        changes: Final = without_identity(data_json, key, _lookup_id(data_json.get(key), key))
+        if table_name == "user":
+            await database_rows.UserRowsRepository(batcher).upsert_user(data_json, changes)
+        elif table_name == "enduser":
+            await database_rows.EndUserRowsRepository(batcher).upsert_end_user(data_json, changes)
+        elif table_name == "budget":
+            await database_rows.BudgetRowsRepository(batcher).upsert_budget(data_json, changes)
+        elif table_name == "team":
+            await database_rows.TeamRowsRepository(batcher).upsert_team(data_json, changes)
+
     async def _insert_user_row(
         self, data: Mapping[str, object], allow_existing_user: bool
     ) -> "prisma_models.LiteLLM_UserTable":
@@ -8457,15 +8385,11 @@ class PrismaClient:
                 new_verification_token: Final = (
                     await key_writer(db_data)
                     if key_writer is not None
-                    else await VerificationTokenRepository(self).table.upsert(
-                        where={
-                            "token": hashed_token,
-                        },
-                        data={
-                            "create": {**db_data},
-                            "update": {},  # don't do anything if it already exists
-                        },
-                        include={"litellm_budget_table": True},
+                    else await insert_or_read(
+                        lambda: database_rows.KeyLookupRowsRepository(self).insert_key_if_new(db_data),
+                        lambda: database_rows.KeyLookupRowsRepository(self).record_by_token_with_budget(
+                            hashed_token, use_writer=True
+                        ),
                     )
                 )
                 verbose_proxy_logger.info("Data Inserted into Keys Table")
@@ -8474,12 +8398,11 @@ class PrismaClient:
                 return await self._insert_user_row(data, allow_existing_user)
             elif table_name == "team":
                 db_data = self.jsonify_team_object(db_data=data)
-                new_team_row: Final = await TeamRepository(self).table.upsert(
-                    where={"team_id": data["team_id"]},
-                    data={
-                        "create": {**db_data},
-                        "update": {},  # don't do anything if it already exists
-                    },
+                new_team_row: Final = await insert_or_read(
+                    lambda: database_rows.TeamRowsRepository(self).insert_team_if_new(db_data),
+                    lambda: database_rows.TeamRowsRepository(self).record_by_team_id(
+                        _lookup_id(data["team_id"], "team_id"), use_writer=True
+                    ),
                 )
                 verbose_proxy_logger.info("Data Inserted into Team Table")
                 return new_team_row
@@ -8506,23 +8429,21 @@ class PrismaClient:
                 verbose_proxy_logger.info("Data Inserted into Config Table")
             elif table_name == "spend":
                 db_data = self.jsonify_object(data=data)
-                new_spend_row: Final = await SpendLogsRepository(self).table.upsert(
-                    where={"request_id": data["request_id"]},
-                    data={
-                        "create": {**db_data},
-                        "update": {},  # don't do anything if it already exists
-                    },
+                new_spend_row: Final = await insert_or_read(
+                    lambda: database_rows.SpendLogRowsRepository(self).insert_request_if_new(db_data),
+                    lambda: database_rows.SpendLogRowsRepository(self).record_by_request_id(
+                        _lookup_id(data["request_id"], "request_id"), use_writer=True
+                    ),
                 )
                 verbose_proxy_logger.info("Data Inserted into Spend Table")
                 return new_spend_row
             elif table_name == "user_notification":
                 db_data = self.jsonify_object(data=data)
-                new_user_notification_row: Final = await UserNotificationsRepository(self).table.upsert(
-                    where={"request_id": data["request_id"]},
-                    data={
-                        "create": {**db_data},
-                        "update": {},  # don't do anything if it already exists
-                    },
+                new_user_notification_row: Final = await insert_or_read(
+                    lambda: database_rows.UserNotificationsRowsRepository(self).insert_request_if_new(db_data),
+                    lambda: database_rows.UserNotificationsRowsRepository(self).record_by_request_id(
+                        _lookup_id(data["request_id"], "request_id"), use_writer=True
+                    ),
                 )
                 verbose_proxy_logger.info("Data Inserted into Model Request Table")
                 return new_user_notification_row
@@ -8558,7 +8479,7 @@ class PrismaClient:
         self,
         token: str | None = None,
         data: Mapping[str, object] = {},
-        data_list: list | None = None,
+        data_list: list[BaseModel] | None = None,
         user_id: str | None = None,
         team_id: str | None = None,
         query_type: Literal["update", "update_many"] = "update",
@@ -8579,12 +8500,9 @@ class PrismaClient:
                 print_verbose(f"token: [set={token is not None}]")
                 # check if plain text or hash
                 token = hash_token_if_needed(token=token)
-                db_data["token"] = token
-                include_object_permission: Final[LiteLLM_VerificationTokenInclude] = {"object_permission": True}
-                response: Final = await VerificationTokenRepository(self).table.update(
-                    where={"token": token},
-                    data=with_settings_updated_at(db_data),
-                    include=include_object_permission,
+                changes: Final = with_settings_updated_at({k: v for k, v in db_data.items() if k != "token"})
+                response: Final = await database_rows.KeyLookupRowsRepository(self).change_with_permission(
+                    token, changes
                 )
                 verbose_proxy_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
                 _data: Mapping[str, object] = {}
@@ -8605,12 +8523,9 @@ class PrismaClient:
                         update_key_values = update_key_values_custom_query
                     else:
                         update_key_values = db_data
-                update_user_row: Final = await UserRepository(self).table.upsert(
-                    where={"user_id": user_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                create_values: Final = {**db_data, "user_id": user_id}
+                update_user_row: Final = await database_rows.UserRowsRepository(self).upsert_user(
+                    create_values, without_identity(update_key_values, "user_id", user_id)
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
@@ -8632,140 +8547,19 @@ class PrismaClient:
                     update_key_values["members_with_roles"], list
                 ):
                     update_key_values["members_with_roles"] = json.dumps(update_key_values["members_with_roles"])
-                update_team_row: Final = await TeamRepository(self).table.upsert(
-                    where={"team_id": team_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                update_team_row: Final = await database_rows.TeamRowsRepository(self).upsert_team(
+                    db_data, without_identity(update_key_values, "team_id", _lookup_id(team_id, "team_id"))
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m"
                 )
                 return {"team_id": team_id, "data": update_team_row}
             elif (
-                table_name is not None
-                and table_name == "key"
-                and query_type == "update_many"
-                and data_list is not None
+                query_type == "update_many"
                 and isinstance(data_list, list)
+                and table_name in ("user", "key", "team", "budget", "enduser")
             ):
-                """
-                Batch write update queries
-                """
-                batcher: _UpdateManyBatch = _update_many_batch(self.db)
-                for idx, t in enumerate(data_list):
-                    # check if plain text or hash
-                    if t.token.startswith("sk-"):
-                        t.token = self.hash_token(token=t.token)
-                    try:
-                        data_json = self.jsonify_object(data=t.model_dump(exclude_none=True))
-                    except Exception:
-                        data_json = self.jsonify_object(data=t.dict(exclude_none=True))
-                    batcher.litellm_verificationtoken.update(
-                        where={"token": t.token},
-                        data={**data_json},
-                    )
-                await batcher.commit()
-                print_verbose("\033[91m" + "DB Token Table update succeeded" + "\033[0m")
-            elif (
-                table_name is not None
-                and table_name == "user"
-                and query_type == "update_many"
-                and data_list is not None
-                and isinstance(data_list, list)
-            ):
-                """
-                Batch write update queries
-                """
-                batcher = _update_many_batch(self.db)
-                for user in sorted(data_list, key=attrgetter("user_id")):
-                    try:
-                        data_json = self.jsonify_object(data=user.model_dump(exclude_none=True))
-                    except Exception:
-                        data_json = self.jsonify_object(data=user.dict())
-                    batcher.litellm_usertable.upsert(
-                        where={"user_id": user.user_id},
-                        data={
-                            "create": {**data_json},
-                            "update": {**data_json},  # just update user-specified values, if it already exists
-                        },
-                    )
-                await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB User Table Batch update succeeded" + "\033[0m")
-            elif (
-                table_name is not None
-                and table_name == "enduser"
-                and query_type == "update_many"
-                and data_list is not None
-                and isinstance(data_list, list)
-            ):
-                """
-                Batch write update queries
-                """
-                batcher = _update_many_batch(self.db)
-                for enduser in data_list:
-                    try:
-                        data_json = self.jsonify_object(data=enduser.model_dump(exclude_none=True))
-                    except Exception:
-                        data_json = self.jsonify_object(data=enduser.dict())
-                    batcher.litellm_endusertable.upsert(
-                        where={"user_id": enduser.user_id},
-                        data={
-                            "create": {**data_json},
-                            "update": {**data_json},  # just update end-user-specified values, if it already exists
-                        },
-                    )
-                await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB End User Table Batch update succeeded" + "\033[0m")
-            elif (
-                table_name is not None
-                and table_name == "budget"
-                and query_type == "update_many"
-                and data_list is not None
-                and isinstance(data_list, list)
-            ):
-                """
-                Batch write update queries
-                """
-                batcher = _update_many_batch(self.db)
-                for budget in data_list:
-                    try:
-                        data_json = self.jsonify_object(data=budget.model_dump(exclude_none=True))
-                    except Exception:
-                        data_json = self.jsonify_object(data=budget.dict())
-                    batcher.litellm_budgettable.upsert(
-                        where={"budget_id": budget.budget_id},
-                        data={
-                            "create": {**data_json},
-                            "update": {**data_json},  # just update end-user-specified values, if it already exists
-                        },
-                    )
-                await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB Budget Table Batch update succeeded" + "\033[0m")
-            elif (
-                table_name is not None
-                and table_name == "team"
-                and query_type == "update_many"
-                and data_list is not None
-                and isinstance(data_list, list)
-            ):
-                # Batch write update queries
-                batcher = _update_many_batch(self.db)
-                for idx, team in enumerate(data_list):
-                    try:
-                        data_json = self.jsonify_team_object(db_data=team.model_dump(exclude_none=True))
-                    except Exception:
-                        data_json = self.jsonify_object(data=team.dict(exclude_none=True))
-                    batcher.litellm_teamtable.upsert(
-                        where={"team_id": team.team_id},
-                        data={
-                            "create": {**data_json},
-                            "update": {**data_json},  # just update user-specified values, if it already exists
-                        },
-                    )
-                await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB Team Table Batch update succeeded" + "\033[0m")
+                await self._update_many(table_name, data_list)
 
         except Exception as e:
             import traceback
@@ -8809,33 +8603,28 @@ class PrismaClient:
         start_time: Final = time.time()
         try:
             if tokens is not None and isinstance(tokens, list):
-                hashed_tokens: Final[list[str | None]] = []
-                for token in tokens:
-                    if isinstance(token, str) and token.startswith("sk-"):
-                        hashed_token = self.hash_token(token=token)
-                    else:
-                        hashed_token = token
-                    hashed_tokens.append(hashed_token)
-                async with self.tx() as transaction:
-                    _ = await transaction.query_raw(_LOCK_KEYS_BY_TOKEN_SQL, hashed_tokens)
-                    deleted_tokens: Final[int] = await transaction.litellm_verificationtoken.delete_many(
-                        where={"token": {"in": hashed_tokens}, "user_id": user_id}
-                        if user_id is not None
-                        else {"token": {"in": hashed_tokens}}
+                hashed_tokens: Final = tuple(_deletion_token(token) for token in tokens)
+                async with database_transactions.transaction(self) as transaction:
+                    await database_rows.KeyLookupRowsRepository(transaction).lock_tokens_for_delete(hashed_tokens)
+                    deleted_tokens: Final = await database_rows.KeyLookupRowsRepository(transaction).remove_owned_keys(
+                        hashed_tokens, user_id
                     )
                 verbose_proxy_logger.debug("deleted_tokens: %s", deleted_tokens)
                 return {"deleted_keys": deleted_tokens}
             elif table_name == "team" and team_id_list is not None and isinstance(team_id_list, list):
                 # admin only endpoint -> `/team/delete`
-                async with self.tx() as transaction:
-                    _ = await transaction.query_raw(_LOCK_TEAMS_BY_ID_SQL, team_id_list)
-                    _ = await transaction.litellm_teamtable.delete_many(where={"team_id": {"in": team_id_list}})
+                async with database_transactions.transaction(self) as transaction:
+                    await database_rows.TeamRowsRepository(transaction).lock_teams_for_delete(team_id_list)
+                    _ = await database_rows.TeamRowsRepository(transaction).remove_selected_teams(team_id_list)
                 return {"deleted_teams": team_id_list}
             elif table_name == "key" and team_id_list is not None and isinstance(team_id_list, list):
                 # admin only endpoint -> `/team/delete`
-                async with self.tx(max_wait=_TEAM_DELETE_TX_BUDGET, timeout=_TEAM_DELETE_TX_BUDGET) as transaction:
-                    _ = await transaction.query_raw(_LOCK_KEYS_BY_TEAM_SQL, team_id_list)
-                    _ = await transaction.litellm_verificationtoken.delete_many(where={"team_id": {"in": team_id_list}})
+                timeout: Final = int(_TEAM_DELETE_TX_BUDGET.total_seconds() * 1000)
+                async with database_transactions.transaction(
+                    self, max_wait_ms=timeout, timeout_ms=timeout
+                ) as transaction:
+                    _ = await database_rows.KeyLookupRowsRepository(transaction).lock_team_keys_for_delete(team_id_list)
+                    _ = await database_rows.KeyLookupRowsRepository(transaction).remove_team_keys(team_id_list)
         except Exception as e:
             import traceback
 
@@ -10066,12 +9855,7 @@ class PrismaClient:
             on_backoff=on_backoff,
         )
         async def _fetch_row_count() -> int:
-            sql_query: Final = """
-            SELECT reltuples::BIGINT
-            FROM pg_class
-            WHERE oid = '"LiteLLM_SpendLogs"'::regclass;
-            """
-            result: Final = await self.db.query_raw(query=sql_query)
+            result: Final = await database_rows.SpendLogRowsRepository(self).estimated_rows()
             return int_of(result[0]["reltuples"])
 
         try:
@@ -10158,7 +9942,7 @@ class PrismaClient:
             health_check_data.update({k: v for k, v in optional_fields.items() if v is not None})
 
             verbose_proxy_logger.debug("Saving health check data: %s", health_check_data)
-            return await HealthCheckRepository(self).table.create(data=health_check_data)
+            return await database_rows.HealthCheckRowsRepository(self).record_health_check(health_check_data)
 
         except Exception as e:
             verbose_proxy_logger.error("Error saving health check result for model %s: %s", model_name, e)

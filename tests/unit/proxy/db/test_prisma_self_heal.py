@@ -12,6 +12,8 @@ import pytest
 
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def mock_prisma_binary():

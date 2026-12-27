@@ -21,6 +21,7 @@ from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.row_values import insert_or_read
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -104,13 +105,9 @@ class _UserTable(PrismaTableRepository["prisma_models.LiteLLM_UserTable"]):
 async def _insert_or_read(
     users: database_rows.UserRowsRepository, user_id: str, data: Mapping[str, object]
 ) -> "prisma_models.LiteLLM_UserTable":
-    inserted: Final = await users.insert_user_if_new(data)
-    if inserted is not None:
-        return inserted
-    existing: Final = await users.record_by_user_id(user_id, use_writer=True)
-    if existing is None:
-        raise RuntimeError("User removed during creation")
-    return existing
+    return await insert_or_read(
+        lambda: users.insert_user_if_new(data), lambda: users.record_by_user_id(user_id, use_writer=True)
+    )
 
 
 class UserRepository(BaseRepository[LiteLLM_UserTable]):

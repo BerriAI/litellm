@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_HealthCheckTable\" AS r (\"health_check_id\", \"model_name\", \"model_id\", \"status\", \"healthy_count\", \"unhealthy_count\", \"error_message\", \"response_time_ms\", \"details\", \"checked_by\", \"checked_at\", \"created_at\", \"updated_at\")\nSELECT CASE WHEN $1::jsonb ? 'health_check_id' THEN v.\"health_check_id\" ELSE gen_random_uuid()::text END,\n        v.\"model_name\",\n        v.\"model_id\",\n        v.\"status\",\n        CASE WHEN $1::jsonb ? 'healthy_count' THEN v.\"healthy_count\" ELSE 0 END,\n        CASE WHEN $1::jsonb ? 'unhealthy_count' THEN v.\"unhealthy_count\" ELSE 0 END,\n        v.\"error_message\",\n        v.\"response_time_ms\",\n        ($1::jsonb ->> 'details')::jsonb,\n        v.\"checked_by\",\n        CASE WHEN $1::jsonb ? 'checked_at' THEN v.\"checked_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\nFROM jsonb_populate_record(NULL::\"LiteLLM_HealthCheckTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'details', r.\"details\"::text,\n    'checked_at', to_char(r.\"checked_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "98d6470c4e57a97113a9e99142aa5adcd6d86bb559bba06e5a63c7dd04768567"
+}

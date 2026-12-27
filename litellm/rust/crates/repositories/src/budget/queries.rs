@@ -366,6 +366,32 @@ pub(super) async fn advance_reset_windows(
     .rows_affected())
 }
 
+pub(super) async fn due_for_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+    reset_at: chrono::DateTime<chrono::Utc>,
+    take: Option<i32>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/due_for_reset.sql", reset_at, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn upsert_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/upsert_budget.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -19,6 +19,8 @@ from prisma.errors import PrismaError, ClientNotConnectedError
 import httpx
 import backoff
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def mock_prisma_binary():

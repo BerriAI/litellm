@@ -1,7 +1,7 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
-from typing import Final
+from typing import Final, TypeVar
 
 from litellm.repositories.rust_database import utc
 
@@ -27,3 +27,23 @@ def encode_fields(values: Mapping[str, object], fields: tuple[str, ...], json_fi
         raise ValueError("Unexpected field in database write")
     payload: Final = {key: _encoded(value, key in json_fields) for key, value in values.items()}
     return json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+
+
+_Row = TypeVar("_Row")
+
+
+async def insert_or_read(
+    insert: Callable[[], Awaitable[_Row | None]], read: Callable[[], Awaitable[_Row | None]]
+) -> _Row:
+    for _ in range(2):
+        if (inserted := await insert()) is not None:
+            return inserted
+        if (existing := await read()) is not None:
+            return existing
+    raise RuntimeError("Row repeatedly deleted during creation")
+
+
+def without_identity(values: Mapping[str, object], column: str, identity: str) -> Mapping[str, object]:
+    if values.get(column, identity) != identity:
+        raise ValueError(f"Conflicting {column} for database write")
+    return {key: value for key, value in values.items() if key != column}

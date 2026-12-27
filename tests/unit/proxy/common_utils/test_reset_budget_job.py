@@ -5517,6 +5517,7 @@ def _wire_batcher_for_test(prisma_client, fail_commit=False):
         batcher.commit = commit
         return batcher
 
+    prisma_client.db.query_raw = AsyncMock(return_value=[])
     prisma_client.db.batch_ = MagicMock(side_effect=make_batcher)
     return batch_calls
 

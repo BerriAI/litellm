@@ -499,6 +499,18 @@ pub(super) async fn change_revision(
     .rows_affected())
 }
 
+pub(super) async fn first_matching_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/first_matching_record.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -498,3 +498,336 @@ class KeyLookupRowsRepository:
             )
         )
         return LiteLLM_VerificationToken.model_validate_json(stored)
+
+    async def lock_tokens_for_delete(self, tokens: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_tokens_for_delete(list(tokens))
+        return rust_database.raw_rows(stored)
+
+    async def remove_owned_keys(self, tokens: Sequence[str], owner: str | None) -> int:
+        return await self._repository.remove_owned_keys(list(tokens), owner)
+
+    async def lock_team_keys_for_delete(self, teams: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_team_keys_for_delete(list(teams))
+        return rust_database.raw_rows(stored)
+
+    async def remove_team_keys(self, teams: Sequence[str]) -> int:
+        return await self._repository.remove_team_keys(list(teams))
+
+    async def expiring_budget_keys(
+        self, expires: datetime, reset_at: datetime, take: int | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.expiring_budget_keys(
+            rust_database.utc(expires),
+            rust_database.utc(reset_at),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def keys_by_spend(
+        self, tokens: Sequence[str] | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.keys_by_spend(
+            list(tokens) if tokens is not None else None, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def first_matching_record(
+        self, criteria: Mapping[str, object], *, use_writer: bool = False
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.first_matching_record(
+            encode_fields(
+                criteria,
+                (
+                    "key_id",
+                    "token",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+            ),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def first_record_by_token(
+        self, token: str, *, use_writer: bool = False
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.first_record_by_token(
+            token, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def insert_key_if_new(self, values: Mapping[str, object]) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.insert_key_if_new(
+            encode_fields(
+                values,
+                (
+                    "key_id",
+                    "token",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_limits",
+                ),
+            )
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def change_with_permission(
+        self, token: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.change_with_permission(
+            token,
+            encode_fields(
+                changes,
+                (
+                    "key_id",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_limits",
+                ),
+            ),
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def change_key(self, token: str, changes: Mapping[str, object]) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.change_key(
+            token,
+            encode_fields(
+                changes,
+                (
+                    "key_id",
+                    "key_name",
+                    "key_alias",
+                    "soft_budget_cooldown",
+                    "spend",
+                    "total_spend",
+                    "expires",
+                    "models",
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "user_id",
+                    "team_id",
+                    "agent_id",
+                    "project_id",
+                    "permissions",
+                    "max_parallel_requests",
+                    "metadata",
+                    "blocked",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "tpd_limit",
+                    "max_budget",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "allowed_routes",
+                    "allowed_ips",
+                    "key_type",
+                    "policies",
+                    "access_group_ids",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                    "settings_updated_at",
+                    "last_active",
+                    "rotation_count",
+                    "auto_rotate",
+                    "rotation_interval",
+                    "last_rotation_at",
+                    "key_rotation_at",
+                    "budget_limits",
+                ),
+                (
+                    "aliases",
+                    "config",
+                    "router_settings",
+                    "permissions",
+                    "metadata",
+                    "model_spend",
+                    "model_max_budget",
+                    "budget_fallbacks",
+                    "budget_limits",
+                ),
+            ),
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)

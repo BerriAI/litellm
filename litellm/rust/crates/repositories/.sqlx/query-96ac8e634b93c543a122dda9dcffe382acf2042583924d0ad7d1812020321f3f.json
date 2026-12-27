@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'expires', to_char(r.\"expires\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'aliases', r.\"aliases\"::text,\n    'config', r.\"config\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'permissions', r.\"permissions\"::text,\n    'metadata', r.\"metadata\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_cache_controls', COALESCE(to_jsonb(r.\"allowed_cache_controls\"), '[]'::jsonb),\n    'allowed_routes', COALESCE(to_jsonb(r.\"allowed_routes\"), '[]'::jsonb),\n    'allowed_ips', COALESCE(to_jsonb(r.\"allowed_ips\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'budget_fallbacks', r.\"budget_fallbacks\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'settings_updated_at', to_char(r.\"settings_updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'last_active', to_char(r.\"last_active\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'last_rotation_at', to_char(r.\"last_rotation_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'key_rotation_at', to_char(r.\"key_rotation_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'budget_limits', r.\"budget_limits\"::text\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_VerificationToken\" AS r\nWHERE (r.expires IS NULL OR r.expires > ($1::timestamptz AT TIME ZONE 'UTC'))\n  AND r.budget_reset_at < ($2::timestamptz AT TIME ZONE 'UTC')\n  AND r.budget_duration IS NOT NULL\nLIMIT $3::int4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "96ac8e634b93c543a122dda9dcffe382acf2042583924d0ad7d1812020321f3f"
+}

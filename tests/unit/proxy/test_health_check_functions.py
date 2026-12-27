@@ -37,6 +37,8 @@ from litellm.proxy.health_endpoints._health_endpoints import (
 from litellm.proxy.utils import PrismaClient
 from litellm.types.utils import StandardLoggingPayload
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def mock_prisma():

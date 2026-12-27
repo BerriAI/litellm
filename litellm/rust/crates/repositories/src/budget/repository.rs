@@ -577,4 +577,45 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn due_for_reset(
+        &self,
+        reset_at: chrono::DateTime<chrono::Utc>,
+        take: Option<i32>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::due_for_reset(db, reset_at, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn upsert_budget(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_budget(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
 }
