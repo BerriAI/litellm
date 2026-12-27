@@ -1082,7 +1082,6 @@ _THINKING_SWITCHES_SCHEMA: Final = {
             "chat_template_kwargs.enable_thinking",
             "chat_template_args.thinking",
             "chat_template_args.enable_thinking",
-            "reasoning_effort.minimal_is_off",
         ],
     },
     "uniqueItems": True,

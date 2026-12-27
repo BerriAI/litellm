@@ -55,8 +55,7 @@ _OBJECT_SWITCHES: Final = (
     ("chat_template_kwargs", ("thinking", "enable_thinking")),
     ("chat_template_args", ("thinking", "enable_thinking")),
 )
-_EFFORT_READ_AS_OFF: Final = "minimal"
-_EFFORT_OFF: Final = "none"
+_HOSTS_READING_MINIMAL_EFFORT_AS_OFF: Final = frozenset({LlmProviders.SAIL.value})
 _ANTHROPIC_REQUEST: Final = TypeAdapter(AnthropicMessagesRequest)
 _CHAT_THINKING: Final[TypeAdapter[AnthropicThinkingParam | None]] = TypeAdapter(AnthropicThinkingParam | None)
 _SENT_PARAMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -230,10 +229,7 @@ def _read_by_host(
     objects: Final = {
         name: _object_read_by_host(body.get(name), name, keys, host_switches) for name, keys in _OBJECT_SWITCHES
     }
-    reads_minimal_as_off: Final = (
-        "reasoning_effort.minimal_is_off" in host_switches and fields.get("reasoning_effort") == _EFFORT_READ_AS_OFF
-    )
-    return {**fields, **objects, **({"reasoning_effort": _EFFORT_OFF} if reads_minimal_as_off else {})}
+    return {**fields, **objects}
 
 
 def _thinking_read_by_host(read: Mapping[str, object]) -> bool | None:
@@ -387,12 +383,15 @@ def _native_responses_thinking(request: Mapping[str, object], deployment: Counte
 def _host_thinking(
     switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
 ) -> bool | None:
-    return _thinking_read_by_host(
-        _read_by_host(
-            _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses),
-            deployment.host_switches,
-        )
+    read: Final = _read_by_host(
+        _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses),
+        deployment.host_switches,
     )
+    reads_effort_as_off: Final = (
+        deployment.custom_llm_provider in _HOSTS_READING_MINIMAL_EFFORT_AS_OFF
+        and read.get("reasoning_effort") == "minimal"
+    )
+    return _thinking_read_by_host({**read, "reasoning_effort": "none"} if reads_effort_as_off else read)
 
 
 def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) -> bool | None:

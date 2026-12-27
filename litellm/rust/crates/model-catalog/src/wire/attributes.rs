@@ -500,8 +500,6 @@ pub enum TokenCountThinkingSwitch {
     ChatTemplateArgsThinking,
     #[serde(rename = "chat_template_args.enable_thinking")]
     ChatTemplateArgsEnableThinking,
-    #[serde(rename = "reasoning_effort.minimal_is_off")]
-    ReasoningEffortMinimalIsOff,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -977,10 +975,6 @@ mod tests {
     #[case::chat_template_args_enable_thinking(
         "chat_template_args.enable_thinking",
         TokenCountThinkingSwitch::ChatTemplateArgsEnableThinking
-    )]
-    #[case::reasoning_effort_minimal_is_off(
-        "reasoning_effort.minimal_is_off",
-        TokenCountThinkingSwitch::ReasoningEffortMinimalIsOff
     )]
     fn each_thinking_switch_reads_and_writes_its_field_name(
         #[case] name: &str,
