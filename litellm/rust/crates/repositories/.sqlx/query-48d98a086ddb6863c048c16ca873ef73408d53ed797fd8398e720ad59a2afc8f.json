@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_MCPUserCredentials\" WHERE server_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "48d98a086ddb6863c048c16ca873ef73408d53ed797fd8398e720ad59a2afc8f"
+}

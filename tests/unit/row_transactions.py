@@ -214,6 +214,15 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "lock_auth_profiles": ("mcp_server", "client", False),
+        "save_auth_profiles": ("mcp_server", "client", True),
+        "lock_server": ("mcp_server", "client", True),
+        "lock_server_identifier": ("mcp_server", "client", True),
+        "granted_identifiers": ("mcp_server", "writer", False),
+        "saved_server_names": ("mcp_server", "writer", False),
+        "servers_with_accounts": ("mcp_server", "client", False),
+        "tool_call_page": ("spend_log", "client", False),
+        "lock_toolset": ("mcp_toolset", "client", True),
         "shadowing_placeholders": ("user", "client", False),
         "lock_free_sso_seats": ("user", "client", False),
         "referenced_turns": ("spend_log", "routed", False),
@@ -842,6 +851,15 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             data={"create": {**location, **amounts}, "update": {k: {"increment": v} for k, v in amounts.items()}},
         )
         return 1
+    if name == "drop_mcp_server":
+        grants: Final = await _statement(
+            _target(client, "client", True), "access_group", name, (json.dumps(args[0]),), False
+        )
+        return tuple(row["access_group_id"] for row in grants)
+    if table.startswith("litellm_mcp") and name not in _STATEMENTS:
+        from tests.unit.row_mcp import answer_mcp
+
+        return await answer_mcp(getattr(_target(client, "routed", use_writer), table), name, args)
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":

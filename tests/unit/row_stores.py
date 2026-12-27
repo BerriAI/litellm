@@ -199,6 +199,8 @@ _STORES: Final = MappingProxyType(
             "litellm_mcpuserenvvars",
             MappingProxyType(
                 {
+                    "records_by_user_id_and_server_id_in": _Read("find_many", ("user_id", "server_id.in")),
+                    "records": _Read("find_many", ()),
                     "record_by_user_id_and_server_id": _Read("find_unique", ("user_id", "server_id")),
                 }
             ),
@@ -820,6 +822,8 @@ _STORES: Final = MappingProxyType(
             "litellm_mcpusercredentials",
             MappingProxyType(
                 {
+                    "records_by_user_id": _Read("find_many", ("user_id",)),
+                    "records": _Read("find_many", ()),
                     "record_by_user_id_and_server_id": _Read("find_unique", ("user_id", "server_id")),
                     "records_by_server_id": _Read("find_many", ("server_id",)),
                     "records_by_server_id_in": _Read("find_many", ("server_id.in",)),

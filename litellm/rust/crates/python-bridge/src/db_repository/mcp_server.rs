@@ -281,4 +281,357 @@ impl RustMcpServerRepository {
             })?,
         )
     }
+    #[pyo3(signature = (groups, *, use_writer=false))]
+    fn servers_for_groups<'py>(
+        &self,
+        py: Python<'py>,
+        groups: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .servers_for_groups(&groups, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_auth_profiles<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_auth_profiles(&server_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn save_auth_profiles<'py>(
+        &self,
+        py: Python<'py>,
+        profiles: String,
+        server_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let profiles = super::json_document("profiles", profiles)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_auth_profiles(&profiles, &server_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (draft, *, use_writer=false))]
+    fn saved_servers<'py>(
+        &self,
+        py: Python<'py>,
+        draft: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .saved_servers(&draft, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (status, *, use_writer=false))]
+    fn servers_by_status<'py>(
+        &self,
+        py: Python<'py>,
+        status: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .servers_by_status(&status, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (submitted_by, status, *, use_writer=false))]
+    fn servers_by_submitter<'py>(
+        &self,
+        py: Python<'py>,
+        submitted_by: String,
+        status: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .servers_by_submitter(&submitted_by, &status, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (server_id, status, cutoff, *, use_writer=false))]
+    fn recent_draft<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        status: String,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .recent_draft(&server_id, &status, cutoff, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn change_server<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .change_server(&server_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn remove_server<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .remove_server(&server_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn lock_server<'py>(&self, py: Python<'py>, server_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository.lock_server(&server_id).await.map_err(map_error)
+            })?,
+        )
+    }
+
+    fn lock_server_identifier<'py>(
+        &self,
+        py: Python<'py>,
+        lock_id: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .lock_server_identifier(lock_id)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (draft, exclude, identifier, *, use_writer=false))]
+    fn identifier_conflict<'py>(
+        &self,
+        py: Python<'py>,
+        draft: String,
+        exclude: Option<String>,
+        identifier: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .identifier_conflict(
+                        &draft,
+                        exclude.as_deref(),
+                        &identifier,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn change_matching_revision<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        changes: String,
+        expected_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .change_matching_revision(&server_id, &changes, expected_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn create_server<'py>(&self, py: Python<'py>, values: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.create_server(&values).await.map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (*, use_writer=false))]
+    fn runtime_servers<'py>(
+        &self,
+        py: Python<'py>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .runtime_servers(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn granted_identifiers<'py>(
+        &self,
+        py: Python<'py>,
+        identifiers: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .granted_identifiers(&identifiers)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn saved_server_names<'py>(
+        &self,
+        py: Python<'py>,
+        leaving_out: String,
+        draft: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .saved_server_names(&leaving_out, &draft)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn servers_with_accounts<'py>(
+        &self,
+        py: Python<'py>,
+        server_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .servers_with_accounts(&server_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

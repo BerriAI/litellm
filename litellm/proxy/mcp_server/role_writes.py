@@ -51,10 +51,10 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.types.mcp_server.mcp_server_manager import resolve_test_oauth2_flow
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_db_models
 
     from litellm.proxy.utils import PrismaClient
+    from litellm.repositories.transactions import QueryTransaction
 
 _TIME: Final = TypeAdapter(datetime)
 # Deciding takes the time the submission was last changed, which only reading it gives.
@@ -299,7 +299,7 @@ def check_role_tests(server: NewMCPServerRequest, caller: UserAPIKeyAuth) -> Non
         require(caller, NeedsProxyAdmin())
 
 
-async def check_role_deletes_accounts(server_id: str, caller: UserAPIKeyAuth, tx: "Prisma") -> None:
+async def check_role_deletes_accounts(server_id: str, caller: UserAPIKeyAuth, tx: "QueryTransaction") -> None:
     """Call it on the delete transaction, after the row is locked. The deleted row does not say it had accounts."""
     if await servers_with_accounts(tx, (server_id,)):
         require(caller, NeedsProxyAdmin())

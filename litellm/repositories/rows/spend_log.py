@@ -769,3 +769,30 @@ class SpendLogRowsRepository:
             timestamp_columns=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
             float_columns=("spend",),
         )
+
+    async def tool_call_page(
+        self,
+        start: str,
+        end: str,
+        user_id: str | None,
+        team_id: str | None,
+        server: str | None,
+        tool: str | None,
+        status: str | None,
+        cursor: str | None,
+        request_id: str | None,
+        take: int,
+        server_id: str | None,
+        name: str | None,
+        server_name: str | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.tool_call_page(
+            (start, end),
+            (user_id, team_id, server, tool, status),
+            (cursor, request_id, take),
+            (server_id, name, server_name),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("started_at", "ended_at"))

@@ -1117,3 +1117,49 @@ async def test_shared_managed_resources_combine_user_and_team_scope_without_wide
         )
         assert await stores.delete_by_unified_resource_id(owner + "shared")
         assert await stores.first_record_by_unified_resource_id(owner + "shared", use_writer=True) is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_keeps_legacy_servers_and_separates_drafts(writer: str) -> None:
+    from litellm.proxy.mcp_server.db import get_all_mcp_servers
+
+    legacy, live, draft = (uuid.uuid4().hex for _ in range(3))
+    for server, status in ((legacy, None), (live, "active"), (draft, "draft")):
+        write_rows(
+            'INSERT INTO "LiteLLM_MCPServerTable" (server_id, approval_status, mcp_access_groups) VALUES (%s, %s, %s)',
+            (server, status, []),
+            database_url=writer,
+        )
+    async with connected_proxy_database(writer) as client:
+        visible: Final = {row.server_id for row in await get_all_mcp_servers(client)}
+        drafts: Final = {row.server_id for row in await get_all_mcp_servers(client, approval_status="draft")}
+    assert visible & {legacy, live, draft} == {legacy, live}
+    assert drafts & {legacy, live, draft} == {draft}
+
+
+@pytest.mark.asyncio
+async def test_mcp_simultaneous_alias_and_name_claims_have_one_winner(writer: str) -> None:
+    from litellm.models.mcp_server import LiteLLM_MCPServerTable
+    from litellm.proxy._types import NewMCPServerRequest
+    from litellm.proxy.mcp_server.db import McpIdentifierConflict, create_mcp_server_if_identifier_free
+
+    name: Final = f"server-{uuid.uuid4().hex}"
+    async with connected_proxy_database(writer) as client:
+        attempts: Final = await asyncio.gather(
+            create_mcp_server_if_identifier_free(
+                client, NewMCPServerRequest(server_name=name, url="https://first.example/mcp"), "first"
+            ),
+            create_mcp_server_if_identifier_free(
+                client,
+                NewMCPServerRequest(server_name=uuid.uuid4().hex, alias=name.upper(), url="https://second.example/mcp"),
+                "second",
+            ),
+        )
+    (winner,) = (result for result in attempts if isinstance(result, LiteLLM_MCPServerTable))
+    (conflict,) = (result for result in attempts if isinstance(result, McpIdentifierConflict))
+    assert conflict.server_id == winner.server_id
+    assert read_rows(
+        'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE lower(server_name) = %s OR lower(alias) = %s',
+        (name, name),
+        database_url=writer,
+    ) == [{"server_id": winner.server_id}]

@@ -1212,6 +1212,45 @@ pub(super) async fn earlier_owned_turns(
     )
 }
 
+pub(super) async fn tool_call_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::ToolCallPageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::ToolCallPageParams {
+        start,
+        end,
+        user_id,
+        team_id,
+        server,
+        tool,
+        status,
+        cursor,
+        request_id,
+        take,
+        server_id,
+        name,
+        server_name,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/tool_call_page.sql",
+        start,
+        end,
+        user_id,
+        team_id,
+        server,
+        tool,
+        status,
+        cursor,
+        request_id,
+        take,
+        server_id,
+        name,
+        server_name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

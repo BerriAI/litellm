@@ -143,4 +143,23 @@ impl RustMcpServerOauthClientRepository {
             })?,
         )
     }
+
+    fn remove_server_rows<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .remove_server_rows(&server_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

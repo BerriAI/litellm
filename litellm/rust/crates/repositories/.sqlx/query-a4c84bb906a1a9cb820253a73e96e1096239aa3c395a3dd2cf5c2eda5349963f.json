@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_MCPServerOAuthClient\" WHERE server_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a4c84bb906a1a9cb820253a73e96e1096239aa3c395a3dd2cf5c2eda5349963f"
+}

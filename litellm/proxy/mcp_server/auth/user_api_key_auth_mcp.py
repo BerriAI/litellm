@@ -96,9 +96,6 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
 from litellm.repositories.strict_cache_refill import strict_cache_refill
-from litellm.repositories.table_repositories import (
-    MCPServerRepository,
-)
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -5027,8 +5024,8 @@ class MCPRequestHandler:
         server_ids: Final[set[str]] = set()
         if access_groups and prisma_client is not None:
             try:
-                mcp_servers: Final = await MCPServerRepository(prisma_client, use_writer=use_writer).table.find_many(
-                    where={"mcp_access_groups": {"hasSome": access_groups}}
+                mcp_servers: Final = await database_rows.McpServerRowsRepository(prisma_client).servers_for_groups(
+                    access_groups, use_writer=use_writer
                 )
                 for server in mcp_servers:
                     server_ids.add(server.server_id)

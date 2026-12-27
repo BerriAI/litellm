@@ -33,10 +33,11 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     ProfileEncryptionFailed,
     decrypt_auth_profiles,
 )
+from litellm.repositories.transactions import transaction
 
 
 async def _replace(pod: Pod, server_id: str, submitted: JsonValue) -> object:
-    async with pod.client.tx() as tx:
+    async with transaction(pod.client) as tx:
         return await replace_auth_profiles(tx, server_id, submitted, signing_key=SIGNING_VALUE)
 
 
@@ -160,7 +161,7 @@ async def test_overlapping_lists(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_refusals_that_write_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _server(monkeypatch) as (pod, server):
         assert await _replace(pod, "unknown-server", []) == MissingServer("unknown-server")
-        async with pod.client.tx() as tx:
+        async with transaction(pod.client) as tx:
             unsigned: Final = await replace_auth_profiles(tx, server, [bearer_profile("build")], signing_key="")
         assert unsigned == MissingSigningKey()
         assert stored_profiles(server) is None

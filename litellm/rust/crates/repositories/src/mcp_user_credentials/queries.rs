@@ -160,6 +160,41 @@ pub(super) async fn record_by_user_id_and_server_id(
     .await?)
 }
 
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_user_credentials/queries/records.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_user_credentials/queries/records_by_user_id.sql",
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn remove_server_rows(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_user_credentials/queries/remove_server_rows.sql",
+        server_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

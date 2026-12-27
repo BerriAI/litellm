@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (to_jsonb(r) - 'additional_auth') || jsonb_build_object(\n    'credentials', r.\"credentials\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'mcp_info', r.\"mcp_info\"::text,\n    'mcp_access_groups', COALESCE(to_jsonb(r.\"mcp_access_groups\"), '[]'::jsonb),\n    'allowed_tools', COALESCE(to_jsonb(r.\"allowed_tools\"), '[]'::jsonb),\n    'tool_name_to_display_name', r.\"tool_name_to_display_name\"::text,\n    'tool_name_to_description', r.\"tool_name_to_description\"::text,\n    'pinned_tools', r.\"pinned_tools\"::text,\n    'extra_headers', COALESCE(to_jsonb(r.\"extra_headers\"), '[]'::jsonb),\n    'static_headers', r.\"static_headers\"::text,\n    'env_vars', r.\"env_vars\"::text,\n    'last_health_check', to_char(r.\"last_health_check\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'args', COALESCE(to_jsonb(r.\"args\"), '[]'::jsonb),\n    'env', r.\"env\"::text,\n    'oauth_identity_binding', r.\"oauth_identity_binding\"::text,\n    'byok_description', COALESCE(to_jsonb(r.\"byok_description\"), '[]'::jsonb),\n    'events', r.\"events\"::text,\n    'submitted_at', to_char(r.\"submitted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'reviewed_at', to_char(r.\"reviewed_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_MCPServerTable\" AS r\nWHERE r.approval_status IS NULL OR r.approval_status IN ('active','approved')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "63671ea1f994a85c084583d7754866640f001754c0dc99938399dea9fee33847"
+}

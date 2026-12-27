@@ -59,3 +59,6 @@ class McpServerOauthClientRowsRepository:
 
         stored: Final = await self._repository.upsert_server_id_and_credentials(server_id, credentials)
         return LiteLLM_MCPServerOAuthClient.model_validate_json(stored)
+
+    async def remove_server_rows(self, server_id: str) -> int:
+        return await self._repository.remove_server_rows(server_id)

@@ -151,6 +151,20 @@ pub(super) async fn drop_agent(
     )
 }
 
+pub(super) async fn drop_mcp_server(
+    executor: impl sqlx::PgExecutor<'_>,
+    identifiers: &[String],
+    empty_marker: &str,
+) -> Result<Vec<String>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/drop_mcp_server.sql",
+        identifiers,
+        empty_marker
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

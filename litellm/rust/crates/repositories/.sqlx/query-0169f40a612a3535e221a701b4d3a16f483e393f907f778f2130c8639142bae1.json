@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPUserEnvVars\"\nSET values_b64=$3, updated_at=date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE user_id=$1 AND server_id=$2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0169f40a612a3535e221a701b4d3a16f483e393f907f778f2130c8639142bae1"
+}

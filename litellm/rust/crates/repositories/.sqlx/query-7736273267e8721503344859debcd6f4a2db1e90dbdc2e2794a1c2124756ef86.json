@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT toolset_id FROM \"LiteLLM_MCPToolsetTable\" WHERE toolset_id = $1 FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "toolset_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_MCPToolsetTable\"",
+            "name": "toolset_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7736273267e8721503344859debcd6f4a2db1e90dbdc2e2794a1c2124756ef86"
+}

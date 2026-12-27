@@ -104,3 +104,22 @@ class McpUserCredentialsRowsRepository:
             user_id, server_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_MCPUserCredentials, stored)
+
+    async def records(self, *, use_writer: bool = False) -> "Sequence[LiteLLM_MCPUserCredentials]":
+        from prisma.models import LiteLLM_MCPUserCredentials
+
+        stored: Final = await self._repository.records(use_writer=rust_database.read_from_writer(use_writer))
+        return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in stored]
+
+    async def records_by_user_id(
+        self, user_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_MCPUserCredentials]":
+        from prisma.models import LiteLLM_MCPUserCredentials
+
+        stored: Final = await self._repository.records_by_user_id(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_MCPUserCredentials.model_validate_json(row) for row in stored]
+
+    async def remove_server_rows(self, server_id: str) -> int:
+        return await self._repository.remove_server_rows(server_id)

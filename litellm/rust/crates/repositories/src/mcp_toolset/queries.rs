@@ -34,6 +34,53 @@ pub(super) async fn delete_by_toolset_id(
     .await?)
 }
 
+pub(super) async fn lock_toolset(
+    executor: impl sqlx::PgExecutor<'_>,
+    toolset_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/mcp_toolset/queries/lock_toolset.sql", toolset_id)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn change_toolset(
+    executor: impl sqlx::PgExecutor<'_>,
+    toolset_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_toolset/queries/change_toolset.sql",
+        toolset_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn create_toolset(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_toolset/queries/create_toolset.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn toolsets_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: Option<&[String]>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_toolset/queries/toolsets_by_id.sql", ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

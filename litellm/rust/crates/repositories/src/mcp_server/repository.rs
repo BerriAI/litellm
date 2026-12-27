@@ -306,4 +306,368 @@ impl McpServerRepository {
             })
             .await
     }
+    pub async fn servers_for_groups(
+        &self,
+        groups: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::servers_for_groups(db, groups).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn lock_auth_profiles(
+        &self,
+        server_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_auth_profiles(db, server_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn save_auth_profiles(
+        &self,
+        profiles: &serde_json::value::RawValue,
+        server_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::save_auth_profiles(db, profiles, server_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn saved_servers(
+        &self,
+        draft: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::saved_servers(db, draft).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn servers_by_status(
+        &self,
+        status: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::servers_by_status(db, status).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn servers_by_submitter(
+        &self,
+        submitted_by: &str,
+        status: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::servers_by_submitter(db, submitted_by, status).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn recent_draft(
+        &self,
+        server_id: &str,
+        status: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::recent_draft(db, server_id, status, cutoff).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn change_server(
+        &self,
+        server_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_server(db, server_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_server(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_server(db, server_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_server(&self, server_id: &str) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_server(db, server_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_server_identifier(&self, lock_id: i64) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_server_identifier(db, lock_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn identifier_conflict(
+        &self,
+        draft: &str,
+        exclude: Option<&str>,
+        identifier: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::identifier_conflict(db, draft, exclude, identifier).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn change_matching_revision(
+        &self,
+        server_id: &str,
+        changes: &serde_json::value::RawValue,
+        expected_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::change_matching_revision(db, server_id, changes, expected_at).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn create_server(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_server(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn runtime_servers(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::runtime_servers(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn granted_identifiers(
+        &self,
+        identifiers: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::granted_identifiers(db, identifiers).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn saved_server_names(
+        &self,
+        leaving_out: &str,
+        draft: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::saved_server_names(db, leaving_out, draft).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn servers_with_accounts(
+        &self,
+        server_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::servers_with_accounts(db, server_ids).await,
+                )
+            })
+            .await
+    }
 }

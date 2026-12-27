@@ -69,3 +69,7 @@ class AccessGroupRowsRepository:
     async def drop_agent(self, agent_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.drop_agent(agent_id)
         return rust_database.raw_rows(stored)
+
+    async def drop_mcp_server(self, identifiers: Sequence[str], empty_marker: str) -> Sequence[str]:
+        stored: Final = await self._repository.drop_mcp_server(list(identifiers), empty_marker)
+        return stored

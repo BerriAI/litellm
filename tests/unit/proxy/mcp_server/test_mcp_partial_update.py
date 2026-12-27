@@ -62,12 +62,11 @@ async def _run_update(data: UpdateMCPServerRequest, fields_set=None) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_conditional_write_cannot_commit_without_the_saved_server() -> None:
+async def test_conditional_write_propagates_a_failed_update() -> None:
     prisma: Final = _mock_prisma()
     table: Final = prisma.db.litellm_mcpservertable
-    table.update_many.return_value = 1
-    table.find_unique.return_value = None
-    with pytest.raises(RuntimeError, match="read back"):
+    table.update_many.side_effect = RuntimeError("update failed")
+    with pytest.raises(RuntimeError, match="update failed"):
         await update_mcp_server(
             prisma,
             UpdateMCPServerRequest(server_id="test-server", rpm=42),

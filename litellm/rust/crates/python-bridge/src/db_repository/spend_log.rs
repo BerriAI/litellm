@@ -6,6 +6,14 @@ use pyo3::prelude::*;
 
 use crate::db::{RustDatabase, map_error};
 
+type ToolCallFilters = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// The spend log repository. Each window sum answers the spend one key, team or user logged since a UTC
 /// `datetime`, as a float.
 #[pyclass(frozen)]
@@ -1911,6 +1919,50 @@ impl RustSpendLogRepository {
             crate::db::for_caller(py, async move {
                 let row = repository
                     .earlier_owned_turns(&ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+    #[pyo3(signature = (dates, scope, page, spellings, *, use_writer=false))]
+    fn tool_call_page<'py>(
+        &self,
+        py: Python<'py>,
+        dates: (String, String),
+        scope: ToolCallFilters,
+        page: (Option<String>, Option<String>, i32),
+        spellings: (Option<String>, Option<String>, Option<String>),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = dates;
+        let (user_id, team_id, server, tool, status) = scope;
+        let (cursor, request_id, take) = page;
+        let (server_id, name, server_name) = spellings;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .tool_call_page(
+                        litellm_repositories::ToolCallPageParams {
+                            start: &start,
+                            end: &end,
+                            user_id: user_id.as_deref(),
+                            team_id: team_id.as_deref(),
+                            server: server.as_deref(),
+                            tool: tool.as_deref(),
+                            status: status.as_deref(),
+                            cursor: cursor.as_deref(),
+                            request_id: request_id.as_deref(),
+                            take,
+                            server_id: server_id.as_deref(),
+                            name: name.as_deref(),
+                            server_name: server_name.as_deref(),
+                        },
+                        super::side(use_writer),
+                    )
                     .await
                     .map_err(map_error)?;
                 Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())

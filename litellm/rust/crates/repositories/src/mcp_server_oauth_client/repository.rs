@@ -135,4 +135,20 @@ impl McpServerOauthClientRepository {
             })
             .await
     }
+    pub async fn remove_server_rows(&self, server_id: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_MCPServerOAuthClient"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_server_rows(db, server_id).await,
+                )
+            })
+            .await
+    }
 }

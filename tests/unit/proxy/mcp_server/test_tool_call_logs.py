@@ -6,7 +6,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from litellm.proxy.mcp_server.tool_call_logs import ToolCallFilters, read_tool_calls
+from litellm.proxy.mcp_server.tool_call_logs import ToolCallFilters, ToolCallQuery, read_tool_calls
 
 STARTED: Final = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
 ASKED: Final = ToolCallFilters(start_date=STARTED, end_date=STARTED + timedelta(hours=1), page_size=2)
@@ -30,7 +30,7 @@ def _row(request_id: str, error_message: str | None = None) -> Mapping[str, obje
 
 
 def _rows_of(*rows: Mapping[str, object]):
-    async def read(_: str, /, *__: object) -> Sequence[Mapping[str, object]]:
+    async def read(_: ToolCallQuery, /) -> Sequence[Mapping[str, object]]:
         return rows
 
     return read
@@ -84,12 +84,12 @@ async def test_the_database_is_sent_utc_whatever_offset_was_asked_for() -> None:
     )
     sent: Final[list[object]] = []
 
-    async def read(_: str, /, *args: object) -> Sequence[Mapping[str, object]]:
-        sent.extend(args)
+    async def read(query: ToolCallQuery, /) -> Sequence[Mapping[str, object]]:
+        sent.extend((query.start, query.end, query.position.started_at))
         return ()
 
     await read_tool_calls(asked, read)
-    assert [sent[0], sent[1], sent[7]] == [STARTED.isoformat()] * 3
+    assert sent == [STARTED.isoformat()] * 3
 
 
 @pytest.mark.asyncio
@@ -99,7 +99,7 @@ async def test_the_database_is_sent_utc_whatever_offset_was_asked_for() -> None:
     ids=["before year 1", "after year 9999"],
 )
 async def test_a_date_with_no_utc_form_is_refused_before_the_database(moment: str) -> None:
-    async def never(_: str, /, *__: object) -> Sequence[Mapping[str, object]]:
+    async def never(_: ToolCallQuery, /) -> Sequence[Mapping[str, object]]:
         raise AssertionError("the database was read")
 
     asked: Final = ToolCallFilters.model_validate({"start_date": moment, "end_date": moment})
@@ -139,7 +139,7 @@ async def test_a_cursor_is_given_only_while_older_calls_remain() -> None:
 async def test_a_range_or_cursor_that_makes_no_sense_is_refused_before_the_database(
     asked: Mapping[str, object],
 ) -> None:
-    async def never(_: str, /, *__: object) -> Sequence[Mapping[str, object]]:
+    async def never(_: ToolCallQuery, /) -> Sequence[Mapping[str, object]]:
         raise AssertionError("the database was read")
 
     with pytest.raises(HTTPException) as refused:

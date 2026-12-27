@@ -288,6 +288,7 @@ pub use spend_log::SessionLogsParams;
 pub use spend_log::SessionTotalsParams;
 pub use spend_log::TagBreakdownParams;
 pub use spend_log::TeamSpendByUserParams;
+pub use spend_log::ToolCallPageParams;
 pub use spend_log::{
     JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,
 };

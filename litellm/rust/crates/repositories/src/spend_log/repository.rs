@@ -1725,6 +1725,26 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn tool_call_page(
+        &self,
+        input: ToolCallPageParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::tool_call_page(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -2371,4 +2391,21 @@ pub struct CountSessionLogsParams<'a> {
     pub unrestricted: bool,
     pub owner: Option<&'a str>,
     pub teams: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolCallPageParams<'a> {
+    pub start: &'a str,
+    pub end: &'a str,
+    pub user_id: Option<&'a str>,
+    pub team_id: Option<&'a str>,
+    pub server: Option<&'a str>,
+    pub tool: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub take: i32,
+    pub server_id: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub server_name: Option<&'a str>,
 }

@@ -57,12 +57,12 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
+from litellm.repositories.base_repository import is_unique_violation
 
 try:
-    from prisma.errors import RecordNotFoundError, UniqueViolationError
+    from prisma.errors import RecordNotFoundError
 except ImportError:
     RecordNotFoundError = Exception
-    UniqueViolationError = Exception
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -158,6 +158,8 @@ if MCP_AVAILABLE:
         def validate_tool_name(name: str) -> _ToolNameValidationResult:
             return _ToolNameValidationResult()
 
+    from prisma import models as prisma_db_models
+
     from litellm.proxy._types import (
         AdminNewMCPServerRequest,
         LiteLLM_MCPServerTable,
@@ -211,7 +213,6 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
-    from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
@@ -293,6 +294,7 @@ if MCP_AVAILABLE:
         ServerSpellings,
         ToolCallFilters,
         ToolCallPage,
+        fetch_tool_call_page,
         read_tool_calls,
     )
     from litellm.proxy.mcp_server.ui_session_utils import (
@@ -301,6 +303,7 @@ if MCP_AVAILABLE:
         granted_toolset_ids,
         is_ui_session_credential,
     )
+    from litellm.repositories.transactions import QueryTransaction
     from litellm.types.mcp import (
         MCP_ADMIN_CONFIG_CREDENTIAL_KEYS,
         MCPAuth,
@@ -2159,7 +2162,6 @@ if MCP_AVAILABLE:
                 detail={"error": "You do not have permission to view MCP tool calls."},
             )
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        from litellm.proxy.utils import query_raw_within_statement_timeout
 
         asked: Final = filters.server
         named: Final = (
@@ -2170,7 +2172,7 @@ if MCP_AVAILABLE:
         )
         return await read_tool_calls(
             filters,
-            partial(query_raw_within_statement_timeout, prisma_client, what="Reading tool calls"),
+            partial(fetch_tool_call_page, prisma_client),
             ServerSpellings(named.server_id, named.name, named.server_name) if named else ServerSpellings(),
             tuple(
                 chain.from_iterable(
@@ -2958,7 +2960,7 @@ if MCP_AVAILABLE:
                 client_application_type=client_application_type,
             )
 
-    def _identifiers_only_this_server_answers_to(server: LiteLLM_MCPServerTable) -> tuple[str, ...]:
+    def _identifiers_only_this_server_answers_to(server: "prisma_db_models.LiteLLM_MCPServerTable") -> tuple[str, ...]:
         """Access groups may list a server by id, alias or name, and a name shared with another server stays."""
         manager: Final = global_mcp_server_manager
         others: Final = manager.with_artifacts_fallback(
@@ -3029,9 +3031,11 @@ if MCP_AVAILABLE:
 
         touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
 
-        async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
+        async def drop_access_group_grants(
+            tx: "QueryTransaction", deleted: "prisma_db_models.LiteLLM_MCPServerTable"
+        ) -> None:
             nonlocal touched_access_group_ids
-            check_role_deletes(deleted, user_api_key_dict)  # pyright: ignore[reportArgumentType]  # the Prisma row
+            check_role_deletes(deleted, user_api_key_dict)
             touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
@@ -3040,7 +3044,7 @@ if MCP_AVAILABLE:
         mcp_server_record_deleted: Final = await delete_mcp_server(
             prisma_client,
             server_id,
-            drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+            drop_grants=drop_access_group_grants,
             audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
             lock_first=by_role,
             judge_locked=partial(check_role_deletes_accounts, server_id, user_api_key_dict) if by_role else None,
@@ -4085,7 +4089,9 @@ if MCP_AVAILABLE:
         )
         try:
             result: Final = await create_mcp_toolset(prisma_client, payload, touched_by)
-        except UniqueViolationError:
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": f"A toolset named '{payload.toolset_name}' already exists."},
@@ -4226,7 +4232,9 @@ if MCP_AVAILABLE:
                 snapshot_before=remember_before if is_audit_logging_enabled() else None,
                 check_before=check_stored,
             )
-        except UniqueViolationError:
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={

@@ -2410,25 +2410,7 @@ class TestTemporaryMCPSessionEndpoints:
             )
 
         # Only drafts are considered, only the expired ones are removed, and the live one stays.
-        assert find_rows.await_args.kwargs["where"]["approval_status"] == "draft"
         assert sorted(c.args[1] for c in delete_call.await_args_list) == ["stale-1", "stale-2"]
-
-    @pytest.mark.asyncio
-    async def test_get_all_mcp_servers_hides_drafts_without_hiding_legacy_null_rows(self):
-        """Drafts are addressable only by their own id and must never appear in a listing, but a
-        bare inequality would also drop pre-approval-workflow rows, since SQL evaluates
-        NULL != 'draft' as NULL."""
-        from litellm.proxy.mcp_server.db import get_all_mcp_servers
-
-        find_rows = AsyncMock(return_value=[])
-        with patch(
-            "litellm.proxy.mcp_server.db._db_find_mcp_server_rows",
-            find_rows,
-        ):
-            await get_all_mcp_servers(MagicMock())
-
-        where = find_rows.await_args.args[1]
-        assert where == {"OR": [{"approval_status": None}, {"approval_status": {"not": "draft"}}]}
 
     @pytest.mark.asyncio
     async def test_get_all_mcp_servers_propagates_read_failures(self):

@@ -171,6 +171,232 @@ pub(super) async fn matching_identifiers(
     .await?)
 }
 
+pub(super) async fn servers_for_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    groups: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/servers_for_groups.sql", groups)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_auth_profiles(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/lock_auth_profiles.sql", server_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn save_auth_profiles(
+    executor: impl sqlx::PgExecutor<'_>,
+    profiles: &serde_json::value::RawValue,
+    server_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_server/queries/save_auth_profiles.sql",
+        sqlx::types::Json(profiles) as _,
+        server_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn saved_servers(
+    executor: impl sqlx::PgExecutor<'_>,
+    draft: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/saved_servers.sql", draft)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn servers_by_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    status: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/servers_by_status.sql", status)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn servers_by_submitter(
+    executor: impl sqlx::PgExecutor<'_>,
+    submitted_by: &str,
+    status: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/servers_by_submitter.sql",
+        submitted_by,
+        status
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn recent_draft(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    status: &str,
+    cutoff: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/recent_draft.sql",
+        server_id,
+        status,
+        cutoff
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn change_server(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/change_server.sql",
+        server_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn remove_server(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/remove_server.sql", server_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_server(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/mcp_server/queries/lock_server.sql", server_id)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_server_identifier(
+    executor: impl sqlx::PgExecutor<'_>,
+    lock_id: i64,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/mcp_server/queries/lock_server_identifier.sql", lock_id)
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn identifier_conflict(
+    executor: impl sqlx::PgExecutor<'_>,
+    draft: &str,
+    exclude: Option<&str>,
+    identifier: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/identifier_conflict.sql",
+        draft,
+        exclude,
+        identifier
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn change_matching_revision(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    changes: &serde_json::value::RawValue,
+    expected_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/change_matching_revision.sql",
+        server_id,
+        sqlx::types::Json(changes) as _,
+        expected_at
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn create_server(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/create_server.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn runtime_servers(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/runtime_servers.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn granted_identifiers(
+    executor: impl sqlx::PgExecutor<'_>,
+    identifiers: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/granted_identifiers.sql",
+        identifiers
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn saved_server_names(
+    executor: impl sqlx::PgExecutor<'_>,
+    leaving_out: &str,
+    draft: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/saved_server_names.sql",
+        leaving_out,
+        draft
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn servers_with_accounts(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/servers_with_accounts.sql",
+        server_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

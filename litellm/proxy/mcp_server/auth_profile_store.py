@@ -21,18 +21,17 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     encrypt_auth_profiles,
     ids_with_lost_secrets,
 )
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from prisma import models as prisma_db_models
 
     from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
-    from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.repositories.transactions import QueryTransaction
 
 _JSON: Final = TypeAdapter(object)
 _LIST: Final = TypeAdapter(tuple[object, ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
-_LOCK: Final = 'SELECT additional_auth::text AS stored FROM "LiteLLM_MCPServerTable" WHERE server_id = $1 FOR UPDATE'
-_WRITE: Final = 'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = $1::jsonb WHERE server_id = $2'
 
 
 class AccountsRefused(HTTPException):
@@ -84,12 +83,12 @@ ReplaceRefusal: TypeAlias = (
 
 
 async def replace_auth_profiles(
-    tx: "PrismaTransaction", server_id: str, submitted: object, *, signing_key: str
+    tx: "QueryTransaction", server_id: str, submitted: object, *, signing_key: str
 ) -> ReplacedProfiles | ReplaceRefusal:
     """Make ``submitted`` the whole stored set under the row's lock. A refusal writes nothing.
     An emptied set stays [], never NULL, so the server can't fall back to its own credential.
     """
-    locked: Final = await tx.query_raw(_LOCK, server_id)
+    locked: Final = await database_rows.McpServerRowsRepository(tx).lock_auth_profiles(server_id)
     if not locked:
         return MissingServer(server_id)
     stored: Final = _JSON.validate_json(str(locked[0]["stored"] or "null"))
@@ -106,7 +105,7 @@ async def replace_auth_profiles(
     saved: Final = tuple({**row, "id": name} for row, name in zip(rows, typed, strict=True))
     written: Final = _JSON.dump_json(saved)
     if saved or stored is not None:
-        await tx.execute_raw(_WRITE, written.decode(), server_id)
+        await database_rows.McpServerRowsRepository(tx).save_auth_profiles(written.decode(), server_id)
     return ReplacedProfiles(changed=_JSON.validate_json(written) != (stored or []))
 
 
@@ -167,7 +166,7 @@ class AccountsWrite:
     def changed(self) -> bool:
         return any(outcome.changed for outcome in self.saved)
 
-    async def save(self, tx: "PrismaTransaction", row: "prisma_db_models.LiteLLM_MCPServerTable") -> None:
+    async def save(self, tx: "QueryTransaction", row: "prisma_db_models.LiteLLM_MCPServerTable") -> None:
         kind_takes: Final = takes_profiles(
             row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type
         )

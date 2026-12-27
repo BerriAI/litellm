@@ -17,6 +17,8 @@ from litellm.proxy.mcp_server.role_view import submission_shown
 from litellm.proxy.mcp_server.role_writes import check_role_decides
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 NOW: Final = datetime(2026, 1, 1, 12, 0, 0, 5000, tzinfo=timezone.utc)
 SEEN: Final = "2026-01-01T12:00:00.005000Z"
 READ: Final = Permission.MCP_SUBMISSION_READ

@@ -9,33 +9,9 @@ from fastapi import HTTPException, status
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from litellm.proxy.mcp_server.role_view import is_address, upstream_reason
+from litellm.repositories import rows as database_rows
 
 _LONGEST_RANGE: Final = timedelta(days=31)
-_CALL: Final = "metadata->'mcp_tool_call_metadata'"
-_ERROR: Final = "metadata->'error_information'"
-_UTC: Final = "::timestamptz AT TIME ZONE 'UTC'"
-# Unused filters are null, so the statement never changes shape. LEAST skips a missing cursor, and lets a
-# later page start reading the (startTime, request_id) index at its cursor, never past the end of the range.
-_PAGE: Final = f"""
-SELECT request_id, "startTime" AS started_at, "endTime" AS ended_at, "user" AS user_id, team_id,
-       COALESCE(status, 'success') AS status,
-       {_CALL}->>'name' AS tool, {_CALL}->>'mcp_server_name' AS server_name, {_CALL}->>'mcp_server_id' AS server_id,
-       {_ERROR}->>'error_code' AS error_code, {_ERROR}->>'error_message' AS error_message
-FROM "LiteLLM_SpendLogs"
-WHERE call_type = 'call_mcp_tool'
-  AND "startTime" >= ($1{_UTC}) AND "startTime" <= LEAST($2::text{_UTC}, $8::text{_UTC})
-  AND ($3::text IS NULL OR "user" = $3::text)
-  AND ($4::text IS NULL OR team_id = $4::text)
-  AND ($5::text IS NULL OR {_CALL}->>'mcp_server_id' IN ($5::text, $11::text)
-       OR {_CALL}->>'mcp_server_name' IN ($5::text, $12::text, $13::text))
-  AND ($6::text IS NULL OR {_CALL}->>'name' = $6::text)
-  AND ($7::text IS NULL OR COALESCE(status, 'success') = $7::text)
-  AND ($8::text IS NULL OR ("startTime", request_id) < ($8{_UTC}, $9::text))
-ORDER BY "startTime" DESC, request_id DESC
-LIMIT $10::int
-"""
-
-
 # the database refuses a NUL byte with an error of its own
 _Text: TypeAlias = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
@@ -78,7 +54,7 @@ class ToolCallPage(BaseModel):
 
 
 class ReadRows(Protocol):
-    async def __call__(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]]: ...
+    async def __call__(self, query: "ToolCallQuery", /) -> Sequence[Mapping[str, object]]: ...
 
 
 _ROWS: Final = TypeAdapter(tuple[ToolCall, ...])
@@ -98,6 +74,40 @@ class ServerSpellings:
     server_id: str | None = None
     name: str | None = None
     server_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallQuery:
+    start: str
+    end: str
+    filters: ToolCallFilters
+    position: _Position
+    server: ServerSpellings
+
+
+async def fetch_tool_call_page(prisma_client: object, query: ToolCallQuery) -> Sequence[Mapping[str, object]]:
+    from litellm.proxy.utils import read_spend_rows
+
+    filters: Final = query.filters
+    return await read_spend_rows(
+        prisma_client,
+        lambda transaction: database_rows.SpendLogRowsRepository(transaction).tool_call_page(
+            query.start,
+            query.end,
+            filters.user_id,
+            filters.team_id,
+            filters.server,
+            filters.tool,
+            filters.status,
+            query.position.started_at,
+            query.position.request_id,
+            filters.page_size + 1,
+            query.server.server_id,
+            query.server.name,
+            query.server.server_name,
+        ),
+        what="Reading tool calls",
+    )
 
 
 _AS_ASKED: Final = ServerSpellings()
@@ -157,22 +167,7 @@ async def read_tool_calls(
         raise _bad_request(f"end_date must be at most {_LONGEST_RANGE.days} days after start_date.")
     position: Final = _position(filters.cursor)
     rows: Final = _ROWS.validate_python(
-        await read_rows(
-            _PAGE,
-            _sent(filters.start_date),
-            _sent(filters.end_date),
-            filters.user_id,
-            filters.team_id,
-            filters.server,
-            filters.tool,
-            filters.status,
-            position.started_at,
-            position.request_id,
-            filters.page_size + 1,
-            server.server_id,
-            server.name,
-            server.server_name,
-        )
+        await read_rows(ToolCallQuery(_sent(filters.start_date), _sent(filters.end_date), filters, position, server))
     )
     page: Final = rows[: filters.page_size]
     return ToolCallPage(

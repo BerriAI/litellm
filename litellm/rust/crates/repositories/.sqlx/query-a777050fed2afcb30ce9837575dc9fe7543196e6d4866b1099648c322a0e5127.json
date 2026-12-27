@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT 1 AS granted FROM \"LiteLLM_ObjectPermissionTable\"\nWHERE mcp_servers && $1::text[] OR mcp_tool_permissions ?| $1::text[]\nUNION ALL\nSELECT 1 FROM \"LiteLLM_AccessGroupTable\"\nWHERE access_mcp_server_ids && $1::text[] OR mcp_tool_permissions ?| $1::text[]\nUNION ALL\nSELECT 1\nFROM \"LiteLLM_MCPToolsetTable\" AS toolset,\n    jsonb_array_elements(CASE jsonb_typeof(toolset.tools) WHEN 'array' THEN toolset.tools ELSE '[]' END) AS tool\nWHERE tool ->> 'server_id' = ANY($1::text[])\nUNION ALL\nSELECT 1 FROM \"LiteLLM_MCPToolsetTable\" WHERE toolset_name = ANY($1::text[])\nUNION ALL\nSELECT 1 FROM \"LiteLLM_MCPServerTable\" WHERE mcp_access_groups && $1::text[]\nLIMIT 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a777050fed2afcb30ce9837575dc9fe7543196e6d4866b1099648c322a0e5127"
+}

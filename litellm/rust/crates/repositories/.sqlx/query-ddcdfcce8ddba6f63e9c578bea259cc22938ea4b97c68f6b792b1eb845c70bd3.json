@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_MCPToolsetTable\" AS r (\"toolset_id\", \"toolset_name\", \"description\", \"tools\", \"created_at\", \"created_by\", \"updated_at\", \"updated_by\")\nSELECT CASE WHEN $1::jsonb ? 'toolset_id' THEN v.\"toolset_id\" ELSE gen_random_uuid()::text END,\n        v.\"toolset_name\",\n        v.\"description\",\n        CASE WHEN $1::jsonb ? 'tools' THEN ($1::jsonb ->> 'tools')::jsonb ELSE '[]'::jsonb END,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"updated_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_MCPToolsetTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'tools', r.\"tools\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ddcdfcce8ddba6f63e9c578bea259cc22938ea4b97c68f6b792b1eb845c70bd3"
+}

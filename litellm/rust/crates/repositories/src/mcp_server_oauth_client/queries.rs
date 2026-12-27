@@ -74,6 +74,19 @@ pub(super) async fn upsert_server_id_and_credentials(
     .await?)
 }
 
+pub(super) async fn remove_server_rows(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_server_oauth_client/queries/remove_server_rows.sql",
+        server_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_MCPUserEnvVars\" AS r (id, user_id, server_id, values_b64, updated_at)\nVALUES (gen_random_uuid()::text, $1, $2, $3, date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nON CONFLICT (user_id,server_id) DO UPDATE SET values_b64 = EXCLUDED.values_b64, updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6bc62c78a04de4f0770cf0c7cd14026ca005eb5287d6ca0e3497bcd464f3d3a5"
+}

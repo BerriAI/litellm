@@ -36,6 +36,8 @@ from tests.unit.proxy.rust_auth_stores import (
 )
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _permission(permission_id: str, grants: Mapping[str, str] | None = None) -> LiteLLM_ObjectPermissionTable:
     return LiteLLM_ObjectPermissionTable(object_permission_id=permission_id, mcp_auth_profiles=grants)
