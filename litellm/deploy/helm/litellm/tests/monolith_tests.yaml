@@ -41,17 +41,27 @@ tests:
       - notMatchRegexRaw:
           pattern: 'port-forward svc/\S+-(backend|ui) '
 
-  - it: install notes suggest port-forwards for backend and ui but not a disabled gateway
+  - it: install notes suggest a port-forward only for the backend when gateway and ui are disabled
     template: NOTES.txt
     set:
       gateway.enabled: false
+      ui.enabled: false
     asserts:
       - matchRegexRaw:
           pattern: 'port-forward svc/\S+-backend '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|ui) '
+
+  - it: install notes suggest a port-forward only for the ui when gateway and backend are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+    asserts:
       - matchRegexRaw:
           pattern: 'port-forward svc/\S+-ui '
       - notMatchRegexRaw:
-          pattern: 'port-forward svc/\S+-gateway '
+          pattern: 'port-forward svc/\S+-(gateway|backend) '
 
   - it: install notes drop the component and port-forward headings when no component is enabled
     template: NOTES.txt
