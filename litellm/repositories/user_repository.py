@@ -5,9 +5,9 @@ User repository for database operations on LiteLLM_UserTable.
 import asyncio
 import json
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import chain
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
 
@@ -20,6 +20,11 @@ from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import (
+    EngineConnection,
+    EngineTransaction,
+    read_committed_transaction,
+)
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -152,8 +157,12 @@ class _UserTransaction(_UserDb, Protocol):
     async def query_raw(self, query: str, *args: object) -> object: ...
 
 
+class _UserEngineTransaction(_UserTransaction, EngineTransaction, Protocol): ...
+
+
 class _PrismaClientView(Protocol):
-    def tx(self) -> AbstractAsyncContextManager[_UserTransaction]: ...
+    @property
+    def db(self) -> EngineConnection[_UserEngineTransaction]: ...
 
 
 class _UserTable(PrismaTableRepository["prisma_models.LiteLLM_UserTable"]):
@@ -389,9 +398,10 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
 
-        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
-        async with client.tx() as transaction:
-            await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "db")
+        async with read_committed_transaction(
+            client.db, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)
+        ) as transaction:
             await transaction.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(468530001)")
             existing: Final = await transaction.litellm_usertable.find_unique(where={"user_id": data["user_id"]})
             if existing is not None:

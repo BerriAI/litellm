@@ -2,7 +2,7 @@ import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol, TypeVar
 
 from litellm._logging import verbose_proxy_logger
 
@@ -21,21 +21,51 @@ class _Engine(Protocol):
     async def rollback_transaction(self, tx_id: str) -> None: ...
 
 
-class _EngineTransaction(RepeatableReadTransaction, Protocol):
+class EngineTransaction(Protocol):
     _tx_id: str | None
 
     @property
     def _engine(self) -> _Engine: ...
 
 
+class _EngineTransaction(RepeatableReadTransaction, EngineTransaction, Protocol): ...
+
+
 class RepeatableReadConnection(Protocol):
     def _copy(self) -> _EngineTransaction: ...
+
+
+TransactionT_co = TypeVar("TransactionT_co", bound=EngineTransaction, covariant=True)
+
+
+class EngineConnection(Protocol[TransactionT_co]):
+    def _copy(self) -> TransactionT_co: ...
 
 
 @asynccontextmanager
 async def repeatable_read_transaction(
     database: RepeatableReadConnection, *, max_wait: timedelta, timeout: timedelta
 ) -> AsyncGenerator[RepeatableReadTransaction]:
+    async with _transaction(database, "RepeatableRead", max_wait=max_wait, timeout=timeout) as transaction:
+        yield transaction
+
+
+@asynccontextmanager
+async def read_committed_transaction(
+    database: EngineConnection[TransactionT_co], *, max_wait: timedelta, timeout: timedelta
+) -> AsyncGenerator[TransactionT_co]:
+    async with _transaction(database, "ReadCommitted", max_wait=max_wait, timeout=timeout) as transaction:
+        yield transaction
+
+
+@asynccontextmanager
+async def _transaction(
+    database: EngineConnection[TransactionT_co],
+    isolation_level: Literal["ReadCommitted", "RepeatableRead"],
+    *,
+    max_wait: timedelta,
+    timeout: timedelta,
+) -> AsyncGenerator[TransactionT_co]:
     """Prisma's `tx()` cannot set an isolation level, and in pgbouncer mode no later statement can either."""
     transaction: Final = database._copy()  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
     engine: Final = transaction._engine  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
@@ -44,7 +74,7 @@ async def repeatable_read_transaction(
             {
                 "timeout": int(timeout.total_seconds() * 1000),
                 "max_wait": int(max_wait.total_seconds() * 1000),
-                "isolation_level": "RepeatableRead",
+                "isolation_level": isolation_level,
             }
         )
     )
@@ -55,6 +85,6 @@ async def repeatable_read_transaction(
         try:
             await engine.rollback_transaction(transaction_id)
         except Exception as rollback_error:  # noqa: BLE001  # the caller's own failure is the one to raise
-            verbose_proxy_logger.warning("Repeatable read transaction rollback failed: %s", rollback_error)
+            verbose_proxy_logger.warning("%s transaction rollback failed: %s", isolation_level, rollback_error)
         raise
     await engine.commit_transaction(transaction_id)
