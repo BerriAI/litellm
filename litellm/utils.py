@@ -4630,6 +4630,21 @@ def shows_own_output_limit_as_max_tokens(
     )
 
 
+def derives_max_tokens_from_own_limits(
+    own_model_info: Mapping[str, object], model: object, custom_llm_provider: object
+) -> bool:
+    """Whether ``/model/info``, finding no ``max_tokens``, may derive one with a deployment's own limits: it sets no
+    output limit or ``max_tokens`` of its own, and any input limit it sets is the one its calls are checked against."""
+    limits: Final = numeric_limits(own_model_info)
+    if limits.get("max_tokens") is not None or limits.get("max_output_tokens") is not None:
+        return False
+    if limits.get("max_input_tokens") is None:
+        return True
+    return isinstance(model, str) and own_token_limit_applies(
+        model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_input_tokens"
+    )
+
+
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 _DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}

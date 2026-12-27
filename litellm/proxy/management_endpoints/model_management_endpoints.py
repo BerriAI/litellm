@@ -231,7 +231,12 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import derived_max_tokens, get_utc_datetime, shows_own_output_limit_as_max_tokens
+from litellm.utils import (
+    derived_max_tokens,
+    derives_max_tokens_from_own_limits,
+    get_utc_datetime,
+    shows_own_output_limit_as_max_tokens,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1550,15 +1555,15 @@ def _derived_max_tokens_entries(
     displayed_entry: Mapping[str, object],
     discovered_limits: tuple[Mapping[str, object], ...],
     shows_own_output_limit: bool,
+    derives_from_own_limits: bool,
 ) -> tuple[Mapping[str, object], ...]:
     """The ``max_tokens`` ``/model/info`` derives when the deployment sets none: its own output limit where it shows
-    that, else, for a deployment with no output limit of its own, its limits when neither the cost map nor
-    discovery sets ``max_tokens``."""
+    that, else its limits where it may derive from them and neither the cost map nor discovery sets ``max_tokens``."""
     if stored_model_info.get("max_tokens") is not None:
         return ()
     if shows_own_output_limit:
         return ({"max_tokens": derived_max_tokens(stored_model_info)},)
-    if stored_model_info.get("max_output_tokens") is not None or any(
+    if not derives_from_own_limits or any(
         source.get("max_tokens") is not None for source in (displayed_entry, *discovered_limits)
     ):
         return ()
@@ -1715,7 +1720,13 @@ def update_db_model(
             stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
         )
         derived_max_tokens_entries: Final = _derived_max_tokens_entries(
-            stored_model_info, displayed_entry, discovered_limits, shows_own_output_limit
+            stored_model_info,
+            displayed_entry,
+            discovered_limits,
+            shows_own_output_limit,
+            derives_max_tokens_from_own_limits(
+                stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
+            ),
         )
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),

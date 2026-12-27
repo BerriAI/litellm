@@ -538,16 +538,26 @@ def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(
     publish(litellm.model_cost)
 
 
-def test_model_info_never_shows_an_own_output_limit_as_max_tokens_where_the_catalog_sets_the_limit(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("own_limit", ["max_output_tokens", "max_input_tokens"])
+def test_model_info_never_shows_an_own_limit_as_max_tokens_where_the_catalog_sets_that_limit(
+    monkeypatch: pytest.MonkeyPatch, own_limit: str
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     catalog_key: Final = "acme-namesake-routing-test-model"
-    litellm.register_model({catalog_key: {"litellm_provider": "openai", "max_output_tokens": 16384, "mode": "chat"}})
+    litellm.register_model(
+        {
+            catalog_key: {
+                "litellm_provider": "openai",
+                "max_input_tokens": 128000,
+                "max_output_tokens": 16384,
+                "mode": "chat",
+            }
+        }
+    )
     deployment: Final = {
         "model_name": "namesake-own-limit",
         "litellm_params": {"model": f"hosted_vllm/{catalog_key}", "api_base": "https://vllm.test/v1"},
-        "model_info": {"id": "namesake-own-limit-id", "max_output_tokens": 30},
+        "model_info": {"id": "namesake-own-limit-id", own_limit: 30},
     }
     monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
 
