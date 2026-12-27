@@ -527,7 +527,7 @@ async def _mint_or_reuse_file(
     # the oldest match deterministically so two providers issuing the same raw id
     # reuse a stable row instead of minting duplicate rows on every call.
     if prisma_client is not None:
-        candidates: list[ManagedFileRow]
+        candidates: Sequence[ManagedFileRow]
         try:
             candidates = await database_rows.ManagedFileRowsRepository(
                 prisma_client

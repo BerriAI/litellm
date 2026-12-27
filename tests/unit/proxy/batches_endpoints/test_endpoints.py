@@ -74,6 +74,8 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, QueryParams
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # --------------------------------------------------------------------------- #
 # Fixtures: distinguishable credentials per model so a wrong/hardcoded model_id
 # produces wrong creds (or KeyError) and is impossible to hide.
@@ -846,15 +848,13 @@ async def test_create__unified_file_id_resolves_real_storage_url(harness):
         storage_url="gs://bucket/litellm-vertex-files/publishers/google/models/gemini-2.0/abc",
     )
     find_first = AsyncMock(return_value=fake_db_file)
-    fake_repo_instance = MagicMock()
-    fake_repo_instance.table.find_first = find_first
-    fake_repo_cls = MagicMock(return_value=fake_repo_instance)
+    client = MagicMock()
+    client.db.litellm_managedfiletable.find_first = find_first
 
     with (
         patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
-        patch.object(proxy_server, "prisma_client", MagicMock()),
-        patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
+        patch.object(proxy_server, "prisma_client", client),
     ):
         resp = await call_create(harness)
 
@@ -880,15 +880,13 @@ async def test_create__unified_file_id_db_error_falls_back_to_raw_id(harness):
     )
 
     find_first = AsyncMock(side_effect=Exception("db unavailable"))
-    fake_repo_instance = MagicMock()
-    fake_repo_instance.table.find_first = find_first
-    fake_repo_cls = MagicMock(return_value=fake_repo_instance)
+    client = MagicMock()
+    client.db.litellm_managedfiletable.find_first = find_first
 
     with (
         patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
-        patch.object(proxy_server, "prisma_client", MagicMock()),
-        patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
+        patch.object(proxy_server, "prisma_client", client),
     ):
         await call_create(harness)
 
@@ -943,15 +941,13 @@ async def test_create__unified_file_id_missing_row_falls_back_to_raw_id(harness)
     )
 
     find_first = AsyncMock(return_value=None)
-    fake_repo_instance = MagicMock()
-    fake_repo_instance.table.find_first = find_first
-    fake_repo_cls = MagicMock(return_value=fake_repo_instance)
+    client = MagicMock()
+    client.db.litellm_managedfiletable.find_first = find_first
 
     with (
         patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
-        patch.object(proxy_server, "prisma_client", MagicMock()),
-        patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
+        patch.object(proxy_server, "prisma_client", client),
     ):
         await call_create(harness)
 
@@ -976,15 +972,13 @@ async def test_create__unified_file_id_legacy_row_without_storage_url_dispatches
 
     fake_db_file = MagicMock(storage_url=None)
     find_first = AsyncMock(return_value=fake_db_file)
-    fake_repo_instance = MagicMock()
-    fake_repo_instance.table.find_first = find_first
-    fake_repo_cls = MagicMock(return_value=fake_repo_instance)
+    client = MagicMock()
+    client.db.litellm_managedfiletable.find_first = find_first
 
     with (
         patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
-        patch.object(proxy_server, "prisma_client", MagicMock()),
-        patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
+        patch.object(proxy_server, "prisma_client", client),
     ):
         await call_create(harness)
 

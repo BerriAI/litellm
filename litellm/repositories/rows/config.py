@@ -1,13 +1,20 @@
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from datetime import datetime
+from typing import Final
+
+from pydantic import BaseModel, Json, JsonValue
 
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustConfigRepository
 
-if TYPE_CHECKING:
-    from prisma.models import LiteLLM_Config
+
+class ConfigRow(BaseModel, frozen=True):
+    param_name: str
+    param_value: Json[JsonValue] | None
+    last_run_at: datetime | None
+    reload_revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,23 +28,20 @@ class ConfigRowsRepository:
     def __init__(self, client: object) -> None:
         self._repository: Final = rust_database.connected_repository(RustConfigRepository, client)
 
-    async def record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> "LiteLLM_Config | None":
-        from prisma.models import LiteLLM_Config
+    async def record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> ConfigRow | None:
 
         row: Final = await self._repository.record_by_param_name(param_name, use_writer=use_writer)
-        return rust_database.decode(LiteLLM_Config, row)
+        return rust_database.decode(ConfigRow, row)
 
-    async def records(self, *, use_writer: bool = False) -> Sequence["LiteLLM_Config"]:
-        from prisma.models import LiteLLM_Config
+    async def records(self, *, use_writer: bool = False) -> Sequence[ConfigRow]:
 
         rows: Final = await self._repository.records(use_writer=use_writer)
-        return [LiteLLM_Config.model_validate_json(row) for row in rows]
+        return [ConfigRow.model_validate_json(row) for row in rows]
 
-    async def first_record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> "LiteLLM_Config | None":
-        from prisma.models import LiteLLM_Config
+    async def first_record_by_param_name(self, param_name: str, *, use_writer: bool = False) -> ConfigRow | None:
 
         row: Final = await self._repository.first_record_by_param_name(param_name, use_writer=use_writer)
-        return rust_database.decode(LiteLLM_Config, row)
+        return rust_database.decode(ConfigRow, row)
 
     async def find_many(self, param_names: Sequence[str]) -> Sequence[PrefetchedConfig]:
         rows: Final = await self._repository.find_many(list(param_names))

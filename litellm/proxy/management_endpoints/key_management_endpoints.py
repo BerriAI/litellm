@@ -3914,9 +3914,14 @@ async def _get_and_validate_existing_key(
     if token is not None:
         hashed_token: Final = hash_token_if_needed(token=token)
 
-        existing_key_row: Final[LiteLLM_VerificationToken | None] = await database_rows.KeyLookupRowsRepository(
-            prisma_client
-        ).record_by_token_with_object_permission(hashed_token)
+        existing_key_row: Final[LiteLLM_VerificationToken | None] = (
+            cast(  # cast-ok: the key handlers consume the common fields of the decoded token row
+                "LiteLLM_VerificationToken | None",
+                await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token_with_object_permission(
+                    hashed_token
+                ),
+            )
+        )
 
         if existing_key_row is None:
             raise ProxyException(
@@ -3936,9 +3941,12 @@ async def _get_and_validate_existing_key(
             code=status.HTTP_400_BAD_REQUEST,
         )
 
-    rows: Sequence[LiteLLM_VerificationToken] = await database_rows.KeyLookupRowsRepository(
-        prisma_client
-    ).records_by_key_alias_take(key_alias, 2)
+    rows: Sequence[LiteLLM_VerificationToken] = (
+        cast(  # cast-ok: the key handlers consume the common fields of the decoded token row
+            "Sequence[LiteLLM_VerificationToken]",
+            await database_rows.KeyLookupRowsRepository(prisma_client).records_by_key_alias_take(key_alias, 2),
+        )
+    )
 
     if len(rows) == 0:
         raise ProxyException(
@@ -8180,9 +8188,12 @@ async def validate_key_list_check(
 
     if key_hash:
         try:
-            key_info: Final[LiteLLM_VerificationToken | None] = await database_rows.KeyLookupRowsRepository(
-                prisma_client
-            ).record_by_token(key_hash)
+            key_info: Final[LiteLLM_VerificationToken | None] = (
+                cast(  # cast-ok: the key handlers consume the common fields of the decoded token row
+                    "LiteLLM_VerificationToken | None",
+                    await database_rows.KeyLookupRowsRepository(prisma_client).record_by_token(key_hash),
+                )
+            )
         except Exception:
             raise ProxyException(
                 message="Key Hash not found.",

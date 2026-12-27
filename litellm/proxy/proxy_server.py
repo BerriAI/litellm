@@ -2895,6 +2895,9 @@ async def scim_error_exception_handler(request: Request, exc: ScimError) -> JSON
     return scim_error_response(exc)
 
 
+_SECTION_VALUES: Final = TypeAdapter(dict[str, JsonValue])
+
+
 class _ConfigParamRow(Protocol):
     param_name: str
     param_value: Mapping[str, JsonValue] | None
@@ -6977,10 +6980,12 @@ class ProxyConfig:
         if prisma_client is None or not (general_settings.get("store_model_in_db", False) is True or store_model_in_db):
             return
 
-        row: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-            prisma_client
-        ).first_record_by_param_name("environment_variables", use_writer=True)
-        existing: Final[dict] = dict(row.param_value) if row is not None and row.param_value is not None else {}
+        row: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+            "environment_variables", use_writer=True
+        )
+        existing: Final[dict] = (
+            _SECTION_VALUES.validate_python(row.param_value) if row is not None and row.param_value is not None else {}
+        )
 
         to_set: Final = {k: v for k, v in updates.items() if v is not None}
         encrypted: Final = self.encrypt_env_variables_for_db(environment_variables=to_set) if to_set else {}
@@ -9128,9 +9133,9 @@ class ProxyConfig:
     ) -> None:
         if llm_router is None or prisma_client is None:
             return
-        db_router_settings: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-            prisma_client
-        ).first_record_by_param_name("router_settings")
+        db_router_settings: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+            "router_settings"
+        )
         db_values: Final = (
             _as_settings_mapping(db_router_settings.param_value)
             if db_router_settings is not None and db_router_settings.param_value is not None
@@ -13283,7 +13288,7 @@ class ProxyStartupEvent:
         # but YAML config has False.
         if store_model_in_db is not True and prisma_client is not None:
             try:
-                _db_gs_record: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
+                _db_gs_record: Final = await database_rows.ConfigRowsRepository(
                     prisma_client
                 ).first_record_by_param_name("general_settings")
                 if _db_gs_record is not None and isinstance(_db_gs_record.param_value, dict):
@@ -21679,7 +21684,7 @@ async def alerting_settings(
     )
 
     db_general_settings_dict: Final[Mapping[str, JsonValue]] = MappingProxyType(
-        dict(db_general_settings.param_value)
+        _SECTION_VALUES.validate_python(db_general_settings.param_value)
         if db_general_settings is not None and db_general_settings.param_value is not None
         else {}
     )
@@ -23173,12 +23178,12 @@ async def update_config(
         proxy_config.reject_config_owned_writes(section_name="router_settings", changed_keys=router_settings_updates)
 
         async def _read_section(param_name: str) -> dict:
-            row: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-                prisma_client
-            ).first_record_by_param_name(param_name, use_writer=True)
+            row: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+                param_name, use_writer=True
+            )
             if row is None or row.param_value is None:
                 return {}
-            return dict(row.param_value)
+            return _SECTION_VALUES.validate_python(row.param_value)
 
         async def _upsert_section(param_name: str, value: dict) -> None:
             serialized: Final = json.dumps(value)
@@ -23470,7 +23475,7 @@ async def update_config_general_settings(
     if db_general_settings is None or db_general_settings.param_value is None:
         general_settings = {}
     else:
-        general_settings = dict(db_general_settings.param_value)
+        general_settings = _SECTION_VALUES.validate_python(db_general_settings.param_value)
 
     before_general_settings: Final = copy.deepcopy(general_settings)
 
@@ -23944,12 +23949,14 @@ async def get_config_list(
     is_full_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
 
     ## get general settings from db
-    db_general_settings: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-        prisma_client
-    ).first_record_by_param_name("general_settings")
+    db_general_settings: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+        "general_settings"
+    )
 
     if db_general_settings is not None and db_general_settings.param_value is not None:
-        db_general_settings_dict: Mapping[str, JsonValue] = dict(db_general_settings.param_value)
+        db_general_settings_dict: Mapping[str, JsonValue] = _SECTION_VALUES.validate_python(
+            db_general_settings.param_value
+        )
     else:
         db_general_settings_dict = {}
 
@@ -24046,11 +24053,11 @@ async def get_config_list(
                 )
                 return_val.append(_response_obj)
 
-    db_litellm_settings_row: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-        prisma_client
-    ).first_record_by_param_name("litellm_settings")
+    db_litellm_settings_row: Final = await database_rows.ConfigRowsRepository(prisma_client).first_record_by_param_name(
+        "litellm_settings"
+    )
     db_litellm_settings: Final[dict] = (
-        dict(db_litellm_settings_row.param_value)
+        _SECTION_VALUES.validate_python(db_litellm_settings_row.param_value)
         if db_litellm_settings_row is not None and db_litellm_settings_row.param_value is not None
         else {}
     )
@@ -24891,15 +24898,15 @@ async def reload_anthropic_beta_headers(
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
         try:
-            existing_beta_config: Final[_ConfigParamRow | None] = await database_rows.ConfigRowsRepository(
-                prisma_client
-            ).record_by_param_name("anthropic_beta_headers_reload_config")
+            existing_beta_config: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
+                "anthropic_beta_headers_reload_config"
+            )
         except Exception as e:
             raise _logged_db_failure(
                 "Failed to reload anthropic beta headers", _beta_reload_not_saved_detail(e), e
             ) from e
         existing_beta_interval: Final = (
-            existing_beta_config.param_value.get("interval_hours")
+            _SECTION_VALUES.validate_python(existing_beta_config.param_value).get("interval_hours")
             if existing_beta_config and existing_beta_config.param_value
             else None
         )
@@ -25102,7 +25109,7 @@ async def get_anthropic_beta_headers_reload_status(
                 "next_run": None,
             }
 
-        config: Final = config_record.param_value
+        config: Final = _SECTION_VALUES.validate_python(config_record.param_value)
         interval_hours: Final = cast(  # cast-ok: every writer of this key stores `hours: int` or an explicit None
             int | None, config.get("interval_hours")
         )

@@ -165,11 +165,6 @@ class _ShadowEvalJobTable(Protocol):
     async def create_many(self, data: Sequence[Mapping[str, object]]) -> int: ...
 
 
-class _ShadowEvalAttemptRow(Protocol):
-    @property
-    def error(self) -> str | None: ...
-
-
 class _ShadowEvalFunnelTable(Protocol):
     async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int: ...
 

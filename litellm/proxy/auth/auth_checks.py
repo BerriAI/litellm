@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Optional, Proto
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -178,7 +178,7 @@ from litellm.repositories.model_access_group_budget_repository import (
 )
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
+from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.tag_repository import TagRepository
@@ -221,39 +221,6 @@ if TYPE_CHECKING:
     Span = _Span
 else:
     Span = Any
-
-
-class _PrismaAuthTable(Protocol[RowT_co]):
-    async def find_unique(
-        self, *, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> RowT_co | None: ...
-
-    async def find_first(
-        self, *, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> RowT_co | None: ...
-
-    async def find_many(
-        self,
-        *,
-        where: Mapping[str, object] | None = None,
-        include: Mapping[str, object] | None = None,
-        take: int | None = None,
-    ) -> Sequence[RowT_co]: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> RowT_co | None: ...
-
-    async def create(self, *, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> RowT_co: ...
-
-
-class _FindOneKwargs(TypedDict):
-    where: ReadOnly[Required[Mapping[str, object]]]
-    include: ReadOnly[NotRequired[Mapping[str, object] | None]]
-
-
-class _FindManyKwargs(TypedDict):
-    where: ReadOnly[NotRequired[Mapping[str, object] | None]]
-    include: ReadOnly[NotRequired[Mapping[str, object] | None]]
-    take: ReadOnly[NotRequired[int | None]]
 
 
 GrantLayer = Literal["key", "team", "user"]
@@ -4788,7 +4755,7 @@ async def get_managed_vector_store_rows_by_uuids(
     )
 
     for row in rows:
-        cached_obj: Final = LiteLLM_ManagedVectorStoresTable.model_validate(row.model_dump())
+        cached_obj = LiteLLM_ManagedVectorStoresTable.model_validate(row.model_dump())
         await user_api_key_cache.async_set_cache(
             key=AuthObject.managed_vector_store(cached_obj.vector_store_id),
             value=cached_obj,

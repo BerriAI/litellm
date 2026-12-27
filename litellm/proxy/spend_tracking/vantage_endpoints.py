@@ -1,10 +1,9 @@
 import json
 from collections.abc import Mapping, Sequence
-from typing import (
-    Final,  # noqa: TID251  # the config repository's table protocol omits find_first
-)
+from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -79,7 +78,10 @@ async def _set_vantage_settings(api_key: str, integration_token: str, base_url: 
     )
 
 
-async def _get_vantage_settings():
+_STORED_SETTINGS: Final = TypeAdapter(dict[str, str])
+
+
+async def _get_vantage_settings() -> Mapping[str, str]:
     """Retrieve Vantage settings from the database with decrypted API key."""
     from litellm.proxy.proxy_server import prisma_client
 
@@ -93,14 +95,12 @@ async def _get_vantage_settings():
         VANTAGE_SETTINGS_PARAM_NAME
     )
     if vantage_config is None or vantage_config.param_value is None:
-        return {}
+        return dict[str, str]()
 
-    if isinstance(vantage_config.param_value, dict):
-        settings = vantage_config.param_value
-    elif isinstance(vantage_config.param_value, str):
-        settings = json.loads(vantage_config.param_value)
-    else:
-        settings = dict(vantage_config.param_value)
+    raw: Final = vantage_config.param_value
+    settings: Final = (
+        _STORED_SETTINGS.validate_json(raw) if isinstance(raw, str) else _STORED_SETTINGS.validate_python(raw)
+    )
 
     encrypted_api_key: Final = settings.get("api_key")
     if encrypted_api_key:

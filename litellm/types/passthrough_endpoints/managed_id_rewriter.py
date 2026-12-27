@@ -41,18 +41,24 @@ ManagedRowData: TypeAlias = "Mapping[str, str | None]"
 class ManagedResourceRow(Protocol):
     """Columns shared by ``LiteLLM_ManagedFileTable`` and ``LiteLLM_ManagedObjectTable`` rows."""
 
-    created_by: str | None
-    team_id: str | None
-    created_at: datetime | None
-    file_object: JsonValue
+    @property
+    def created_by(self) -> str | None: ...
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def created_at(self) -> datetime | None: ...
+    @property
+    def file_object(self) -> JsonValue: ...
 
 
 class ManagedFileRow(ManagedResourceRow, Protocol):
-    unified_file_id: str
+    @property
+    def unified_file_id(self) -> str: ...
 
 
 class ManagedObjectRow(ManagedResourceRow, Protocol):
-    unified_object_id: str
+    @property
+    def unified_object_id(self) -> str: ...
 
 
 RowT = TypeVar("RowT", bound=ManagedResourceRow)

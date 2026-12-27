@@ -1,9 +1,9 @@
 import json
-from typing import (
-    Final,  # noqa: TID251  # the config repository's table protocol omits find_first
-)
+from collections.abc import Mapping
+from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -73,7 +73,10 @@ async def _set_cloudzero_settings(api_key: str, connection_id: str, timezone: st
     )
 
 
-async def _get_cloudzero_settings():
+_STORED_SETTINGS: Final = TypeAdapter(dict[str, str])
+
+
+async def _get_cloudzero_settings() -> Mapping[str, str]:
     """
     Retrieve CloudZero settings from the database with decrypted API key.
 
@@ -94,15 +97,11 @@ async def _get_cloudzero_settings():
     if cloudzero_config is None or cloudzero_config.param_value is None:
         return dict[str, str]()
 
-    # Handle both dict and JSON string cases
-    if isinstance(cloudzero_config.param_value, dict):
-        settings = cloudzero_config.param_value
-    elif isinstance(cloudzero_config.param_value, str):
-        settings = json.loads(cloudzero_config.param_value)
-    else:
-        settings = dict(cloudzero_config.param_value)
+    raw: Final = cloudzero_config.param_value
+    settings: Final = (
+        _STORED_SETTINGS.validate_json(raw) if isinstance(raw, str) else _STORED_SETTINGS.validate_python(raw)
+    )
 
-    # Decrypt the API key
     encrypted_api_key: Final = settings.get("api_key")
     if encrypted_api_key:
         decrypted_api_key = decrypt_value_helper(encrypted_api_key, key="cloudzero_api_key", exception_type="error")

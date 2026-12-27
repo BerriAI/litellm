@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import cache
 from importlib.resources import files
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import Final
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ConfigDict, TypeAdapter
@@ -53,9 +53,6 @@ from litellm.types.proxy.public_endpoints.public_endpoints import (
 )
 from litellm.types.utils import LlmProviders
 
-if TYPE_CHECKING:
-    from datetime import datetime
-
 router: Final = APIRouter()
 
 
@@ -78,29 +75,6 @@ class _EndpointEntry(TypedDict):
     label: ReadOnly[str]
     endpoint: ReadOnly[str]
     providers: ReadOnly[Sequence[_EndpointProviderEntry]]
-
-
-class _PluginRow(Protocol):
-    @property
-    def created_by(self) -> str | None: ...
-
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def name(self) -> str: ...
-
-    @property
-    def enabled(self) -> bool: ...
-
-    @property
-    def created_at(self) -> "datetime | None": ...
-
-    @property
-    def updated_at(self) -> "datetime | None": ...
-
-    @property
-    def manifest_json(self) -> str | None: ...
 
 
 # ---------------------------------------------------------------------------

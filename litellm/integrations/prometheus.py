@@ -124,6 +124,7 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from prisma import models as prisma_models
     from prisma.types import (
         LiteLLM_BudgetTableWhereUniqueInput,
         LiteLLM_EndUserTableInclude,
@@ -5034,7 +5035,9 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.debug("Prometheus: skipping user metrics initialization, DB not initialized")
             return
 
-        async def fetch_users(page_size: int, page: int) -> tuple[list[LiteLLM_UserTable], int | None]:
+        async def fetch_users(
+            page_size: int, page: int
+        ) -> tuple[Sequence[prisma_models.LiteLLM_UserTable], int | None]:
             skip: Final = (page - 1) * page_size
             users: Final = await database_rows.UserRowsRepository(prisma_client).records_by_created_at_desc_take_skip(
                 page_size, skip
@@ -5058,7 +5061,9 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.debug("Prometheus: skipping org metrics initialization, DB not initialized")
             return
 
-        async def fetch_orgs(page_size: int, page: int) -> tuple[Sequence[LiteLLM_OrganizationTable], int | None]:
+        async def fetch_orgs(
+            page_size: int, page: int
+        ) -> tuple[Sequence[prisma_models.LiteLLM_OrganizationTable], int | None]:
             skip: Final = (page - 1) * page_size
             orgs: Final = await database_rows.OrganizationRowsRepository(
                 prisma_client

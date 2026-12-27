@@ -30,6 +30,8 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_set_object_permission():
@@ -1227,20 +1229,16 @@ async def test_enforce_all_proxy_mcp_grant_allows_non_admin_when_sentinel_alread
     edits still succeed. The existing permission is read from the DB by id."""
     existing_row = MagicMock()
     existing_row.mcp_servers = [SpecialMCPServerName.all_proxy_servers.value]
-    mock_repo = MagicMock()
-    mock_repo.table.find_unique = AsyncMock(return_value=existing_row)
+    client = MagicMock()
+    client.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=existing_row)
 
-    with patch(
-        "litellm.proxy.management_helpers.object_permission_utils.ObjectPermissionRepository",
-        return_value=mock_repo,
-    ):
-        await enforce_all_proxy_mcp_servers_grant_is_admin_only(
-            requested_mcp_servers=[SpecialMCPServerName.all_proxy_servers.value],
-            existing_object_permission_id="op-1",
-            is_proxy_admin=False,
-            prisma_client=MagicMock(),
-        )
-    mock_repo.table.find_unique.assert_awaited_once()
+    await enforce_all_proxy_mcp_servers_grant_is_admin_only(
+        requested_mcp_servers=[SpecialMCPServerName.all_proxy_servers.value],
+        existing_object_permission_id="op-1",
+        is_proxy_admin=False,
+        prisma_client=client,
+    )
+    client.db.litellm_objectpermissiontable.find_unique.assert_awaited_once()
 
 
 # ---- Tests for validate_key_search_tools_against_team ----

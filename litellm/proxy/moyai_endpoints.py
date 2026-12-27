@@ -215,13 +215,18 @@ async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str
     return alias
 
 
+_SETTINGS: Final = TypeAdapter(Mapping[str, object])
+
+
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> None:
     from litellm.proxy.proxy_server import ui_settings_cache
 
     db_existing: Final = await database_rows.UiSettingsRowsRepository(prisma_client).record_by_id("ui_settings")
     raw: Final = db_existing.ui_settings if db_existing else None
-    existing: Final[Mapping[str, object]] = (json.loads(raw) if isinstance(raw, str) else dict(raw)) if raw else {}
+    existing: Final = (
+        _SETTINGS.validate_json(raw) if isinstance(raw, str) and raw else _SETTINGS.validate_python(raw or {})
+    )
 
     ui_settings: Final = {**existing, "moyai_url": moyai_url}
     await UISettingsRepository(prisma_client).table.upsert(

@@ -999,17 +999,6 @@ def _baseline_served_it(
     return served is not None and served == _canonical_group(router, job.baseline_model)
 
 
-class _ShadowEvalJobRow(Protocol):
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def target_type(self) -> str: ...
-
-    @property
-    def target_id(self) -> str: ...
-
-
 class _AttemptCount(TypedDict):
     _all: ReadOnly[int]
 

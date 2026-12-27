@@ -1,15 +1,19 @@
-from typing import TYPE_CHECKING, Final
+from datetime import datetime
+from typing import Final
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, Json, JsonValue, TypeAdapter
 
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustUiSettingsRepository
 
-if TYPE_CHECKING:
-    from prisma.models import LiteLLM_UISettings
-
-
 _JSON: Final = TypeAdapter(JsonValue)
+
+
+class UiSettingsRow(BaseModel, frozen=True):
+    id: str
+    ui_settings: Json[JsonValue]
+    created_at: datetime
+    updated_at: datetime
 
 
 class UiSettingsRowsRepository:
@@ -20,8 +24,7 @@ class UiSettingsRowsRepository:
         stored: Final = await self._repository.find(use_writer=use_writer)
         return _JSON.validate_json(stored) if stored is not None else None
 
-    async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> "LiteLLM_UISettings | None":
-        from prisma.models import LiteLLM_UISettings
+    async def record_by_id(self, id_value: str, *, use_writer: bool = False) -> UiSettingsRow | None:
 
         row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
-        return rust_database.decode(LiteLLM_UISettings, row)
+        return rust_database.decode(UiSettingsRow, row)

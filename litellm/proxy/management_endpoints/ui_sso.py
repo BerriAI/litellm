@@ -1640,6 +1640,9 @@ def _setup_generic_sso_env_vars(
     )
 
 
+_SSO_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
 async def _setup_team_mappings() -> Optional["TeamMappings"]:
     """Setup team mappings from SSO database settings."""
     from litellm.types.proxy.management_endpoints.ui_sso import TeamMappings
@@ -1653,7 +1656,7 @@ async def _setup_team_mappings() -> Optional["TeamMappings"]:
         sso_db_record: Final = await database_rows.SsoConfigRowsRepository(prisma_client).record_by_id("sso_config")
 
         if sso_db_record and sso_db_record.sso_settings:
-            sso_settings_dict: Final = dict(sso_db_record.sso_settings)
+            sso_settings_dict: Final = _SSO_FIELDS.validate_python(sso_db_record.sso_settings)
             team_mappings_data: Final = sso_settings_dict.get("team_mappings")
 
             if team_mappings_data:
@@ -1685,7 +1688,7 @@ async def _setup_role_mappings() -> Optional["RoleMappings"]:
         sso_db_record: Final = await database_rows.SsoConfigRowsRepository(prisma_client).record_by_id("sso_config")
 
         if sso_db_record and sso_db_record.sso_settings:
-            sso_settings_dict: Final = dict(sso_db_record.sso_settings)
+            sso_settings_dict: Final = _SSO_FIELDS.validate_python(sso_db_record.sso_settings)
             role_mappings_data = sso_settings_dict.get("role_mappings")
 
             if role_mappings_data:

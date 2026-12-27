@@ -119,6 +119,7 @@ from litellm.types.proxy.management_endpoints.scim_v2 import *
 
 if TYPE_CHECKING:
     from prisma import Prisma
+    from prisma.models import LiteLLM_UserTable as PrismaUser
     from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
 
 
@@ -320,7 +321,7 @@ async def _get_prisma_client_or_raise_exception():
     return prisma_client
 
 
-async def _check_user_exists(user_id: str) -> LiteLLM_UserTable:
+async def _check_user_exists(user_id: str) -> "PrismaUser":
     """Check if user exists and return user, raise 404 if not found."""
     prisma_client: Final = await _get_prisma_client_or_raise_exception()
 

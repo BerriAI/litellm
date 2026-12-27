@@ -317,6 +317,9 @@ router: Final = APIRouter()
 _DbRecordT = TypeVar("_DbRecordT")
 
 
+_TEAM_MEMBER_FIELDS: Final = TypeAdapter(Sequence[Mapping[str, object]])
+
+
 class _TeamIdKeyCount(TypedDict):
     team_id: int
 
@@ -2899,7 +2902,9 @@ async def update_team(
             premium_user=premium_user,
         )
 
-        existing_team_row = await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(data.team_id)
+        existing_team_row = cast(  # cast-ok: the generated Prisma annotations describe decoded JSON columns as strings
+            "_RawTeamRow | None", await database_rows.TeamRowsRepository(prisma_client).record_by_team_id(data.team_id)
+        )
 
         if existing_team_row is None:
             # Non-proxy-admins get the same 403 as an access denial so /team/update
@@ -7149,7 +7154,8 @@ async def _authorize_and_filter_teams(
         return [
             team
             for team in org_teams
-            if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
+            if team.members_with_roles
+            and any(m.get("user_id") == user_id for m in _TEAM_MEMBER_FIELDS.validate_python(team.members_with_roles))
         ]
 
     if not user_id:

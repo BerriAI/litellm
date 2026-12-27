@@ -1363,7 +1363,11 @@ async def get_sso_settings():
     # environment, else each field's default. Unlike the legacy read path this
     # does not write os.environ; a GET has no business mutating the environment.
     sso_db_record: Final = await database_rows.SsoConfigRowsRepository(prisma_client).record_by_id("sso_config")
-    sso_db_settings: Final = dict(sso_db_record.sso_settings) if sso_db_record and sso_db_record.sso_settings else None
+    sso_db_settings: Final = (
+        dict(_UI_SETTINGS_OBJECT.validate_python(sso_db_record.sso_settings))
+        if sso_db_record and sso_db_record.sso_settings
+        else None
+    )
     resolved: Final = resolve_sso_config(sso_db_settings, os.environ)
 
     # Get the schema for UI display
