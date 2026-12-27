@@ -220,4 +220,96 @@ impl RustProjectRepository {
             })?,
         )
     }
+
+    fn lock_budget<'py>(&self, py: Python<'py>, project_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_budget(&project_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn assign_budget<'py>(
+        &self,
+        py: Python<'py>,
+        project_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .assign_budget(&project_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_ids, organization_ids, *, use_writer=false))]
+    fn visible_projects<'py>(
+        &self,
+        py: Python<'py>,
+        team_ids: Vec<String>,
+        organization_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .visible_projects(&team_ids, &organization_ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn insert_project<'py>(&self, py: Python<'py>, values: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_project(&values)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn change_project<'py>(
+        &self,
+        py: Python<'py>,
+        project_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .change_project(&project_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_BudgetTable\" AS r\nWHERE r.budget_id = $1\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppGroupTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppGroupCustomerOrgTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerOrganizationTable\" AS x WHERE x.\"default_budget_template_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerOrganizationTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerMemberTable\" AS x WHERE x.\"budget_override_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerTeamTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerTeamTable\" AS x WHERE x.\"budget_override_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_CustomerMemberTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_OrganizationTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_ProjectTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\" AND x.\"project_id\" <> $2)\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_VerificationToken\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_EndUserTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_TagTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_ModelAccessGroupBudgetTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_TeamMembership\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_OrganizationMembership\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppTable\" AS x WHERE x.\"default_tier_budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppTable\" AS x WHERE x.\"default_customer_member_budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerOrgTable\" AS x WHERE x.\"tier_budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerOrgTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerMemberTable\" AS x WHERE x.\"budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerOrgTable\" AS x WHERE x.\"budget_override_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerOrgTable\" AS x WHERE x.\"customer_member_budget_id\" = r.\"budget_id\")\n    AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_AppCustomerMemberTable\" AS x WHERE x.\"budget_override_id\" = r.\"budget_id\")\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9fb7e75596227516ce53b02817f63fe6caace66dae5b1d3d678a4c72df71c67f"
+}

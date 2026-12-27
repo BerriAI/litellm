@@ -429,6 +429,18 @@ pub(super) async fn telemetry_settings(
     )
 }
 
+pub(super) async fn external_budget_reference(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/external_budget_reference.sql",
+        budget_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

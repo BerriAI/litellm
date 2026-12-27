@@ -31,4 +31,31 @@ impl RustDailyTagSpendRepository {
             })?,
         )
     }
+    #[pyo3(signature = (api_keys, start_date, end_date, *, use_writer=false))]
+    fn tag_activity<'py>(
+        &self,
+        py: Python<'py>,
+        api_keys: Option<Vec<String>>,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .tag_activity(
+                        api_keys.as_deref(),
+                        start_date.as_deref(),
+                        end_date.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

@@ -331,4 +331,65 @@ impl ObjectPermissionRepository {
             })
             .await
     }
+    pub async fn insert_permission(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_permission(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn change_permission(
+        &self,
+        object_permission_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_permission(db, object_permission_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn upsert_permission(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_permission(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
 }

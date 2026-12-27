@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustProxyModelRepository
 
 if TYPE_CHECKING:
@@ -94,3 +95,26 @@ class ProxyModelRowsRepository:
     async def replace_model_allowlists(self, previous: str, replacement: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.replace_model_allowlists(previous, replacement)
         return rust_database.raw_rows(stored)
+
+    async def change_parameters(self, model_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProxyModelTable | None":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        stored: Final = await self._repository.change_parameters(
+            model_id, encode_fields(changes, ("litellm_params",), ("litellm_params",))
+        )
+        return rust_database.decode(LiteLLM_ProxyModelTable, stored)
+
+    async def lock_tag_models(self, model_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_tag_models(list(model_ids))
+        return rust_database.raw_rows(stored)
+
+    async def try_lock_access_group(self, access_group: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.try_lock_access_group(access_group)
+        return rust_database.raw_rows(stored)
+
+    async def try_lock_access_group_models(self, model_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.try_lock_access_group_models(list(model_ids))
+        return rust_database.raw_rows(stored)
+
+    async def apply_access_group_changes(self, changes: str) -> int:
+        return await self._repository.apply_access_group_changes(changes)

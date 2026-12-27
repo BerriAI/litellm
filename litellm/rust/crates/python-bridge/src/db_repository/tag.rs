@@ -169,4 +169,56 @@ impl RustTagRepository {
             })?,
         )
     }
+    #[pyo3(signature = (names, *, use_writer=false))]
+    fn tags_with_budgets<'py>(
+        &self,
+        py: Python<'py>,
+        names: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .tags_with_budgets(names.as_deref(), super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn insert_tag<'py>(&self, py: Python<'py>, values: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.insert_tag(&values).await.map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn change_tag<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .change_tag(&tag_name, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

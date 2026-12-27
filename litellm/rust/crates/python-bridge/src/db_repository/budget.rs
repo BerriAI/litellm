@@ -392,4 +392,51 @@ impl RustBudgetRepository {
             })?,
         )
     }
+    #[pyo3(signature = (budget_id, project_id, *, use_writer=false))]
+    fn count_exclusive_project_budget<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id: String,
+        project_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_exclusive_project_budget(
+                        &budget_id,
+                        &project_id,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_ids, due_before, *, use_writer=false))]
+    fn due_tier_windows<'py>(
+        &self,
+        py: Python<'py>,
+        budget_ids: Vec<String>,
+        due_before: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .due_tier_windows(&budget_ids, due_before, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

@@ -532,8 +532,8 @@ async def _resolve_key_hash_to_object_permission_id(
     if op_id:
         return op_id
     new_id: Final = str(uuid.uuid4())
-    await _typed_table(ObjectPermissionRepository(prisma_client)).create(
-        data={"object_permission_id": new_id, "blocked_tools": []}
+    await database_rows.ObjectPermissionRowsRepository(prisma_client).insert_permission(
+        {"object_permission_id": new_id, "blocked_tools": []}
     )
     updated_count: Final = await database_rows.KeyLookupRowsRepository(
         prisma_client
@@ -560,8 +560,8 @@ async def _resolve_team_id_to_object_permission_id(
     if op_id:
         return op_id
     new_id: Final = str(uuid.uuid4())
-    await _typed_table(ObjectPermissionRepository(prisma_client)).create(
-        data={"object_permission_id": new_id, "blocked_tools": []}
+    await database_rows.ObjectPermissionRowsRepository(prisma_client).insert_permission(
+        {"object_permission_id": new_id, "blocked_tools": []}
     )
     updated_count: Final = await database_rows.TeamRowsRepository(
         prisma_client

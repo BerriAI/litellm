@@ -28,4 +28,25 @@ impl DailyTagSpendRepository {
             })
             .await
     }
+    pub async fn tag_activity(
+        &self,
+        api_keys: Option<&[String]>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyTagSpend"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::tag_activity(db, api_keys, start_date, end_date).await
+                    })
+            })
+            .await
+    }
 }

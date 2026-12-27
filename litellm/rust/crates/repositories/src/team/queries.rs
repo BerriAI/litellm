@@ -616,6 +616,31 @@ pub(super) async fn increment_spend(
     )
 }
 
+pub(super) async fn lock_organization_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/lock_organization_teams.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_for_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team/queries/delete_for_organization.sql",
+        organization_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

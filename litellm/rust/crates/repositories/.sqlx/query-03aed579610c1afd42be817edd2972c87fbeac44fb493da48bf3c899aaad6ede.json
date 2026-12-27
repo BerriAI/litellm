@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TagTable\" AS r (\"tag_name\", \"description\", \"models\", \"model_info\", \"spend\", \"budget_id\", \"created_at\", \"created_by\", \"updated_at\")\nSELECT v.\"tag_name\",\n        v.\"description\",\n        v.\"models\",\n        ($1::jsonb ->> 'model_info')::jsonb,\n        CASE WHEN $1::jsonb ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        v.\"budget_id\",\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\nFROM jsonb_populate_record(NULL::\"LiteLLM_TagTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_info', r.\"model_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "03aed579610c1afd42be817edd2972c87fbeac44fb493da48bf3c899aaad6ede"
+}

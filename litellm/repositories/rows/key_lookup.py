@@ -322,3 +322,15 @@ class KeyLookupRowsRepository:
 
     async def increment_spend(self, token: str, cost: float, active_at: datetime) -> int:
         return await self._repository.increment_spend(token, cost, rust_database.utc(active_at))
+
+    async def count_outside_project_team(self, project_id: str, team_id: str, *, use_writer: bool = False) -> int:
+        return await self._repository.count_outside_project_team(
+            project_id, team_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def lock_organization_keys(self, organization_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_organization_keys(organization_id)
+        return rust_database.raw_rows(stored)
+
+    async def delete_for_organization(self, organization_id: str) -> int:
+        return await self._repository.delete_for_organization(organization_id)

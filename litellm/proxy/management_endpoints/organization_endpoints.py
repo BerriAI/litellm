@@ -1,6 +1,7 @@
 import math
 
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
 
 """
@@ -24,9 +25,7 @@ from typing import (
     Annotated,
     Final,
     NamedTuple,
-    Protocol,
     cast,  # noqa: TID251  # prisma types Json columns as fields.Json but reads back plain python values
-    overload,
 )
 
 import fastapi
@@ -79,34 +78,15 @@ from litellm.proxy.management_helpers.utils import (
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
-from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.table_repositories import OrganizationMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
 from litellm.utils import update_dictionary
 
 if TYPE_CHECKING:
-    from types import TracebackType
-
-    from prisma.models import LiteLLM_BudgetTable as PrismaBudgetTable
-    from prisma.models import (
-        LiteLLM_ObjectPermissionTable as PrismaObjectPermissionTable,
-    )
-    from prisma.models import (
-        LiteLLM_OrganizationMembership as PrismaOrganizationMembership,
-    )
     from prisma.models import LiteLLM_OrganizationTable as PrismaOrganizationTable
-    from prisma.models import LiteLLM_TeamTable as PrismaTeamTable
     from prisma.models import LiteLLM_UserTable as PrismaUserTable
-    from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
 
 
 async def _enterprise_license_required(
@@ -125,170 +105,6 @@ async def _enterprise_license_required(
 
 
 router: Final = APIRouter(dependencies=[Depends(_enterprise_license_required)])
-
-
-class _ObjectPermissionRow(Protocol):
-    @property
-    def object_permission_id(self) -> str | None: ...
-
-
-class _UserTableClient(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> "PrismaUserTable | None": ...
-
-    async def find_many(self, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
-
-
-class _BudgetTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> "PrismaBudgetTable": ...
-
-
-class _ObjectPermissionTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> "PrismaObjectPermissionTable": ...
-
-
-class _OrganizationTableClient(Protocol):
-    async def create(
-        self, data: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> "PrismaOrganizationTable": ...
-
-    async def find_unique(
-        self, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> "PrismaOrganizationTable | None": ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        include: Mapping[str, object] | None = None,
-    ) -> "Sequence[PrismaOrganizationTable]": ...
-
-    async def update(
-        self,
-        where: Mapping[str, object],
-        data: Mapping[str, object],
-        include: Mapping[str, object] | None = None,
-    ) -> "PrismaOrganizationTable": ...
-
-    async def delete(
-        self, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> "PrismaOrganizationTable | None": ...
-
-
-class _OrganizationMembershipTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> "PrismaOrganizationMembership": ...
-
-    async def find_unique(
-        self, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> "PrismaOrganizationMembership | None": ...
-
-    async def find_many(
-        self, where: Mapping[str, object] | None = None
-    ) -> "Sequence[PrismaOrganizationMembership]": ...
-
-    async def update(
-        self, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> "PrismaOrganizationMembership": ...
-
-    async def delete(self, where: Mapping[str, object]) -> "PrismaOrganizationMembership | None": ...
-
-    async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-class _TeamTableClient(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> "Sequence[PrismaTeamTable]": ...
-
-    async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-class _VerificationTokenTableClient(Protocol):
-    async def find_many(self, where: Mapping[str, object] | None = None) -> "Sequence[PrismaVerificationToken]": ...
-
-    async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-class _ObjectPermissionTxClient(Protocol):
-    async def upsert(
-        self, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> "PrismaObjectPermissionTable": ...
-
-
-class _BudgetTxClient(Protocol):
-    async def update(
-        self, *, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> "PrismaBudgetTable | None": ...
-
-
-class _OrganizationTxClient(Protocol):
-    async def update(
-        self,
-        *,
-        where: Mapping[str, object],
-        data: Mapping[str, object],
-        include: Mapping[str, object] | None = None,
-    ) -> "PrismaOrganizationTable | None": ...
-
-
-class _TransactionTables(Protocol):
-    @property
-    def litellm_objectpermissiontable(self) -> "_ObjectPermissionTxClient": ...
-
-    @property
-    def litellm_budgettable(self) -> "_BudgetTxClient": ...
-
-    @property
-    def litellm_organizationtable(self) -> "_OrganizationTxClient": ...
-
-
-class _TransactionManager(Protocol):
-    async def __aenter__(self) -> "_TransactionTables": ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: "TracebackType | None",
-        /,
-    ) -> bool | None: ...
-
-
-@overload
-def _table(repository: BudgetRepository) -> "_BudgetTableClient": ...
-
-
-@overload
-def _table(repository: ObjectPermissionRepository) -> "_ObjectPermissionTableClient": ...
-
-
-@overload
-def _table(repository: OrganizationRepository) -> "_OrganizationTableClient": ...
-
-
-@overload
-def _table(repository: OrganizationMembershipRepository) -> "_OrganizationMembershipTableClient": ...
-
-
-@overload
-def _table(repository: TeamRepository) -> "_TeamTableClient": ...
-
-
-@overload
-def _table(repository: UserRepository) -> "_UserTableClient": ...
-
-
-@overload
-def _table(repository: VerificationTokenRepository) -> "_VerificationTokenTableClient": ...
-
-
-def _table(
-    repository: BudgetRepository
-    | ObjectPermissionRepository
-    | OrganizationRepository
-    | OrganizationMembershipRepository
-    | TeamRepository
-    | UserRepository
-    | VerificationTokenRepository,
-) -> object:
-    prisma_table: Final[object] = repository.table
-    return prisma_table
 
 
 async def verify_org_access(
@@ -541,8 +357,8 @@ async def new_organization(
             prisma_client.jsonify_object(budget_row.json(exclude_none=True))
         )
 
-        _budget: Final = await _table(BudgetRepository(prisma_client)).create(
-            data={
+        _budget: Final = await database_rows.BudgetRowsRepository(prisma_client).insert_values(
+            {
                 **build_budget_write_data(new_budget, user_api_key_dict.user_id or litellm_proxy_admin_name),
                 "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
             }
@@ -592,11 +408,8 @@ async def new_organization(
         prisma_client.jsonify_object(organization_row.json(exclude_none=True))
     )
     verbose_proxy_logger.info("new_organization_row: %s", json.dumps(new_organization_row, indent=2))
-    response: Final = await _table(OrganizationRepository(prisma_client)).create(
-        data={
-            **new_organization_row,
-        },
-        include={"litellm_budget_table": True},
+    response: Final = await database_rows.OrganizationRowsRepository(prisma_client).insert_organization(
+        {**new_organization_row}
     )
 
     return response
@@ -736,9 +549,9 @@ async def _set_object_permission(
         permission_fields: Final = data.object_permission.model_dump(exclude_none=True)
         if data.object_permission.mcp_tool_permissions is not None:
             permission_fields["mcp_tool_permissions"] = safe_dumps(data.object_permission.mcp_tool_permissions)
-        created_object_permission: Final = await _table(ObjectPermissionRepository(prisma_client)).create(
-            data=permission_fields,
-        )
+        created_object_permission: Final = await database_rows.ObjectPermissionRowsRepository(
+            prisma_client
+        ).insert_permission(permission_fields)
         del data.object_permission
         return created_object_permission.object_permission_id
     return None
@@ -882,10 +695,8 @@ async def update_organization(
     if reassigned_budget_id is not None:
         updated_organization_row["budget_id"] = reassigned_budget_id
 
-    response: Final = await _table(OrganizationRepository(prisma_client)).update(
-        where={"organization_id": data.organization_id},
-        data=updated_organization_row,
-        include={"members": True, "teams": True, "litellm_budget_table": True},
+    response: Final = await database_rows.OrganizationRowsRepository(prisma_client).change_organization(
+        data.organization_id, updated_organization_row
     )
 
     if data.spend is not None:
@@ -1069,28 +880,21 @@ async def update_organization_v2(
         )
     )
 
-    tx_manager: Final[_TransactionManager] = prisma_client.db.tx()
-    async with tx_manager as tx:
+    async with database_transactions.transaction(prisma_client) as tx:
         if object_permission_upsert is not None:
-            await tx.litellm_objectpermissiontable.upsert(
-                where={"object_permission_id": object_permission_upsert.object_permission_id},
-                data={
-                    "create": object_permission_upsert.record,
-                    "update": object_permission_upsert.record,
-                },
+            await database_rows.ObjectPermissionRowsRepository(tx).upsert_permission(
+                object_permission_upsert.record,
+                {key: value for key, value in object_permission_upsert.record.items() if key != "object_permission_id"},
             )
         if budget_updates:
             budget_write_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(
                 prisma_client.jsonify_object(dict(build_budget_write_data(budget_updates, user_api_key_dict.user_id)))
             )
-            await tx.litellm_budgettable.update(
-                where={"budget_id": existing_organization_row.budget_id},
-                data=budget_write_data,
+            await database_rows.BudgetRowsRepository(tx).change_values(
+                existing_organization_row.budget_id, budget_write_data
             )
-        response: Final = await tx.litellm_organizationtable.update(
-            where={"organization_id": organization_id},
-            data=organization_write_data,
-            include={"members": True, "teams": True, "litellm_budget_table": True},
+        response: Final = await database_rows.OrganizationRowsRepository(tx).change_organization(
+            organization_id, organization_write_data
         )
 
     return response
@@ -1136,12 +940,16 @@ async def delete_organization(
 
     deleted_orgs: Final[list[PrismaOrganizationTable]] = []
     for organization_id in data.organization_ids:
-        async with prisma_client.tx() as transaction:
-            _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
-            _ = await transaction.litellm_teamtable.delete_many(where={"organization_id": organization_id})
-        async with prisma_client.tx() as transaction:
-            _ = await transaction.query_raw(_LOCK_ORG_MEMBERS_SQL, organization_id)
-            _ = await transaction.litellm_organizationmembership.delete_many(where={"organization_id": organization_id})
+        async with database_transactions.transaction(prisma_client) as transaction:
+            _ = await database_rows.TeamRowsRepository(transaction).lock_organization_teams(organization_id)
+            _ = await database_rows.TeamRowsRepository(transaction).delete_for_organization(organization_id)
+        async with database_transactions.transaction(prisma_client) as transaction:
+            _ = await database_rows.OrganizationMembershipRowsRepository(transaction).lock_organization_members(
+                organization_id
+            )
+            _ = await database_rows.OrganizationMembershipRowsRepository(transaction).delete_for_organization(
+                organization_id
+            )
         await _delete_organization_keys(
             organization_id=organization_id,
             prisma_client=prisma_client,
@@ -1171,19 +979,6 @@ async def delete_organization(
     return deleted_orgs
 
 
-_LOCK_ORG_TEAMS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_TeamTable" WHERE organization_id = $1 ORDER BY team_id COLLATE "C" FOR UPDATE'
-)
-_LOCK_ORG_MEMBERS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_OrganizationMembership" WHERE organization_id = $1 '
-    'ORDER BY organization_id COLLATE "C", user_id COLLATE "C" FOR UPDATE'
-)
-_LOCK_ORG_KEYS_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE organization_id = $1 '
-    'ORDER BY token COLLATE "C" FOR UPDATE'
-)
-
-
 async def _delete_organization_keys(
     organization_id: str,
     prisma_client: PrismaClient,
@@ -1198,9 +993,9 @@ async def _delete_organization_keys(
         hashed_tokens=hashed_tokens_to_delete,
         prisma_client=prisma_client,
     )
-    async with prisma_client.tx() as transaction:
-        _ = await transaction.query_raw(_LOCK_ORG_KEYS_SQL, organization_id)
-        _ = await transaction.litellm_verificationtoken.delete_many(where={"organization_id": organization_id})
+    async with database_transactions.transaction(prisma_client) as transaction:
+        _ = await database_rows.KeyLookupRowsRepository(transaction).lock_organization_keys(organization_id)
+        _ = await database_rows.KeyLookupRowsRepository(transaction).delete_for_organization(organization_id)
     await delete_cache_key_objects(
         hashed_tokens=hashed_tokens_to_delete,
         user_api_key_cache=user_api_key_cache,
@@ -1292,19 +1087,7 @@ async def info_organization(
         prisma_client=prisma_client,
     )
 
-    response: Final = await _table(OrganizationRepository(prisma_client)).find_unique(
-        where={"organization_id": organization_id},
-        include={
-            "litellm_budget_table": True,
-            "members": {
-                "include": {
-                    "user": True,
-                }
-            },
-            "teams": True,
-            "object_permission": True,
-        },
-    )
+    response: Final = await database_rows.OrganizationRowsRepository(prisma_client).organization_detail(organization_id)
 
     if response is None:
         raise HTTPException(status_code=404, detail={"error": "Organization not found"})
@@ -1495,8 +1278,8 @@ async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> 
     email: Final = user_email.strip()
     if not email:
         return ()
-    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
-        where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
+    users: Final = await database_rows.UserRowsRepository(prisma_client).records_by_email_insensitive(
+        escape_ilike(email), use_writer=True
     )
     return [user for user in users if user.user_email == email] or users
 
@@ -1835,8 +1618,10 @@ async def add_member_to_organization(
             )
 
         # Add user to organization
-        _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
-            data={
+        _organization_membership: Final = await database_rows.OrganizationMembershipRowsRepository(
+            prisma_client
+        ).insert_membership(
+            {
                 "organization_id": organization_id,
                 "user_id": user_object.user_id,
                 "user_role": member.role,

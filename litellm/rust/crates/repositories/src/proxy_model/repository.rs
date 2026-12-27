@@ -316,4 +316,104 @@ impl ProxyModelRepository {
             })
             .await
     }
+    pub async fn change_parameters(
+        &self,
+        model_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::change_parameters(db, model_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_tag_models(
+        &self,
+        model_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_tag_models(db, model_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn try_lock_access_group(
+        &self,
+        access_group: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::try_lock_access_group(db, access_group).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn try_lock_access_group_models(
+        &self,
+        model_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::try_lock_access_group_models(db, model_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn apply_access_group_changes(
+        &self,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::apply_access_group_changes(db, changes).await,
+                )
+            })
+            .await
+    }
 }

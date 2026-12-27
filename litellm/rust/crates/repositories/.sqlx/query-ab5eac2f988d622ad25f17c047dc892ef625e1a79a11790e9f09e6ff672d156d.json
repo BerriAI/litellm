@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ProjectTable\" AS r\nSET (\"project_alias\", \"description\", \"team_id\", \"budget_id\", \"metadata\", \"models\", \"spend\", \"model_spend\", \"model_rpm_limit\", \"model_tpm_limit\", \"blocked\", \"object_permission_id\", \"updated_at\", \"updated_by\") = (\n    SELECT CASE WHEN $2::jsonb ? 'project_alias' THEN v.\"project_alias\" ELSE r.\"project_alias\" END,\n        CASE WHEN $2::jsonb ? 'description' THEN v.\"description\" ELSE r.\"description\" END,\n        CASE WHEN $2::jsonb ? 'team_id' THEN v.\"team_id\" ELSE r.\"team_id\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'metadata' THEN ($2::jsonb ->> 'metadata')::jsonb ELSE r.\"metadata\" END,\n        CASE WHEN $2::jsonb ? 'models' THEN v.\"models\" ELSE r.\"models\" END,\n        CASE WHEN $2::jsonb ? 'spend' THEN v.\"spend\" ELSE r.\"spend\" END,\n        CASE WHEN $2::jsonb ? 'model_spend' THEN ($2::jsonb ->> 'model_spend')::jsonb ELSE r.\"model_spend\" END,\n        CASE WHEN $2::jsonb ? 'model_rpm_limit' THEN ($2::jsonb ->> 'model_rpm_limit')::jsonb ELSE r.\"model_rpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'model_tpm_limit' THEN ($2::jsonb ->> 'model_tpm_limit')::jsonb ELSE r.\"model_tpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'blocked' THEN v.\"blocked\" ELSE r.\"blocked\" END,\n        CASE WHEN $2::jsonb ? 'object_permission_id' THEN v.\"object_permission_id\" ELSE r.\"object_permission_id\" END,\n        CASE WHEN $2::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ProjectTable\", $2::jsonb) AS v\n)\nWHERE r.\"project_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_budget_table', (\n        SELECT to_jsonb(j0) || jsonb_build_object(\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'model_tpm_limit', j0.\"model_tpm_limit\"::text,\n            'model_rpm_limit', j0.\"model_rpm_limit\"::text,\n            'budget_limits', j0.\"budget_limits\"::text,\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'allowed_models', COALESCE(to_jsonb(j0.\"allowed_models\"), '[]'::jsonb),\n            'temp_budget_expiry', to_char(j0.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_BudgetTable\" AS j0\n        WHERE j0.\"budget_id\" = r.\"budget_id\"\n    ),\n    'object_permission', (\n        SELECT (to_jsonb(j1) - 'mcp_auth_profiles') || jsonb_build_object(\n            'mcp_servers', COALESCE(to_jsonb(j1.\"mcp_servers\"), '[]'::jsonb),\n            'mcp_access_groups', COALESCE(to_jsonb(j1.\"mcp_access_groups\"), '[]'::jsonb),\n            'mcp_tool_permissions', j1.\"mcp_tool_permissions\"::text,\n            'vector_stores', COALESCE(to_jsonb(j1.\"vector_stores\"), '[]'::jsonb),\n            'agents', COALESCE(to_jsonb(j1.\"agents\"), '[]'::jsonb),\n            'agent_access_groups', COALESCE(to_jsonb(j1.\"agent_access_groups\"), '[]'::jsonb),\n            'models', COALESCE(to_jsonb(j1.\"models\"), '[]'::jsonb),\n            'blocked_tools', COALESCE(to_jsonb(j1.\"blocked_tools\"), '[]'::jsonb),\n            'mcp_toolsets', COALESCE(to_jsonb(j1.\"mcp_toolsets\"), '[]'::jsonb),\n            'search_tools', COALESCE(to_jsonb(j1.\"search_tools\"), '[]'::jsonb),\n            'skills', COALESCE(to_jsonb(j1.\"skills\"), '[]'::jsonb),\n            'apps', COALESCE(to_jsonb(j1.\"apps\"), '[]'::jsonb)\n        )\n        FROM \"LiteLLM_ObjectPermissionTable\" AS j1\n        WHERE j1.\"object_permission_id\" = r.\"object_permission_id\"\n    )\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ab5eac2f988d622ad25f17c047dc892ef625e1a79a11790e9f09e6ff672d156d"
+}

@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -138,8 +139,28 @@ _DOMAINS: Final = MappingProxyType(
         "litellm_appcustomermembertable": "app_customer_member",
     }
 )
+_WITH_RELATIONS: Final = MappingProxyType(
+    {
+        "insert_project": ("litellm_budget_table",),
+        "change_project": ("litellm_budget_table", "object_permission"),
+        "insert_organization": ("litellm_budget_table",),
+        "change_organization": ("members", "teams", "litellm_budget_table"),
+        "upsert_budget": ("litellm_budget_table",),
+    }
+)
 _CHANGES: Final = MappingProxyType(
     {
+        "insert_permission": ("create", (), None),
+        "assign_budget": ("update", ("project_id",), None),
+        "insert_project": ("create", (), None),
+        "change_permission": ("update", ("object_permission_id",), None),
+        "change_project": ("update", ("project_id",), None),
+        "insert_membership": ("create", (), None),
+        "insert_organization": ("create", (), None),
+        "change_organization": ("update", ("organization_id",), None),
+        "change_parameters": ("update", ("model_id",), None),
+        "insert_tag": ("create", (), None),
+        "change_tag": ("update", ("tag_name",), None),
         "create_alert": ("create", (), None),
         "insert_inviter": ("create", (), None),
         "insert_invitation": ("create", (), None),
@@ -157,6 +178,14 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "lock_budget": ("project", "client", False),
+        "external_budget_reference": ("config", "client", False),
+        "lock_organization_keys": ("key_lookup", "client", False),
+        "lock_organization_teams": ("team", "client", False),
+        "lock_organization_members": ("organization_membership", "client", False),
+        "lock_tag_models": ("proxy_model", "client", False),
+        "try_lock_access_group": ("proxy_model", "client", False),
+        "try_lock_access_group_models": ("proxy_model", "client", False),
         "reclaim_deliveries": ("spend_log_delivery", "client", False),
         "defer_deliveries": ("spend_log_delivery", "client", True),
         "record_failure": ("spend_log_delivery", "client", False),
@@ -451,7 +480,6 @@ def _target(client: object, route: str, use_writer: bool) -> object:
 
 
 async def _background(rows: object, name: str, args: Sequence[object]) -> object:
-    import json
 
     from prisma import Json
 
@@ -591,6 +619,7 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             db, _DOMAINS[table], name, args, name in {"limit_capacity_lock_wait", "clear_membership_rollover"}
         )
     rows: Final = getattr(db, table)
+    extras: Final = {"include": dict.fromkeys(_WITH_RELATIONS[name], True)} if name in _WITH_RELATIONS else {}
     if change := _CHANGES.get(name):
         method, fields, binary = change
         from prisma import Base64
@@ -601,9 +630,80 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         )
         with _translate_failure():
             if method == "create":
-                return await rows.create(data=data)
-            return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data)
+                return await rows.create(data=data, **extras)
+            return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data, **extras)
     match name:
+        case "count_exclusive_project_budget":
+            from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
+
+            return await rows.count(
+                where={
+                    "budget_id": args[0],
+                    "projects": {"every": {"project_id": args[1]}},
+                    **{key: {"none": {}} for key in BUDGET_REFERENCE_FIELDS if key != "projects"},
+                }
+            )
+        case "count_outside_project_team":
+            return await rows.count(
+                where={"project_id": args[0], "OR": [{"team_id": {"not": args[1]}}, {"team_id": None}]}
+            )
+        case "visible_projects":
+            member: Final = {"team_id": {"in": args[0]}}
+            org: Final = {"litellm_team_table": {"is": {"organization_id": {"in": args[1]}}}}
+            return await rows.find_many(
+                where={"OR": [member, org]} if args[1] else member,
+                include={"litellm_budget_table": True, "object_permission": True},
+            )
+        case "due_tier_windows":
+            return await rows.find_many(
+                where={
+                    "budget_id": {"in": list(args[0])},
+                    "OR": [{"budget_reset_at": None}, {"budget_reset_at": {"lt": args[1]}}],
+                }
+            )
+        case "records_by_email_insensitive":
+            return await rows.find_many(where={"user_email": {"equals": args[0], "mode": "insensitive"}})
+        case "organization_detail":
+            return await rows.find_unique(
+                where={"organization_id": args[0]},
+                include={
+                    "litellm_budget_table": True,
+                    "members": {"include": {"user": True}},
+                    "teams": True,
+                    "object_permission": True,
+                },
+            )
+        case "upsert_permission" | "upsert_budget":
+            field: Final = "object_permission_id" if name == "upsert_permission" else "access_group_name"
+            return await rows.upsert(
+                where={field: args[0][field]}, data={"create": args[0], "update": args[1]}, **extras
+            )
+        case "delete_by_access_group_name":
+            return await rows.delete(where={"access_group_name": args[0]})
+        case "delete_for_organization":
+            return await rows.delete_many(where={"organization_id": args[0]})
+        case "tag_activity":
+            window: Final = {"date": {"gte": args[1], "lte": args[2]}} if None not in args[1:] else {}
+            scope: Final = {"api_key": {"in": args[0]}} if args[0] is not None else {}
+            return await rows.group_by(
+                by=["tag"],
+                where={"tag": {"not": None}, **window, **scope},
+                min={"created_at": True},
+                max={"updated_at": True},
+            )
+        case "tags_with_budgets":
+            return await rows.find_many(
+                where={"tag_name": {"in": args[0]}} if args[0] is not None else None,
+                include={"litellm_budget_table": True},
+            )
+        case "apply_access_group_changes":
+            updates: Final = json.loads(args[0])
+            async with db.batch_() as batch:
+                for update in updates:
+                    batch.litellm_proxymodeltable.update(
+                        where={"model_id": update["model_id"]}, data={"model_info": json.dumps(update["model_info"])}
+                    )
+            return len(updates)
         case "create_memory" | "edit_memory" | "delete_memory":
             with _translate_failure():
                 if name == "create_memory":

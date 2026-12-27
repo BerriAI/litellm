@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustProjectRepository
 
 if TYPE_CHECKING:
@@ -76,3 +77,81 @@ class ProjectRowsRepository:
 
     async def increment_spend(self, project_id: str, cost: float) -> int:
         return await self._repository.increment_spend(project_id, cost)
+
+    async def lock_budget(self, project_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_budget(project_id)
+        return rust_database.raw_rows(stored)
+
+    async def assign_budget(self, project_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProjectTable | None":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.assign_budget(project_id, encode_fields(changes, ("budget_id",)))
+        return rust_database.decode(LiteLLM_ProjectTable, stored)
+
+    async def visible_projects(
+        self, team_ids: Sequence[str], organization_ids: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ProjectTable]":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.visible_projects(
+            list(team_ids), list(organization_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ProjectTable.model_validate_json(row) for row in stored]
+
+    async def insert_project(self, values: Mapping[str, object]) -> "LiteLLM_ProjectTable":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.insert_project(
+            encode_fields(
+                values,
+                (
+                    "project_id",
+                    "project_alias",
+                    "description",
+                    "team_id",
+                    "budget_id",
+                    "metadata",
+                    "models",
+                    "spend",
+                    "model_spend",
+                    "model_rpm_limit",
+                    "model_tpm_limit",
+                    "blocked",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("metadata", "model_spend", "model_rpm_limit", "model_tpm_limit"),
+            )
+        )
+        return LiteLLM_ProjectTable.model_validate_json(stored)
+
+    async def change_project(self, project_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProjectTable | None":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.change_project(
+            project_id,
+            encode_fields(
+                changes,
+                (
+                    "project_alias",
+                    "description",
+                    "team_id",
+                    "budget_id",
+                    "metadata",
+                    "models",
+                    "spend",
+                    "model_spend",
+                    "model_rpm_limit",
+                    "model_tpm_limit",
+                    "blocked",
+                    "object_permission_id",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("metadata", "model_spend", "model_rpm_limit", "model_tpm_limit"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_ProjectTable, stored)

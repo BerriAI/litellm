@@ -13,7 +13,6 @@ Endpoints here:
 """
 
 import asyncio
-import contextlib
 import itertools
 import json
 import time
@@ -32,7 +31,6 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
 
 # Clear cache and reload models to pick up the access group changes
@@ -46,8 +44,8 @@ from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
-from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
@@ -72,14 +70,6 @@ _AUTH_DEPENDENCIES: Final = (Depends(user_api_key_auth),)
 
 class _ErrorDetail(TypedDict):
     error: ReadOnly[str]
-
-
-class _ModelAccessGroupWhere(TypedDict):
-    access_group_name: ReadOnly[str]
-
-
-class _BudgetInclude(TypedDict):
-    litellm_budget_table: ReadOnly[bool]
 
 
 class _ModelAccessGroupBudgetCreate(TypedDict):
@@ -123,28 +113,6 @@ class _DeploymentRow(Protocol):
     def model_info(self) -> object: ...
 
 
-class _ModelTableBatchActions(Protocol):
-    def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
-
-
-class _ModelTableBatch(Protocol):
-    @property
-    def litellm_proxymodeltable(self) -> _ModelTableBatchActions: ...
-
-
-class _ModelTableTxActions(Protocol):
-    async def find_many(self) -> Sequence[_DeploymentRow]: ...
-
-
-class _ModelTableTx(Protocol):
-    @property
-    def litellm_proxymodeltable(self) -> _ModelTableTxActions: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
-
-    def batch_(self) -> contextlib.AbstractAsyncContextManager[_ModelTableBatch]: ...
-
-
 class _BudgetRow(Protocol):
     @property
     def budget_id(self) -> str: ...
@@ -176,33 +144,6 @@ class _ModelAccessGroupBudgetRow(Protocol):
     def litellm_budget_table(self) -> _BudgetRow | None: ...
 
 
-class _ModelAccessGroupBudgetTableClient(Protocol):
-    async def find_unique(
-        self, *, where: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> _ModelAccessGroupBudgetRow | None: ...
-
-    async def upsert(
-        self,
-        *,
-        where: Mapping[str, object],
-        data: Mapping[str, object],
-        include: Mapping[str, object] | None = None,
-    ) -> _ModelAccessGroupBudgetRow: ...
-
-    async def find_many(
-        self, *, include: Mapping[str, object] | None = None
-    ) -> Sequence[_ModelAccessGroupBudgetRow]: ...
-
-    async def delete(self, *, where: Mapping[str, object]) -> _ModelAccessGroupBudgetRow | None: ...
-
-
-_TRY_LOCK_ACCESS_GROUP: Final = (
-    "SELECT pg_try_advisory_xact_lock(hashtext('model_access_group'), hashtext($1)) AS locked"
-)
-_LOCK_MODEL_ROWS: Final = (
-    'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = ANY($1::text[]) '
-    "ORDER BY model_id FOR UPDATE SKIP LOCKED"
-)
 _MEMBERSHIP_TX_TIMEOUT: Final = timedelta(seconds=30)
 _LOCK_RETRY_BUDGET_SECONDS: Final = _MEMBERSHIP_TX_TIMEOUT.total_seconds()
 _LOCK_RETRY_BACKOFF_SECONDS: Final = (0.05, 0.1, 0.2, 0.4, 0.8)
@@ -225,14 +166,6 @@ class _AccessGroupLock(BaseModel):
 
 
 _ACCESS_GROUP_LOCK: Final = TypeAdapter(tuple[_AccessGroupLock])
-
-
-def _model_table_tx(prisma_client: PrismaClient) -> contextlib.AbstractAsyncContextManager[_ModelTableTx]:
-    return writer_wrapper(prisma_client.db).tx(timeout=_MEMBERSHIP_TX_TIMEOUT)
-
-
-def _model_access_group_budget_table(prisma_client: PrismaClient) -> _ModelAccessGroupBudgetTableClient:
-    return ModelAccessGroupBudgetRepository(prisma_client).table
 
 
 def _prisma_client_or_500() -> PrismaClient:
@@ -326,8 +259,9 @@ async def _delete_model_access_group_budget_row(
     Evicts unconditionally: a group with no row of its own can still be sitting in the cached
     registry, so skipping the eviction when nothing was deleted would leave that stale.
     """
-    where: Final[_ModelAccessGroupWhere] = {"access_group_name": access_group}
-    row: Final = await _model_access_group_budget_table(prisma_client).delete(where=where)
+    row: Final = await database_rows.ModelAccessGroupBudgetRowsRepository(prisma_client).delete_by_access_group_name(
+        access_group
+    )
     await _evict_model_access_group_cache_keys(access_group, auth_cache)
     return row is not None
 
@@ -519,21 +453,25 @@ async def _raise_404_unless_the_primary_carries(access_group: str) -> None:
 async def _rewrite_membership_unless_locked(
     prisma_client: PrismaClient, access_group: str, data: UpdateModelGroupRequest
 ) -> tuple[tuple[_DeploymentRow, ...], tuple[tuple[str, Mapping[str, object]], ...]] | None:
-    async with _model_table_tx(prisma_client) as tx:
-        (group_lock,) = _ACCESS_GROUP_LOCK.validate_python(await tx.query_raw(_TRY_LOCK_ACCESS_GROUP, access_group))
+    async with database_transactions.transaction(
+        prisma_client, timeout_ms=int(_MEMBERSHIP_TX_TIMEOUT.total_seconds() * 1000)
+    ) as tx:
+        (group_lock,) = _ACCESS_GROUP_LOCK.validate_python(
+            await database_rows.ProxyModelRowsRepository(tx).try_lock_access_group(access_group)
+        )
         if not group_lock.locked:
             return None
         model_ids_to_lock: Final = _model_ids_to_lock(
-            deployments=await tx.litellm_proxymodeltable.find_many(), access_group=access_group, data=data
+            deployments=await database_rows.ProxyModelRowsRepository(tx).records(), access_group=access_group, data=data
         )
         locked_rows: Final = _LOCKED_MODEL_ROWS.validate_python(
-            await tx.query_raw(_LOCK_MODEL_ROWS, sorted(model_ids_to_lock))
+            await database_rows.ProxyModelRowsRepository(tx).try_lock_access_group_models(sorted(model_ids_to_lock))
         )
         if frozenset(row.model_id for row in locked_rows) != model_ids_to_lock:
             return None
         deployments: Final = tuple(
             deployment
-            for deployment in await tx.litellm_proxymodeltable.find_many()
+            for deployment in await database_rows.ProxyModelRowsRepository(tx).records()
             if deployment.model_id in model_ids_to_lock
         )
         if access_group not in _access_groups_of_deployments(deployments):
@@ -548,11 +486,9 @@ async def _rewrite_membership_unless_locked(
             access_group=access_group,
         )
         if rewrites:
-            async with tx.batch_() as batch:
-                for model_id, model_info in rewrites:
-                    batch.litellm_proxymodeltable.update(
-                        where={"model_id": model_id}, data={"model_info": json.dumps(model_info)}
-                    )
+            await database_rows.ProxyModelRowsRepository(tx).apply_access_group_changes(
+                json.dumps(tuple({"model_id": model_id, "model_info": model_info} for model_id, model_info in rewrites))
+            )
     return selected_deployments, rewrites
 
 
@@ -1397,10 +1333,8 @@ async def set_access_group_budget(
         },
         "update": {"budget_id": budget_id, "updated_by": actor},
     }
-    where: Final[_ModelAccessGroupWhere] = {"access_group_name": access_group}
-    include: Final[_BudgetInclude] = {"litellm_budget_table": True}
-    row: Final = await _model_access_group_budget_table(prisma_client).upsert(
-        where=where, data=upsert_data, include=include
+    row: Final = await database_rows.ModelAccessGroupBudgetRowsRepository(prisma_client).upsert_budget(
+        upsert_data["create"], upsert_data["update"]
     )
     await _evict_model_access_group_cache_keys(access_group, auth_cache)
 

@@ -416,4 +416,45 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn count_exclusive_project_budget(
+        &self,
+        budget_id: &str,
+        project_id: &str,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_exclusive_project_budget(db, budget_id, project_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn due_tier_windows(
+        &self,
+        budget_ids: &[String],
+        due_before: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::due_tier_windows(db, budget_ids, due_before).await
+                    })
+            })
+            .await
+    }
 }

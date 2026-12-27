@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustTagRepository
 
 if TYPE_CHECKING:
@@ -52,3 +53,46 @@ class TagRowsRepository:
 
     async def increment_spend(self, tag_name: str, cost: float) -> int:
         return await self._repository.increment_spend(tag_name, cost)
+
+    async def tags_with_budgets(
+        self, names: Sequence[str] | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_TagTable]":
+        from prisma.models import LiteLLM_TagTable
+
+        stored: Final = await self._repository.tags_with_budgets(
+            list(names) if names is not None else None, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_TagTable.model_validate_json(row) for row in stored]
+
+    async def insert_tag(self, values: Mapping[str, object]) -> "LiteLLM_TagTable":
+        from prisma.models import LiteLLM_TagTable
+
+        stored: Final = await self._repository.insert_tag(
+            encode_fields(
+                values,
+                (
+                    "tag_name",
+                    "description",
+                    "models",
+                    "model_info",
+                    "spend",
+                    "budget_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                ),
+                ("model_info",),
+            )
+        )
+        return LiteLLM_TagTable.model_validate_json(stored)
+
+    async def change_tag(self, tag_name: str, changes: Mapping[str, object]) -> "LiteLLM_TagTable | None":
+        from prisma.models import LiteLLM_TagTable
+
+        stored: Final = await self._repository.change_tag(
+            tag_name,
+            encode_fields(
+                changes, ("description", "models", "model_info", "spend", "budget_id", "updated_at"), ("model_info",)
+            ),
+        )
+        return rust_database.decode(LiteLLM_TagTable, stored)

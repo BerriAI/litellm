@@ -79,4 +79,44 @@ impl RustModelAccessGroupBudgetRepository {
             })?,
         )
     }
+
+    fn delete_by_access_group_name<'py>(
+        &self,
+        py: Python<'py>,
+        access_group_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_access_group_name(&access_group_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn upsert_budget<'py>(
+        &self,
+        py: Python<'py>,
+        insert_values: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let insert_values = super::json_document("insert_values", insert_values)?;
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_budget(&insert_values, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ProxyModelTable\" AS model\nSET model_info = change.model_info,\n    updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1::jsonb) AS change(model_id text, model_info jsonb)\nWHERE model.model_id = change.model_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "340cd58e57ec36ab05349ad90e9bf2f0d0bde8fff814c06f45ef19f3c98bd17d"
+}

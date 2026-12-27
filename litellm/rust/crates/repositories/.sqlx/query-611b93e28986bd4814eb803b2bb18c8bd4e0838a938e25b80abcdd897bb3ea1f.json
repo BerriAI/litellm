@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\" FROM \"LiteLLM_VerificationToken\"\nWHERE project_id = $1 AND team_id IS DISTINCT FROM $2::text\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "611b93e28986bd4814eb803b2bb18c8bd4e0838a938e25b80abcdd897bb3ea1f"
+}

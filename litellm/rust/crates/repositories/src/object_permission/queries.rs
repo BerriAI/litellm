@@ -231,6 +231,46 @@ pub(super) async fn replace_agent_grants(
     .rows_affected())
 }
 
+pub(super) async fn insert_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/insert_permission.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/change_permission.sql",
+        object_permission_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/upsert_permission.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -1,3 +1,4 @@
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from litellm.repositories import rust_database
@@ -10,3 +11,14 @@ class DailyTagSpendRowsRepository:
 
     async def upsert_daily_tag(self, rows: str) -> int:
         return await self._repository.upsert_daily_tag(rows)
+
+    async def tag_activity(
+        self, api_keys: Sequence[str] | None, start_date: str | None, end_date: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.tag_activity(
+            list(api_keys) if api_keys is not None else None,
+            start_date,
+            end_date,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)

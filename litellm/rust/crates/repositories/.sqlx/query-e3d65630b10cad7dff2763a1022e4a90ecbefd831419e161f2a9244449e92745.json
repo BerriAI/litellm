@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ObjectPermissionTable\" AS r (\"object_permission_id\", \"mcp_servers\", \"mcp_access_groups\", \"mcp_tool_permissions\", \"vector_stores\", \"agents\", \"agent_access_groups\", \"models\", \"blocked_tools\", \"mcp_toolsets\", \"search_tools\", \"mcp_tool_search_enabled\", \"mcp_tool_search_ranking\", \"mcp_tool_search_embedding_model\", \"skills\", \"apps\")\nSELECT CASE WHEN $1::jsonb ? 'object_permission_id' THEN v.\"object_permission_id\" ELSE gen_random_uuid()::text END,\n        CASE WHEN $1::jsonb ? 'mcp_servers' THEN v.\"mcp_servers\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'mcp_access_groups' THEN v.\"mcp_access_groups\" ELSE '{}' END,\n        ($1::jsonb ->> 'mcp_tool_permissions')::jsonb,\n        CASE WHEN $1::jsonb ? 'vector_stores' THEN v.\"vector_stores\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'agents' THEN v.\"agents\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'agent_access_groups' THEN v.\"agent_access_groups\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'models' THEN v.\"models\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'blocked_tools' THEN v.\"blocked_tools\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'mcp_toolsets' THEN v.\"mcp_toolsets\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'search_tools' THEN v.\"search_tools\" ELSE '{}' END,\n        v.\"mcp_tool_search_enabled\",\n        v.\"mcp_tool_search_ranking\",\n        v.\"mcp_tool_search_embedding_model\",\n        CASE WHEN $1::jsonb ? 'skills' THEN v.\"skills\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'apps' THEN v.\"apps\" ELSE '{}' END\nFROM jsonb_populate_record(NULL::\"LiteLLM_ObjectPermissionTable\", $1::jsonb) AS v\nRETURNING (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(\n    'mcp_servers', COALESCE(to_jsonb(r.\"mcp_servers\"), '[]'::jsonb),\n    'mcp_access_groups', COALESCE(to_jsonb(r.\"mcp_access_groups\"), '[]'::jsonb),\n    'mcp_tool_permissions', r.\"mcp_tool_permissions\"::text,\n    'vector_stores', COALESCE(to_jsonb(r.\"vector_stores\"), '[]'::jsonb),\n    'agents', COALESCE(to_jsonb(r.\"agents\"), '[]'::jsonb),\n    'agent_access_groups', COALESCE(to_jsonb(r.\"agent_access_groups\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'blocked_tools', COALESCE(to_jsonb(r.\"blocked_tools\"), '[]'::jsonb),\n    'mcp_toolsets', COALESCE(to_jsonb(r.\"mcp_toolsets\"), '[]'::jsonb),\n    'search_tools', COALESCE(to_jsonb(r.\"search_tools\"), '[]'::jsonb),\n    'skills', COALESCE(to_jsonb(r.\"skills\"), '[]'::jsonb),\n    'apps', COALESCE(to_jsonb(r.\"apps\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e3d65630b10cad7dff2763a1022e4a90ecbefd831419e161f2a9244449e92745"
+}

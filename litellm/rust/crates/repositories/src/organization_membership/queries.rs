@@ -150,6 +150,43 @@ pub(super) async fn increment_spend(
     .rows_affected())
 }
 
+pub(super) async fn lock_organization_members(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization_membership/queries/lock_organization_members.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_for_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/organization_membership/queries/delete_for_organization.sql",
+        organization_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn insert_membership(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization_membership/queries/insert_membership.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

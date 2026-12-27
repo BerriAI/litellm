@@ -664,4 +664,23 @@ impl RustConfigRepository {
             })?,
         )
     }
+
+    fn external_budget_reference<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .external_budget_reference(&budget_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

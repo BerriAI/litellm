@@ -68,4 +68,44 @@ impl ModelAccessGroupBudgetRepository {
             })
             .await
     }
+    pub async fn delete_by_access_group_name(
+        &self,
+        access_group_name: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_ModelAccessGroupBudgetTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_access_group_name(db, access_group_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn upsert_budget(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_ModelAccessGroupBudgetTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_budget(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
 }

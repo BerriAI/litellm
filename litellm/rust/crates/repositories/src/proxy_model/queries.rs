@@ -212,6 +212,68 @@ pub(super) async fn replace_model_allowlists(
     .await?)
 }
 
+pub(super) async fn change_parameters(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/change_parameters.sql",
+        model_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn lock_tag_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/lock_tag_models.sql", model_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn try_lock_access_group(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/try_lock_access_group.sql",
+        access_group
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn try_lock_access_group_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/try_lock_access_group_models.sql",
+        model_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn apply_access_group_changes(
+    executor: impl sqlx::PgExecutor<'_>,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/proxy_model/queries/apply_access_group_changes.sql",
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

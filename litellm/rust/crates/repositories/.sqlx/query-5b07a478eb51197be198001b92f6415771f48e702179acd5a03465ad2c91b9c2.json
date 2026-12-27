@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TagTable\" AS r\nSET (\"description\", \"models\", \"model_info\", \"spend\", \"budget_id\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'description' THEN v.\"description\" ELSE r.\"description\" END,\n        CASE WHEN $2::jsonb ? 'models' THEN v.\"models\" ELSE r.\"models\" END,\n        CASE WHEN $2::jsonb ? 'model_info' THEN ($2::jsonb ->> 'model_info')::jsonb ELSE r.\"model_info\" END,\n        CASE WHEN $2::jsonb ? 'spend' THEN v.\"spend\" ELSE r.\"spend\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_TagTable\", $2::jsonb) AS v\n)\nWHERE r.\"tag_name\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_info', r.\"model_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5b07a478eb51197be198001b92f6415771f48e702179acd5a03465ad2c91b9c2"
+}

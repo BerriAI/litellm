@@ -119,6 +119,43 @@ pub(super) async fn increment_spend(
     )
 }
 
+pub(super) async fn tags_with_budgets(
+    executor: impl sqlx::PgExecutor<'_>,
+    names: Option<&[String]>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/tag/queries/tags_with_budgets.sql", names)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn insert_tag(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/tag/queries/insert_tag.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_tag(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_name: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/tag/queries/change_tag.sql",
+        tag_name,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

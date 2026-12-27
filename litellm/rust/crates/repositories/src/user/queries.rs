@@ -617,6 +617,17 @@ pub(super) async fn increment_spend(
     )
 }
 
+pub(super) async fn records_by_email_insensitive(
+    executor: impl sqlx::PgExecutor<'_>,
+    email: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/records_by_email_insensitive.sql", email)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

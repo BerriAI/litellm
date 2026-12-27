@@ -13,7 +13,7 @@ Endpoints for /project operations
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
@@ -21,7 +21,6 @@ from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
     missing_project_model_quota,
 )
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
@@ -55,18 +54,12 @@ from litellm.proxy.management_helpers.utils import (
 )
 from litellm.proxy.utils import PrismaClient, handle_exception_on_proxy
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import record_to_dict
-from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.project_repository import ProjectRepository, project_model_spend
-from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.user_repository import UserRepository
+from litellm.repositories.project_repository import project_model_spend
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
     from litellm import Router
@@ -74,47 +67,6 @@ if TYPE_CHECKING:
 router = APIRouter()
 
 _OBJECT_PERMISSION_PAYLOAD: Final = TypeAdapter(dict[str, object])
-
-
-def _team_table(prisma_client: PrismaClient) -> TableActions["prisma_models.LiteLLM_TeamTable"]:
-    return TeamRepository(prisma_client).table
-
-
-def _project_table(prisma_client: PrismaClient) -> TableActions["prisma_models.LiteLLM_ProjectTable"]:
-    return ProjectRepository(prisma_client).table
-
-
-def _writer_project_table(
-    prisma_client: PrismaClient,
-) -> TableActions["prisma_models.LiteLLM_ProjectTable"]:
-    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
-        "TableActions[prisma_models.LiteLLM_ProjectTable]",
-        prisma_client.writer_db.litellm_projecttable,
-    )
-
-
-class _WriterVerificationTokenRepository(PrismaTableRepository["prisma_models.LiteLLM_VerificationToken"]):
-    table_name = "litellm_verificationtoken"
-
-
-def _writer_verification_token_table(
-    prisma_client: PrismaClient,
-) -> TableActions["prisma_models.LiteLLM_VerificationToken"]:
-    return _WriterVerificationTokenRepository(prisma_client, use_writer=True).table
-
-
-def _budget_table(prisma_client: PrismaClient) -> TableActions["prisma_models.LiteLLM_BudgetTable"]:
-    return BudgetRepository(prisma_client).table
-
-
-def _object_permission_table(
-    prisma_client: PrismaClient,
-) -> TableActions["prisma_models.LiteLLM_ObjectPermissionTable"]:
-    return ObjectPermissionRepository(prisma_client).table
-
-
-def _user_table(prisma_client: PrismaClient) -> TableActions["prisma_models.LiteLLM_UserTable"]:
-    return UserRepository(prisma_client).table
 
 
 def _jsonified(prisma_client: PrismaClient, payload: dict[str, object]) -> dict[str, object]:
@@ -205,18 +157,6 @@ async def _can_view_team_projects(
     return is_team_member(user_api_key_dict, team) or await team_access.allows(
         user_api_key_dict, team, TEAM_OR_ORG_ADMIN
     )
-
-
-def _visible_projects_where(team_ids: list[str], admin_org_ids: frozenset[str]) -> dict[str, object]:
-    # bounded-ok: one caller's team memberships
-    member_scope: Final[dict[str, object]] = {"team_id": {"in": team_ids}}
-    if not admin_org_ids:
-        return member_scope
-    org_scope: Final[dict[str, object]] = {
-        # bounded-ok: orgs one caller administers
-        "litellm_team_table": {"is": {"organization_id": {"in": sorted(admin_org_ids)}}}
-    }
-    return {"OR": [member_scope, org_scope]}
 
 
 async def _validate_team_exists(
@@ -429,21 +369,6 @@ _PROJECT_BUDGET_ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _UNCOPIED_BUDGET_COLUMNS: Final = frozenset(
     {"budget_id", "name", "created_at", "updated_at", "created_by", "updated_by", "budget_reset_count"}
 )
-_LOCK_PROJECT_BUDGET: Final = 'SELECT budget_id FROM "LiteLLM_ProjectTable" WHERE project_id = $1 FOR UPDATE'
-
-
-class _ProjectBudgetTx(Protocol):
-    async def query_raw(self, query: LiteralString, *args: str) -> object: ...
-
-    @property
-    def litellm_budgettable(self) -> TableActions["prisma_models.LiteLLM_BudgetTable"]: ...
-
-    @property
-    def litellm_projecttable(self) -> TableActions["prisma_models.LiteLLM_ProjectTable"]: ...
-
-
-def _project_budget_tx(tx: "Prisma") -> _ProjectBudgetTx:
-    return tx  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
 def _budget_reset_for_duration(budget_duration: object, stored: Mapping[str, object]) -> Mapping[str, object]:
@@ -462,20 +387,18 @@ def _budget_reset_for_duration(budget_duration: object, stored: Mapping[str, obj
     return {"budget_reset_at": get_budget_reset_time(budget_duration=budget_duration)}
 
 
-async def _budget_has_other_references(tx: _ProjectBudgetTx, budget_id: str, project_id: str) -> bool:
-    held_only_by_project: Final = await tx.litellm_budgettable.count(
-        where={
-            "budget_id": budget_id,
-            "projects": {"every": {"project_id": project_id}},
-            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field != "projects"},
-        }
+async def _budget_has_other_references(
+    tx: database_transactions.QueryTransaction, budget_id: str, project_id: str
+) -> bool:
+    held_only_by_project: Final = await database_rows.BudgetRowsRepository(tx).count_exclusive_project_budget(
+        budget_id, project_id
     )
     return held_only_by_project == 0 or await budget_is_named_outside_its_relations(tx, budget_id)
 
 
 async def _copy_budget_for_project(
     prisma_client: PrismaClient,
-    tx: _ProjectBudgetTx,
+    tx: database_transactions.QueryTransaction,
     shared_budget_id: str,
     requested: Mapping[str, object],
     budget_updates: Mapping[str, object],
@@ -484,7 +407,7 @@ async def _copy_budget_for_project(
     """Create the project's own copy of a shared budget row with the edit applied, or None when nothing changes."""
     from prisma import Json
 
-    shared_row: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": shared_budget_id})
+    shared_row: Final = await database_rows.BudgetRowsRepository(tx).record_by_budget_id(shared_budget_id)
     shared: Final = _BUDGET_ROW.validate_python(record_to_dict(shared_row)) if shared_row is not None else {}
     if all(shared.get(field) == requested.get(field) for field in budget_updates):
         return None
@@ -493,8 +416,8 @@ async def _copy_budget_for_project(
         for column, value in shared.items()
         if value is not None and column not in _UNCOPIED_BUDGET_COLUMNS and column not in BUDGET_REFERENCE_FIELDS
     }
-    copied: Final = await tx.litellm_budgettable.create(
-        data={
+    copied: Final = await database_rows.BudgetRowsRepository(tx).insert_values(
+        {
             **_jsonified(prisma_client, carried),
             **({"budget_limits": Json(carried["budget_limits"])} if "budget_limits" in carried else {}),
             **budget_updates,
@@ -515,22 +438,23 @@ async def _write_project_budget_limits(
     actor: str,
 ) -> str | None:
     """Apply budget limits to the project's row, or to its own copy when the row is shared. Returns the copy's id."""
-    async with prisma_client.tx() as prisma_tx:
-        tx: Final = _project_budget_tx(prisma_tx)
-        locked: Final = _PROJECT_BUDGET_ROWS.validate_python(await tx.query_raw(_LOCK_PROJECT_BUDGET, project_id))
+    async with database_transactions.transaction(prisma_client) as tx:
+        locked: Final = _PROJECT_BUDGET_ROWS.validate_python(
+            await database_rows.ProjectRowsRepository(tx).lock_budget(project_id)
+        )
         budget_id: Final = reassigned_budget_id or (locked[0].get("budget_id") if locked else None)
         if not isinstance(budget_id, str):
             return None
         if not await _budget_has_other_references(tx, budget_id, project_id):
             stored_row: Final = (
-                await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+                await database_rows.BudgetRowsRepository(tx).record_by_budget_id(budget_id)
                 if "budget_duration" in budget_updates
                 else None
             )
             stored: Final = _BUDGET_ROW.validate_python(record_to_dict(stored_row)) if stored_row is not None else {}
-            await tx.litellm_budgettable.update(
-                where={"budget_id": budget_id},
-                data={
+            await database_rows.BudgetRowsRepository(tx).change_values(
+                budget_id,
+                {
                     **budget_updates,
                     **_budget_reset_for_duration(budget_updates.get("budget_duration"), stored),
                     "updated_by": actor,
@@ -541,7 +465,7 @@ async def _write_project_budget_limits(
             prisma_client, tx, budget_id, requested, budget_updates, actor
         )
         if own_budget_id is not None:
-            await tx.litellm_projecttable.update(where={"project_id": project_id}, data={"budget_id": own_budget_id})
+            await database_rows.ProjectRowsRepository(tx).assign_budget(project_id, {"budget_id": own_budget_id})
         return own_budget_id
 
 
@@ -564,8 +488,8 @@ async def _create_budget_for_project(
     )
     new_budget = _jsonified(prisma_client, {**budget_row.model_dump(exclude_none=True), **reset})
 
-    _budget: Final = await _budget_table(prisma_client).create(
-        data={
+    _budget: Final = await database_rows.BudgetRowsRepository(prisma_client).insert_values(
+        {
             **new_budget,
             "created_by": user_id or litellm_proxy_admin_name,
             "updated_by": user_id or litellm_proxy_admin_name,
@@ -587,9 +511,9 @@ async def _set_project_object_permission(
         return None
 
     if data.object_permission is not None:
-        created_object_permission: Final = await _object_permission_table(prisma_client).create(
-            data=data.object_permission.model_dump(exclude_none=True),
-        )
+        created_object_permission: Final = await database_rows.ObjectPermissionRowsRepository(
+            prisma_client
+        ).insert_permission(data.object_permission.model_dump(exclude_none=True))
         del data.object_permission
         return created_object_permission.object_permission_id
     return None
@@ -845,10 +769,7 @@ async def new_project(
         new_project_row = _remove_budget_fields_from_project_data(new_project_row)
 
         verbose_proxy_logger.info(f"new_project_row: {json.dumps(new_project_row, indent=2)}")
-        response: Final = await _project_table(prisma_client).create(
-            data={**new_project_row},
-            include={"litellm_budget_table": True},
-        )
+        response: Final = await database_rows.ProjectRowsRepository(prisma_client).insert_project({**new_project_row})
 
         return response
     except Exception as e:
@@ -1094,12 +1015,9 @@ async def update_project(
                 else None
             )
             if current_project is not None and data.team_id != current_project.team_id:
-                mismatched_key_count: Final = await _writer_verification_token_table(prisma_client).count(
-                    where={
-                        "project_id": data.project_id,
-                        "OR": [{"team_id": {"not": data.team_id}}, {"team_id": None}],
-                    }
-                )
+                mismatched_key_count: Final = await database_rows.KeyLookupRowsRepository(
+                    prisma_client
+                ).count_outside_project_team(data.project_id, data.team_id, use_writer=True)
                 if mismatched_key_count > 0:
                     raise ProxyException(
                         message=(
@@ -1128,14 +1046,13 @@ async def update_project(
 
         if object_permission_payload is not None:
             if existing_project.object_permission_id:
-                await _object_permission_table(prisma_client).update(
-                    where={"object_permission_id": existing_project.object_permission_id},
-                    data=object_permission_payload,
+                await database_rows.ObjectPermissionRowsRepository(prisma_client).change_permission(
+                    existing_project.object_permission_id, object_permission_payload
                 )
             else:
-                created_permission: Final = await _object_permission_table(prisma_client).create(
-                    data=object_permission_payload,
-                )
+                created_permission: Final = await database_rows.ObjectPermissionRowsRepository(
+                    prisma_client
+                ).insert_permission(object_permission_payload)
                 update_data["object_permission_id"] = created_permission.object_permission_id
 
         # Handle metadata fields
@@ -1150,10 +1067,8 @@ async def update_project(
         update_data = _remove_budget_fields_from_project_data(update_data)
 
         # Update project
-        updated_project: Final = await _project_table(prisma_client).update(
-            where={"project_id": data.project_id},
-            data=update_data,
-            include={"litellm_budget_table": True, "object_permission": True},
+        updated_project: Final = await database_rows.ProjectRowsRepository(prisma_client).change_project(
+            data.project_id, update_data
         )
 
         await delete_cached_project_object(
@@ -1407,9 +1322,8 @@ async def list_projects(
                 prisma_client
             ).record_by_user_id_with_organization_memberships(user_api_key_dict.user_id)
             user: Final = None if user_record is None else LiteLLM_UserTable.model_validate(user_record.model_dump())
-            projects = await _project_table(prisma_client).find_many(
-                where=_visible_projects_where(user.teams if user is not None else [], org_admin_org_ids(user)),
-                include={"litellm_budget_table": True, "object_permission": True},
+            projects = await database_rows.ProjectRowsRepository(prisma_client).visible_projects(
+                user.teams if user is not None else [], sorted(org_admin_org_ids(user))
             )
 
         return projects

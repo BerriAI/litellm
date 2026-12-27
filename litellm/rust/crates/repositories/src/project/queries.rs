@@ -154,6 +154,71 @@ pub(super) async fn increment_spend(
     )
 }
 
+pub(super) async fn lock_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/lock_budget.sql", project_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn assign_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/assign_budget.sql",
+        project_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn visible_projects(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+    organization_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/visible_projects.sql",
+        team_ids,
+        organization_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn insert_project(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/insert_project.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn change_project(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/change_project.sql",
+        project_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

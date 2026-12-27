@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustOrganizationRepository
 
 if TYPE_CHECKING:
@@ -105,3 +106,63 @@ class OrganizationRowsRepository:
 
     async def increment_spend(self, organization_id: str, cost: float) -> int:
         return await self._repository.increment_spend(organization_id, cost)
+
+    async def organization_detail(
+        self, organization_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.organization_detail(
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)
+
+    async def insert_organization(self, values: Mapping[str, object]) -> "LiteLLM_OrganizationTable":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.insert_organization(
+            encode_fields(
+                values,
+                (
+                    "organization_id",
+                    "organization_alias",
+                    "budget_id",
+                    "metadata",
+                    "models",
+                    "spend",
+                    "model_spend",
+                    "object_permission_id",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("metadata", "model_spend"),
+            )
+        )
+        return LiteLLM_OrganizationTable.model_validate_json(stored)
+
+    async def change_organization(
+        self, organization_id: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.change_organization(
+            organization_id,
+            encode_fields(
+                changes,
+                (
+                    "organization_alias",
+                    "budget_id",
+                    "metadata",
+                    "models",
+                    "spend",
+                    "model_spend",
+                    "object_permission_id",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("metadata", "model_spend"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)

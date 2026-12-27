@@ -170,3 +170,13 @@ class UserRowsRepository:
 
     async def increment_spend(self, user_id: str, cost: float) -> int:
         return await self._repository.increment_spend(user_id, cost)
+
+    async def records_by_email_insensitive(
+        self, email: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_email_insensitive(
+            email, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]

@@ -137,3 +137,115 @@ class ObjectPermissionRowsRepository:
 
     async def replace_agent_grants(self, permission_id: str, snapshot: Sequence[str], translated: Sequence[str]) -> int:
         return await self._repository.replace_agent_grants(permission_id, list(snapshot), list(translated))
+
+    async def insert_permission(self, values: Mapping[str, object]) -> "LiteLLM_ObjectPermissionTable":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.insert_permission(
+            encode_fields(
+                values,
+                (
+                    "object_permission_id",
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                    "apps",
+                ),
+                ("mcp_tool_permissions",),
+            )
+        )
+        return LiteLLM_ObjectPermissionTable.model_validate_json(stored)
+
+    async def change_permission(
+        self, object_permission_id: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_ObjectPermissionTable | None":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.change_permission(
+            object_permission_id,
+            encode_fields(
+                changes,
+                (
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                    "apps",
+                ),
+                ("mcp_tool_permissions",),
+            ),
+        )
+        return rust_database.decode(LiteLLM_ObjectPermissionTable, stored)
+
+    async def upsert_permission(
+        self, insert_values: Mapping[str, object], changes: Mapping[str, object]
+    ) -> "LiteLLM_ObjectPermissionTable":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.upsert_permission(
+            encode_fields(
+                insert_values,
+                (
+                    "object_permission_id",
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                    "apps",
+                ),
+                ("mcp_tool_permissions",),
+            ),
+            encode_fields(
+                changes,
+                (
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                    "apps",
+                ),
+                ("mcp_tool_permissions",),
+            ),
+        )
+        return LiteLLM_ObjectPermissionTable.model_validate_json(stored)

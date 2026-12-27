@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_OrganizationMembership\" WHERE organization_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e666fb08e8c2f62dcd36d6b1147582008b0bc685a6c3dc0c708fb64fcbd9a99"
+}

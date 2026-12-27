@@ -174,3 +174,7 @@ class ConfigRowsRepository:
     async def telemetry_settings(self, param_name: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.telemetry_settings(param_name)
         return rust_database.raw_rows(stored)
+
+    async def external_budget_reference(self, budget_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.external_budget_reference(budget_id)
+        return rust_database.raw_rows(stored)

@@ -250,3 +250,10 @@ class TeamRowsRepository:
 
     async def increment_spend(self, team_id: str, cost: float) -> int:
         return await self._repository.increment_spend(team_id, cost)
+
+    async def lock_organization_teams(self, organization_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_organization_teams(organization_id)
+        return rust_database.raw_rows(stored)
+
+    async def delete_for_organization(self, organization_id: str) -> int:
+        return await self._repository.delete_for_organization(organization_id)

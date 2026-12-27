@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -190,3 +191,18 @@ class BudgetRowsRepository:
         return await self._repository.count_unused_budgets(
             list(budget_ids), use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def count_exclusive_project_budget(self, budget_id: str, project_id: str, *, use_writer: bool = False) -> int:
+        return await self._repository.count_exclusive_project_budget(
+            budget_id, project_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def due_tier_windows(
+        self, budget_ids: Sequence[str], due_before: datetime, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_BudgetTable]":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.due_tier_windows(
+            list(budget_ids), rust_database.utc(due_before), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_BudgetTable.model_validate_json(row) for row in stored]

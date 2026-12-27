@@ -264,6 +264,34 @@ pub(super) async fn count_unused_budgets(
     )
 }
 
+pub(super) async fn count_exclusive_project_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+    project_id: &str,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/count_exclusive_project_budget.sql",
+        budget_id,
+        project_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn due_tier_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+    due_before: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/due_tier_windows.sql",
+        budget_ids,
+        due_before
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

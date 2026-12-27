@@ -34,3 +34,29 @@ pub(super) async fn increment_spend(
     .await?
     .rows_affected())
 }
+
+pub(super) async fn delete_by_access_group_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/model_access_group_budget/queries/delete_by_access_group_name.sql",
+        access_group_name
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/model_access_group_budget/queries/upsert_budget.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}

@@ -561,6 +561,45 @@ pub(super) async fn increment_spend(
     .rows_affected())
 }
 
+pub(super) async fn count_outside_project_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+    team_id: &str,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/count_outside_project_team.sql",
+        project_id,
+        team_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn lock_organization_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/lock_organization_keys.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_for_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/delete_for_organization.sql",
+        organization_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

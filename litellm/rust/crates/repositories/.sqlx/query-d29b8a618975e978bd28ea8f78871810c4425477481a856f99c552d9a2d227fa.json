@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object(\n    'tag', tag,\n    '_min', jsonb_build_object('created_at', to_char(MIN(created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')),\n    '_max', jsonb_build_object('updated_at', to_char(MAX(updated_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'))\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_DailyTagSpend\"\nWHERE tag IS NOT NULL AND ($1::text[] IS NULL OR api_key = ANY($1))\n    AND ($2::text IS NULL OR $3::text IS NULL OR date BETWEEN $2 AND $3)\nGROUP BY tag\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d29b8a618975e978bd28ea8f78871810c4425477481a856f99c552d9a2d227fa"
+}

@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustOrganizationMembershipRepository
 
 if TYPE_CHECKING:
@@ -112,3 +113,18 @@ class OrganizationMembershipRowsRepository:
 
     async def increment_spend(self, organization_id: str, user_id: str, cost: float) -> int:
         return await self._repository.increment_spend(organization_id, user_id, cost)
+
+    async def lock_organization_members(self, organization_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_organization_members(organization_id)
+        return rust_database.raw_rows(stored)
+
+    async def delete_for_organization(self, organization_id: str) -> int:
+        return await self._repository.delete_for_organization(organization_id)
+
+    async def insert_membership(self, values: Mapping[str, object]) -> "LiteLLM_OrganizationMembership":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.insert_membership(
+            encode_fields(values, ("organization_id", "user_id", "user_role", "budget_id"))
+        )
+        return LiteLLM_OrganizationMembership.model_validate_json(stored)

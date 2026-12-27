@@ -12,13 +12,13 @@ All /tag management endpoints
 
 import json
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
@@ -43,16 +43,12 @@ from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
-from litellm.repositories.table_repositories import (
-    DailyTagSpendRepository,
-)
-from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
-from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.tag_management import (
     TagConfig,
     TagDeleteRequest,
@@ -62,10 +58,6 @@ from litellm.types.tag_management import (
 )
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_BudgetTable as PrismaBudgetTable
-    from prisma.models import LiteLLM_TagTable as PrismaTagTable
-    from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
-
     from litellm import Router
     from litellm.proxy.utils import PrismaClient
     from litellm.types.router import Deployment
@@ -76,116 +68,13 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _NEW_TAG_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 
-class _TagRecord(Protocol):
-    tag_name: str
-    description: str | None
-    models: Sequence[str]
-    model_info: object
-    budget_id: str | None
-    created_at: datetime
-    updated_at: datetime
-    created_by: str | None
-    litellm_budget_table: "PrismaBudgetTable | None"
+class _TagActivity(TypedDict):
+    tag: ReadOnly[str]
+    _min: ReadOnly[Mapping[str, datetime]]
+    _max: ReadOnly[Mapping[str, datetime]]
 
 
-class _TagTableClient(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> "_TagRecord | None": ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        include: Mapping[str, object] | None = None,
-    ) -> "Sequence[_TagRecord]": ...
-
-    async def create(self, data: Mapping[str, object]) -> "PrismaTagTable": ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> "PrismaTagTable": ...
-
-    async def delete(self, where: Mapping[str, object]) -> "PrismaTagTable | None": ...
-
-
-class _TaggableModelRow(Protocol):
-    @property
-    def litellm_params(self) -> object: ...
-
-
-class _TaggableModelTable(Protocol):
-    async def find_unique(self, where: Mapping[str, object]) -> "_TaggableModelRow | None": ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
-
-
-_LOCK_MODEL_ROWS: Final = (
-    'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = ANY($1::text[]) '
-    'ORDER BY model_id COLLATE "C" FOR UPDATE'
-)
-
-
-class _NewTagTx(Protocol):
-    @property
-    def litellm_tagtable(self) -> _TagTableClient: ...
-
-    @property
-    def litellm_proxymodeltable(self) -> _TaggableModelTable: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
-
-
-@runtime_checkable
-class _NewTagTxFactory(Protocol):
-    def __call__(
-        self, *, max_wait: timedelta = ..., timeout: timedelta = ...
-    ) -> AbstractAsyncContextManager[_NewTagTx]: ...
-
-
-class _NewTagTxClient(LiteLLMBaseModel):
-    model_config = ConfigDict(
-        arbitrary_types_allowed=True, frozen=True, from_attributes=True, hide_input_in_errors=True
-    )
-
-    tx: _NewTagTxFactory
-
-
-class _VerificationTokenTableClient(Protocol):
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-    ) -> "Sequence[PrismaVerificationToken]": ...
-
-
-class _DailyTagSpendGroupByRow(TypedDict):
-    tag: str | None
-    _min: Mapping[str, object]
-    _max: Mapping[str, object]
-
-
-class _DailyTagSpendTableClient(Protocol):
-    async def group_by(
-        self,
-        by: Sequence[str],
-        where: Mapping[str, object] | None = None,
-        min: Mapping[str, object] | None = None,
-        max: Mapping[str, object] | None = None,
-    ) -> "Sequence[_DailyTagSpendGroupByRow]": ...
-
-
-@overload
-def _table(repository: DailyTagSpendRepository) -> "_DailyTagSpendTableClient": ...
-
-
-@overload
-def _table(repository: TagRepository) -> "_TagTableClient": ...
-
-
-@overload
-def _table(repository: VerificationTokenRepository) -> "_VerificationTokenTableClient": ...
-
-
-def _table(
-    repository: DailyTagSpendRepository | TagRepository | VerificationTokenRepository,
-) -> object:
-    prisma_table: Final[object] = repository.table
-    return prisma_table
+_TAG_ACTIVITY: Final = TypeAdapter(tuple[_TagActivity, ...])
 
 
 async def _evict_tag_cache_keys(cache_keys: Sequence[str]) -> None:
@@ -355,11 +244,12 @@ async def new_tag(
         # Get model names for model_info
         model_info: Final = await _get_model_names(prisma_client, tag.models or [])
 
-        async with _NewTagTxClient.model_validate(prisma_client).tx(
-            max_wait=_NEW_TAG_TX_TIMEOUT, timeout=_NEW_TAG_TX_TIMEOUT
+        timeout_ms: Final = int(_NEW_TAG_TX_TIMEOUT.total_seconds() * 1000)
+        async with database_transactions.transaction(
+            prisma_client, max_wait_ms=timeout_ms, timeout_ms=timeout_ms
         ) as transaction:
-            new_tag_record: Final = await transaction.litellm_tagtable.create(
-                data={
+            new_tag_record: Final = await database_rows.TagRowsRepository(transaction).insert_tag(
+                {
                     "tag_name": tag.name,
                     "description": tag.description,
                     "models": tag.models or [],
@@ -370,7 +260,7 @@ async def new_tag(
                 }
             )
             if model_ids:
-                await transaction.query_raw(_LOCK_MODEL_ROWS, model_ids)
+                await database_rows.ProxyModelRowsRepository(transaction).lock_tag_models(model_ids)
             for model_id in model_ids:
                 await _add_tag_to_model(transaction=transaction, model_id=model_id, tag=tag.name)
 
@@ -466,15 +356,14 @@ async def _require_models_in_database(prisma_client: "PrismaClient", model_ids: 
         raise HTTPException(status_code=404, detail=f"Model {missing} not found in database")
 
 
-async def _add_tag_to_model(transaction: _NewTagTx, model_id: str, tag: str) -> None:
-    db_model: Final = await transaction.litellm_proxymodeltable.find_unique(where={"model_id": model_id})
+async def _add_tag_to_model(transaction: database_transactions.QueryTransaction, model_id: str, tag: str) -> None:
+    db_model: Final = await database_rows.ProxyModelRowsRepository(transaction).record_by_model_id(model_id)
     if db_model is None:
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found in database")
 
     tagged_params: Final = _params_with_tag(_decoded_litellm_params(db_model.litellm_params), tag)
-    await transaction.litellm_proxymodeltable.update(
-        where={"model_id": model_id},
-        data={"litellm_params": json.dumps(tagged_params)},
+    await database_rows.ProxyModelRowsRepository(transaction).change_parameters(
+        model_id, {"litellm_params": json.dumps(tagged_params)}
     )
 
 
@@ -543,9 +432,8 @@ async def update_tag(
         }
 
         # Update tag in database
-        updated_tag_record: Final = await _table(TagRepository(prisma_client)).update(
-            where={"tag_name": tag.name},
-            data=update_data,
+        updated_tag_record: Final = await database_rows.TagRowsRepository(prisma_client).change_tag(
+            tag.name, update_data
         )
 
         await _evict_tag_cache_keys((AuthObject.tag(tag.name).key,))
@@ -701,34 +589,18 @@ async def list_tags(
             user_api_key_dict=user_api_key_dict,
         )
 
-        ## QUERY DYNAMIC TAGS ##
-        # Use group_by instead of find_many(distinct=["tag"]).
-        # Prisma's distinct fetches all columns for all rows and deduplicates
-        # in application code, which is extremely slow on large tables.
-        # See: https://www.prisma.io/docs/orm/prisma-client/queries/aggregation-grouping-summarizing#distinct-under-the-hood
-        dynamic_tag_where: dict[str, object] = {"tag": {"not": None}}
-        if tag_scope:
-            dynamic_tag_where = {**dynamic_tag_where, **tag_scope}
-        if start_date is not None and end_date is not None:
-            dynamic_tag_where["date"] = {"gte": start_date, "lte": end_date}
-
-        dynamic_tag_rows: Final = await _table(DailyTagSpendRepository(prisma_client)).group_by(
-            by=["tag"],
-            where=dynamic_tag_where,
-            min={"created_at": True},
-            max={"updated_at": True},
+        dynamic_tag_rows: Final = _TAG_ACTIVITY.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).tag_activity(
+                None if tag_scope is None else tag_scope["api_key"]["in"], start_date, end_date
+            )
         )
 
         used_tag_names: Final = [row["tag"] for row in dynamic_tag_rows if row["tag"]]
         if tag_scope is not None and not used_tag_names:
             return []
 
-        stored_tag_where: Final = {"tag_name": {"in": used_tag_names}} if tag_scope is not None else None
-
-        ## QUERY STORED TAGS ##
-        tag_records: Final = await _table(TagRepository(prisma_client)).find_many(
-            where=stored_tag_where,
-            include={"litellm_budget_table": True},
+        tag_records: Final = await database_rows.TagRowsRepository(prisma_client).tags_with_budgets(
+            used_tag_names if tag_scope is not None else None
         )
 
         stored_tag_names: Final[set[str]] = set()
