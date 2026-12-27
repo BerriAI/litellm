@@ -1719,19 +1719,40 @@ def resolve_openapi_tool_auth(
 _resolve_openapi_tool_auth: Final = resolve_openapi_tool_auth
 
 
-async def _resolve_byok_mcp_auth_header(
+def _caller_sent_byok_credential(
+    server: MCPServer,
+    mcp_server_auth_headers: Mapping[str, str | dict[str, str]] | None,  # mutable-ok: sink shape
+) -> bool:
+    """True when ``x-mcp-{alias}-authorization`` carries a value for this server."""
+    header: Final = _server_auth_header_for(server, mcp_server_auth_headers, None)
+    if isinstance(header, dict):
+        return any(name.lower() == "authorization" and value.strip() for name, value in header.items())
+    return bool(header and header.strip())
+
+
+async def resolve_byok_mcp_auth_header(
     mcp_server: MCPServer,
     user_api_key_auth: UserAPIKeyAuth | None,
     mcp_auth_header: str | None,
+    mcp_server_auth_headers: Mapping[str, str | dict[str, str]] | None = None,  # mutable-ok: sink shape
 ) -> str | None:
-    """Resolve BYOK credential for tool calls that bypass ``execute_mcp_tool``."""
+    """Resolve the BYOK credential for a tool call.
+
+    A per-server header names one upstream, so it is the caller's own credential and needs no stored
+    one. The deprecated global header names none, so it still requires a stored credential.
+    """
     if not mcp_server.is_byok:
         return mcp_auth_header
 
     from litellm.proxy.mcp_server.operations import (
         _check_byok_credential,
         _get_byok_credential,
+        require_byok_user_id,
     )
+
+    if _caller_sent_byok_credential(mcp_server, mcp_server_auth_headers):
+        require_byok_user_id(mcp_server, user_api_key_auth)
+        return mcp_auth_header
 
     if not mcp_auth_header:
         byok_cred: Final = await _get_byok_credential(mcp_server, user_api_key_auth)
@@ -1753,6 +1774,9 @@ async def _resolve_byok_mcp_auth_header(
 
     await _check_byok_credential(mcp_server, user_api_key_auth)
     return mcp_auth_header
+
+
+_resolve_byok_mcp_auth_header: Final = resolve_byok_mcp_auth_header
 
 
 def _catalog_auth_header(
@@ -8284,6 +8308,7 @@ class MCPServerManager:
             mcp_server,
             user_api_key_auth,
             mcp_auth_header,
+            mcp_server_auth_headers,
         )
         listed_caller: Final = listed_tools_caller_for(
             mcp_server, user_api_key_auth, client_auth_header, mcp_server_auth_headers, raw_headers, oauth2_headers

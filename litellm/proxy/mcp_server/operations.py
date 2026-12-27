@@ -141,6 +141,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legac
     client_forwarded_authorization_headers,
     global_mcp_server_manager,
     listed_tools_caller_for,
+    resolve_byok_mcp_auth_header,
     resolve_openapi_tool_auth,
     should_strip_caller_authorization,
 )
@@ -2141,6 +2142,22 @@ async def _get_byok_credential(
     return credential
 
 
+def require_byok_user_id(mcp_server: MCPServer, user_api_key_auth: UserAPIKeyAuth | None) -> str:
+    user_id: Final = (user_api_key_auth.user_id if user_api_key_auth else None) or ""
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "byok_auth_required",
+                "server_id": mcp_server.server_id,
+                "server_name": mcp_server.server_name or mcp_server.name,
+                "message": "User identity is required for BYOK servers",
+            },
+            headers={"WWW-Authenticate": get_byok_www_authenticate()},
+        )
+    return user_id
+
+
 async def _check_byok_credential(
     mcp_server: MCPServer,
     user_api_key_auth: UserAPIKeyAuth | None,
@@ -2154,19 +2171,7 @@ async def _check_byok_credential(
     if not mcp_server.is_byok:
         return
 
-    user_id: Final = (user_api_key_auth.user_id if user_api_key_auth else None) or ""
-    if not user_id:
-        raise HTTPException(
-            status_code=401,
-            detail={
-                "error": "byok_auth_required",
-                "server_id": mcp_server.server_id,
-                "server_name": mcp_server.server_name or mcp_server.name,
-                "message": "User identity is required for BYOK servers",
-            },
-            headers={"WWW-Authenticate": get_byok_www_authenticate()},
-        )
-
+    user_id: Final = require_byok_user_id(mcp_server, user_api_key_auth)
     cached: Final = get_cached_byok_credential(user_id, mcp_server.server_id)
     if cached is not None:
         if cached.credential is None:
@@ -2565,28 +2570,9 @@ async def _execute_mcp_tool(
         if litellm_logging_obj:
             litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
 
-        # BYOK: retrieve the stored per-user credential.  A single DB call
-        # both checks existence and fetches the value, avoiding a double query.
-        if mcp_server.is_byok and not mcp_auth_header:
-            byok_cred: Final = await _get_byok_credential(mcp_server, user_api_key_auth)
-            if byok_cred is None:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "error": "byok_auth_required",
-                        "server_id": mcp_server.server_id,
-                        "server_name": mcp_server.server_name or mcp_server.name,
-                        "message": (
-                            "No stored credential found for this BYOK server. "
-                            "Complete the OAuth authorization flow to provide your API key."
-                        ),
-                    },
-                    headers={"WWW-Authenticate": get_byok_www_authenticate()},
-                )
-            mcp_auth_header = byok_cred
-        elif mcp_server.is_byok:
-            # External auth header supplied; still enforce user-identity check.
-            await _check_byok_credential(mcp_server, user_api_key_auth)
+        mcp_auth_header = await resolve_byok_mcp_auth_header(
+            mcp_server, user_api_key_auth, mcp_auth_header, mcp_server_auth_headers
+        )
 
     # Check if tool exists in local registry first (for OpenAPI-based tools)
     # These tools are registered with their prefixed names

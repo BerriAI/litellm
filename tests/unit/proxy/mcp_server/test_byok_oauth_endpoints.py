@@ -17,19 +17,23 @@ import json
 import re
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from litellm.proxy._types import MCPTransport
+from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
 from litellm.proxy.mcp_server.byok_oauth_endpoints import (
     _byok_auth_codes,
     _verify_pkce,
     router,
 )
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 # ---------------------------------------------------------------------------
 # _verify_pkce
@@ -65,7 +69,6 @@ def test_verify_pkce_tampered_challenge():
 
 from fastapi import FastAPI
 
-from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.byok_oauth_endpoints import (
     _byok_session_auth,
 )
@@ -676,6 +679,100 @@ async def test_execute_byok_tool_missing_credential_advertises_api_key_flow(monk
     assert exc_info.value.headers == {
         "WWW-Authenticate": 'Bearer resource_metadata="https://gateway.example.com/proxy/v1/mcp/oauth/protected-resource"'
     }
+
+
+def _byok_upstream(monkeypatch: pytest.MonkeyPatch, stored: str | None) -> tuple[MCPServer, list[str | None]]:
+    """A BYOK server, the user's stored credential, and each Authorization its upstream tool call received."""
+    received: Final[list[str | None]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        body: Final = json.loads(request.content) if request.method == "POST" else {}
+        if "id" not in body:
+            return httpx2.Response(202 if body else 405)
+        if body["method"] == "tools/call":
+            received.append(request.headers.get("authorization"))
+        results: Final = {
+            "initialize": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "upstream", "version": "1"},
+            },
+            "tools/call": {"content": [{"type": "text", "text": "ok"}]},
+        }
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": results[body["method"]]})
+
+    name: Final = "byok" + uuid.uuid4().hex[:8]
+    server: Final = MCPServer(
+        server_id=name,
+        name=name,
+        server_name=name,
+        alias=name,
+        url=f"https://{name}.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.bearer_token,
+        is_byok=True,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    monkeypatch.setitem(manager.registry, name, server)
+    monkeypatch.setitem(manager.tool_name_to_mcp_server_name_mapping, f"{name}-whoami", name)
+    monkeypatch.setattr(manager, "_upstream_transport", httpx2.MockTransport(respond))
+    mcp_operations.byok_credential_cache.flush_cache()
+    mcp_operations.cache_byok_credential("alice", name, stored)
+    return server, received
+
+
+async def _call_whoami(
+    server: MCPServer,
+    headers: dict[str, str] | None = None,
+    global_header: str | None = None,
+    user_id: str | None = "alice",
+) -> object:
+    return await mcp_operations.execute_mcp_tool(
+        name="whoami",
+        arguments={},
+        allowed_mcp_servers=[server],
+        requested_server_id=server.server_id,
+        start_time=datetime.now(timezone.utc),
+        user_api_key_auth=UserAPIKeyAuth(user_id=user_id),
+        mcp_auth_header=global_header,
+        mcp_server_auth_headers={server.alias: headers} if headers is not None else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [None, "stored-token"])
+async def test_byok_tool_call_sends_the_per_server_header_with_or_without_a_stored_credential(monkeypatch, stored):
+    server, received = _byok_upstream(monkeypatch, stored)
+    await _call_whoami(server, {"Authorization": "Bearer caller-token"})
+    assert received == ["Bearer caller-token"]
+
+
+@pytest.mark.asyncio
+async def test_byok_tool_call_without_a_header_sends_the_stored_credential(monkeypatch):
+    server, received = _byok_upstream(monkeypatch, "stored-token")
+    await _call_whoami(server)
+    assert received == ["Bearer stored-token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        {},
+        {"headers": {"Authorization": "  "}},
+        {"headers": {"x-trace-id": "abc"}},
+        {"global_header": "Bearer caller-token"},
+        {"headers": {"Authorization": "Bearer caller-token"}, "user_id": None},
+    ],
+    ids=["no header", "blank header", "header that is no credential", "deprecated global header", "no user identity"],
+)
+async def test_byok_tool_call_is_refused_before_the_upstream_without_the_callers_own_credential(monkeypatch, call):
+    server, received = _byok_upstream(monkeypatch, None)
+    with pytest.raises(HTTPException) as exc_info:
+        await _call_whoami(server, **call)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail["error"] == "byok_auth_required"
+    assert received == []
 
 
 @pytest.mark.asyncio
