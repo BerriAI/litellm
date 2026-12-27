@@ -277,7 +277,7 @@ async def test_register_plugin_create_race_maps_unique_violation_to_409():
 async def test_update_plugin_db_error_maps_to_structured_500():
     """A data-layer failure during the update (e.g. a dropped DB connection) is caught and
     returned as a structured 500, not swallowed silently or leaked as an unhandled error."""
-    from prisma.errors import PrismaError
+    from litellm.repositories.transactions import QueryFailure
 
     name = "my-monorepo-plugin"
     await register_plugin(uploads=_uploads(),
@@ -286,7 +286,9 @@ async def test_update_plugin_db_error_maps_to_structured_500():
     )
 
     table = litellm.proxy.proxy_server.prisma_client.db.litellm_claudecodeplugintable
-    table.update = AsyncMock(side_effect=PrismaError("connection lost"))
+    failure: Final = QueryFailure("connection lost")
+    failure.sqlstate = None
+    table.update = AsyncMock(side_effect=failure)
 
     with pytest.raises(HTTPException) as exc_info:
         await update_plugin(uploads=_uploads(),

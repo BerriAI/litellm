@@ -581,6 +581,18 @@ pub(super) async fn count_scim_users(
     )
 }
 
+pub(super) async fn insert_inviter(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/insert_inviter.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

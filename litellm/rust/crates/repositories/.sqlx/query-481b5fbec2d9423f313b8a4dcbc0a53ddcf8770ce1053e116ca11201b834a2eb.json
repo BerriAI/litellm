@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT pg_try_advisory_xact_lock(hashtext($1)) AS \"locked\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "481b5fbec2d9423f313b8a4dcbc0a53ddcf8770ce1053e116ca11201b834a2eb"
+}

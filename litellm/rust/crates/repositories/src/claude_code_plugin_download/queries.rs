@@ -10,6 +10,35 @@ pub(super) async fn count_records_by_plugin_id(
     .await?)
 }
 
+pub(super) async fn download_history(
+    executor: impl sqlx::PgExecutor<'_>,
+    plugin_id: &str,
+    before: Option<i64>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin_download/queries/download_history.sql",
+        plugin_id,
+        before,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_download(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!(
+        "src/claude_code_plugin_download/queries/record_download.sql",
+        sqlx::types::Json(values) as _
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, seed_record};

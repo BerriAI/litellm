@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\" FROM (SELECT 1 FROM \"LiteLLM_ClaudeCodePluginVersion\" WHERE plugin_id = $1 LIMIT 1) AS history\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bdc194957cbbca362ec7d726204ba887d29d7ba345b75f504b128780bf6624fe"
+}

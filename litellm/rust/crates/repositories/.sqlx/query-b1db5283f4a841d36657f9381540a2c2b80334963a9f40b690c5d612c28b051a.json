@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SkillSubmission\" AS r\nSET (\"scan_json\") = (\n    SELECT CASE WHEN $2::jsonb ? 'scan_json' THEN v.\"scan_json\" ELSE r.\"scan_json\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_SkillSubmission\", $2::jsonb) AS v\n)\nWHERE r.\"id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1db5283f4a841d36657f9381540a2c2b80334963a9f40b690c5d612c28b051a"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ScheduledJobRun\" SET \"status\" = 'CANCELLED', \"finished_at\" = now()\nWHERE \"id\" = $1 AND \"status\" = 'PENDING'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "698edc20f05276b77aac072ea6da3648cf48e1f60d6df58215d2d20de3bd109e"
+}

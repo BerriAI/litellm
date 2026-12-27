@@ -5,12 +5,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
 from integration._support.database import scratch_database
-from prisma import Prisma
+from integration._support.prisma_clients import connected_proxy_database
 from psycopg.rows import dict_row
 
 from litellm.proxy.db.scheduled_job_runs import (
@@ -33,11 +33,6 @@ _MIGRATION: Final = next(
     .glob("*_scheduled_job_runs/migration.sql")
 )
 _PODS: Final = 4
-
-
-@dataclass(frozen=True)
-class _Connection:
-    db: Prisma
 
 
 @dataclass(frozen=True)
@@ -100,20 +95,8 @@ async def _scratch() -> AsyncIterator[_Database]:
     with scratch_database("scheduled_jobs") as url:
         with psycopg.connect(url, autocommit=True) as setup:
             setup.execute(_MIGRATION.read_text())
-        connections: Final = tuple(_Connection(Prisma(datasource={"url": url})) for _ in range(_PODS))
-        for connection in connections:
-            await connection.db.connect()
-        try:
-            yield _Database(
-                url=url,
-                pods=tuple(
-                    cast("PrismaClient", connection)  # cast-ok: the runner only reaches the client through .db
-                    for connection in connections
-                ),
-            )
-        finally:
-            for connection in connections:
-                await connection.db.disconnect()
+        async with connected_proxy_database(url, writer_connections=_PODS) as client:
+            yield _Database(url, (client,) * _PODS)
 
 
 def _runners(job: _Job) -> tuple[ScheduledJobRunner, ...]:

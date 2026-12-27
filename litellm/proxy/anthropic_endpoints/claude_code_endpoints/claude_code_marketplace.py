@@ -893,7 +893,7 @@ async def update_plugin(
           }'
         ```
     """
-    from prisma.errors import PrismaError
+    from litellm.repositories.transactions import QueryFailure
 
     try:
         _require_proxy_admin(user_api_key_dict)
@@ -955,7 +955,7 @@ async def update_plugin(
 
     except HTTPException:
         raise
-    except PrismaError as e:
+    except QueryFailure as e:
         verbose_proxy_logger.exception("Error updating plugin: %s", e)
         raise _error_response(500, f"Update failed: {e}")
 

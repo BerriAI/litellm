@@ -1,10 +1,9 @@
 import hashlib
 import json
 from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Protocol, cast  # noqa: TID251  # Prisma's generated delegates are dynamic
+from typing import TYPE_CHECKING, Final  # noqa: TID251  # Prisma's generated delegates are dynamic
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -31,8 +30,8 @@ from litellm.models.skill_submission import (
     SubmissionStatus,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.plugin_publication import PluginPublicationTransaction, publish_plugin, verified_archive
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import transactions
+from litellm.repositories.plugin_publication import publish_plugin, verified_archive
 from litellm.types.proxy.skill_scanning import SkillScan
 
 if TYPE_CHECKING:
@@ -105,21 +104,6 @@ _SOURCE: Final = TypeAdapter(dict[str, str])
 _USAGE: Final = TypeAdapter(tuple[_PendingUsage, ...])
 _MAX_PENDING_SUBMISSIONS: Final = 20
 _MAX_PENDING_BYTES: Final = 50 * 1024 * 1024
-_SELECT: Final = """
-SELECT id, plugin_name, operation, status, proposal_json,
-       archive_content IS NOT NULL AS has_archive, submitted_by, created_at,
-       base_plugin_id, base_updated_at, reviewed_by, reviewed_at, rejection_reason
-FROM "LiteLLM_SkillSubmission"
-"""
-
-
-class SubmissionTransaction(PluginPublicationTransaction, Protocol):
-    @property
-    def litellm_skillsubmission(self) -> TableActions["prisma_models.LiteLLM_SkillSubmission"]: ...
-
-
-class SubmissionDatabase(SubmissionTransaction, Protocol):
-    def tx(self) -> AbstractAsyncContextManager[SubmissionTransaction]: ...
 
 
 def _submission(row: "prisma_models.LiteLLM_SkillSubmission") -> SkillSubmission:
@@ -130,9 +114,7 @@ def _submission(row: "prisma_models.LiteLLM_SkillSubmission") -> SkillSubmission
 
 class SkillSubmissionRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
-        self._database = cast(  # cast-ok: Prisma dynamically exposes generated delegates and transactions
-            SubmissionDatabase, prisma_client.writer_db
-        )
+        self._database: Final = prisma_client
 
     async def get_scan(self, submission_id: str) -> SkillScan | SubmissionMissing | None:
         rows: Final = _SCAN_ROWS.validate_python(
@@ -146,11 +128,9 @@ class SkillSubmissionRepository:
     async def start_scan(
         self, submission_id: str, scan: SkillScan
     ) -> SkillScanInput | SubmissionMissing | SubmissionConflict:
-        async with self._database.tx() as transaction:
-            await transaction.query_raw(
-                'SELECT id FROM "LiteLLM_SkillSubmission" WHERE id = $1 FOR UPDATE', submission_id
-            )
-            row: Final = await transaction.litellm_skillsubmission.find_unique(where={"id": submission_id})
+        async with transactions.transaction(self._database) as transaction:
+            await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission(submission_id)
+            row: Final = await database_rows.SkillSubmissionRowsRepository(transaction).record_by_id(submission_id)
             if row is None:
                 return SubmissionMissing()
             if row.status != "pending_review":
@@ -161,7 +141,9 @@ class SkillSubmissionRepository:
             stored: Final = _StoredProposal.model_validate_json(row.proposal_json)
             source: Final = _SOURCE.validate_python(stored.manifest.get("source", {}))
             inherited: Final = (
-                await transaction.litellm_claudecodepluginupload.find_unique(where={"plugin_name": row.plugin_name})
+                await database_rows.ClaudeCodePluginUploadRowsRepository(transaction).record_by_plugin_name(
+                    row.plugin_name
+                )
                 if row.archive_content is None and source.get("source") == "archive"
                 else None
             )
@@ -180,17 +162,15 @@ class SkillSubmissionRepository:
             started: Final = scan.model_copy(
                 update={"archive_sha256": None if content is None else hashlib.sha256(content).hexdigest()}
             )
-            await transaction.litellm_skillsubmission.update(
-                where={"id": submission_id}, data={"scan_json": started.model_dump_json()}
+            await database_rows.SkillSubmissionRowsRepository(transaction).store_scan(
+                submission_id, {"scan_json": started.model_dump_json()}
             )
             return SkillScanInput(started, source, content)
 
     async def finish_scan(self, submission_id: str, scan: SkillScan) -> None:
-        async with self._database.tx() as transaction:
+        async with transactions.transaction(self._database) as transaction:
             rows: Final = _SCAN_ROWS.validate_python(
-                await transaction.query_raw(
-                    'SELECT scan_json FROM "LiteLLM_SkillSubmission" WHERE id = $1 FOR UPDATE', submission_id
-                )
+                await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission_scan(submission_id)
             )
             value: Final = rows[0]["scan_json"] if rows else None
             if value is None:
@@ -203,30 +183,20 @@ class SkillSubmissionRepository:
                 if scan.completed_at is not None and scan.completed_at >= current.expires_at
                 else scan
             )
-            await transaction.litellm_skillsubmission.update(
-                where={"id": submission_id}, data={"scan_json": result.model_dump_json()}
+            await database_rows.SkillSubmissionRowsRepository(transaction).store_scan(
+                submission_id, {"scan_json": result.model_dump_json()}
             )
 
     async def submit(
         self, upload: PluginPublication, submitted_by: str, base: PluginPublicationBase | None
     ) -> SkillSubmission | SubmissionLimitExceeded:
-        from prisma import Base64
 
         proposal_json: Final = _StoredProposal(manifest=dict(upload.manifest), version=upload.version).model_dump_json()
         incoming_bytes: Final = len(proposal_json.encode("utf-8")) + len(upload.content or b"")
-        async with self._database.tx() as transaction:
-            await transaction.query_raw(
-                "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('litellm.skill_submissions'), hashtext($1))",
-                submitted_by,
-            )
+        async with transactions.transaction(self._database) as transaction:
+            await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission_quota(submitted_by)
             usage: Final = _USAGE.validate_python(
-                await transaction.query_raw(
-                    """SELECT COUNT(*) AS count,
-                              COALESCE(SUM(octet_length(proposal_json)
-                                  + COALESCE(octet_length(archive_content), 0)), 0) AS storage_bytes
-                       FROM "LiteLLM_SkillSubmission" WHERE submitted_by = $1 AND status = 'pending_review'""",
-                    submitted_by,
-                )
+                await database_rows.SkillSubmissionRowsRepository(transaction).pending_usage(submitted_by)
             )[0]
             if usage.count >= _MAX_PENDING_SUBMISSIONS:
                 return SubmissionLimitExceeded(
@@ -238,16 +208,16 @@ class SkillSubmissionRepository:
                     "Pending skill submissions cannot exceed 50 MiB of stored metadata and archives per user. "
                     "Wait for an admin review or submit less data."
                 )
-            row: Final = await transaction.litellm_skillsubmission.create(
-                data={
+            row: Final = await database_rows.SkillSubmissionRowsRepository(transaction).submit_plugin(
+                {
                     "plugin_name": upload.name,
                     "operation": "create" if base is None else "update",
                     "proposal_json": proposal_json,
-                    "archive_content": None if upload.content is None else Base64.encode(upload.content),
                     "submitted_by": submitted_by,
                     "base_plugin_id": None if base is None else base.id,
                     "base_updated_at": None if base is None else base.updated_at,
-                }
+                },
+                upload.content,
             )
             return _submission(row)
 
@@ -255,45 +225,32 @@ class SkillSubmissionRepository:
         self, submitted_by: str | None, status: SubmissionStatus | None, limit: int, offset: int
     ) -> SubmissionPage:
         rows: Final = _ROWS.validate_python(
-            await self._database.query_raw(
-                _SELECT
-                + """WHERE ($1::text IS NULL OR submitted_by = $1)
-                     AND ($2::text IS NULL OR status = $2)
-                     ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4""",
-                submitted_by,
-                status,
-                limit + 1,
-                offset,
+            await database_rows.SkillSubmissionRowsRepository(self._database).visible_submissions(
+                submitted_by, status, limit + 1, offset
             )
         )
         return SubmissionPage(tuple(row.submission() for row in rows[:limit]), has_more=len(rows) > limit)
 
     async def get(self, submission_id: str, submitted_by: str | None) -> SkillSubmission | None:
         rows: Final = _ROWS.validate_python(
-            await self._database.query_raw(
-                _SELECT + "WHERE id = $1 AND ($2::text IS NULL OR submitted_by = $2)",
-                submission_id,
-                submitted_by,
+            await database_rows.SkillSubmissionRowsRepository(self._database).visible_submission(
+                submission_id, submitted_by
             )
         )
         return None if not rows else rows[0].submission()
 
     async def get_archive(self, submission_id: str, submitted_by: str | None) -> bytes | None:
-        row: Final = await self._database.litellm_skillsubmission.find_first(
-            where={"id": submission_id, **({"submitted_by": submitted_by} if submitted_by is not None else {})}
+        row: Final = await database_rows.SkillSubmissionRowsRepository(self._database).owned_submission(
+            submission_id, submitted_by, use_writer=True
         )
         return None if row is None or row.archive_content is None else row.archive_content.decode()
 
     async def edit(
         self, submission_id: str, owner: str, revision: int, upload: PluginPublication
     ) -> SkillSubmission | SubmissionMissing | SubmissionConflict | SubmissionLimitExceeded:
-        from prisma import Base64
 
-        async with self._database.tx() as transaction:
-            await transaction.query_raw(
-                "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('litellm.skill_submissions'), hashtext($1))",
-                owner,
-            )
+        async with transactions.transaction(self._database) as transaction:
+            await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission_quota(owner)
             row: Final = await _owned_pending(transaction, submission_id, owner, revision)
             if isinstance(row, (SubmissionMissing, SubmissionConflict)):
                 return row
@@ -302,34 +259,31 @@ class SkillSubmissionRepository:
             proposal_json: Final = _StoredProposal(
                 manifest=upload.manifest, version=upload.version, revision=revision + 1
             ).model_dump_json()
-            archive: Final = row.archive_content if upload.content is None else Base64.encode(upload.content)
+            archive: Final = (
+                upload.content
+                if upload.content is not None
+                else (row.archive_content.decode() if row.archive_content is not None else None)
+            )
             usage: Final = _USAGE.validate_python(
-                await transaction.query_raw(
-                    """SELECT COUNT(*) AS count,
-                              COALESCE(SUM(octet_length(proposal_json)
-                                  + COALESCE(octet_length(archive_content), 0)), 0) AS storage_bytes
-                       FROM "LiteLLM_SkillSubmission" WHERE submitted_by = $1 AND status = 'pending_review'""",
-                    owner,
-                )
+                await database_rows.SkillSubmissionRowsRepository(transaction).pending_usage(owner)
             )[0]
             previous_bytes: Final = len(row.proposal_json.encode()) + (
                 0 if row.archive_content is None else len(row.archive_content.decode())
             )
-            incoming_bytes: Final = len(proposal_json.encode()) + (0 if archive is None else len(archive.decode()))
+            incoming_bytes: Final = len(proposal_json.encode()) + (0 if archive is None else len(archive))
             if usage.storage_bytes - previous_bytes + incoming_bytes > _MAX_PENDING_BYTES:
                 return SubmissionLimitExceeded(
                     "Pending skill submissions cannot exceed 50 MiB of stored metadata and archives per user."
                 )
-            updated: Final = await transaction.litellm_skillsubmission.update(
-                where={"id": submission_id},
-                data={"proposal_json": proposal_json, "archive_content": archive, "scan_json": None},
+            updated: Final = await database_rows.SkillSubmissionRowsRepository(transaction).edit_submission(
+                submission_id, {"proposal_json": proposal_json, "scan_json": None}, archive
             )
             return SubmissionMissing() if updated is None else _submission(updated)
 
     async def withdraw(
         self, submission_id: str, owner: str, revision: int
     ) -> SkillSubmission | SubmissionMissing | SubmissionConflict:
-        async with self._database.tx() as transaction:
+        async with transactions.transaction(self._database) as transaction:
             row: Final = await _owned_pending(transaction, submission_id, owner, revision)
             if isinstance(row, (SubmissionMissing, SubmissionConflict)):
                 return row
@@ -338,14 +292,10 @@ class SkillSubmissionRepository:
                 version=None,
                 revision=revision,
             )
-            updated: Final = await transaction.litellm_skillsubmission.update(
-                where={"id": submission_id},
-                data={
-                    "status": "withdrawn",
-                    "proposal_json": receipt.model_dump_json(),
-                    "archive_content": None,
-                    "scan_json": None,
-                },
+            updated: Final = await database_rows.SkillSubmissionRowsRepository(transaction).withdraw_submission(
+                submission_id,
+                {"status": "withdrawn", "proposal_json": receipt.model_dump_json(), "scan_json": None},
+                None,
             )
             return SubmissionMissing() if updated is None else _submission(updated)
 
@@ -359,14 +309,11 @@ class SkillSubmissionRepository:
         publication_base_url: str | None = None,
         expected_revision: int | None = None,
     ) -> SubmissionReviewResult:
-        from prisma.errors import UniqueViolationError
 
         try:
-            async with self._database.tx() as transaction:
-                await transaction.query_raw(
-                    'SELECT id FROM "LiteLLM_SkillSubmission" WHERE id = $1 FOR UPDATE', submission_id
-                )
-                row: Final = await transaction.litellm_skillsubmission.find_unique(where={"id": submission_id})
+            async with transactions.transaction(self._database) as transaction:
+                await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission(submission_id)
+                row: Final = await database_rows.SkillSubmissionRowsRepository(transaction).record_by_id(submission_id)
                 if row is None:
                     return SubmissionMissing()
                 submission: Final = _submission(row)
@@ -389,9 +336,9 @@ class SkillSubmissionRepository:
                     return publication
                 reviewed_at: Final = datetime.now(timezone.utc)
                 status: Final[SubmissionStatus] = "approved" if approve else "rejected"
-                await transaction.litellm_skillsubmission.update(
-                    where={"id": submission_id},
-                    data={
+                await database_rows.SkillSubmissionRowsRepository(transaction).review_submission(
+                    submission_id,
+                    {
                         "status": status,
                         "reviewed_by": reviewer,
                         "reviewed_at": reviewed_at,
@@ -409,15 +356,17 @@ class SkillSubmissionRepository:
                     plugin=publication,
                     published_source=source if approve else None,
                 )
-        except UniqueViolationError:
+        except transactions.QueryFailure as failure:
+            if failure.sqlstate != "23505":
+                raise
             return SubmissionConflict("A skill with this name is already published. Submit a new update proposal.")
 
 
 async def _owned_pending(
-    transaction: SubmissionTransaction, submission_id: str, owner: str, revision: int
+    transaction: transactions.QueryTransaction, submission_id: str, owner: str, revision: int
 ) -> "prisma_models.LiteLLM_SkillSubmission | SubmissionMissing | SubmissionConflict":
-    await transaction.query_raw('SELECT id FROM "LiteLLM_SkillSubmission" WHERE id = $1 FOR UPDATE', submission_id)
-    row: Final = await transaction.litellm_skillsubmission.find_unique(where={"id": submission_id})
+    await database_rows.SkillSubmissionRowsRepository(transaction).lock_submission(submission_id)
+    row: Final = await database_rows.SkillSubmissionRowsRepository(transaction).record_by_id(submission_id)
     if row is None or not owner or row.submitted_by != owner:
         return SubmissionMissing()
     if row.status != "pending_review":
@@ -428,7 +377,7 @@ async def _owned_pending(
 
 
 async def _publish_submission(
-    transaction: PluginPublicationTransaction,
+    transaction: transactions.QueryTransaction,
     row: "prisma_models.LiteLLM_SkillSubmission",
     source: Mapping[str, str],
     content: bytes | None,

@@ -32,6 +32,30 @@ pub(super) async fn delete_by_id(
     )
 }
 
+pub(super) async fn first_record_by_user_id_by_created_at_desc(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/invitation_link/queries/first_record_by_user_id_by_created_at_desc.sql",
+        user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn insert_invitation(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/invitation_link/queries/insert_invitation.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

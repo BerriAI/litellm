@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SkillSubmission\" AS r\nSET (\"proposal_json\", \"scan_json\", \"archive_content\") = (\n    SELECT CASE WHEN $2::jsonb ? 'proposal_json' THEN v.\"proposal_json\" ELSE r.\"proposal_json\" END,\n        CASE WHEN $2::jsonb ? 'scan_json' THEN v.\"scan_json\" ELSE r.\"scan_json\" END,\n        $3::bytea\n    FROM jsonb_populate_record(NULL::\"LiteLLM_SkillSubmission\", $2::jsonb) AS v\n)\nWHERE r.\"id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'archive_content', replace(encode(r.\"archive_content\", 'base64'), E'\\n', ''),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'base_updated_at', to_char(r.\"base_updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'reviewed_at', to_char(r.\"reviewed_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d98276bc1df97375852fc7386e67ba749c1c0f76b3025ffd412f052a86b82a34"
+}

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('published_at', to_char(result.\"published_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT v.id, v.version, v.description, COALESCE(v.manifest_json, '{}')::jsonb AS manifest,\n          v.published_at, v.published_by, v.archive_available\n   FROM \"LiteLLM_ClaudeCodePluginVersion\" v JOIN \"LiteLLM_ClaudeCodePluginTable\" p ON p.id = v.plugin_id\n   WHERE p.id = $1 AND p.enabled = $2\nAND v.id = $3\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e77126a816dbd13b9eb2a5249605916c42d6e1f69cf7dac5f60db9ded21dd3a5"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'base_updated_at', to_char(result.\"base_updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'reviewed_at', to_char(result.\"reviewed_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT id, plugin_name, operation, status, proposal_json,\n       archive_content IS NOT NULL AS has_archive, submitted_by, created_at,\n       base_plugin_id, base_updated_at, reviewed_by, reviewed_at, rejection_reason\nFROM \"LiteLLM_SkillSubmission\"\nWHERE id = $1 AND ($2::text IS NULL OR submitted_by = $2)\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c5b58ad88a24f608f75d0af611a8328df8282048d858675c7ac66bd8b92293ba"
+}

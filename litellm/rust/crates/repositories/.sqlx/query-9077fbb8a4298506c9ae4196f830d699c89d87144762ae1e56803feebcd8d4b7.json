@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT assignment.user_id, assignment.role_id, to_jsonb(role.permissions) AS permissions\nFROM \"LiteLLM_RoleAssignment\" assignment\nLEFT JOIN \"LiteLLM_Role\" role ON role.role_id = assignment.role_id\nWHERE assignment.user_id = ANY($1::text[])\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9077fbb8a4298506c9ae4196f830d699c89d87144762ae1e56803feebcd8d4b7"
+}

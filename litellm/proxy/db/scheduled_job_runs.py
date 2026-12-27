@@ -19,7 +19,8 @@ from litellm.constants import (
 from litellm.integrations.otel.runtime import background_job_span
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import bounded_tx, trusted_sql
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -220,52 +221,6 @@ _STATE: Final = TypeAdapter(list[JobState])
 _PENDING: Final = TypeAdapter(list[PendingRun])
 _CLAIMED: Final = TypeAdapter(list[_Claimed])
 
-_REAP_SQL: Final = f"""
-    UPDATE "{_TABLE}"
-    SET "status" = 'FAILED', "finished_at" = now()
-    WHERE "lock_group" = $1 AND "status" = 'RUNNING' AND "lease_expires_at" < now()
-    RETURNING "id", "job_name"
-"""
-_STATE_SQL: Final = f"""
-    SELECT now() AS "now",
-        EXISTS (SELECT 1 FROM "{_TABLE}" WHERE "lock_group" = $2 AND "status" = 'RUNNING') AS "group_running",
-        EXISTS (SELECT 1 FROM "{_TABLE}" WHERE "job_name" = $1 AND "status" = 'RUNNING') AS "job_running",
-        (SELECT max("finished_at") FROM "{_TABLE}"
-            WHERE "job_name" = $1 AND "status" IN ('SUCCEEDED', 'FAILED')) AS "last_finished_at",
-        (SELECT max("scheduled_for") FROM "{_TABLE}"
-            WHERE "job_name" = $1 AND "status" NOT IN ('CANCELLED', 'PENDING')) AS "last_scheduled_for"
-"""
-_PENDING_SQL: Final = f"""
-    SELECT "id", "schedule", "scheduled_for" FROM "{_TABLE}"
-    WHERE "job_name" = $1 AND "status" = 'PENDING'
-    ORDER BY "scheduled_for", "created_at"
-"""
-_CANCEL_SQL: Final = f"""
-    UPDATE "{_TABLE}" SET "status" = 'CANCELLED', "finished_at" = now()
-    WHERE "id" = $1 AND "status" = 'PENDING'
-"""
-_INSERT_SQL: Final = f"""
-    INSERT INTO "{_TABLE}" ("id", "job_name", "lock_group", "schedule", "scheduled_for")
-    VALUES ($1, $2, $3, $4, $5::timestamptz)
-"""
-_CLAIM_SQL: Final = f"""
-    UPDATE "{_TABLE}"
-    SET "status" = 'RUNNING', "claimed_by" = $2, "claimed_at" = now(),
-        "lease_expires_at" = now() + $3::double precision * interval '1 second'
-    WHERE "id" = $1 AND "status" = 'PENDING'
-    RETURNING "id", "job_name"
-"""
-_FINISH_SQL: Final = f"""
-    UPDATE "{_TABLE}" SET "status" = $3::"ScheduledJobRunStatus", "finished_at" = now()
-    WHERE "id" = $1 AND "claimed_by" = $2 AND "status" = 'RUNNING'
-"""
-_PRUNE_SQL: Final = f"""
-    DELETE FROM "{_TABLE}" WHERE "id" IN (
-        SELECT "id" FROM "{_TABLE}" WHERE "job_name" = $1 AND "finished_at" IS NOT NULL
-        ORDER BY "finished_at" DESC OFFSET $2
-    )
-"""
-
 
 class ScheduledJobRunner:
     """
@@ -319,30 +274,38 @@ class ScheduledJobRunner:
         if isinstance(schedule, InvalidSchedule):
             _log_invalid_schedule(self.job.name, schedule.reason)
         timeout_ms: Final = int(SCHEDULED_JOB_TICK_TIMEOUT_SECONDS * 1000)
-        async with db_span("scheduled_job_tick", _TABLE), bounded_tx(prisma_client, timeout_ms) as tx:
-            await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-            await tx.execute_raw(trusted_sql(f"SET LOCAL lock_timeout = {timeout_ms}"))
+        async with (
+            db_span("scheduled_job_tick", _TABLE),
+            transactions.transaction(
+                prisma_client, timeout_ms=timeout_ms + 5000, statement_timeout_ms=timeout_ms, lock_timeout_ms=timeout_ms
+            ) as tx,
+        ):
             locked: Final = _LOCKED.validate_python(
-                await tx.query_raw(trusted_sql(_GROUP_LOCK_SQL), f"litellm_scheduled_job:{self.job.lock_group}")
+                await database_rows.ScheduledJobRunRowsRepository(tx).acquire_job_group(
+                    f"litellm_scheduled_job:{self.job.lock_group}"
+                )
             )
             if not locked or not locked[0].locked:
                 return None
-            for reaped in _CLAIMED.validate_python(await tx.query_raw(trusted_sql(_REAP_SQL), self.job.lock_group)):
+            for reaped in _CLAIMED.validate_python(
+                await database_rows.ScheduledJobRunRowsRepository(tx).reap_run_leases(self.job.lock_group)
+            ):
                 verbose_proxy_logger.warning(
                     "Scheduled job %s run %s lost its lease; marked FAILED", reaped.job_name, reaped.id
                 )
             state: Final = _STATE.validate_python(
-                await tx.query_raw(trusted_sql(_STATE_SQL), self.job.name, self.job.lock_group)
+                await database_rows.ScheduledJobRunRowsRepository(tx).job_state(self.job.name, self.job.lock_group)
             )[0]
             pending: Final = tuple(
-                _PENDING.validate_python(await tx.query_raw(trusted_sql(_PENDING_SQL), self.job.name))
+                _PENDING.validate_python(
+                    await database_rows.ScheduledJobRunRowsRepository(tx).pending_runs(self.job.name)
+                )
             )
             plan: Final = plan_tick(schedule, state, pending, self._new_id())
             for run_id in plan.cancel:
-                await tx.execute_raw(trusted_sql(_CANCEL_SQL), run_id)
+                await database_rows.ScheduledJobRunRowsRepository(tx).cancel_run(run_id)
             if plan.insert is not None:
-                await tx.execute_raw(
-                    trusted_sql(_INSERT_SQL),
+                await database_rows.ScheduledJobRunRowsRepository(tx).schedule_run(
                     plan.insert.id,
                     self.job.name,
                     self.job.lock_group,
@@ -352,8 +315,8 @@ class ScheduledJobRunner:
             if plan.claim is None:
                 return None
             claimed: Final = _CLAIMED.validate_python(
-                await tx.query_raw(
-                    trusted_sql(_CLAIM_SQL), plan.claim, self.worker_id, self.job.lease().total_seconds()
+                await database_rows.ScheduledJobRunRowsRepository(tx).claim_run(
+                    plan.claim, self.worker_id, self.job.lease().total_seconds()
                 )
             )
         return claimed[0].id if claimed else None
@@ -380,10 +343,18 @@ class ScheduledJobRunner:
     async def _finish(self, prisma_client: "PrismaClient", run_id: str, result: JobResult) -> None:
         timeout_ms: Final = int(SCHEDULED_JOB_TICK_TIMEOUT_SECONDS * 1000)
         try:
-            async with db_span("scheduled_job_finish", _TABLE), bounded_tx(prisma_client, timeout_ms) as tx:
-                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                updated: Final = await tx.execute_raw(trusted_sql(_FINISH_SQL), run_id, self.worker_id, result)
-                await tx.execute_raw(trusted_sql(_PRUNE_SQL), self.job.name, SCHEDULED_JOB_RUN_HISTORY_LIMIT)
+            async with (
+                db_span("scheduled_job_finish", _TABLE),
+                transactions.transaction(
+                    prisma_client, timeout_ms=timeout_ms + 5000, statement_timeout_ms=timeout_ms
+                ) as tx,
+            ):
+                updated: Final = await database_rows.ScheduledJobRunRowsRepository(tx).finish_run(
+                    run_id, self.worker_id, result
+                )
+                await database_rows.ScheduledJobRunRowsRepository(tx).prune_run_history(
+                    self.job.name, SCHEDULED_JOB_RUN_HISTORY_LIMIT
+                )
         except Exception as e:  # noqa: BLE001 - the lease expiry marks the row when this write cannot
             verbose_proxy_logger.warning(
                 "Scheduled job %s run %s could not record %s: %s: %s",
@@ -412,7 +383,6 @@ class _Locked(BaseModel):
 
 
 _LOCKED: Final = TypeAdapter(list[_Locked])
-_GROUP_LOCK_SQL: Final = 'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS "locked"'
 
 
 @lru_cache(maxsize=64)

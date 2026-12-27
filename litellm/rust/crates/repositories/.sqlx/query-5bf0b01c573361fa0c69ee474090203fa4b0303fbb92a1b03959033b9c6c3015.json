@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nINSERT INTO \"LiteLLM_Role\" (role_id, name, description, permissions, created_by, updated_by)\nVALUES ($1, $2, $3, $4::text[], $5, $5)\nRETURNING role_id, name, description, permissions, version\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5bf0b01c573361fa0c69ee474090203fa4b0303fbb92a1b03959033b9c6c3015"
+}

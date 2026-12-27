@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nUPDATE \"LiteLLM_Role\"\nSET name = $3, description = $4, permissions = $5::text[], updated_by = $6,\n    updated_at = CURRENT_TIMESTAMP, version = version + 1\nWHERE role_id = $1 AND version = $2::int\nRETURNING role_id, name, description, permissions, version\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "220af0e0aa4aa6a0ea16ffc44de5011f5d420ab35ed13b1addfb6004bb26ec36"
+}

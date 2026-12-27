@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ClaudeCodePluginTable\" AS r (\"version\", \"description\", \"manifest_json\", \"files_json\", \"updated_at\", \"name\", \"created_by\", \"id\")\nSELECT v.\"version\",\n        v.\"description\",\n        v.\"manifest_json\",\n        CASE WHEN $1::jsonb ? 'files_json' THEN v.\"files_json\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"name\",\n        v.\"created_by\",\n        gen_random_uuid()::text\nFROM jsonb_populate_record(NULL::\"LiteLLM_ClaudeCodePluginTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "20a586f23b11bd534121a07f05b67ae83a524360841276cc97f3d1c31fcd1120"
+}

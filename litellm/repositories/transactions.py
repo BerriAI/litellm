@@ -14,13 +14,17 @@ async def transaction(
     mode: Literal["write", "read", "snapshot"] = "write",
     max_wait_ms: int = 2000,
     timeout_ms: int = 5000,
+    statement_timeout_ms: int | None = None,
+    lock_timeout_ms: int | None = None,
 ) -> AsyncGenerator[QueryTransaction, None]:
     database: Final = rust_database.current()
     if client is None or database is None:
         raise rust_database.NoDatabaseConnected()
     if isinstance(client, QueryTransaction):
         raise TypeError("Pass the existing transaction to the repository")
-    native: Final = await database.begin_transaction(mode, max_wait_ms, timeout_ms)
+    native: Final = await database.begin_transaction(
+        mode, max_wait_ms, timeout_ms, statement_timeout_ms=statement_timeout_ms, lock_timeout_ms=lock_timeout_ms
+    )
     try:
         yield QueryTransaction(native)
     except BaseException:

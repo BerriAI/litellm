@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT now() AS \"now\",\nEXISTS (SELECT 1 FROM \"LiteLLM_ScheduledJobRun\" WHERE \"lock_group\" = $2 AND \"status\" = 'RUNNING') AS \"group_running\",\nEXISTS (SELECT 1 FROM \"LiteLLM_ScheduledJobRun\" WHERE \"job_name\" = $1 AND \"status\" = 'RUNNING') AS \"job_running\",\n(SELECT max(\"finished_at\") FROM \"LiteLLM_ScheduledJobRun\"\n    WHERE \"job_name\" = $1 AND \"status\" IN ('SUCCEEDED', 'FAILED')) AS \"last_finished_at\",\n(SELECT max(\"scheduled_for\") FROM \"LiteLLM_ScheduledJobRun\"\n    WHERE \"job_name\" = $1 AND \"status\" NOT IN ('CANCELLED', 'PENDING')) AS \"last_scheduled_for\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b6b42031b5f1f80942d25fd474a1755623caec3ace10752c80b21fb11915555b"
+}

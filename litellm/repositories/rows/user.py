@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
@@ -156,3 +157,9 @@ class UserRowsRepository:
         return await self._repository.count_scim_users(
             field, value, use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def insert_inviter(self, values: Mapping[str, object]) -> "LiteLLM_UserTable":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.insert_inviter(encode_fields(values, ("user_id",)))
+        return LiteLLM_UserTable.model_validate_json(stored)

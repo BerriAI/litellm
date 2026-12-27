@@ -212,7 +212,7 @@ fn search_path_statement(schema: &str) -> String {
     )
 }
 
-async fn set_path(
+async fn set_local(
     transaction: &mut Transaction<'_>,
     statement: String,
 ) -> Result<(), litellm_db::Error> {
@@ -238,7 +238,7 @@ async fn in_transaction<T>(
         named,
     };
     if let Some(schema) = schema {
-        set_path(&mut transaction, search_path_statement(schema)).await?;
+        set_local(&mut transaction, search_path_statement(schema)).await?;
     }
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;

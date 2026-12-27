@@ -36,7 +36,9 @@ async def connected_proxy_prisma(database_url: str | None = None) -> AsyncIterat
 
 
 @asynccontextmanager
-async def connected_proxy_database(writer_url: str, reader_url: str | None = None) -> AsyncIterator[PrismaClient]:
+async def connected_proxy_database(
+    writer_url: str, reader_url: str | None = None, *, writer_connections: int = 4
+) -> AsyncIterator[PrismaClient]:
     with pytest.MonkeyPatch.context() as environment:
         environment.setenv("DATABASE_URL", writer_url)
         if reader_url:
@@ -46,7 +48,11 @@ async def connected_proxy_database(writer_url: str, reader_url: str | None = Non
         client: Final = PrismaClient(database_url=writer_url, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
         await client.connect()
         database: Final = await Database.open(
-            client, writer_url, reader_url, writer_connections=4, reader_connections=2 if reader_url else 0
+            client,
+            writer_url,
+            reader_url,
+            writer_connections=writer_connections,
+            reader_connections=2 if reader_url else 0,
         )
         try:
             yield client

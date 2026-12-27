@@ -83,6 +83,59 @@ pub(super) async fn increment_anonymous_downloads(
     .rows_affected())
 }
 
+pub(super) async fn lock_publication(
+    executor: impl sqlx::PgExecutor<'_>,
+    name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/claude_code_plugin/queries/lock_publication.sql", name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn publish_plugin(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/publish_plugin.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn update_publication(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/update_publication.sql",
+        record_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn plugin_metadata(
+    executor: impl sqlx::PgExecutor<'_>,
+    enabled: Option<bool>,
+    after: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/plugin_metadata.sql",
+        enabled,
+        after,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

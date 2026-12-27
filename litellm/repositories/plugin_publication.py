@@ -3,7 +3,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 from semver import Version
@@ -15,13 +15,12 @@ from litellm.models.plugin_upload import (
     PluginReview,
     PublishedPlugin,
 )
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 
 if TYPE_CHECKING:
     from prisma.models import (
         LiteLLM_ClaudeCodePluginTable,
-        LiteLLM_ClaudeCodePluginUpload,
-        LiteLLM_ClaudeCodePluginVersion,
     )
 
 _MANIFEST: Final = TypeAdapter(dict[str, object])
@@ -42,19 +41,6 @@ def read_plugin_publisher(manifest: Mapping[str, object]) -> str | None:
         return _PUBLISHER.validate_python(manifest.get("_litellm_published_by"))
     except ValidationError:
         return None
-
-
-class PluginPublicationTransaction(Protocol):
-    @property
-    def litellm_claudecodeplugintable(self) -> TableActions["LiteLLM_ClaudeCodePluginTable"]: ...
-
-    @property
-    def litellm_claudecodepluginupload(self) -> TableActions["LiteLLM_ClaudeCodePluginUpload"]: ...
-
-    @property
-    def litellm_claudecodepluginversion(self) -> TableActions["LiteLLM_ClaudeCodePluginVersion"]: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
 
 
 def resolve_plugin_version(
@@ -97,37 +83,35 @@ def verified_archive(content: bytes | None, manifest_json: str | None) -> bytes 
 
 
 async def _snapshot(
-    tx: PluginPublicationTransaction,
+    tx: transactions.QueryTransaction,
     plugin: "LiteLLM_ClaudeCodePluginTable",
     content: bytes | None,
     published_by: str | None,
 ) -> None:
-    from prisma import Base64
 
     archive: Final = verified_archive(content, plugin.manifest_json)
-    await tx.litellm_claudecodepluginversion.create(
-        data={
+    await database_rows.ClaudeCodePluginVersionRowsRepository(tx).snapshot_plugin(
+        {
             "plugin_id": plugin.id,
             "version": plugin.version,
             "description": plugin.description,
             "manifest_json": plugin.manifest_json,
             "published_at": plugin.updated_at,
             "published_by": published_by,
-            "content": Base64.encode(archive) if archive is not None else None,
             "archive_available": archive is not None,
-        }
+        },
+        archive,
     )
 
 
 async def publish_plugin(
-    tx: PluginPublicationTransaction,
+    tx: transactions.QueryTransaction,
     publication: PluginPublication,
     expected: PluginPublicationBase | None = None,
 ) -> PublishedPlugin | PluginPublicationError:
-    from prisma import Base64
 
-    await tx.query_raw('SELECT id FROM "LiteLLM_ClaudeCodePluginTable" WHERE name = $1 FOR UPDATE', publication.name)
-    current: Final = await tx.litellm_claudecodeplugintable.find_unique(where={"name": publication.name})
+    await database_rows.ClaudeCodePluginRowsRepository(tx).lock_publication(publication.name)
+    current: Final = await database_rows.ClaudeCodePluginRowsRepository(tx).record_by_name(publication.name)
     if current is not None and expected is None:
         return PluginPublicationError("conflict", f"A skill named '{publication.name}' already exists")
     if expected is not None and current is None:
@@ -168,12 +152,12 @@ async def publish_plugin(
         "updated_at": timestamp,
     }
     if current is None:
-        created: Final = await tx.litellm_claudecodeplugintable.create(
-            data={**data, "name": publication.name, "created_by": publication.created_by}
+        created: Final = await database_rows.ClaudeCodePluginRowsRepository(tx).publish_plugin(
+            {**data, "name": publication.name, "created_by": publication.created_by}
         )
         if publication.content is not None:
-            await tx.litellm_claudecodepluginupload.create(
-                data={"plugin_name": publication.name, "content": Base64.encode(publication.content)}
+            await database_rows.ClaudeCodePluginUploadRowsRepository(tx).upload_archive(
+                publication.name, publication.content
             )
         await _snapshot(tx, created, publication.content, publisher)
         return PublishedPlugin(
@@ -187,30 +171,28 @@ async def publish_plugin(
             review,
             publisher,
         )
-    previous_archive: Final = await tx.litellm_claudecodepluginupload.find_unique(where={"plugin_name": current.name})
+    previous_archive: Final = await database_rows.ClaudeCodePluginUploadRowsRepository(tx).record_by_plugin_name(
+        current.name
+    )
     previous_content: Final = (
         verified_archive(previous_archive.content.decode(), current.manifest_json)
         if previous_archive is not None
         else None
     )
-    history_count: Final = await tx.litellm_claudecodepluginversion.count(where={"plugin_id": current.id}, take=1)
+    history_count: Final = await database_rows.ClaudeCodePluginVersionRowsRepository(tx).published_snapshot_count(
+        current.id
+    )
     if history_count == 0:
         await _snapshot(tx, current, previous_content, None)
     unchanged_content: Final = previous_content if same_source else None
     content: Final = publication.content if publication.content is not None else unchanged_content
-    updated: Final = await tx.litellm_claudecodeplugintable.update(where={"id": current.id}, data=data)
+    updated: Final = await database_rows.ClaudeCodePluginRowsRepository(tx).update_publication(current.id, data)
     if updated is None:
         raise RuntimeError("Locked plugin disappeared during publication")
     if content is None:
-        await tx.litellm_claudecodepluginupload.delete_many(where={"plugin_name": current.name})
+        await database_rows.ClaudeCodePluginUploadRowsRepository(tx).remove_archive(current.name)
     else:
-        await tx.litellm_claudecodepluginupload.upsert(
-            where={"plugin_name": current.name},
-            data={
-                "create": {"plugin_name": current.name, "content": Base64.encode(content)},
-                "update": {"content": Base64.encode(content)},
-            },
-        )
+        await database_rows.ClaudeCodePluginUploadRowsRepository(tx).replace_archive(current.name, content)
     await _snapshot(tx, updated, content, publisher)
     return PublishedPlugin(
         updated.id,

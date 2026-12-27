@@ -162,6 +162,7 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
         value.setattr("sqlstate", error.sqlstate().as_deref())?;
+        value.setattr("constraint", error.constraint())?;
         value.setattr(
             "transaction_expired",
             matches!(error, litellm_db::Error::TransactionTimedOut),
@@ -235,12 +236,15 @@ impl RustDatabase {
         })
     }
 
+    #[pyo3(signature = (mode, max_wait_ms, timeout_ms, *, statement_timeout_ms=None, lock_timeout_ms=None))]
     fn begin_transaction<'py>(
         &self,
         py: Python<'py>,
         mode: &str,
         max_wait_ms: u32,
         timeout_ms: u32,
+        statement_timeout_ms: Option<u32>,
+        lock_timeout_ms: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         use litellm_repositories::TransactionMode;
         let mode = match mode {
@@ -258,6 +262,8 @@ impl RustDatabase {
                         mode,
                         Duration::from_millis(max_wait_ms.into()),
                         Duration::from_millis(timeout_ms.into()),
+                        statement_timeout_ms,
+                        lock_timeout_ms,
                     )
                     .await
                     .map_err(map_error)?;

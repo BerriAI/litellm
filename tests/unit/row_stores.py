@@ -111,6 +111,28 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "SpendLogGuardrailIndexRowsRepository": ("litellm_spendlogguardrailindex", MappingProxyType({})),
+        "DailyGuardrailUsageUnitsRowsRepository": ("litellm_dailyguardrailusageunits", MappingProxyType({})),
+        "DailyPolicyMetricsRowsRepository": ("litellm_dailypolicymetrics", MappingProxyType({})),
+        "ClaudeCodePluginUploadRowsRepository": (
+            "litellm_claudecodepluginupload",
+            MappingProxyType(
+                {
+                    "record_by_plugin_name": _Read("find_unique", ("plugin_name",)),
+                }
+            ),
+        ),
+        "ClaudeCodePluginVersionRowsRepository": (
+            "litellm_claudecodepluginversion",
+            MappingProxyType(
+                {
+                    "published_snapshot_count": _Read("count", ("plugin_id",), single=True),
+                }
+            ),
+        ),
+        "RoleAssignmentRowsRepository": ("litellm_roleassignment", MappingProxyType({})),
+        "RoleRowsRepository": ("litellm_role", MappingProxyType({})),
+        "ScheduledJobRunRowsRepository": ("litellm_scheduledjobrun", MappingProxyType({})),
         "SpendLogToolIndexRowsRepository": (
             "litellm_spendlogtoolindex",
             MappingProxyType(
@@ -210,7 +232,15 @@ _STORES: Final = MappingProxyType(
             ),
         ),
         "SpendLogDeliveryRowsRepository": ("litellm_spendlogdelivery", MappingProxyType({})),
-        "SkillSubmissionRowsRepository": ("litellm_skillsubmission", MappingProxyType({})),
+        "SkillSubmissionRowsRepository": (
+            "litellm_skillsubmission",
+            MappingProxyType(
+                {
+                    "owned_submission": _Read("find_first", ("id", "submitted_by?")),
+                    "record_by_id": _Read("find_unique", ("id",)),
+                }
+            ),
+        ),
         "DailyGatewayFailedRequestsRowsRepository": ("litellm_dailygatewayfailedrequests", MappingProxyType({})),
         "TelemetryReportRowsRepository": ("litellm_telemetryreport", MappingProxyType({})),
         "ProviderDailyBilledSpendRowsRepository": ("litellm_providerdailybilledspend", MappingProxyType({})),
@@ -405,6 +435,9 @@ _STORES: Final = MappingProxyType(
             "litellm_claudecodeplugindownload",
             MappingProxyType(
                 {
+                    "download_history": _Read(
+                        "find_many", ("plugin_id", "id.lt?"), order=(("id", "desc"),), page=("take",)
+                    ),
                     "count_records_by_plugin_id": _Read("count", ("plugin_id",)),
                 }
             ),
@@ -413,6 +446,9 @@ _STORES: Final = MappingProxyType(
             "litellm_claudecodeplugintable",
             MappingProxyType(
                 {
+                    "plugin_metadata": _Read(
+                        "find_many", ("enabled?", "name.gt?"), order=(("name", "asc"),), page=("take",)
+                    ),
                     "record_by_name": _Read("find_unique", ("name",)),
                     "records_by_enabled": _Read("find_many", ("enabled",)),
                 }
@@ -563,6 +599,9 @@ _STORES: Final = MappingProxyType(
             "litellm_invitationlink",
             MappingProxyType(
                 {
+                    "first_record_by_user_id_by_created_at_desc": _Read(
+                        "find_first", ("user_id",), order=(("created_at", "desc"),)
+                    ),
                     "record_by_id": _Read("find_unique", ("id",)),
                     "records_by_user_id_by_created_at_desc": _Read(
                         "find_many", ("user_id",), order=(("created_at", "desc"),)

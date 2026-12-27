@@ -37,6 +37,13 @@ impl Error {
         }
     }
 
+    pub fn constraint(&self) -> Option<&str> {
+        match self {
+            Self::Query(sqlx::Error::Database(error)) => error.constraint(),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::ConnectProbe(_) | Self::Query(sqlx::Error::Io(_) | sqlx::Error::Tls(_)) => {

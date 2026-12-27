@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ClaudeCodePluginDownload\" AS r (\"plugin_id\", \"version\", \"digest\", \"authenticated\", \"user_id\", \"user_email\", \"key_alias\", \"team_id\", \"team_alias\")\nSELECT v.\"plugin_id\",\n        v.\"version\",\n        v.\"digest\",\n        v.\"authenticated\",\n        v.\"user_id\",\n        v.\"user_email\",\n        v.\"key_alias\",\n        v.\"team_id\",\n        v.\"team_alias\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_ClaudeCodePluginDownload\", $1::jsonb) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8410b15f06ce8ea76b84de8fb72b2513bf56702ce485d8558443f7e471ee500a"
+}

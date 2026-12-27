@@ -10,6 +10,8 @@ from litellm.proxy._types import CommonProxyErrors, InvitationModel, InvitationN
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.repositories.role_repository import may_invite_without_admin
 from litellm.repositories.user_repository import UserRepository
 
@@ -19,14 +21,15 @@ _INVITER_FOREIGN_KEYS: Final = ("LiteLLM_InvitationLink_created_by_fkey", "LiteL
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_InvitationLink, LiteLLM_UserTable
 
-    from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
 
 
-async def _create_user_if_missing(transaction: "PrismaTransaction", user_id: str) -> "LiteLLM_UserTable | None":
-    if await transaction.litellm_usertable.find_unique(where={"user_id": user_id}) is not None:
+async def _create_user_if_missing(
+    transaction: transactions.QueryTransaction, user_id: str
+) -> "LiteLLM_UserTable | None":
+    if await database_rows.UserRowsRepository(transaction).record_by_user_id(user_id) is not None:
         return None
-    return await transaction.litellm_usertable.create(data={"user_id": user_id})
+    return await database_rows.UserRowsRepository(transaction).insert_inviter({"user_id": user_id})
 
 
 async def _insert_invitation(
@@ -38,13 +41,13 @@ async def _insert_invitation(
     guards_role_holders: bool,
     reuses_newest: bool,
 ) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
-    async with prisma_client.db.tx() as transaction:
+    async with transactions.transaction(prisma_client) as transaction:
         # Roles come from a proxy admin, and so does the sign-up link of someone who holds one.
         if guards_role_holders and not await may_invite_without_admin(transaction, invitee):
             raise HTTPException(status_code=403, detail={"error": "Only a proxy admin may invite a role holder."})
         newest: Final = (
-            await transaction.litellm_invitationlink.find_first(
-                where={"user_id": invitee}, order={"created_at": "desc"}
+            await database_rows.InvitationLinkRowsRepository(transaction).first_record_by_user_id_by_created_at_desc(
+                invitee
             )
             if reuses_newest
             else None
@@ -52,8 +55,8 @@ async def _insert_invitation(
         if newest is not None:
             return newest, None
         created_inviter: Final = await _create_user_if_missing(transaction, inviter) if creates_inviter else None
-        invitation: Final = await transaction.litellm_invitationlink.create(
-            data={
+        invitation: Final = await database_rows.InvitationLinkRowsRepository(transaction).insert_invitation(
+            {
                 "user_id": invitee,
                 "created_at": current_time,
                 "expires_at": current_time + timedelta(days=7),
@@ -74,7 +77,6 @@ async def _insert_invitation_after_any_concurrent_inviter_insert(
     guards_role_holders: bool,
     reuses_newest: bool,
 ) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
-    from prisma.errors import UniqueViolationError
 
     insert: Final = partial(
         _insert_invitation,
@@ -88,7 +90,9 @@ async def _insert_invitation_after_any_concurrent_inviter_insert(
     )
     try:
         return await insert()
-    except UniqueViolationError:
+    except transactions.QueryFailure as failure:
+        if failure.sqlstate != "23505":
+            raise
         return await insert()
 
 
@@ -147,7 +151,14 @@ async def create_invitation_for_user(
         raise
     except Exception as e:
         message: Final = str(e)
-        if _FOREIGN_KEY_FAILURE in message and any(key in message for key in _INVITER_FOREIGN_KEYS):
+        foreign_key: Final = (
+            e.sqlstate == "23503" if isinstance(e, transactions.QueryFailure) else _FOREIGN_KEY_FAILURE in message
+        )
+        if foreign_key and (
+            e.constraint in _INVITER_FOREIGN_KEYS
+            if isinstance(e, transactions.QueryFailure)
+            else any(key in message for key in _INVITER_FOREIGN_KEYS)
+        ):
             raise HTTPException(
                 status_code=400,
                 detail={
@@ -155,7 +166,7 @@ async def create_invitation_for_user(
                     "Fix this by creating user via `/user/new`."
                 },
             )
-        if _FOREIGN_KEY_FAILURE in message:
+        if foreign_key:
             raise HTTPException(
                 status_code=400,
                 detail={

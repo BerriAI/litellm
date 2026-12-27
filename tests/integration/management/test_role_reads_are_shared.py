@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 import uuid
@@ -6,7 +7,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from operator import attrgetter
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Final
 
 import psycopg
@@ -14,7 +14,7 @@ import pytest
 import yaml
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows, write_rows
-from integration._support.prisma_clients import connected_prisma
+from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 
@@ -33,7 +33,6 @@ WAITING: Final = (
     "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' "
     "AND strpos(query, 'LiteLLM_RoleAssignment') > 0"
 )
-SESSION: Final = "SELECT current_setting('statement_timeout') AS statement_timeout, pg_backend_pid() AS pid"
 GUARDRAIL: Final = "saved-word-filter"
 
 
@@ -127,8 +126,8 @@ def test_a_stored_role_that_cannot_be_read_takes_nothing_from_others(
 async def test_one_statement_answers_many_people_and_any_id(proxy: Gateway, people: list[tuple[str, str]]) -> None:
     (tester_id, _), (reader_id, _) = people
     odd: Final = ('a"b', "a,b", "{a}", "a\\b", "NULL", "", "2026-01-01T00:00:00Z", "\u00e9\U0001f600")
-    async with connected_prisma(proxy.database_url or "") as client:
-        repository: Final = RoleRepository(SimpleNamespace(writer_db=client))
+    async with connected_proxy_database(proxy.database_url or "") as client:
+        repository: Final = RoleRepository(client)
         read: Final = await repository.held_roles((tester_id, reader_id, *odd), timedelta(seconds=5))
         for user_id in odd:
             write_rows(CREATE_USER, (user_id,), database_url=proxy.database_url)
@@ -170,17 +169,20 @@ def test_behind_a_long_lock_role_reads_hold_three_connections_at_most(
 
 @pytest.mark.asyncio
 async def test_a_blocked_role_read_ends_at_its_limit_and_leaves_the_connection_as_it_was(proxy: Gateway) -> None:
-    from prisma.errors import RawQueryError
+    from litellm.repositories import transactions
 
     url: Final = proxy.database_url or ""
-    one_connection: Final = f"{url}{'&' if '?' in url else '?'}connection_limit=1"
-    async with connected_prisma(one_connection) as client:
-        repository: Final = RoleRepository(SimpleNamespace(writer_db=client))
-        before: Final = await client.query_raw(SESSION)
+    async with connected_proxy_database(url, writer_connections=1) as client:
+        repository: Final = RoleRepository(client)
         with psycopg.connect(url) as other_session:
             other_session.execute(LOCK)
-            with pytest.raises(RawQueryError, match="statement timeout"):
-                await repository.held_roles(("nobody",), timedelta(seconds=2))
+            with pytest.raises(transactions.QueryFailure) as cancelled:
+                await repository.held_roles(("nobody",), timedelta(milliseconds=500))
+            assert cancelled.value.sqlstate == "57014"
             assert _waiting(proxy) == []
-        assert await client.query_raw(SESSION) == before
+            other_session.execute('LOCK TABLE "LiteLLM_Role" IN ACCESS EXCLUSIVE MODE')
+            pending: Final = asyncio.create_task(repository.get("nobody"))
+            await asyncio.sleep(0.8)
+            assert not pending.done()
+        assert await asyncio.wait_for(pending, timeout=5) is None
         assert await repository.held_roles(("nobody",), timedelta(seconds=2)) == {"nobody": ()}

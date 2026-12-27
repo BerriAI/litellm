@@ -28,4 +28,26 @@ impl DailyGuardrailMetricsRepository {
             })
             .await
     }
+    pub async fn daily_metrics(
+        &self,
+        start: &str,
+        end: &str,
+        include_end: bool,
+        guardrail_ids: Option<&[String]>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_DailyGuardrailMetrics"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::daily_metrics(db, start, end, include_end, guardrail_ids).await
+                    })
+            })
+            .await
+    }
 }

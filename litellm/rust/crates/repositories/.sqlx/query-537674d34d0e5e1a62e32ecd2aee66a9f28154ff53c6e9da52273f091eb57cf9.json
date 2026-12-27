@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COUNT(*) AS count,\n       COALESCE(SUM(octet_length(proposal_json)\n           + COALESCE(octet_length(archive_content), 0)), 0) AS storage_bytes\nFROM \"LiteLLM_SkillSubmission\" WHERE submitted_by = $1 AND status = 'pending_review'\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "537674d34d0e5e1a62e32ecd2aee66a9f28154ff53c6e9da52273f091eb57cf9"
+}

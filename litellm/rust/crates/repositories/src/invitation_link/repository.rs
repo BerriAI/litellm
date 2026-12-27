@@ -69,4 +69,43 @@ impl InvitationLinkRepository {
             })
             .await
     }
+    pub async fn first_record_by_user_id_by_created_at_desc(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_InvitationLink"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_user_id_by_created_at_desc(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn insert_invitation(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_InvitationLink"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_invitation(db, values).await,
+                )
+            })
+            .await
+    }
 }

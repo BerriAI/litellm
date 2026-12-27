@@ -36,4 +36,33 @@ impl RustDailyGuardrailMetricsRepository {
             })?,
         )
     }
+    #[pyo3(signature = (start, end, include_end, guardrail_ids, *, use_writer=false))]
+    fn daily_metrics<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        include_end: bool,
+        guardrail_ids: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .daily_metrics(
+                        &start,
+                        &end,
+                        include_end,
+                        guardrail_ids.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

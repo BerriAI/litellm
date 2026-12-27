@@ -129,6 +129,10 @@ class BaseRepository(ABC, Generic[T]):
 
 
 def is_unique_violation(exc: BaseException) -> bool:
+    from litellm.repositories.transactions import QueryFailure
+
+    if isinstance(exc, QueryFailure):
+        return exc.sqlstate == "23505"
     try:
         from prisma.errors import UniqueViolationError
     except ImportError:

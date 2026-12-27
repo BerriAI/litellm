@@ -380,6 +380,7 @@ async def test_get_invitation_link(base_email_logger):
         mock_prisma.db.litellm_invitationlink.create = mock.AsyncMock(
             return_value=SimpleNamespace(id="new-invitation-id")
         )
+        mock_prisma.writer_db = mock_prisma.db
         mock_prisma.db.tx = transaction
         result = await base_email_logger._get_invitation_link(
             user_id="test-user", base_url="http://test.com"

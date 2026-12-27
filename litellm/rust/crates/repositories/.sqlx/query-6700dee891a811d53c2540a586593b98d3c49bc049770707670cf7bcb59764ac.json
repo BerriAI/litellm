@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ScheduledJobRun\" SET \"status\" = $3::text::\"ScheduledJobRunStatus\", \"finished_at\" = now()\nWHERE \"id\" = $1 AND \"claimed_by\" = $2 AND \"status\" = 'RUNNING'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6700dee891a811d53c2540a586593b98d3c49bc049770707670cf7bcb59764ac"
+}

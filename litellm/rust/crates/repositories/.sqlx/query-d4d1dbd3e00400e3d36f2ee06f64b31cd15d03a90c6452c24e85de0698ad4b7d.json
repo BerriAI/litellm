@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nUPDATE \"LiteLLM_ScheduledJobRun\"\nSET \"status\" = 'RUNNING', \"claimed_by\" = $2, \"claimed_at\" = now(),\n    \"lease_expires_at\" = now() + $3::double precision * interval '1 second'\nWHERE \"id\" = $1 AND \"status\" = 'PENDING'\nRETURNING \"id\", \"job_name\"\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d4d1dbd3e00400e3d36f2ee06f64b31cd15d03a90c6452c24e85de0698ad4b7d"
+}

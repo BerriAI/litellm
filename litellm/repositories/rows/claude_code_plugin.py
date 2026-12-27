@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustClaudeCodePluginRepository
 
 if TYPE_CHECKING:
@@ -65,3 +66,37 @@ class ClaudeCodePluginRowsRepository:
 
     async def increment_anonymous_downloads(self, plugin_id: str) -> int:
         return await self._repository.increment_anonymous_downloads(plugin_id)
+
+    async def lock_publication(self, name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_publication(name)
+        return rust_database.raw_rows(stored)
+
+    async def publish_plugin(self, values: Mapping[str, object]) -> "LiteLLM_ClaudeCodePluginTable":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.publish_plugin(
+            encode_fields(
+                values, ("version", "description", "manifest_json", "files_json", "updated_at", "name", "created_by")
+            )
+        )
+        return LiteLLM_ClaudeCodePluginTable.model_validate_json(stored)
+
+    async def update_publication(
+        self, record_id: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_ClaudeCodePluginTable | None":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.update_publication(
+            record_id, encode_fields(changes, ("version", "description", "manifest_json", "files_json", "updated_at"))
+        )
+        return rust_database.decode(LiteLLM_ClaudeCodePluginTable, stored)
+
+    async def plugin_metadata(
+        self, enabled: bool | None, after: str | None, take: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ClaudeCodePluginTable]":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.plugin_metadata(
+            enabled, after, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in stored]

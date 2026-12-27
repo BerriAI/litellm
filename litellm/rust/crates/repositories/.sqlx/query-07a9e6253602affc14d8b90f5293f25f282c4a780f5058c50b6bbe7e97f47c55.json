@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SkillSubmission\" AS r (\"plugin_name\", \"operation\", \"proposal_json\", \"submitted_by\", \"base_plugin_id\", \"base_updated_at\", \"id\", \"archive_content\")\nSELECT v.\"plugin_name\",\n        v.\"operation\",\n        v.\"proposal_json\",\n        v.\"submitted_by\",\n        v.\"base_plugin_id\",\n        v.\"base_updated_at\",\n        gen_random_uuid()::text,\n        $2::bytea\nFROM jsonb_populate_record(NULL::\"LiteLLM_SkillSubmission\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'archive_content', replace(encode(r.\"archive_content\", 'base64'), E'\\n', ''),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'base_updated_at', to_char(r.\"base_updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'reviewed_at', to_char(r.\"reviewed_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "07a9e6253602affc14d8b90f5293f25f282c4a780f5058c50b6bbe7e97f47c55"
+}

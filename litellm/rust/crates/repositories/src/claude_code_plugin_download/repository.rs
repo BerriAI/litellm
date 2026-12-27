@@ -29,4 +29,45 @@ impl ClaudeCodePluginDownloadRepository {
             })
             .await
     }
+    pub async fn download_history(
+        &self,
+        plugin_id: &str,
+        before: Option<i64>,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ClaudeCodePluginDownload"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::download_history(db, plugin_id, before, take).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_download(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ClaudeCodePluginDownload"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::record_download(db, values).await,
+                )
+            })
+            .await
+    }
 }

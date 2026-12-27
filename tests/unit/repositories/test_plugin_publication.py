@@ -19,11 +19,14 @@ from litellm.models.plugin_upload import (
     PluginReview,
     PublishedPlugin,
 )
+from tests.unit.row_transactions import DirectClient
+from litellm.repositories.transactions import QueryTransaction
 from litellm.repositories.plugin_publication import (
-    PluginPublicationTransaction,
     publish_plugin,
     resolve_plugin_version,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.parametrize("requested,current,updating,expected", [
@@ -97,7 +100,7 @@ async def test_rejected_publication_never_writes_catalog_archive_or_history(
         current.updated_at - timedelta(seconds=1) if failure == "timestamp" else current.updated_at,
     )
     result: Final = await publish_plugin(
-        cast(PluginPublicationTransaction, publication_tx),
+        cast(QueryTransaction, DirectClient(publication_tx)),
         PluginPublication("skill", "0.0.1" if failure == "invalid" else None, "rejected",
                           json.loads(current.manifest_json), "admin", b"mismatched" if failure == "digest" else None),
         expected,
@@ -132,7 +135,7 @@ async def test_first_legacy_update_preserves_its_original_snapshot(
         "sha256": hashlib.sha256(b"original uploaded bytes").hexdigest(),
     }
     result: Final = await publish_plugin(
-        cast(PluginPublicationTransaction, publication_tx),
+        cast(QueryTransaction, DirectClient(publication_tx)),
         PluginPublication("skill", "1.0.0", "replacement", {"source": source}, "admin"),
         PluginPublicationBase(current.id, current.updated_at),
     )
@@ -167,7 +170,7 @@ async def test_publication_preserves_only_trusted_review_for_unchanged_source(
 
     publication_tx.litellm_claudecodeplugintable.update.side_effect = update
     result = await publish_plugin(
-        cast(PluginPublicationTransaction, publication_tx),
+        cast(QueryTransaction, DirectClient(publication_tx)),
         PluginPublication("skill", None, "updated", {
             "_litellm_review": {"approved_by": "forged", "security_scan_passed": True},
             "source": stored_manifest["source"] if same_source else {"source": "github", "repo": "example/skills"},

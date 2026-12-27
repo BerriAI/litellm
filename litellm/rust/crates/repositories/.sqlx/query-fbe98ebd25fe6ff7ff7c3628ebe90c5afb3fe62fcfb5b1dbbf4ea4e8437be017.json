@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'content', replace(encode(r.\"content\", 'base64'), E'\\n', '')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ClaudeCodePluginUpload\" AS r\nWHERE r.\"plugin_name\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fbe98ebd25fe6ff7ff7c3628ebe90c5afb3fe62fcfb5b1dbbf4ea4e8437be017"
+}

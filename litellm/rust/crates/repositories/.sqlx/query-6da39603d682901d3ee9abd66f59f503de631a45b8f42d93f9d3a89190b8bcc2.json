@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'start_time', to_char(r.\"start_time\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_SpendLogGuardrailIndex\" AS r\nWHERE ($1::text[] IS NULL OR r.\"guardrail_id\" = ANY($1))\n  AND ($2::text IS NULL OR r.\"policy_id\" = $2)\n  AND ($3::timestamptz IS NULL OR r.\"start_time\" >= ($3 AT TIME ZONE 'UTC'))\n  AND ($4::timestamptz IS NULL OR r.\"start_time\" <= ($4 AT TIME ZONE 'UTC'))\nORDER BY r.\"start_time\" DESC, r.\"request_id\" DESC, r.\"guardrail_id\" DESC LIMIT $5 OFFSET $6\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6da39603d682901d3ee9abd66f59f503de631a45b8f42d93f9d3a89190b8bcc2"
+}

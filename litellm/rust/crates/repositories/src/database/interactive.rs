@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use super::{Database, DefaultSchema, Transaction, search_path_statement, set_path};
+use super::{Database, DefaultSchema, Transaction, search_path_statement, set_local};
 
 #[derive(Clone, Copy)]
 pub enum TransactionMode {
@@ -62,6 +62,8 @@ impl Database {
         mode: TransactionMode,
         max_wait: Duration,
         lifetime: Duration,
+        statement_timeout_ms: Option<u32>,
+        lock_timeout_ms: Option<u32>,
     ) -> Result<Self, Error> {
         self.ensure_unbound()?;
         self.run(lifecycle("begin"), || async {
@@ -92,7 +94,7 @@ impl Database {
             let path = if let Some(schema) = schema {
                 timeout_at(
                     expires,
-                    set_path(&mut transaction, search_path_statement(schema)),
+                    set_local(&mut transaction, search_path_statement(schema)),
                 )
                 .await
                 .map_err(|_| Error::TransactionTimedOut)??;
@@ -100,6 +102,17 @@ impl Database {
             } else {
                 SchemaSource::SearchPath
             };
+            for setting in [
+                statement_timeout_ms.map(|ms| format!("SET LOCAL statement_timeout = {ms}")),
+                lock_timeout_ms.map(|ms| format!("SET LOCAL lock_timeout = {ms}")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                timeout_at(expires, set_local(&mut transaction, setting))
+                    .await
+                    .map_err(|_| Error::TransactionTimedOut)??;
+            }
             let scope = Scope::new(
                 Active {
                     transaction,
@@ -189,7 +202,7 @@ impl Scope {
                     DefaultSchema::Public => search_path_statement("public"),
                     DefaultSchema::SearchPath => "SET LOCAL search_path TO DEFAULT".to_owned(),
                 };
-                set_path(&mut active.transaction, sql).await?;
+                set_local(&mut active.transaction, sql).await?;
                 active.path = path;
             }
             step(&mut active.transaction).await

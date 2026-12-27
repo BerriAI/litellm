@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustInvitationLinkRepository
 
 if TYPE_CHECKING:
@@ -35,3 +36,21 @@ class InvitationLinkRowsRepository:
 
         stored: Final = await self._repository.delete_by_id(id_value)
         return rust_database.decode(LiteLLM_InvitationLink, stored)
+
+    async def first_record_by_user_id_by_created_at_desc(
+        self, user_id: str, *, use_writer: bool = False
+    ) -> "LiteLLM_InvitationLink | None":
+        from prisma.models import LiteLLM_InvitationLink
+
+        stored: Final = await self._repository.first_record_by_user_id_by_created_at_desc(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_InvitationLink, stored)
+
+    async def insert_invitation(self, values: Mapping[str, object]) -> "LiteLLM_InvitationLink":
+        from prisma.models import LiteLLM_InvitationLink
+
+        stored: Final = await self._repository.insert_invitation(
+            encode_fields(values, ("user_id", "created_at", "expires_at", "created_by", "updated_at", "updated_by"))
+        )
+        return LiteLLM_InvitationLink.model_validate_json(stored)

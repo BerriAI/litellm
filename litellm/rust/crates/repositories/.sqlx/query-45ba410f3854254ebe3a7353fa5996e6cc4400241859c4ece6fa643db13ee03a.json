@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ScheduledJobRun\" (\"id\", \"job_name\", \"lock_group\", \"schedule\", \"scheduled_for\")\nVALUES ($1, $2, $3, $4, $5::text::timestamptz)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "45ba410f3854254ebe3a7353fa5996e6cc4400241859c4ece6fa643db13ee03a"
+}

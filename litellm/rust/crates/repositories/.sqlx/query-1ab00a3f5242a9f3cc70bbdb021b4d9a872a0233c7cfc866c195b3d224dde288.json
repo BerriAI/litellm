@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'downloaded_at', to_char(r.\"downloaded_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ClaudeCodePluginDownload\" AS r\nWHERE r.\"plugin_id\" = $1 AND ($2::bigint IS NULL OR r.\"id\" < $2)\nORDER BY r.\"id\" DESC LIMIT $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1ab00a3f5242a9f3cc70bbdb021b4d9a872a0233c7cfc866c195b3d224dde288"
+}

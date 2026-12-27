@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT \"id\", \"schedule\", \"scheduled_for\" FROM \"LiteLLM_ScheduledJobRun\"\nWHERE \"job_name\" = $1 AND \"status\" = 'PENDING'\nORDER BY \"scheduled_for\", \"created_at\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "72b85942fa8189adbe5742cf0f93e01d27b76eb5b44183d866cfaaf36bf360d5"
+}

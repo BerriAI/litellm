@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ClaudeCodePluginVersion\" AS r (\"plugin_id\", \"version\", \"description\", \"manifest_json\", \"published_at\", \"published_by\", \"archive_available\", \"id\", \"content\")\nSELECT v.\"plugin_id\",\n        v.\"version\",\n        v.\"description\",\n        v.\"manifest_json\",\n        v.\"published_at\",\n        v.\"published_by\",\n        CASE WHEN $1::jsonb ? 'archive_available' THEN v.\"archive_available\" ELSE false END,\n        gen_random_uuid()::text,\n        $2::bytea\nFROM jsonb_populate_record(NULL::\"LiteLLM_ClaudeCodePluginVersion\", $1::jsonb) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b9631f86434cca711d7e587eccac6b4e9f51a8b612a9b4d7751d8b8b0ad06806"
+}

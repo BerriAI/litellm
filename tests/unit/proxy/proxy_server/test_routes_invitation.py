@@ -22,6 +22,8 @@ from prisma.errors import ForeignKeyViolationError, UniqueViolationError
 
 from .conftest import VOLATILE_KEYS, normalize
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _INVITATION_FOREIGN_KEYS: Final = (
     ("user_id", "LiteLLM_InvitationLink_user_id_fkey"),
     ("created_by", "LiteLLM_InvitationLink_created_by_fkey"),

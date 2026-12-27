@@ -20,6 +20,8 @@ from .claude_code_plugin import ClaudeCodePluginRowsRepository as ClaudeCodePlug
 from .claude_code_plugin_download import (
     ClaudeCodePluginDownloadRowsRepository as ClaudeCodePluginDownloadRowsRepository,
 )
+from .claude_code_plugin_upload import ClaudeCodePluginUploadRowsRepository as ClaudeCodePluginUploadRowsRepository
+from .claude_code_plugin_version import ClaudeCodePluginVersionRowsRepository as ClaudeCodePluginVersionRowsRepository
 from .config import ConfigRowsRepository as ConfigRowsRepository
 from .config_overrides import ConfigOverridesRowsRepository as ConfigOverridesRowsRepository
 from .customer_budget_increase_request import (
@@ -33,6 +35,10 @@ from .daily_gateway_failed_requests import (
     DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
 )
 from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as DailyGuardrailMetricsRowsRepository
+from .daily_guardrail_usage_units import (
+    DailyGuardrailUsageUnitsRowsRepository as DailyGuardrailUsageUnitsRowsRepository,
+)
+from .daily_policy_metrics import DailyPolicyMetricsRowsRepository as DailyPolicyMetricsRowsRepository
 from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
@@ -72,6 +78,9 @@ from .proxy_model import ProxyModelRowsRepository as ProxyModelRowsRepository
 from .proxy_worker_heartbeat import ProxyWorkerHeartbeatRowsRepository as ProxyWorkerHeartbeatRowsRepository
 from .retired_agent import RetiredAgentRowsRepository as RetiredAgentRowsRepository
 from .retired_agent_identity import RetiredAgentIdentityRowsRepository as RetiredAgentIdentityRowsRepository
+from .role import RoleRowsRepository as RoleRowsRepository
+from .role_assignment import RoleAssignmentRowsRepository as RoleAssignmentRowsRepository
+from .scheduled_job_run import ScheduledJobRunRowsRepository as ScheduledJobRunRowsRepository
 from .search_tools import SearchToolsRowsRepository as SearchToolsRowsRepository
 from .shadow_eval_attempt import ShadowEvalAttemptRowsRepository as ShadowEvalAttemptRowsRepository
 from .shadow_eval_job import ShadowEvalJobRowsRepository as ShadowEvalJobRowsRepository
@@ -79,6 +88,7 @@ from .skill_submission import SkillSubmissionRowsRepository as SkillSubmissionRo
 from .skills import SkillsRowsRepository as SkillsRowsRepository
 from .spend_log import SpendLogRowsRepository as SpendLogRowsRepository
 from .spend_log_delivery import SpendLogDeliveryRowsRepository as SpendLogDeliveryRowsRepository
+from .spend_log_guardrail_index import SpendLogGuardrailIndexRowsRepository as SpendLogGuardrailIndexRowsRepository
 from .spend_log_tool_index import SpendLogToolIndexRowsRepository as SpendLogToolIndexRowsRepository
 from .sso_config import SsoConfigRowsRepository as SsoConfigRowsRepository
 from .sso_identity_assertion import SsoIdentityAssertionRowsRepository as SsoIdentityAssertionRowsRepository

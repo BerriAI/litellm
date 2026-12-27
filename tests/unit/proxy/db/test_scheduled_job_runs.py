@@ -26,6 +26,8 @@ from litellm.proxy.db.scheduled_job_runs import (
     register_poll,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 

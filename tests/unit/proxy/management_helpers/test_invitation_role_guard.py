@@ -26,6 +26,8 @@ from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventH
 from litellm.proxy.management_helpers import user_invitation
 from litellm.types.integrations.slack_alerting import WebhookEvent
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # Far enough either side of any real clock that the test does not depend on it.
 LONG_AGO: Final = datetime(2000, 1, 1, tzinfo=timezone.utc)
 FAR_AHEAD: Final = datetime(9999, 1, 1, tzinfo=timezone.utc)

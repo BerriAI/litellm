@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ended AS (\n    UPDATE \"LiteLLM_InvitationLink\" link\n    SET expires_at = 'epoch', is_accepted = TRUE\n    FROM \"LiteLLM_UserTable\" maker\n    WHERE link.user_id = $1 AND (NOT link.is_accepted OR link.expires_at > NOW() AT TIME ZONE 'UTC')\n      AND maker.user_id = link.created_by AND maker.user_role IS DISTINCT FROM 'proxy_admin'\n      AND maker.user_id <> ALL($4::text[])\n)\nINSERT INTO \"LiteLLM_RoleAssignment\" (user_id, role_id, assigned_by)\nVALUES ($1, $2, $3)\nON CONFLICT (user_id, role_id) DO NOTHING\nRETURNING jsonb_build_object(\n    'user_id', user_id, 'role_id', role_id, 'assigned_by', assigned_by,\n    'created_at', to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d286a2c200ebcf9383f6bdcec38f28e67df0c381fe14ed89fe7012895887a8c2"
+}

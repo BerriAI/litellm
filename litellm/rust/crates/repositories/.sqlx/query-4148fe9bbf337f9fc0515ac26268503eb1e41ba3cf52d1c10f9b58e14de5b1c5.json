@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SkillSubmission\" AS r\nSET (\"status\", \"reviewed_by\", \"reviewed_at\", \"rejection_reason\") = (\n    SELECT CASE WHEN $2::jsonb ? 'status' THEN v.\"status\" ELSE r.\"status\" END,\n        CASE WHEN $2::jsonb ? 'reviewed_by' THEN v.\"reviewed_by\" ELSE r.\"reviewed_by\" END,\n        CASE WHEN $2::jsonb ? 'reviewed_at' THEN v.\"reviewed_at\" ELSE r.\"reviewed_at\" END,\n        CASE WHEN $2::jsonb ? 'rejection_reason' THEN v.\"rejection_reason\" ELSE r.\"rejection_reason\" END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_SkillSubmission\", $2::jsonb) AS v\n)\nWHERE r.\"id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4148fe9bbf337f9fc0515ac26268503eb1e41ba3cf52d1c10f9b58e14de5b1c5"
+}

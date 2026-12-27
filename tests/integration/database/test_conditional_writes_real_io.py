@@ -319,3 +319,97 @@ async def test_org_search_never_widens_an_empty_or_excluded_membership(
         assert [row.organization_id for row in visible] == [allowed]
         assert [member.user_id for member in visible[0].members] == [user]
         assert visible[0].litellm_budget_table.budget_id == budget
+
+
+@pytest.mark.asyncio
+async def test_assigning_a_role_retires_an_invitation_and_rejects_conflicting_changes(
+    writer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.models.role import RoleAssignment, StoredRole
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import InvitationNew, UserAPIKeyAuth
+    from litellm.proxy.management_helpers.user_invitation import create_invitation_for_user
+    from litellm.repositories.role_repository import AssignOutcome, RoleRepository, RoleWriteRefusal
+
+    inviter, invitee, missing = (uuid.uuid4().hex for _ in range(3))
+    write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s), (%s)', (inviter, invitee), database_url=writer)
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        request: Final = InvitationNew(user_id=invitee)
+        maker: Final = UserAPIKeyAuth(user_id=inviter)
+        with pytest.raises(HTTPException) as missing_inviter:
+            await create_invitation_for_user(request, UserAPIKeyAuth(user_id=missing))
+        with pytest.raises(HTTPException) as missing_invitee:
+            await create_invitation_for_user(InvitationNew(user_id=missing), maker)
+        assert missing_inviter.value.status_code == missing_invitee.value.status_code == 400
+        assert missing in missing_inviter.value.detail["error"]
+        assert "User id does not exist" in missing_invitee.value.detail["error"]
+        invitation: Final = await create_invitation_for_user(request, maker)
+        assert invitation.id == (await create_invitation_for_user(request, maker, reuses_newest=True)).id
+        roles: Final = RoleRepository(client)
+        name: Final = uuid.uuid4().hex
+        role: Final = await roles.create(name, "First", ["guardrail.read"], inviter)
+        assert isinstance(role, StoredRole)
+        assert await roles.create(name, "Other", [], inviter) is RoleWriteRefusal.NAME_TAKEN
+        updated: Final = await roles.update(role.role_id, role.version, name, "Second", ["guardrail.test"], inviter)
+        assert isinstance(updated, StoredRole)
+        assert updated.version > role.version
+        assert (
+            await roles.update(role.role_id, role.version, name, "Stale", [], inviter) is RoleWriteRefusal.STALE_VERSION
+        )
+        assert await roles.assign_custom(missing, role.role_id, inviter, ()) is AssignOutcome.USER_NOT_FOUND
+        assignment: Final = await roles.assign_custom(invitee, role.role_id, inviter, ())
+        assert isinstance(assignment, RoleAssignment)
+        assert await roles.assign_custom(invitee, role.role_id, inviter, ()) is AssignOutcome.ALREADY_ASSIGNED
+        assert await roles.assignments(invitee) == (assignment,)
+        held: Final = await roles.held_roles((invitee, missing), timedelta(seconds=2))
+        assert held[missing] == ()
+        assert held[invitee][0].permissions == updated.permissions
+        assert await roles.delete(role.role_id) is RoleWriteRefusal.IN_USE
+        assert await roles.unassign(invitee, role.role_id) == assignment
+        assert await roles.delete(role.role_id) == updated
+        assert await roles.assign_custom(invitee, role.role_id, inviter, ()) is AssignOutcome.ROLE_NOT_FOUND
+    assert read_rows(
+        'SELECT is_accepted AND expires_at < CURRENT_TIMESTAMP AS expired FROM "LiteLLM_InvitationLink" WHERE id = %s',
+        (invitation.id,),
+        database_url=writer,
+    ) == [{"expired": True}]
+
+
+@pytest.mark.asyncio
+async def test_guardrail_overview_and_detail_keep_run_counts_before_latency_and_usage_migrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.usage_endpoints import guardrails_usage_detail, guardrails_usage_overview
+
+    with migrated_database() as url:
+        write_rows(
+            'ALTER TABLE "LiteLLM_DailyGuardrailMetrics" DROP COLUMN total_latency_ms, DROP COLUMN latency_count',
+            (),
+            database_url=url,
+        )
+        write_rows('DROP TABLE "LiteLLM_DailyGuardrailUsageUnits"', (), database_url=url)
+        write_rows(
+            """INSERT INTO "LiteLLM_GuardrailsTable" (guardrail_id, guardrail_name, litellm_params, updated_at)
+               VALUES ('word-filter', 'words', '{}', NOW())""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_DailyGuardrailMetrics"
+               (guardrail_id, date, requests_evaluated, passed_count, blocked_count, updated_at)
+               VALUES ('words', '2026-04-24', 4, 3, 1, NOW()), ('other', '2026-04-24', 9, 9, 0, NOW()),
+                      ('words', '2026-04-25', 5, 5, 0, NOW())""",
+            (),
+            database_url=url,
+        )
+        async with connected_proxy_database(url) as client:
+            monkeypatch.setattr(proxy_server, "prisma_client", client)
+            admin: Final = UserAPIKeyAuth(user_role="proxy_admin")
+            date: Final = "2026-04-24"
+            overview: Final = await guardrails_usage_overview(date, date, admin)
+            detail: Final = await guardrails_usage_detail("word-filter", date, date, admin)
+            assert [(r.requestsEvaluated, r.avgLatency) for r in overview.rows if r.id == "word-filter"] == [(4, None)]
+            assert (detail.requestsEvaluated, detail.avgLatency, detail.usage_units) == (4, None, {})

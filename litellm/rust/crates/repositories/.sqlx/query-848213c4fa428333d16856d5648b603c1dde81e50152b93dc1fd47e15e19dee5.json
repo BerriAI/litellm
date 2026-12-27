@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nDELETE FROM \"LiteLLM_Role\"\nWHERE role_id = $1 AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_RoleAssignment\" WHERE role_id = $1)\nRETURNING role_id, name, description, permissions, version\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "848213c4fa428333d16856d5648b603c1dde81e50152b93dc1fd47e15e19dee5"
+}

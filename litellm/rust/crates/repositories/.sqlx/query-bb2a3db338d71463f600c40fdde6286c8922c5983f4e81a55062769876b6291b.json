@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ClaudeCodePluginUpload\" (\"plugin_name\", \"content\") VALUES ($1, $2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb2a3db338d71463f600c40fdde6286c8922c5983f4e81a55062769876b6291b"
+}

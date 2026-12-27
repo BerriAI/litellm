@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nDELETE FROM \"LiteLLM_RoleAssignment\" WHERE user_id = $1 AND role_id = $2\nRETURNING user_id, role_id, assigned_by, created_at\n)\nSELECT to_jsonb(result) || jsonb_build_object('created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "eadd49f2ea664d8eab1359063a85dbac7a8279270d5035929687a64f7a4ea348"
+}

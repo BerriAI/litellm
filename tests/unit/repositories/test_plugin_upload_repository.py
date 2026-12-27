@@ -12,6 +12,8 @@ from litellm.proxy import proxy_server
 from litellm.proxy.discovery_endpoints.skill_hub_endpoints import public_hub_entries
 from litellm.repositories.plugin_upload_repository import PluginUploadRepository
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_download_without_stored_identity_returns_missing_skill() -> None:

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ClaudeCodePluginUpload\" (\"plugin_name\", \"content\") VALUES ($1, $2)\nON CONFLICT (\"plugin_name\") DO UPDATE SET \"content\" = EXCLUDED.\"content\"\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cda774de480c7b0423c93115b87409a43a449996709696fc103b4fa900a6d37c"
+}

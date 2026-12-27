@@ -13,6 +13,8 @@ from hypothesis import strategies as st
 from litellm.proxy.management.roles import role_reads
 from litellm.repositories.role_repository import RoleRepository
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 USERS: Final = tuple(f"user-{n}" for n in range(5))
 
 

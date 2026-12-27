@@ -445,6 +445,8 @@ class PrismaDBExceptionHandler:
         applied and the transaction rolled back: the rows it carried are safe to
         re-send, and the pooled connection is free again rather than pinned
         behind the holder."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate == _LOCK_TIMEOUT_SQLSTATE
         try:
             import prisma
         except ImportError:
@@ -483,7 +485,9 @@ class PrismaDBExceptionHandler:
 
     @staticmethod
     def postgres_sqlstate(e: Exception) -> str | None:
-        """The SQLSTATE Postgres attached to a failed statement, as prisma surfaces it, or None."""
+        """The SQLSTATE Postgres attached to a failed statement, or None."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate
         try:
             import prisma
         except ImportError:

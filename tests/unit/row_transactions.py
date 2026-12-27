@@ -1,6 +1,8 @@
-from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
+from inspect import getattr_static
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -17,16 +19,14 @@ class DirectClient:
         return self.db
 
 
-@asynccontextmanager
-async def transaction(client: object, **options: object) -> AsyncGenerator[DirectClient, None]:
+@contextmanager
+def _translate_failure() -> Iterator[None]:
     from prisma.errors import DataError, ForeignKeyViolationError, TransactionExpiredError, UniqueViolationError
 
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-    owner: Final = client if hasattr(client, "tx") else getattr(client, "db")
     try:
-        async with owner.tx(**options) as db:
-            yield DirectClient(db)
+        yield
     except (TransactionExpiredError, DataError) as error:
         expired: Final = isinstance(error, TransactionExpiredError)
         state: Final = (
@@ -43,7 +43,36 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         failure: Final = transactions.QueryFailure(str(error))
         failure.transaction_expired = expired
         failure.sqlstate = state
+        from litellm.proxy.management_helpers.user_invitation import _INVITER_FOREIGN_KEYS
+
+        failure.constraint = next((key for key in _INVITER_FOREIGN_KEYS if key in str(error)), None)
         raise failure from error
+
+
+@asynccontextmanager
+async def transaction(client: object, **options: object) -> AsyncGenerator[DirectClient, None]:
+    candidate: Final = getattr(client, "writer_db", None)
+    owner: Final = (
+        client
+        if getattr_static(client, "tx", None) is not None
+        else candidate
+        if candidate is not None and hasattr(candidate, "tx")
+        else client.db
+    )
+    with _translate_failure():
+        converted: Final = {
+            **{key: value for key, value in options.items() if not key.endswith("_ms")},
+            **{
+                key[:-3]: timedelta(milliseconds=value)
+                for key, value in options.items()
+                if key in {"max_wait_ms", "timeout_ms"} and isinstance(value, int)
+            },
+        }
+        async with owner.tx(**converted) as db:
+            for key in ("statement_timeout", "lock_timeout"):
+                if limit := options.get(f"{key}_ms"):
+                    await db.execute_raw(f"SET LOCAL {key} = '{limit}ms'")
+            yield DirectClient(db)
 
 
 _SOURCE: Final = Path(__file__).resolve().parents[2] / "litellm/rust/crates/repositories/src"
@@ -94,8 +123,55 @@ _DOMAINS: Final = MappingProxyType(
         "litellm_appcustomermembertable": "app_customer_member",
     }
 )
+_CHANGES: Final = MappingProxyType(
+    {
+        "insert_inviter": ("create", (), None),
+        "insert_invitation": ("create", (), None),
+        "snapshot_plugin": ("create", (), "content"),
+        "publish_plugin": ("create", (), None),
+        "update_publication": ("update", ("id",), None),
+        "record_download": ("create", (), None),
+        "edit_submission": ("update", ("id",), "archive_content"),
+        "submit_plugin": ("create", (), "archive_content"),
+        "withdraw_submission": ("update", ("id",), "archive_content"),
+        "store_scan": ("update", ("id",), None),
+        "review_submission": ("update", ("id",), None),
+    }
+)
+
 _STATEMENTS: Final = MappingProxyType(
     {
+        "finish_run": ("scheduled_job_run", "writer", True),
+        "prune_run_history": ("scheduled_job_run", "writer", True),
+        "acquire_job_group": ("scheduled_job_run", "writer", False),
+        "reap_run_leases": ("scheduled_job_run", "writer", False),
+        "job_state": ("scheduled_job_run", "writer", False),
+        "pending_runs": ("scheduled_job_run", "writer", False),
+        "cancel_run": ("scheduled_job_run", "writer", True),
+        "claim_run": ("scheduled_job_run", "writer", False),
+        "schedule_run": ("scheduled_job_run", "writer", True),
+        "role_by_id": ("role", "writer", False),
+        "create_role": ("role", "writer", False),
+        "delete_role_if_unassigned": ("role", "writer", False),
+        "held_roles": ("role", "writer", False),
+        "roles_by_name": ("role", "writer", False),
+        "update_role": ("role", "writer", False),
+        "user_role": ("role", "writer", False),
+        "lock_role_change": ("role", "writer", False),
+        "role_assignments": ("role_assignment", "writer", False),
+        "unassign_role": ("role_assignment", "writer", False),
+        "give_role": ("role_assignment", "writer", False),
+        "assignments_installed": ("role_assignment", "writer", False),
+        "user_has_assignments": ("role_assignment", "writer", False),
+        "lock_publication": ("claude_code_plugin", "writer", False),
+        "published_version": ("claude_code_plugin_version", "writer", False),
+        "published_versions": ("claude_code_plugin_version", "writer", False),
+        "lock_submission_quota": ("skill_submission", "writer", False),
+        "pending_usage": ("skill_submission", "writer", False),
+        "lock_submission_scan": ("skill_submission", "writer", False),
+        "visible_submission": ("skill_submission", "writer", False),
+        "visible_submissions": ("skill_submission", "writer", False),
+        "lock_submission": ("skill_submission", "writer", False),
         "acquire_roi_sync": ("config", "writer", False),
         "append_models": ("team", "primary", True),
         "beat": ("proxy_worker_heartbeat", "primary", True),
@@ -140,7 +216,7 @@ _STATEMENTS: Final = MappingProxyType(
         "save_collection_rule": ("config", "client", False),
         "save_report": ("telemetry_report", "client", True),
         "save_telemetry_settings": ("config", "client", True),
-        "scan_result": ("skill_submission", "client", False),
+        "scan_result": ("skill_submission", "writer", False),
         "store_provider_bill": ("provider_daily_billed_spend", "primary", True),
         "stored_profiles": ("mcp_server", "writer", False),
         "teams_with_member": ("team", "routed", False),
@@ -237,7 +313,7 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
-    db: Final = _target(client, "routed", use_writer)
+    db: Final = _target(client, "writer" if name in _CHANGES else "routed", use_writer)
     if (
         name.startswith("lock_")
         and name != "lock_app_definition"
@@ -256,7 +332,70 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             db, _DOMAINS[table], name, args, name in {"limit_capacity_lock_wait", "clear_membership_rollover"}
         )
     rows: Final = getattr(db, table)
+    if change := _CHANGES.get(name):
+        method, fields, binary = change
+        from prisma import Base64
+
+        payload: Final = args[len(fields)]
+        data: Final = (
+            {**payload, binary: Base64.encode(args[-1]) if args[-1] is not None else None} if binary else payload
+        )
+        with _translate_failure():
+            if method == "create":
+                return await rows.create(data=data)
+            return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data)
     match name:
+        case "upload_archive" | "replace_archive":
+            from prisma import Base64
+
+            identifier: Final = {"plugin_name": args[0]}
+            archive: Final = {"content": Base64.encode(args[1])}
+            if name == "upload_archive":
+                return await rows.create(data={**identifier, **archive})
+            return await rows.upsert(where=identifier, data={"create": {**identifier, **archive}, "update": archive})
+        case "remove_archive":
+            return await rows.delete_many(where={"plugin_name": args[0]})
+        case "active_archive":
+            return await rows.find_first(
+                where={
+                    "plugin_name": args[0],
+                    "plugin": {"is": {"id": args[1], "manifest_json": args[2], "enabled": args[3]}},
+                }
+            )
+        case "archive_version":
+            return await rows.find_first(
+                where={"id": args[0], "plugin_id": args[1], "plugin": {"is": {"enabled": args[2]}}}
+            )
+        case "daily_metrics" | "daily_units":
+            from prisma.errors import TableNotFoundError
+
+            identifiers: Final = args[2] if name == "daily_units" else args[3] if len(args) == 4 else None
+            through: Final = "lte" if name == "daily_units" or args[2] else "lt"
+            filters: Final = {
+                "date": {"gte": args[0], through: args[1]},
+                **({"guardrail_id": {"in": identifiers}} if identifiers else {}),
+            }
+            try:
+                return await rows.find_many(where=filters)
+            except TableNotFoundError as exc:
+                missing: Final = transactions.QueryFailure(str(exc))
+                missing.sqlstate = "42P01"
+                raise missing from exc
+        case "usage_logs" | "usage_log_count":
+            time_range: Final = {**({"gte": args[2]} if args[2] else {}), **({"lt": args[3]} if args[3] else {})}
+            criteria: Final = {
+                **({"guardrail_id": {"in": args[0]}} if args[0] else {}),
+                **({"policy_id": args[1]} if args[1] else {}),
+                **({"start_time": time_range} if time_range else {}),
+            }
+            if name == "usage_log_count":
+                return await rows.count(where=criteria)
+            return await rows.find_many(
+                where=criteria,
+                order=[{"start_time": "desc"}, {"request_id": "desc"}, {"guardrail_id": "desc"}],
+                take=args[4],
+                skip=args[5],
+            )
         case "insert_values" | "submit":
             return await rows.create(data=args[0])
         case "change_values" | "change_uncapped":

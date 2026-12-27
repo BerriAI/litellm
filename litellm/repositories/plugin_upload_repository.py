@@ -1,14 +1,11 @@
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
-    Final,
-    Protocol,
-    cast,  # noqa: TID251  # Prisma dynamically exposes its typed table actions
+    Final,  # noqa: TID251  # Prisma dynamically exposes its typed table actions
 )
 
 from pydantic import TypeAdapter, ValidationError
@@ -29,9 +26,8 @@ from litellm.models.plugin_upload import (
     has_agent_skill_metadata,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.plugin_publication import PluginPublicationTransaction, publish_plugin, verified_archive
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import ClaudeCodePluginRepository
+from litellm.repositories import transactions
+from litellm.repositories.plugin_publication import publish_plugin, verified_archive
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -52,34 +48,11 @@ class _DownloadCount:
 
 _DOWNLOAD_COUNTS: Final = TypeAdapter(tuple[_DownloadCount, ...])
 _VERSIONS: Final = TypeAdapter(tuple[PluginVersion, ...])
-_VERSION_QUERY: Final = """
-    SELECT v.id, v.version, v.description, COALESCE(v.manifest_json, '{}')::jsonb AS manifest,
-           v.published_at, v.published_by, v.archive_available
-    FROM "LiteLLM_ClaudeCodePluginVersion" v JOIN "LiteLLM_ClaudeCodePluginTable" p ON p.id = v.plugin_id
-    WHERE p.id = $1 AND p.enabled = $2
-"""
-
-
-class _PublicationDatabase(PluginPublicationTransaction, Protocol):
-    def tx(self) -> AbstractAsyncContextManager[PluginPublicationTransaction]: ...
 
 
 class PluginUploadRepository:
     def __init__(self, prisma_client: "PrismaClient") -> None:
         self._prisma_client: Final = prisma_client
-        self._db = cast(  # cast-ok: the generated Prisma transaction delegate is untyped at this boundary
-            _PublicationDatabase, prisma_client.writer_db
-        )
-
-        self._plugins = ClaudeCodePluginRepository(prisma_client, use_writer=True).table
-        self._archives = cast(  # cast-ok: Prisma exposes generated table actions through an untyped delegate
-            TableActions["prisma_models.LiteLLM_ClaudeCodePluginUpload"],
-            prisma_client.writer_db.litellm_claudecodepluginupload,
-        )
-        self._downloads = cast(  # cast-ok: Prisma exposes generated table actions through an untyped delegate
-            TableActions["prisma_models.LiteLLM_ClaudeCodePluginDownload"],
-            prisma_client.writer_db.litellm_claudecodeplugindownload,
-        )
 
     async def create(self, upload: PluginUpload) -> str | None:
         result: Final = await self.publish(
@@ -97,12 +70,13 @@ class PluginUploadRepository:
     async def publish(
         self, publication: PluginPublication, expected: PluginPublicationBase | None = None
     ) -> PublishedPlugin | PluginPublicationError:
-        from prisma.errors import UniqueViolationError
 
         try:
-            async with self._db.tx() as tx:
+            async with transactions.transaction(self._prisma_client) as tx:
                 return await publish_plugin(tx, publication, expected)
-        except UniqueViolationError:
+        except transactions.QueryFailure as failure:
+            if failure.sqlstate != "23505":
+                raise
             return PluginPublicationError("conflict", "A skill with this name or version already exists")
 
     async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
@@ -118,36 +92,21 @@ class PluginUploadRepository:
         return updated == 1
 
     async def versions(self, metadata: PluginArchiveMetadata, limit: int, offset: int) -> tuple[PluginVersion, ...]:
-        rows: Final = await self._db.query_raw(
-            _VERSION_QUERY + " ORDER BY v.published_at DESC NULLS LAST, v.id DESC LIMIT $3 OFFSET $4",
-            metadata.id,
-            metadata.enabled,
-            limit,
-            offset,
+        rows: Final = await database_rows.ClaudeCodePluginVersionRowsRepository(self._prisma_client).published_versions(
+            metadata.id, metadata.enabled, limit, offset
         )
         return _VERSIONS.validate_python(rows)
 
     async def version(self, metadata: PluginArchiveMetadata, version_id: str) -> PluginVersion | None:
-        rows: Final = await self._db.query_raw(
-            _VERSION_QUERY + " AND v.id = $3",
-            metadata.id,
-            metadata.enabled,
-            version_id,
+        rows: Final = await database_rows.ClaudeCodePluginVersionRowsRepository(self._prisma_client).published_version(
+            metadata.id, metadata.enabled, version_id
         )
         versions: Final = _VERSIONS.validate_python(rows)
         return versions[0] if versions else None
 
     async def version_content(self, metadata: PluginArchiveMetadata, version_id: str) -> bytes | None:
-        version: Final = await self._db.litellm_claudecodepluginversion.find_first(
-            where={
-                "id": version_id,
-                "plugin_id": metadata.id,
-                "plugin": {
-                    "is": {
-                        "enabled": metadata.enabled,
-                    }
-                },
-            }
+        version: Final = await database_rows.ClaudeCodePluginVersionRowsRepository(self._prisma_client).archive_version(
+            version_id, metadata.id, metadata.enabled, use_writer=True
         )
         if version is None or version.content is None:
             return None
@@ -188,10 +147,10 @@ class PluginUploadRepository:
     async def _metadata(self, visibility: Mapping[str, bool]) -> AsyncIterator[PluginArchiveMetadata]:
         after: str | None = None  # rebind-ok: bounded keyset traversal advances after each raw page
         while True:
-            plugins: Sequence[prisma_models.LiteLLM_ClaudeCodePluginTable] = await self._plugins.find_many(
-                where={**visibility} if after is None else {**visibility, "name": {"gt": after}},
-                take=PAGE_SIZE,
-                order={"name": "asc"},
+            plugins: Sequence[
+                prisma_models.LiteLLM_ClaudeCodePluginTable
+            ] = await database_rows.ClaudeCodePluginRowsRepository(self._prisma_client).plugin_metadata(
+                visibility.get("enabled"), after, PAGE_SIZE, use_writer=True
             )
             if not plugins:
                 return
@@ -206,24 +165,14 @@ class PluginUploadRepository:
             after = plugins[-1].name
 
     async def get_content(self, metadata: PluginArchiveMetadata) -> bytes | None:
-        archive: Final = await self._archives.find_first(
-            where={
-                "plugin_name": metadata.name,
-                "plugin": {
-                    "is": {
-                        "id": metadata.id,
-                        "manifest_json": metadata.manifest_json,
-                        "enabled": metadata.enabled,
-                    }
-                },
-            }
+        archive: Final = await database_rows.ClaudeCodePluginUploadRowsRepository(self._prisma_client).active_archive(
+            metadata.name, metadata.id, metadata.manifest_json, metadata.enabled, use_writer=True
         )
         return None if archive is None else archive.content.decode()
 
     async def record_download(
         self, metadata: PluginArchiveMetadata, digest: str, downloader: PluginDownloader
     ) -> PluginDownloadResult:
-        from prisma.errors import ForeignKeyViolationError
 
         if metadata.id is None:
             return PluginDownloadResult.SKILL_NOT_FOUND
@@ -234,8 +183,8 @@ class PluginUploadRepository:
             ).increment_anonymous_downloads(metadata.id)
             return PluginDownloadResult.RECORDED if affected == 1 else PluginDownloadResult.SKILL_NOT_FOUND
         try:
-            await self._downloads.create(
-                data={
+            await database_rows.ClaudeCodePluginDownloadRowsRepository(self._prisma_client).record_download(
+                {
                     "plugin_id": metadata.id,
                     "version": metadata.version,
                     "digest": digest,
@@ -247,7 +196,9 @@ class PluginUploadRepository:
                     "team_alias": downloader.team_alias,
                 }
             )
-        except ForeignKeyViolationError:
+        except transactions.QueryFailure as failure:
+            if failure.sqlstate != "23503":
+                raise
             return PluginDownloadResult.SKILL_NOT_FOUND
         return PluginDownloadResult.RECORDED
 
@@ -260,10 +211,8 @@ class PluginUploadRepository:
         total: Final = await database_rows.ClaudeCodePluginDownloadRowsRepository(
             self._prisma_client
         ).count_records_by_plugin_id(plugin.id, use_writer=True)
-        rows: Final = await self._downloads.find_many(
-            where={"plugin_id": plugin.id, **({"id": {"lt": cursor}} if cursor is not None else {})},
-            order={"id": "desc"},
-            take=limit + 1,
+        rows: Final = await database_rows.ClaudeCodePluginDownloadRowsRepository(self._prisma_client).download_history(
+            plugin.id, cursor, limit + 1, use_writer=True
         )
         return PluginDownloadsResponse(
             total_downloads=total + plugin.anonymous_download_count,
@@ -275,10 +224,10 @@ class PluginUploadRepository:
     async def export_downloads(self, plugin_id: str) -> AsyncIterator[PluginDownloadEvent]:
         cursor: int | None = None  # rebind-ok: bounded keyset traversal advances after each export batch
         while True:
-            rows: Sequence[prisma_models.LiteLLM_ClaudeCodePluginDownload] = await self._downloads.find_many(
-                where={"plugin_id": plugin_id, **({"id": {"lt": cursor}} if cursor is not None else {})},
-                order={"id": "desc"},
-                take=DOWNLOAD_EXPORT_BATCH_SIZE,
+            rows: Sequence[
+                prisma_models.LiteLLM_ClaudeCodePluginDownload
+            ] = await database_rows.ClaudeCodePluginDownloadRowsRepository(self._prisma_client).download_history(
+                plugin_id, cursor, DOWNLOAD_EXPORT_BATCH_SIZE, use_writer=True
             )
             for row in rows:
                 yield _download_event(row)

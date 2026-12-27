@@ -18,21 +18,13 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, iter_items, require_get
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action, latency_columns_are_missing
+from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import (
-    DailyGuardrailMetricsRepository,
-    DailyGuardrailUsageUnitsRepository,
-    DailyPolicyMetricsRepository,
-    GuardrailsRepository,
-    SpendLogGuardrailIndexRepository,
-)
+from litellm.repositories import transactions
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-    from prisma import types as prisma_types
 
     from litellm.proxy.utils import PrismaClient
     from litellm.types.guardrails import Guardrail
@@ -84,130 +76,47 @@ def _resolve_usage_window(start_date: str | None, end_date: str | None) -> tuple
     return start, end
 
 
-def _guardrails_table(
-    prisma_client: "PrismaClient",
-) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
-    guardrails_table: Final[TableActions[prisma_models.LiteLLM_GuardrailsTable]] = GuardrailsRepository(
-        prisma_client
-    ).table
-    return guardrails_table
-
-
-def _daily_guardrail_metrics_table(
-    prisma_client: "PrismaClient",
-) -> "TableActions[prisma_models.LiteLLM_DailyGuardrailMetrics]":
-    metrics_table: Final[TableActions[prisma_models.LiteLLM_DailyGuardrailMetrics]] = DailyGuardrailMetricsRepository(
-        prisma_client
-    ).table
-    return metrics_table
-
-
-def _daily_policy_metrics_table(
-    prisma_client: "PrismaClient",
-) -> "TableActions[prisma_models.LiteLLM_DailyPolicyMetrics]":
-    metrics_table: Final[TableActions[prisma_models.LiteLLM_DailyPolicyMetrics]] = DailyPolicyMetricsRepository(
-        prisma_client
-    ).table
-    return metrics_table
-
-
 async def _find_daily_guardrail_metrics(
     prisma_client: "PrismaClient",
-    where: "prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput",
+    start: str,
+    end: str,
+    *,
+    include_end: bool = True,
+    guardrail_ids: Sequence[str] | None = None,
 ) -> "Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]":
-    try:
-        return await _daily_guardrail_metrics_table(prisma_client).find_many(where=where)
-    except Exception as e:
-        if not latency_columns_are_missing(e):
-            raise
-    return await _find_daily_guardrail_counts(prisma_client, where)
+    return await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).daily_metrics(
+        start, end, include_end, guardrail_ids
+    )
 
 
 async def _has_daily_guardrail_metrics(prisma_client: "PrismaClient", guardrail_id: str) -> bool:
-    where: Final[prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput] = {"guardrail_id": guardrail_id}
-    try:
-        return (
-            await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).first_record_by_guardrail_id(
-                guardrail_id
-            )
-            is not None
+    return (
+        await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).first_record_by_guardrail_id(
+            guardrail_id
         )
-    except Exception as e:
-        if not latency_columns_are_missing(e):
-            raise
-    return bool(await _find_daily_guardrail_counts(prisma_client, where, take=1))
-
-
-_COUNTS_ONLY_COLUMNS: Final = (
-    '"guardrail_id", "date", "requests_evaluated", "passed_count", "blocked_count", "flagged_count", '
-    '"created_at", "updated_at"'
-)
-_SQL_COMPARISONS: Final[Mapping[str, str]] = MappingProxyType({"gte": ">=", "lte": "<=", "lt": "<"})
-
-
-def _counts_only_filters(where: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    guardrail_id: Final = where.get("guardrail_id")
-    id_set: Final = as_str_mapping(guardrail_id)
-    ids: Final = guardrail_id if id_set is None else id_set.get("in")
-    id_filters: Final[tuple[tuple[str, object], ...]] = (
-        () if ids is None else (('"guardrail_id" = ANY', [ids] if isinstance(ids, str) else ids),)
-    )
-    date_filters: Final = tuple(
-        (f'"date" {_SQL_COMPARISONS[op]} ', bound) for op, bound in (as_str_mapping(where.get("date")) or {}).items()
-    )
-    return (*id_filters, *date_filters)
-
-
-async def _find_daily_guardrail_counts(
-    prisma_client: "PrismaClient",
-    where: "prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput",
-    take: int | None = None,
-) -> "Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]":
-    """Reads run counts from a database that predates the latency columns, so the average stays empty."""
-    from prisma import models
-
-    filters: Final = _counts_only_filters(where)
-    clauses: Final = " AND ".join(f"{column}(${position})" for position, (column, _) in enumerate(filters, start=1))
-    query: Final = (
-        f'SELECT {_COUNTS_ONLY_COLUMNS} FROM "LiteLLM_DailyGuardrailMetrics"'
-        + (f" WHERE {clauses}" if clauses else "")
-        + (f" LIMIT {take}" if take is not None else "")
-    )
-    rows: Final = await prisma_client.db.query_raw(query, *(value for _, value in filters))
-    return tuple(
-        models.LiteLLM_DailyGuardrailMetrics.model_validate({**row, "total_latency_ms": 0.0, "latency_count": 0})
-        for row in rows
+        is not None
     )
 
 
 async def _find_daily_policy_metrics(
-    prisma_client: "PrismaClient",
-    where: "prisma_types.LiteLLM_DailyPolicyMetricsWhereInput",
+    prisma_client: "PrismaClient", start: str, end: str, *, include_end: bool = True
 ) -> "Sequence[prisma_models.LiteLLM_DailyPolicyMetrics]":
-    return await _daily_policy_metrics_table(prisma_client).find_many(where=where)
-
-
-def _daily_guardrail_usage_units_table(
-    prisma_client: "PrismaClient",
-) -> "TableActions[prisma_models.LiteLLM_DailyGuardrailUsageUnits]":
-    units_table: Final[TableActions[prisma_models.LiteLLM_DailyGuardrailUsageUnits]] = (
-        DailyGuardrailUsageUnitsRepository(prisma_client).table
-    )
-    return units_table
+    return await database_rows.DailyPolicyMetricsRowsRepository(prisma_client).daily_metrics(start, end, include_end)
 
 
 async def _find_daily_guardrail_usage_units(
-    prisma_client: "PrismaClient",
-    where: "prisma_types.LiteLLM_DailyGuardrailUsageUnitsWhereInput",
+    prisma_client: "PrismaClient", start: str, end: str, guardrail_ids: Sequence[str] | None = None
 ) -> "Sequence[prisma_models.LiteLLM_DailyGuardrailUsageUnits]":
-    from prisma.errors import TableNotFoundError
-
     try:
-        return await _daily_guardrail_usage_units_table(prisma_client).find_many(where=where)
-    except TableNotFoundError as e:
+        return await database_rows.DailyGuardrailUsageUnitsRowsRepository(prisma_client).daily_units(
+            start, end, guardrail_ids
+        )
+    except transactions.QueryFailure as failure:
+        if failure.sqlstate != "42P01":
+            raise
         verbose_proxy_logger.warning(
             "Guardrail usage units are unavailable until the LiteLLM_DailyGuardrailUsageUnits migration is applied: %s",
-            e,
+            failure,
         )
         return ()
 
@@ -476,11 +385,10 @@ def _get_guardrail_field(g: "_DbOrConfigGuardrail | None", field: _GuardrailStrF
 async def _defined_guardrail(prisma_client: "PrismaClient", id_or_name: str) -> "_DbOrConfigGuardrail | None":
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
-    find_in_db: Final = _guardrails_table(prisma_client).find_unique
     return (
-        await find_in_db(where={"guardrail_id": id_or_name})
+        await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(id_or_name)
         or IN_MEMORY_GUARDRAIL_HANDLER.get_config_guardrail_by_id(guardrail_id=id_or_name)
-        or await find_in_db(where={"guardrail_name": id_or_name})
+        or await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_name(id_or_name)
         or next(
             (
                 g
@@ -656,23 +564,10 @@ async def guardrails_usage_overview(
         guardrails: Final[Sequence[_DbOrConfigGuardrail]] = [*db_guardrails, *config_guardrails]
 
         # Daily metrics in range
-        metrics: Final[Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]] = await _find_daily_guardrail_metrics(
-            prisma_client, where={"date": {"gte": start, "lte": end}}
-        )
-
-        # Previous period for trend
+        metrics: Final = await _find_daily_guardrail_metrics(prisma_client, start, end)
         start_prev: Final = (date.fromisoformat(start) - timedelta(days=7)).isoformat()
-        metrics_prev: Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics] = await _find_daily_guardrail_metrics(
-            prisma_client, where={"date": {"gte": start_prev, "lt": start}}
-        )
-
-        units_where: Final[prisma_types.LiteLLM_DailyGuardrailUsageUnitsWhereInput] = {
-            "date": {"gte": start, "lte": end}
-        }
-        units_rows: Final[
-            Sequence[prisma_models.LiteLLM_DailyGuardrailUsageUnits]
-        ] = await _find_daily_guardrail_usage_units(prisma_client, where=units_where)
-
+        metrics_prev: Final = await _find_daily_guardrail_metrics(prisma_client, start_prev, start, include_end=False)
+        units_rows: Final = await _find_daily_guardrail_usage_units(prisma_client, start, end)
         agg: Final = _aggregate_daily_metrics(metrics, lambda m: m.guardrail_id)
         prev_agg: Final = _prev_fail_rates(metrics_prev, lambda m: m.guardrail_id)
         units_agg: Final = _by(units_rows, lambda r: r.guardrail_id, _sum_counter_units)
@@ -735,28 +630,12 @@ async def guardrails_usage_detail(
     defined_id: Final = _get_guardrail_field(guardrail, "guardrail_id") or guardrail_id
     metric_ids: Final = list(dict.fromkeys(i for i in (logical_id, defined_id, guardrail_id) if i))
 
-    metrics: Final[Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]] = await _find_daily_guardrail_metrics(
-        prisma_client,
-        where={
-            "guardrail_id": {"in": metric_ids},
-            "date": {"gte": start, "lte": end},
-        },
-    )
+    metrics: Final = await _find_daily_guardrail_metrics(prisma_client, start, end, guardrail_ids=metric_ids)
     start_prev: Final = (date.fromisoformat(start) - timedelta(days=7)).isoformat()
-    metrics_prev: Final[Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]] = await _find_daily_guardrail_metrics(
-        prisma_client,
-        where={
-            "guardrail_id": {"in": metric_ids},
-            "date": {"gte": start_prev, "lt": start},
-        },
+    metrics_prev: Final = await _find_daily_guardrail_metrics(
+        prisma_client, start_prev, start, include_end=False, guardrail_ids=metric_ids
     )
-    units_where: Final[prisma_types.LiteLLM_DailyGuardrailUsageUnitsWhereInput] = {
-        "guardrail_id": {"in": metric_ids},
-        "date": {"gte": start, "lte": end},
-    }
-    units_rows: Final[
-        Sequence[prisma_models.LiteLLM_DailyGuardrailUsageUnits]
-    ] = await _find_daily_guardrail_usage_units(prisma_client, where=units_where)
+    units_rows: Final = await _find_daily_guardrail_usage_units(prisma_client, start, end, metric_ids)
 
     requests: Final = sum(int(m.requests_evaluated or 0) for m in metrics)
     blocked: Final = sum(int(m.blocked_count or 0) for m in metrics)
@@ -815,31 +694,13 @@ async def guardrails_usage_detail(
     )
 
 
-def _build_usage_logs_where(
-    guardrail_ids: list[str] | None,
-    policy_id: str | None,
-    start_date: str | None,
-    end_date: str | None,
-) -> "prisma_types.LiteLLM_SpendLogGuardrailIndexWhereInput":
-    where: Final[prisma_types.LiteLLM_SpendLogGuardrailIndexWhereInput] = {}
-    if guardrail_ids:
-        where["guardrail_id"] = {"in": guardrail_ids} if len(guardrail_ids) > 1 else guardrail_ids[0]
-    if policy_id:
-        where["policy_id"] = policy_id
-    if start_date or end_date:
-        st_filter: Final[prisma_types.DateTimeFilter] = {}
-        if start_date:
-            sd = start_date.replace("Z", "+00:00").strip()
-            if "T" not in sd:
-                sd += "T00:00:00+00:00"
-            st_filter["gte"] = datetime.fromisoformat(sd)
-        if end_date:
-            ed = end_date.replace("Z", "+00:00").strip()
-            if "T" not in ed:
-                ed += "T23:59:59+00:00"
-            st_filter["lte"] = datetime.fromisoformat(ed)
-        where["start_time"] = st_filter
-    return where
+def _usage_log_bound(value: str | None, *, end: bool) -> datetime | None:
+    if not value:
+        return None
+    instant: Final = value.replace("Z", "+00:00").strip()
+    if "T" in instant:
+        return datetime.fromisoformat(instant)
+    return datetime.fromisoformat(instant + ("T23:59:59+00:00" if end else "T00:00:00+00:00"))
 
 
 def _decoded_metadata(metadata: object) -> object:
@@ -992,16 +853,21 @@ async def guardrails_usage_logs(
                 if stored_under and stored_under not in effective_guardrail_ids:
                     effective_guardrail_ids.append(stored_under)
 
-        where: Final = _build_usage_logs_where(effective_guardrail_ids or None, policy_id, start_date, end_date)
-        index_rows: Sequence[prisma_models.LiteLLM_SpendLogGuardrailIndex] = await SpendLogGuardrailIndexRepository(
-            prisma_client
-        ).table.find_many(
-            where=where,
-            order=[{"start_time": "desc"}, {"request_id": "desc"}, {"guardrail_id": "desc"}],
-            skip=(page - 1) * page_size,
-            take=page_size + 1,
+        window_start: Final = _usage_log_bound(start_date, end=False)
+        window_end: Final = _usage_log_bound(end_date, end=True)
+        index_rows: Sequence[
+            prisma_models.LiteLLM_SpendLogGuardrailIndex
+        ] = await database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client).usage_logs(
+            effective_guardrail_ids or None,
+            policy_id or None,
+            window_start,
+            window_end,
+            page_size + 1,
+            (page - 1) * page_size,
         )
-        total: Final[int] = await SpendLogGuardrailIndexRepository(prisma_client).table.count(where=where)
+        total: Final[int] = await database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client).usage_log_count(
+            effective_guardrail_ids or None, policy_id or None, window_start, window_end
+        )
         request_ids: Final = [r.request_id for r in index_rows[:page_size]]
         if not request_ids:
             return UsageLogsResponse(logs=[], total=total, page=page, page_size=page_size)
@@ -1048,17 +914,9 @@ async def policies_usage_overview(
 
     try:
         policies: Final = await database_rows.PolicyRowsRepository(prisma_client).records()
-        metrics: Final[Sequence[prisma_models.LiteLLM_DailyPolicyMetrics]] = await _find_daily_policy_metrics(
-            prisma_client, where={"date": {"gte": start, "lte": end}}
-        )
-        metrics_prev: Final[Sequence[prisma_models.LiteLLM_DailyPolicyMetrics]] = await _find_daily_policy_metrics(
-            prisma_client,
-            where={
-                "date": {
-                    "gte": (date.fromisoformat(start) - timedelta(days=7)).isoformat(),
-                    "lt": start,
-                }
-            },
+        metrics: Final = await _find_daily_policy_metrics(prisma_client, start, end)
+        metrics_prev: Final = await _find_daily_policy_metrics(
+            prisma_client, (date.fromisoformat(start) - timedelta(days=7)).isoformat(), start, include_end=False
         )
         agg: Final = _aggregate_daily_metrics(metrics, lambda m: m.policy_id)
         prev_agg: Final = _prev_fail_rates(metrics_prev, lambda m: m.policy_id)
