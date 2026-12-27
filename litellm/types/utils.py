@@ -5139,6 +5139,7 @@ class SearchProviders(str, Enum):
     LINKUP = "linkup"
     DUCKDUCKGO = "duckduckgo"
     SEARCHAPI = "searchapi"
+    SEARCHDATAAPI = "searchdataapi"
     SERPER = "serper"
     SELTZ = "seltz"
     YOU_COM = "you_com"

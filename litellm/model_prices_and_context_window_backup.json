@@ -32155,6 +32155,15 @@
         "litellm_provider": "webiq",
         "mode": "search"
     },
+    "searchdataapi/search": {
+        "input_cost_per_query": 0.00075,
+        "litellm_provider": "searchdataapi",
+        "mode": "search",
+        "source": "https://searchdataapi.com/pricing",
+        "metadata": {
+            "notes": "SearchData API GET /v1/search PAYG entry rate ($9 pack = $0.75 per 1,000 queries; volume plans scale down to $0.50 per 1,000 queries). https://searchdataapi.com/pricing"
+        }
+    },
     "seltz/search": {
         "input_cost_per_query": 0.005,
         "litellm_provider": "seltz",

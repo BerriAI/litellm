@@ -503,6 +503,14 @@ def test_seltz_omitted_or_unknown_tier_keeps_the_default_catalog_price(
     assert cost == pytest.approx((price, 0.0))
 
 
+def test_searchdataapi_catalog_records_the_published_price() -> None:
+    catalog: Final = GetModelCostMap.load_local_model_cost_map()
+    assert catalog["searchdataapi/search"]["input_cost_per_query"] == pytest.approx(0.00075)
+    assert catalog["searchdataapi/search"]["litellm_provider"] == "searchdataapi"
+    assert catalog["searchdataapi/search"]["mode"] == "search"
+    assert catalog["searchdataapi/search"]["source"] == "https://searchdataapi.com/pricing"
+
+
 def test_seltz_catalog_records_the_published_tier_prices() -> None:
     catalog: Final = GetModelCostMap.load_local_model_cost_map()
     # https://docs.seltz.ai/pricing read 2026-11-19. Pro is $5 per 1,000 searches and the default tier.
